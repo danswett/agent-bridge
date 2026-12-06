@@ -173,7 +173,7 @@ public sealed class StopService : ISessionStopper
             if (!options.PlatformSupported) { return Refused("ending sessions is not supported on this platform yet; end it at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             if (Stops.Check(request) is { } invalid) { return Refused(invalid); }
-            if (source.Get(request.Id) is not { } found) { return Stale("the session has ended"); }
+            if (source.GetForDelivery(request.Id) is not { } found) { return Stale("the session has ended"); }
             session = found;
             // The process discovery bound the session to, by id and start time, and the one
             // running under that id now must be it. A session whose process has exited stays
@@ -306,7 +306,7 @@ public sealed class StopService : ISessionStopper
             {
                 if (probe.Active() is { } active) { return Refused(active); }
                 // Read before the session is shown as ending, which would hide its own status.
-                if (source.Get(session.Id) is not { } now) { return Stale("the session has ended"); }
+                if (source.GetForDelivery(session.Id) is not { } now) { return Stale("the session has ended"); }
                 // Typed words would answer a question, and Enter accept it: a session that is
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.

@@ -43,17 +43,23 @@ unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 For an Error or Not responding session, recovery requires both a person-issued
-grant and the host's exact-process launch record with positive agent-origin evidence,
-independent of credential depth; an unknown-origin person resume never qualifies.
+grant and the host's exact-process launch record (fleet origin or explicit persisted
+agent origin). Credential depth alone is not origin evidence: a person resuming a session
+without a record keeps conservative depth one but cannot recover it as agent-started.
+Resumes preserve only proven origin; older non-fleet records without that evidence refuse.
 The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
 then terminates its safely bound members and waits at most 5 seconds. Exit also requires
 a successful rescan with no newly discovered descendants or possible orphans. Without
 launch-time containment, any other process with a new or unreadable creation time
-prevents proof, even if unrelated; busy Windows hosts may rarely reach `ended`.
+prevents proof, even if unrelated; normal Windows hosts commonly cannot prove `ended`.
 Unproven exit is audited
 `unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
 across reconciliation and host restarts, released only after proven tree exit in that
 operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Recovery also persists an exact-target hold for reservations not yet bound to a process;
+late registration or commit cannot let root-only reconciliation release their live quota.
+Without held-handle exit proof, losing the root from discovery during the graceful wait
+or final tree check remains unconfirmed and never authorizes termination after a failed fence.
 Grant, provenance,
 process identity, exclusions and question/trust protections are rechecked before
 termination. Healthy working sessions still require a person; this adds no confirm
@@ -86,6 +92,14 @@ recovery may already depend on them.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. Input must be UTF-8, with an optional BOM that is not prompt text.
+Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
 
 ```json
 {

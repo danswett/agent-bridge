@@ -81,8 +81,8 @@ public sealed class LiteDeliver(
         var sawHold = false;
         void Resolve()
         {
-            session = source.Get(target);
-            if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.Get(id); }
+            session = source.GetForDelivery(target);
+            if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.GetForDelivery(id); }
         }
         if (Lane is null) { Resolve(); }
         // A refused journal fails closed here, never to legacy typing.
@@ -165,7 +165,7 @@ public sealed class LiteDeliver(
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
-                source.Get(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&
+                source.GetForDelivery(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&
                 (incarnation is null || source.ProcessOf(id) == incarnation) &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
@@ -183,7 +183,7 @@ public sealed class LiteDeliver(
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
-        if (source.Get(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
+        if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).

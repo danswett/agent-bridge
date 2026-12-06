@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Relay;
 
@@ -32,8 +33,8 @@ public static class RosterFields
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", .. SessionEvidence.Members];
+    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending", "errored"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -77,6 +78,8 @@ public static class RosterFields
         foreach (var p in s.EnumerateObject())
         {
             if (!SessionMembers.Contains(p.Name) || !seen.Add(p.Name)) { return false; }
+            // The metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
         if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
@@ -90,7 +93,11 @@ public static class RosterFields
             || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
         if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        try { _ = SessionEvidence.Read(s); }
+        try
+        {
+            _ = SessionEvidence.Read(s);
+            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
+        }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }
         // Printable ASCII only: a name is display text from an untrusted source.

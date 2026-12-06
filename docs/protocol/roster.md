@@ -176,10 +176,11 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since` (`state`: `working`, `waiting`, `idle`, `ending`;
+  session is `id, node, name, state, since` (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
+  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`
@@ -203,6 +204,26 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
   `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
   sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
+  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
+  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
+  The single observation must describe a person/launcher claim with `untrusted`
+  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  malformed tuples, wrong types, other enrichment groups and over-budget
+  metadata refuse the whole record. The enclosing `metadata` key must be
+  unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
+  plus the raw value's UTF-8 bytes, including value whitespace; surrounding
+  formatting whitespace is excluded, but still counts against the raw record cap.
+  Existing displayRole/sessionRole stay independent; negotiated readers follow
+  the extension's legacy/metadata role conflict rule. No metadata establishes
+  routing, holder, grant or action authority.
+  This ingress slice preserves metadata internally, but does not publish or
+  expose it to legacy consumers. Negotiated record/frame/session limits are unchanged.
+  The signed size test measures even 64 nameless rows with the shortest role
+  and a canonical role ID at 17,787 bytes (96-character signature reserve);
+  maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.
+  The negotiated 96 KiB cap does not itself enable metadata publication/projection.
   Optional machine `health` is sent only when this connection's `ready` advertises
   `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
   only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;

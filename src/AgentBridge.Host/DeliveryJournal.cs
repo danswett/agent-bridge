@@ -55,11 +55,16 @@ public sealed partial class DeliveryJournal : IDisposable
         this.append = append;
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        var stateCounts = new Dictionary<DeliveryState, int>();
+        var invalidStates = 0;
+        var unavailableBodies = 0;
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
+            if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
+            else { invalidStates++; }
             var id = (r.Session, r.Header.Id);
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
             if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
@@ -73,7 +78,7 @@ public sealed partial class DeliveryJournal : IDisposable
             }
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted)))
-            { unverified.Add(id); log("delivery journal body unavailable; replay is unconfirmed and inert for authority"); }
+            { unverified.Add(id); unavailableBodies++; }
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
@@ -87,6 +92,13 @@ public sealed partial class DeliveryJournal : IDisposable
             reserved[lane] = Math.Max(reserved.GetValueOrDefault(lane), long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
         }
         VerifyAnchor();
+        if (records.Length > 0)
+        {
+            var counts = string.Join(", ", Enum.GetValues<DeliveryState>()
+                .Select(state => $"{state.ToString().ToLowerInvariant()}={stateCounts.GetValueOrDefault(state)}"));
+            log($"delivery journal replay: records={records.Length}; states: {counts}, invalid={invalidStates}; " +
+                $"body unavailable={unavailableBodies}; replay is unconfirmed and inert for authority");
+        }
     }
 
     static string JournalFile(string diagnosticsFile) =>
@@ -151,6 +163,10 @@ public sealed partial class DeliveryJournal : IDisposable
             }
             latest.TryGetValue(id, out var prior);
             if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
+                prior?.State is "delivered" or "acked" or "dropped" or "refused" &&
+                    !(state == DeliveryState.Acked && prior.State == "delivered") ||
+                state == DeliveryState.Dropped && (prior?.State is not ("enqueued" or "demoted") ||
+                    prior.Header != header || !Matches(prior, body)) ||
                 state is DeliveryState.Dropped or DeliveryState.Refused && (handoffs.ContainsKey(id) || handoffHistory.Contains(id)) ||
                 state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
@@ -253,6 +269,8 @@ public sealed partial class DeliveryJournal : IDisposable
             CryptographicOperations.ZeroMemory(existing);
             throw new InvalidDataException("The delivery journal key is damaged; it is not replaced.");
         }
+        if (File.Exists(JournalFile(diagnosticsFile)) && new FileInfo(JournalFile(diagnosticsFile)).Length > 0)
+        { throw new InvalidDataException("Delivery journal refused: reason=missingKey; existing evidence is not replaced."); }
         var key = RandomNumberGenerator.GetBytes(32);
         try
         {

@@ -232,7 +232,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Empty(f.Sent);
         f.Screen = (true, true);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(new[] { first.ToString(), second.ToString() }, f.Sent.Select(h => h.Id));
     }
@@ -272,7 +272,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await f.Next(); await f.ObservingFor(TimeSpan.FromMinutes(2));
         Assert.True(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
         f.Clock.Advance(TimeSpan.FromSeconds(11));
-        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
         await f.Next();
         Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
         Assert.Equal(f.Clock.GetUtcNow(), f.Scheduler.ReadDeferral("target")!.Since);

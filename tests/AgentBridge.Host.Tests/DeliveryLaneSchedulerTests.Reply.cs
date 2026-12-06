@@ -107,11 +107,13 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
         public int Submits;
         public Action? AfterPaste;
+        public Action? BeforeInject;
         bool pasted;
         bool working;
         string[] Rows()
@@ -130,6 +132,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             Task.FromResult(new ConsoleScreen(Rows(), null));
         public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
         {
+            BeforeInject?.Invoke();
+            var evidence = new AgentBridge.Host.Delivery.Windows.WorkerInjector.ReplyWriteEvidence(plan);
             if (pasted && beforeEnter == "race") Text += "x";
             if (pasted && beforeEnter is "narrow-race" or "working-race" or "urgent-working-race") working = true;
             if (pasted && beforeEnter.StartsWith("worker", StringComparison.Ordinal))
@@ -143,8 +147,12 @@ public sealed partial class DeliveryLaneSchedulerTests
                     || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                     return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
                 Text += send.Text;
+                if (InterruptPaste && send.Text.Length > 0)
+                {   InterruptPaste = false; Text = send.Text[..12]; return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")
+                    { TextWritten = 12, TextFingerprint = FingerprintWrong ? new string('0', 64) : InjectionResult.Fingerprint(Text), SubmitWritten = SubmitUnknown ? null : false }); }
                 if (send.Text.Length > 0)
                 {
+                    evidence.Read("writing 0"); evidence.Read("wrote 0");
                     pasted = true;
                     AfterPaste?.Invoke();
                     if (beforeEnter is "narrow" or "working" or "urgent-working") working = true;
@@ -154,6 +162,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                 }
                 if (send.Submit != SubmitKey.None)
                 {
+                    if (InterruptSubmit)
+                    {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
+                        return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
                     Submits++;
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
@@ -161,7 +172,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                     Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }
-            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, ""));
+            return Task.FromResult(evidence.Apply(new(InjectionStatus.Typed, "")));
         }
         public string? Active() => null;
         public string? Refuse(int pid) => null;

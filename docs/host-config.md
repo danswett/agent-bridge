@@ -154,9 +154,12 @@ plain output lists each machine followed by its sessions. Nothing is changed.
 `sessions find --name <exact> [--machine <device-ID>] [--json] [--profile <name>]`
 discovers exact, case-sensitive native roster names, not session titles or HA names.
 It reads every page before producing output and refuses incomplete online registries.
-Only live, non-stale matches qualify. JSONL has one roster session per candidate,
-including the exact machine ID. Exit 3 means no match; exit 4 refuses ambiguity and
-lists every candidate. A device-ID pin can disambiguate. This is discovery only:
+Only live, non-stale matches qualify. `--json` emits one object: `{"result":"found","session":{...}}`
+for one match, `{"result":"notFound"}` for none, or `{"result":"ambiguous","candidates":[...]}`
+for multiple matches. Session objects retain the roster fields, including the exact
+machine ID and published session ID and display role when available. Plain output
+still lists one roster session per candidate. Exit 3 means no match; exit 4 refuses
+ambiguity and lists every candidate. A device-ID pin can disambiguate. This is discovery only:
 names do not route actions. Only `fleet.find`'s exact-ID branch can route; its
 [display-role branch](protocol/agent-operations.md#display-role-discovery-never-routing)
 returns discovery candidates, with names only under `include: "content"`.

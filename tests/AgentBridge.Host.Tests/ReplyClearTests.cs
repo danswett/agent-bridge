@@ -605,6 +605,39 @@ public sealed class ReplyClearTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_revoked_clear_confirmation_never_discloses_the_draft_to_the_original_call_or_a_replay(bool inFlight, bool intentRevoked)
+    {
+        await using var h = await Harness.Create();
+        var approved = true;
+        var request = h.Request() with
+        {
+            IntentSource = () => approved || !intentRevoked ? ReplyIntent.Steer : ReplyIntent.Unknown,
+            ClearConfirmation = _ => approved || intentRevoked ? null : "confirmation revoked",
+        };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (inFlight) h.AfterClear = async () => { entered.SetResult(); await release.Task; };
+        var first = h.Replier.ReplyAsync(request);
+        if (inFlight) await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        else Assert.NotNull((await first).Cleared);
+        approved = false;
+        var replay = h.Replier.ReplyAsync(request);
+        release.TrySetResult();
+        var result = await replay;
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Null(result.Cleared);
+        Assert.Null(result.Input);
+        Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        if (inFlight) Assert.Null((await first).Cleared);
+        Assert.Equal(1, h.Clears);
+        Assert.Equal(inFlight ? 0 : 1, h.Replies);
+    }
+
+    [Theory]
     [InlineData("  ", "", false)]
     [InlineData("", "  ", false)]
     [InlineData("  ", "", true)]

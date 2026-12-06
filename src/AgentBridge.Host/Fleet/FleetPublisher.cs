@@ -28,11 +28,13 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false)
     {
         await publishing.WaitAsync(ct);
         try
         {
+            // The relay's negotiated budget, never above our own ceiling nor below the legacy record.
+            var recordBudget = Math.Clamp(relayRecordMaxBytes, RegistryStreamProtocol.LegacyMaxRecordBytes, RegistryStreamProtocol.MaxRecordBytes);
             var elapsed = lastSent is { } sent ? clock.GetElapsedTime(sent) : TimeSpan.MaxValue;
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
@@ -64,7 +66,9 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
                         sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
-                        state = s.Status, since = s.StatusSince,
+                        state = s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status, since = s.StatusSince,
+                        error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
+                            ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
@@ -91,18 +95,18 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                     health = observedHealth?.Fresh(at),
                 }, ProtocolJson.Options);
                 // Reserve the relay's maximum signature field before invoking a hardware signer.
-                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 265) <= 16 * 1024) { break; }
+                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 265) <= recordBudget) { break; }
                 // Session routing takes priority; offers must not evict an otherwise fitting session.
                 if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
-                if (published.Count == 0) { throw new InvalidDataException("registry publication exceeds the 16 KiB record limit"); }
+                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
                 // Drop the least-recent state change first.
                 published.RemoveAt(published.Count - 1);
                 truncated = true;
                 total = usable.Length;
             }
             record = sign?.Invoke(record) ?? record;
-            if (Encoding.UTF8.GetByteCount(record.GetRawText()) > 16 * 1024)
-            { throw new InvalidDataException("signed registry publication exceeds the 16 KiB record limit"); }
+            if (Encoding.UTF8.GetByteCount(record.GetRawText()) > recordBudget)
+            { throw new InvalidDataException($"signed registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
             var started = clock.GetTimestamp();
             ct.ThrowIfCancellationRequested();
             await put(record, ct);

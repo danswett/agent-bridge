@@ -209,7 +209,11 @@ then the normal guarded reply path runs. Any attempted deletion returns `cleared
 (`text`, host escape `marks`, `truncated: false`), even if later guards refuse the reply.
 It is never logged. Request memory binds replies to the sender and target; clear replay
 additionally requires the same host verification callbacks and still-current person
-intent. A changed authority generation is refused without escrow or progress.
+intent. Before returning cleared escrow, including a settled or in-flight repeat,
+the host-only confirmation callback is rechecked against the saved escaped draft
+digest; a revoked confirmation returns no draft and preserves the key disposition.
+Signed relay clears use their stable authorization's live disclosure check instead.
+A changed authority generation is refused without escrow or progress.
 No live key validation or production enablement is claimed by this foundation.
 
 ## Attachments (Copilot)
