@@ -20,6 +20,11 @@ internal sealed partial class DeliveryLaneScheduler
                     saved.Target != record.Session || saved.Sender.From != record.Header.From ||
                     !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
                 { continue; }
+                if (AgentBridge.Protocol.Invisible.First(AgentBridge.Protocol.DeliveryEnvelope.NormalizeBody(saved.Body)) is null or '/' or '!')
+                {
+                    Record(saved.Target, header, saved.Body, DeliveryState.Dropped, "invalid restored reply body");
+                    continue;
+                }
                 var fence = authority(saved);
                 var revoked = false;
                 fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null, null);

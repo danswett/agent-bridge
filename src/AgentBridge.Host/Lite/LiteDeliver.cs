@@ -271,7 +271,8 @@ public sealed class LiteDeliver(
         var from = envelope.Body.Principal;
         var peer = Principal(from);
         var sent = envelope.SentAt ?? envelope.Body.IssuedAt;
-        var framed = Frame(from, envelope.Body.Request, request.Text!, IsStale(peer, request.Id, sent) ? sent : null, envelope.SentAtIgnored);
+        long? staleSent = IsStale(peer, request.Id, sent) ? sent : null;
+        var framed = Frame(from, envelope.Body.Request, request.Text!, staleSent, envelope.SentAtIgnored);
         var driver = Drivers?.For(request.Id);
         DriverArm? armed = null;
         var handoff = request.HandoffText;
@@ -280,7 +281,7 @@ public sealed class LiteDeliver(
             Text = framed,
             HandoffText = handoff is null ? null : () =>
             {
-                _ = handoff(); // Reserve and flush the original journal body before changing only its presentation.
+                framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored);
                 return framed;
             },
             KeysGoing = () =>
