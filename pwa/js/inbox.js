@@ -38,7 +38,7 @@ export function describeInbox(verb, reply, machineName = 'the machine') {
     return n || skipped ? { text: `Purged ${plural(n, 'message')}; ${skipped} skipped.`, tone: 'ok' } : { text: 'Nothing to purge.', tone: 'ok' };
   }
   if (verb === 'spill' && first === 'no messages') { return { text: 'Nothing to spill: no unread or expired messages.', tone: 'ok' }; }
-  if (verb === 'spill' && /^(?:[A-Za-z]:\\|\\\\|\/)[^=]+$/.test(first)) {
+  if (verb === 'spill' && /^(?:[A-Za-z]:\\|\\\\|\/)./.test(first)) {
     const gone = Number(/^unavailable=(\d+)/.exec(rest.join('\n'))?.[1] ?? 0);
     return gone ? { text: `Spilled to ${first} on ${machineName}; ${gone} ${gone === 1 ? 'body was' : 'bodies were'} gone.`, tone: 'warn' }
       : { text: `Spilled to ${first} on ${machineName}.`, tone: 'ok' };
