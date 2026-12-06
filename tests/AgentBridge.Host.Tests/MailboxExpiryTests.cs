@@ -77,6 +77,23 @@ public sealed class MailboxExpiryTests : IDisposable
     }
 
     [Fact]
+    public void A_damaged_expiry_record_holds_the_uuid_and_its_outcome_is_never_shown_as_queued()
+    {
+        var item = Item();
+        using (var journal = Journal())
+        {
+            Store(journal).Accept(item, "agent", "normal");
+            time.Advance(TimeSpan.FromHours(2));
+            Assert.Equal(1, Store(journal).Expire("s1"));
+        }
+        var drop = Assert.Single(lines, l => System.Text.Encoding.UTF8.GetString(l).Contains("\"ttl\""));
+        var forged = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(drop).Replace("\"ttl\"", "\"purge\""));
+        using var reopened = Journal(lines.Select(l => l == drop ? forged : l).ToArray());
+        Assert.Equal(["held/"], States(reopened));
+        Assert.Null(reopened.MailboxOutcome(item.Request, "s1", item.Sender));
+    }
+
+    [Fact]
     public void Owner_read_and_in_flight_messages_survive_the_sweep_and_the_served_page_stays_replayable()
     {
         using var journal = Journal(); var store = Store(journal);
