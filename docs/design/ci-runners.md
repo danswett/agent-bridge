@@ -19,13 +19,18 @@ and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job u
 revoke, so it must never share a job with PR code. Only the shard list leaves the job.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
-three-step hosted job and its inherited workflow environment are pinned, including
+four-step hosted job and its inherited workflow environment are pinned, including
 credential admission, read-only token scope, bounded fail-open inventory and shards-only
 output. Changes to the pool job or workflow environment deliberately update the reviewed
 policy contract too; comments, mapping order and step display names
 are not part of it. Mutation cases reject extra code, privileges, key references outside
 the pool job, weakened admission and capacity/fallback changes. This is a regression
 guard, not live runner or credential qualification.
+
+The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
+and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
+disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
 than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
