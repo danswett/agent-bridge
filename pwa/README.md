@@ -19,6 +19,11 @@ The Sessions header's New session action is a filled plus-only button at every w
 pointer. Its accessible name and tooltip remain "New session"; removing the visible
 label leaves room for the sort menu in the iPad's wide layout.
 
+Session list rows add a line for the host-reported queued count and oldest diagnostic age,
+using the same wording as the session header. Errored and lane-parked sessions have
+a badge; pending questions keep their existing status. Missing ages stay absent,
+and stale rows show connection state instead of live lane figures.
+
 It shows sessions, their activity and their pending questions, answers those questions
 (`session.answer`), replies to sessions (`session.reply`) with files and images
 (`attachment.*`), ends them (`session.stop`), starts and resumes them (`session.launch`),
