@@ -36,6 +36,20 @@ This prerequisite supplies no accounting store or ingress. Role permission stays
 default-off; local, CLI and same-account remote activation remain gated on this
 rebind plus durable accounting, replay fencing and the existing dispatch gates.
 
+### Durable accounting core prerequisite
+
+`FleetRoleAccounting`, the first slice of [5586](https://github.com/danswett/agent-bridge/issues/5586), is an inert
+receiver-owned store under an exclusive file lock. Each flushed staged snapshot is committed by digest in launch
+history, whose head its first snapshot anchors, then promoted; restart recovers an audited staged update and never
+resets missing, changed, rolled-back or unanchored state, and the first-grant rebind keeps the digest. Pending and
+started launches hold live capacity, confirmed targets keep hourly spend after exit, and only proven no-start refunds
+both. Caller and payload bindings fence replay. Backwards time refuses; refusals record the clock at most once a minute
+and exact replays write nothing. Subjects are hashed. The 4096-request/4-MiB store keeps 256 bytes per pending launch
+for its transition and refuses when full rather than drop bindings; audited compaction with an ingress replay horizon,
+covering the 16-MiB launch history, must land before activation (resetting is not recovery). The trusted adapter must
+still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
+flag, grant, key, ACL, seat or succession policy changes.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".

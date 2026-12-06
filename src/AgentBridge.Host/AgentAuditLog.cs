@@ -135,7 +135,7 @@ public sealed partial class AgentAuditLog
                 using var folderLock = Lock(folder, timing: LockTiming);
                 Resume(folder);
                 // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
-                var evidence = entry.Gate is not null || entry.Action == "push";
+                var evidence = entry.Gate is not null || entry.Action is "push" or "fleet.role.accounting";
                 if (evidence) { Bootstrap(folder); }
                 if (entry.Gate is { } metadata)
                 {
