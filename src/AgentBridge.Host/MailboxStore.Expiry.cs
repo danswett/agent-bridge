@@ -81,14 +81,15 @@ internal sealed partial class MailboxStore
 
     // Run at ring, at read and by the sweep. Unread agent and system messages, urgent included, expire TTL
     // after host acceptance as one committed batch. Owner words, read messages and messages mid-parts never expire.
-    internal int Expire(string session)
+    internal int Expire(string session) => Expire(session, () => new HashSet<Guid>());
+    internal int Expire(string session, Func<IReadOnlySet<Guid>> served)
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
             var cutoff = Cutoff();
             if (TtlBatchedNow(session)) { return 0; }
             var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, cutoff) && !e.Parts && !Held(session, e.Id))
-                .Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+                .ExceptBy(served(), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if (due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);

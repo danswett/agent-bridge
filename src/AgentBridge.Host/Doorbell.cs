@@ -57,8 +57,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
 
-    // "rung", or the closed reason nothing was typed.
-    internal string Ring(DoorbellTarget target, long position)
+    // "rung", or the closed reason nothing was typed. A person's `inbox ring` is manual: it skips only the backoff.
+    internal string Ring(DoorbellTarget target, long position, bool manual = false)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
@@ -67,7 +67,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (journal.RingsDamaged || rings.Any(r => r.Pending)) { return "doorbell-parked"; }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
-            if (rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
+            if (!manual && rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
                 time.GetUtcNow() < Due(target.Session, rings, last)) { return "doorbell-waiting"; }
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
