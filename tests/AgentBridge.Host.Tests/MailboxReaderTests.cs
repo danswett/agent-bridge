@@ -19,7 +19,7 @@ public sealed class MailboxReaderTests : IDisposable
     readonly DeliveryJournal journal;
     readonly MailboxStore store;
     readonly MailboxReader reader;
-    readonly List<InboxSession> live = [];
+    readonly List<InboxSession> live = []; readonly HashSet<string> revoked = [];
     bool torn;
 
     public MailboxReaderTests()
@@ -27,7 +27,7 @@ public sealed class MailboxReaderTests : IDisposable
         started = time.GetUtcNow().AddHours(-1).AddTicks(1234567);
         journal = new(new byte[32], b => { lines.Add(b); if (torn) { throw new IOException("torn"); } }, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
-        reader = new(store, journal, id => blobs.GetValueOrDefault(id), () => live, logs.Add);
+        reader = new(store, journal, id => blobs.GetValueOrDefault(id), i => !revoked.Contains(i.Sender.Id), () => live, logs.Add);
         live.Add(new("s1", new(42, started), "account"));
         live.Add(new("s2", new(43, started), "account"));
     }
@@ -58,7 +58,8 @@ public sealed class MailboxReaderTests : IDisposable
             ("s2", InS1, "session-mismatch"),
             (null, InS1, "session-mismatch"),
             ("s1", Caller(new PeerProcess(42, started.AddMinutes(5), "node.exe")), "session-mismatch"),
-            ("s1", Caller(new PeerProcess(42, null, "node.exe")), "session-mismatch"),
+            ("s1", Caller(new PeerProcess(42, null, "node.exe")), "ancestry-unreadable"),
+            ("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, null, "b")), "ancestry-unreadable"),
             ("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, started, "b")), "ancestry-ambiguous"),
             ("s1", ProcessAncestry.Unknown, "ancestry-unreadable"),
             ("s1", InS1 with { Complete = false }, "ancestry-unreadable"),
@@ -69,7 +70,7 @@ public sealed class MailboxReaderTests : IDisposable
             Assert.Contains(logs, l => l.Contains("reason=" + reason, StringComparison.Ordinal));
         }
         InboxSession[] second = [live[0] with { Account = "other" }]; var snapshots = 0;
-        var swapped = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), () => snapshots++ % 2 == 0 ? [live[0]] : second, logs.Add);
+        var swapped = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => snapshots++ % 2 == 0 ? [live[0]] : second, logs.Add);
         Assert.Equal(new InboxReply(Refused: "session-mismatch"), swapped.Read("s1", InS1)); second = [.. live];
         Assert.Equal(new InboxReply(Refused: "ancestry-ambiguous"), swapped.Read("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, started, "b"))));
         var raced = swapped.Read("s1", InS1).Page!; second = [live[0] with { Account = "other" }];
@@ -175,16 +176,15 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Same(first, reader.Replay("s1", InS1, first.Page!));
         Assert.Same(again, reader.Replay("s1", InS1, "last"));
         Assert.Equal("page", reader.Replay("s1", InS1, "p0000000000000000").Refused);
-        Assert.Equal(count, lines.Count);
-        Assert.Equal(["mailboxed", "mailboxed"], States());
+        revoked.Add("peer"); Assert.Equal("page", reader.Replay("s1", InS1, first.Page!).Refused); revoked.Clear();
+        blobs[a.Request] = a with { Sender = new("other") }; Assert.Equal("page", reader.Replay("s1", InS1, first.Page!).Refused); blobs[a.Request] = a;
+        Assert.Equal(count, lines.Count); Assert.Equal(["mailboxed", "mailboxed"], States());
         Assert.Null(reader.Commit("s1", InS1, again.Page!).Refused);
-        Assert.Equal(["read", "read"], States());
-        Assert.Empty(reader.InFlight("s1"));
+        Assert.Equal(["read", "read"], States()); Assert.Empty(reader.InFlight("s1"));
         count = lines.Count;
         Assert.Null(reader.Commit("s1", InS1, first.Page!).Refused);
         Assert.Equal(count, lines.Count);
-        var after = reader.Read("s1", InS1);
-        Assert.Contains("No unread messages.", after.Text);
+        var after = reader.Read("s1", InS1); Assert.Contains("No unread messages.", after.Text);
         Assert.Same(first, reader.Replay("s1", InS1, first.Page!));
         for (var i = 0; i < 20; i++) { reader.Read("s1", InS1); reader.Read("s2", Caller(new PeerProcess(43, started, "b"))); }
         Assert.Same(again, reader.Replay("s1", InS1, "last"));
@@ -232,6 +232,7 @@ public sealed class MailboxReaderTests : IDisposable
         var account = Offer("agent", "account words", account: "other");
         var incarnation = Offer("agent", "incarnation words", at: started.AddTicks(1));
         var pid = Offer("agent", "pid words", pid: 41);
+        var authority = Offer("agent", "revoked words", sender: "gone"); revoked.Add("gone");
         // Blob-only mutations: the journal record still names the bound process and sender.
         DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
         blobs[blobs3[0].Request] = blobs3[0] with { Process = new(41, started) };
@@ -240,7 +241,7 @@ public sealed class MailboxReaderTests : IDisposable
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text);
-        foreach (var held in (DeliveryQueueItem[])[tampered, missing, account, incarnation, pid, .. blobs3])
+        foreach (var held in (DeliveryQueueItem[])[tampered, missing, account, incarnation, pid, authority, .. blobs3])
         {
             Assert.DoesNotContain(held.Request.ToString("D"), reply.Text);
             Assert.Contains(logs, l => l.Contains("held", StringComparison.Ordinal) && l.Contains(held.Request.ToString("D"), StringComparison.Ordinal));
@@ -248,10 +249,10 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(new[] { good.Request }, reader.InFlight("s1"));
         Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused);
         Assert.Equal(count + 3, lines.Count);
-        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 8)], States());
+        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 9)], States());
         var purged = Offer("agent", "purged words"); torn = true;
         Assert.Throws<IOException>(() => store.Commit("s1", [new(purged.Request, "dropped", "purged")]));
-        Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1));
+        Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1)); Assert.Equal("page", reader.Replay("s1", InS1, reply.Page!).Refused);
         Assert.All(logs, l => Assert.DoesNotContain("words", l));
         Assert.DoesNotContain(lines, l => Encoding.UTF8.GetString(l).Contains("words"));
     }
