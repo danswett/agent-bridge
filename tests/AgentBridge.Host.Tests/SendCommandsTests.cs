@@ -39,12 +39,78 @@ public sealed class SendCommandsTests
                 Assert.Equal(new string('3', 32), json.GetProperty("machine").GetString());
                 Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
                 Assert.Equal(text, json.GetProperty("text").GetString());
+                Assert.False(json.TryGetProperty("expectsReply", out _));
             }
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, null,
                 outcome == "off" ? "" : Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }, new StringReader(text)));
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", LiteAgentSend.Op }, calls);
         Assert.Equal(outcome, SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    // S12b (#5658): --expects-reply needs the addressee's full session id, passes it to the host and reports the host's marker id.
+    const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
+
+    [Theory]
+    [InlineData("delivered", 0, true)]
+    [InlineData("queued", 6, true)]
+    [InlineData("refused", 1, false)]
+    [InlineData("delivered", 2, false)]
+    public async Task Expects_reply_passes_the_full_session_id_and_reports_the_marker_or_fails_closed(string outcome, int exit, bool marked)
+    {
+        Guid? correlation = marked ? Guid.NewGuid() : null;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", FullId, "--expects-reply", "--text", "hi"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(Found(sessionId: FullId)); }
+            if (op == LiteAgentSend.Op)
+            {
+                var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+                Assert.True(json.GetProperty("expectsReply").GetBoolean());
+                Assert.Equal(FullId, json.GetProperty("sessionId").GetString());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, null, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options));
+        }));
+        var reply = SingleReply(output);
+        // A send that may have left with no marker came from a host without --expects-reply: never report it as handled.
+        Assert.Equal(exit == 2 ? "unconfirmed" : outcome, reply.GetProperty("outcome").GetString());
+        Assert.Equal(correlation?.ToString("D"), reply.TryGetProperty("correlation", out var id) ? id.GetString() : null);
+    }
+
+    // refused/deliveryFailed can follow a delivery fault after keys were typed: with or without a marker it is
+    // unconfirmed (exit 2, do not resend), keeping the marker id when the host wrote one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expects_reply_treats_a_delivery_failed_refusal_as_unconfirmed(bool marked)
+    {
+        Guid? correlation = marked ? Guid.NewGuid() : null;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync(["send", "--session-id", FullId, "--expects-reply", "--text", "hi"], "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == "fleet.find" ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("refused", LiteReceiver.DeliveryFailed, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options))));
+        var reply = SingleReply(output);
+        Assert.Equal("unconfirmed", reply.GetProperty("outcome").GetString());
+        Assert.Equal(correlation?.ToString("D"), reply.TryGetProperty("correlation", out var id) ? id.GetString() : null);
+        Assert.Contains("do not resend", error.ToString());
+    }
+
+    [Theory]
+    [InlineData(1, "send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "hi")]
+    [InlineData(1, "send", "--session-id", FullId, "--expects-reply", "--expects-reply", "--text", "hi")]
+    [InlineData(2, "send", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--expects-reply", "--text", "hi")]
+    public async Task Expects_reply_without_one_full_session_id_refuses_before_sending(int exit, params string[] args)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return Task.FromResult(Found(sessionId: FullId));
+        }));
+        Assert.Equal("invalidArgument", SingleReply(output).GetProperty("code").GetString());
     }
 
     [Theory]
