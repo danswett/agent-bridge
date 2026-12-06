@@ -19,6 +19,7 @@
 import { CLOSE_CODES, Relay } from './relay.js';
 import { ChannelSet } from './channels.js';
 import { ReconnectBackoff } from './backoff.js';
+import { FleetRegistryView } from './fleet-registry-view.js';
 import { AppTimings } from './app-timings.js';
 
 // Long enough that switching to another app and back, to copy something, say, keeps everything
@@ -71,6 +72,12 @@ export class BridgeConnection {
   #timings = new AppTimings({ log: (line) => this.#emit('log', line) });
   relay = null;
   presence = [];
+  // Every machine's sessions as the relay's registry tells them; unsigned until hostSign (#1776).
+  registry = new FleetRegistryView();
+  #registryBatch = [];
+  #registryEarly = null;
+  #registryTries = 0;
+  #registryMark = null;
   // The account's machines that are offline (relay.js); null while the relay keeps no roster.
   known = null;
   // 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'resting' | 'replaced' | 'signed-out' | 'stopped'
@@ -209,6 +216,7 @@ export class BridgeConnection {
       this.#emit('lost', { code: 1000, reason: 'resting', resting: true });
       this.channels.attach(null);
       r.close(1000, 'resting');
+      this.#registryOffline();
     }
   }
 
@@ -218,6 +226,37 @@ export class BridgeConnection {
     if (!this.relay?.open) { return Promise.reject(new Error('not connected to the relay')); }
     if (this.known === null) { return Promise.resolve('unsupported'); }
     return this.relay.forget(machineId);
+  }
+
+  // The account's sessions from one socket (docs/design/fleet-session-registry.md, slice 6). A get reply is
+  // one frame per machine then `known`; it is applied whole, on `known`. A change heard before that is
+  // held, then replayed if past the reply's generation/revision watermark. A 'slow-down' refusal is asked again.
+  #registryFrame(r, m) {
+    if (this.relay !== r && this.#connecting !== r) { return; }
+    const early = this.#registryEarly;
+    const past = (c) => !this.#registryMark || (c.generation === this.#registryMark.generation && c.revision > this.#registryMark.revision);
+    if (m.t === 'registry-changed') {
+      if (early) { early.push(m); return; }
+      if (past(m)) { this.registry.applyChanged(m); }
+    } else if (Array.isArray(m.known) || typeof m.error === 'string') {
+      this.#registryBatch = m.known ? (this.registry.applyGet([...this.#registryBatch, m]), []) : [];
+      if (m.error === 'slow-down' && this.#registryTries < 5) {
+        this.#emit('log', 'registry get refused: slow-down, asking again');
+        setTimeout(() => { if (this.relay === r) { r.watchRegistry(false); } }, 1000 * 2 ** this.#registryTries++);
+        return;
+      }
+      if (m.error) { this.#emit('log', `registry get refused: ${m.error}`); }
+      // A reply with no watermark is newer than anything held, as when changes were applied at once.
+      this.#registryMark = typeof m.generation === 'string' ? m : null;
+      for (const c of (m.known && !this.#registryMark ? [] : early ?? []).filter(past)) { this.registry.applyChanged(c); }
+      this.#registryEarly = null;
+    } else if (typeof m.machine === 'string') { this.#registryBatch.push(m); return; } else { return; }
+    this.#emit('registry', this.registry);
+  }
+
+  #registryOffline() {
+    this.registry.offline();
+    this.#emit('registry', this.registry);
   }
 
   #connect() {
@@ -235,6 +274,7 @@ export class BridgeConnection {
       this.known = known;
       this.#emit('presence', list);
     };
+    r.onRegistry = (m) => this.#registryFrame(r, m);
     r.onClose = (e) => this.#dropped(r, e);
     r.onReceive = () => { if (this.relay === r) { this.#unwatch(); } };
     this.#connecting = r;
@@ -245,6 +285,8 @@ export class BridgeConnection {
       this.relay = r;
       this.#backoff.reset();
       this.channels.attach(r);
+      [this.#registryBatch, this.#registryEarly, this.#registryTries, this.#registryMark] = [[], [], 0, null];
+      r.watchRegistry?.();
       this.#setState('connected', r.login ?? '');
       this.#emit('ready', r);
     }, (e) => {
@@ -293,6 +335,7 @@ export class BridgeConnection {
       this.relay = null;
       this.channels.attach(null);
       this.#emit('lost', e);
+      this.#registryOffline();
     }
     if (this.state === 'stopped' || this.state === 'resting') { return; }
     if (e.code === CLOSE_CODES.authFailed || e.code === CLOSE_CODES.proofFailed) {
