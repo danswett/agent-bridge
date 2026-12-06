@@ -32,8 +32,7 @@ internal sealed class MailboxDelivery : IDisposable
         tick = time.CreateTimer(_ => { foreach (var session in Owing()) { Wake?.Invoke(session); } }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
-    // Code names the shared store's refusal ("storeFull" or "lowDisk"; #5865 design section 5) of a message the setting would type instead.
-    internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null);
+    internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
     // Mailbox to file, Refused when the shared store refuses both routes, Typed otherwise. Made once per offer,
     // under the scheduler lock: filed mail is never typed, so the composer bound on its body is skipped.
@@ -57,21 +56,19 @@ internal sealed class MailboxDelivery : IDisposable
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
-        switch (store.Accept(item, MailboxSenderClass.Name(sender), priority))
-        {
-            case MailboxAdmission.StoreFull: code = "storeFull"; return MessageRoute.Refused;
-            case MailboxAdmission.LowDisk: code = "lowDisk"; return MessageRoute.Refused;
-        }
-        authority[item.Request] = (item.Target, current, revoked);
-        return MessageRoute.Mailbox;
+        authority[item.Request] = (item.Target, current, revoked); // before filing, so live mail never looks recovered
+        code = store.Accept(item, MailboxSenderClass.Name(sender), priority) switch { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", _ => null };
+        if (code is null) { return MessageRoute.Mailbox; }
+        authority.TryRemove(item.Request, out _);
+        return MessageRoute.Refused;
     }
 
     // True while some unread message may be announced: recovered mail, or mail whose offer authority still holds.
     internal bool Authorized(string session)
     {
-        var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet();
-        foreach (var (id, _) in authority.Where(a => a.Value.Session == session && !unread.Contains(a.Key))) { authority.TryRemove(id, out _); }
-        return unread.Any(id => !authority.TryGetValue(id, out var a) || a.Current() && !a.Revoked());
+        var mail = journal.Mailbox(session);
+        foreach (var e in mail.Where(e => e.State != "mailboxed")) { authority.TryRemove(e.Id, out _); }
+        return mail.Any(e => e.State == "mailboxed" && (!authority.TryGetValue(e.Id, out var a) || a.Current() && !a.Revoked()));
     }
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending or parked.

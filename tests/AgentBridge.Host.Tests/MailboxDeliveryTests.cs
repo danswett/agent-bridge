@@ -239,6 +239,9 @@ public sealed class MailboxDeliveryTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(61));
         var rig = Open(from: before);
         Assert.Contains(S, rig.Lane.PendingTargets());
+        onRing = () => doors.Close(target);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        doors.Advertise(target); onRing = null;
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(0, 1, 2, 2, S)), Assert.Single(composer.Typed));
         Assert.Equal("ttl", rig.Journal.Mailbox(S)[0].Reason);

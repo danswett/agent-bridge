@@ -215,7 +215,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it) after a recheck under the mailbox lock.
             try { return mail.Ring(doorbell, () => !cancellation.IsCancellationRequested && screen(session) is { Idle: true, Empty: true } &&
-                mail.Authorized(session)) ? LaneResult.HandedOff : LaneResult.Waiting; }
+                mail.Authorized(session) && mail.Owed(session) == doorbell) ? LaneResult.HandedOff : LaneResult.Waiting; }
             finally { lock (sync) { dispatching.Remove(session); } }
         }
         var attempt = Guid.NewGuid();
