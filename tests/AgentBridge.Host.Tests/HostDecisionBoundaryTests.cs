@@ -58,14 +58,29 @@ public sealed class HostDecisionBoundaryTests
     [InlineData(nameof(RequestLedgerRead), nameof(LaunchRequestStore))]
     [InlineData(nameof(GenericHaDependency), nameof(IHomeAssistant))]
     [InlineData(nameof(StaticLedgerRead), nameof(McpTools.LaunchLedger))]
+    [InlineData(nameof(StaticLedgerFieldRead), nameof(McpTools.LaunchLedger))]
     [InlineData(nameof(RawLedgerRead), "lite-launches.bin")]
+    [InlineData(nameof(RelativeHaRead), "api/states/sensor.fixture")]
+    [InlineData(nameof(WindowsHaRead), @"api\states\sensor.fixture")]
+    [InlineData(nameof(RawStatusLedgerRead), "launch-status/results.json")]
+    [InlineData(nameof(WindowsStatusLedgerRead), @"launch-status\results.json")]
     public void Restoring_a_forbidden_read_through_a_helper_or_async_body_is_detected(string method, string evidence)
     {
         var root = typeof(HostDecisionBoundaryTests).GetMethod(method, Declared)!;
-        Assert.Contains(ForbiddenReads([root], fixtures: true), finding => finding.Contains(evidence, StringComparison.Ordinal));
+        Assert.Contains(ForbiddenReads([root], fixtures: true), finding =>
+            finding.Contains(evidence, StringComparison.Ordinal) &&
+            !finding.Contains($"{nameof(HostDecisionBoundaryTests)}..cctor", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Inspecting_a_harmless_fixture_does_not_report_the_harness_initializer()
+    {
+        var root = typeof(HostDecisionBoundaryTests).GetMethod(nameof(HarmlessRead), Declared)!;
+        Assert.Empty(ForbiddenReads([root], fixtures: true));
     }
 
     // These are inspected, never executed: no HA connection or host/user file is opened.
+    static int HarmlessRead() => 42;
     static Task<HaState?> HaRead(IHomeAssistant ha) => ha.GetStateAsync("sensor.fixture");
     static async Task<JsonObject> LedgerReadAfterAwait(McpTools.LaunchLedger ledger)
     {
@@ -78,12 +93,17 @@ public sealed class HostDecisionBoundaryTests
     static IHomeAssistant GenericHaDependency() => Fact<IHomeAssistant>();
     static T Fact<T>() => default!;
     static JsonObject StaticLedgerRead() => StaticLedger.Read();
+    static JsonObject StaticLedgerFieldRead() => StaticLedger.Result;
     static class StaticLedger
     {
-        static readonly JsonObject Result = new McpTools.LaunchLedger().Read("fixture");
+        public static readonly JsonObject Result = new McpTools.LaunchLedger().Read("fixture");
         public static JsonObject Read() => Result;
     }
     static string RawLedgerRead() => File.ReadAllText(Path.Combine("fixture", "lite-launches.bin"));
+    static Task<string> RelativeHaRead(HttpClient client) => client.GetStringAsync("api/states/sensor.fixture");
+    static Task<string> WindowsHaRead(HttpClient client) => client.GetStringAsync(@"api\states\sensor.fixture");
+    static string RawStatusLedgerRead() => File.ReadAllText("launch-status/results.json");
+    static string WindowsStatusLedgerRead() => File.ReadAllText(@"launch-status\results.json");
 
     static IEnumerable<MethodBase> Methods(Type type) =>
         type.GetMethods(Declared).Cast<MethodBase>().Concat(type.GetConstructors(Declared));
@@ -102,7 +122,7 @@ public sealed class HostDecisionBoundaryTests
         {
             var (method, chain) = next;
             if (!visited.Add(method)) { continue; }
-            if (method.DeclaringType?.TypeInitializer is { } initializer) { Enqueue(initializer); }
+            EnqueueInitializer(method.DeclaringType);
             // Async/iterator entry methods only construct the compiler-generated body.
             if (method.GetCustomAttribute<StateMachineAttribute>() is { } state)
             {
@@ -135,11 +155,17 @@ public sealed class HostDecisionBoundaryTests
                     {
                         Enqueue(called);
                     }
+                    else if (member is FieldInfo { IsStatic: true } field && assemblies.Contains(field.Module.Assembly))
+                    {
+                        EnqueueInitializer(field.DeclaringType);
+                    }
                 }
                 else if (op.OperandType == OperandType.InlineString)
                 {
                     var value = method.Module.ResolveString(BitConverter.ToInt32(bytes, at));
-                    if (value.Contains("/api/states", StringComparison.OrdinalIgnoreCase) ||
+                    var path = value.Replace('\\', '/');
+                    if (path.Contains("api/states", StringComparison.OrdinalIgnoreCase) ||
+                        path.Contains("launch-status/results.json", StringComparison.OrdinalIgnoreCase) ||
                         value.Contains("lite-launches.bin", StringComparison.OrdinalIgnoreCase) ||
                         value.Contains("launch-owners.bin", StringComparison.OrdinalIgnoreCase) ||
                         value.Contains("launch-requests.json", StringComparison.OrdinalIgnoreCase) ||
@@ -152,6 +178,11 @@ public sealed class HostDecisionBoundaryTests
             }
             void Enqueue(MethodBase called) => pending.Enqueue((called,
                 $"{chain} -> {called.DeclaringType?.FullName}.{called.Name}"));
+            void EnqueueInitializer(Type? type)
+            {
+                if (fixtures && type == typeof(HostDecisionBoundaryTests)) { return; }
+                if (type?.TypeInitializer is { } initializer) { Enqueue(initializer); }
+            }
         }
         return findings;
     }

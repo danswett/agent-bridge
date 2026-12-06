@@ -133,14 +133,18 @@ merely because role metadata was admitted or discovery returned one candidate.
 entry-point census covers `FleetEndCommands`, `StopCommands`, `SendCommands`,
 `SessionReaperHost`, `SessionReaperService`, `SessionReaperPolicy`,
 `SessionWatchLoop`, `SessionWatch`, `StaleSessionPolicy` and `BusyQueueWatcher`.
-It follows statically resolved method references, type initializers, delegate targets and
-async/iterator bodies across the host, host-core, delivery and HA assemblies.
+It follows statically resolved method references, method and static-field owner
+initializers, delegate targets and async/iterator bodies across the host,
+host-core, delivery and HA assemblies.
 A referenced HA
 client/reader or local launch/owner ledger dependency fails, including a read
 hidden behind a helper or generic type argument. The ledger census includes
 `LaunchStatusLedger` and `LaunchRequestStore`. Literal HA state endpoints and
-native launch/owner journal paths also fail. Findings include the consumer call
-chain. The forbidden-read fixtures are inspected, never run.
+native launch/owner journal paths also fail, including relative `api/states`
+endpoints and `launch-status/results.json` with either path separator. Findings
+include the consumer call chain. The forbidden-read fixtures are inspected,
+never run; only the test harness's own initializer is excluded during fixture
+inspection, with a harmless fixture proving it does not contaminate findings.
 
 This is not complete roster-only acceptance. Injected delegates, interface or
 virtual implementations, dynamically constructed paths, reflection and
