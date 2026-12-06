@@ -980,7 +980,7 @@ public sealed partial class HaConnector
     }
 
     // Without the host's record, the latest five, as the daemon keeps. With it, every outcome of
-    // the last 15 minutes (the record's retention) and of any request not finished, newest first,
+    // the last 24 hours (the record's retention) and of any request not finished, newest first,
     // up to what the sensor's attributes can carry (HaContract.LaunchOutcomesPublished).
     void TrimOutcomes()
     {
