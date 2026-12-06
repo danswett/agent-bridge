@@ -129,6 +129,67 @@ public sealed class SessionEvidenceGathererTests
         finally { gate.Set(); }
     }
 
+    // Registers cooperative, blocking (and throwing), then cooperative cancel callbacks in that order,
+    // so one cooperative read sits behind the blocking callback whichever order a shared source runs them.
+    Task BlockOneReadBetweenTwoCooperativeReads(ManualResetEventSlim gate)
+    {
+        var steps = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource()).ToArray();
+        async Task<SessionHealthObservation?> First(int i, CancellationToken cancel)
+        {
+            if (i > 0) await steps[i - 1].Task;
+            var done = new TaskCompletionSource<SessionHealthObservation?>();
+            if (i == 1)
+            {
+                cancel.Register(() => gate.Wait());
+                cancel.Register(() => throw new IOException("callback failed"));
+            }
+            else cancel.Register(() => done.TrySetCanceled(cancel));
+            steps[i].SetResult();
+            return await done.Task;
+        }
+        special = (id, cancel) => reads[id] == 1 ? First(listed.IndexOf(id), cancel) : null;
+        return steps[2].Task;
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_reaches_every_read_without_running_a_blocking_callback_inline()
+    {
+        var gate = new ManualResetEventSlim();
+        var registered = BlockOneReadBetweenTwoCooperativeReads(gate);
+        var gatherer = Gatherer();
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            var tick = gatherer.TickAsync(caller.Token);
+            await registered.WaitAsync(Wait);
+            await Task.Run(caller.Cancel).WaitAsync(Wait);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tick.WaitAsync(Wait));
+            await WaitUntil(() => gatherer.PendingReads == 1);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public async Task An_overrun_cancels_every_read_even_when_another_reads_callback_blocks()
+    {
+        var gate = new ManualResetEventSlim();
+        var registered = BlockOneReadBetweenTwoCooperativeReads(gate);
+        var gatherer = Gatherer();
+        try
+        {
+            var tick = gatherer.TickAsync(CancellationToken.None);
+            await registered.WaitAsync(Wait);
+            clock.Advance(Budget);
+            await tick.WaitAsync(Wait);
+            await WaitUntil(() => gatherer.PendingReads == 1);
+            var next = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+            Assert.Equal([2, 1, 2], listed.Select(id => reads[id]));
+            Assert.Equal(SessionHealthEvidence.Current, next.Sessions[listed[0]].Evidence);
+            Assert.Equal(SessionHealthEvidence.Unknown, next.Sessions[listed[1]].Evidence);
+        }
+        finally { gate.Set(); }
+    }
+
     [Fact]
     public async Task A_failed_or_empty_read_leaves_only_that_session_unknown()
     {

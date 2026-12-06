@@ -49,15 +49,16 @@ internal sealed class SessionEvidenceGatherer
     {
         if (Interlocked.Exchange(ref ticking, 1) != 0)
             throw new InvalidOperationException("An evidence tick is already running.");
-        CancellationTokenSource? stop = null;
+        CancellationTokenSource? timing = null;
         try
         {
-            stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            // The caller link only ends the deadline timer; no read callback runs on the caller's thread.
+            timing = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             var previous = Current;
             var targets = (sessions() ?? []).Where(id => id is not null).Distinct().ToArray();
             var started = clock.GetTimestamp();
-            var deadline = Task.Delay(budget, clock, stop.Token);
-            var observed = await Task.WhenAll(targets.Select(id => Gather(id, deadline, started, stop.Token)));
+            var deadline = Task.Delay(budget, clock, timing.Token);
+            var observed = await Task.WhenAll(targets.Select(id => Gather(id, deadline, started)));
             cancel.ThrowIfCancellationRequested();
             var states = ImmutableDictionary.CreateBuilder<SessionHealthIdentity, SessionHealthState>();
             for (var i = 0; i < targets.Length; i++)
@@ -71,24 +72,33 @@ internal sealed class SessionEvidenceGatherer
         finally
         {
             Volatile.Write(ref ticking, 0);
-            // Overrunning reads' cancel callbacks run off the tick; a slow or throwing one cannot hold it.
-            if (stop is not null)
-                _ = stop.CancelAsync().ContinueWith(t => { _ = t.Exception; stop.Dispose(); },
-                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            if (timing is not null)
+            {
+                timing.Cancel();
+                timing.Dispose();
+            }
         }
     }
 
-    Task<SessionHealthObservation?> Gather(SessionHealthIdentity target, Task deadline, long started,
-        CancellationToken token)
+    Task<SessionHealthObservation?> Gather(SessionHealthIdentity target, Task deadline, long started)
     {
         if (!pending.TryAdd(target, 0))
             return Task.FromResult<SessionHealthObservation?>(null);
         var result = new TaskCompletionSource<SessionHealthObservation?>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var decided = 0;
-        _ = deadline.ContinueWith(_ =>
+        // Each read has its own source: one shared source ran every read's callbacks serially, so a
+        // blocking callback kept later reads from ever seeing cancellation, pending and never retried.
+        // Whichever side wins the claim below owns the source afterwards.
+        var source = new CancellationTokenSource();
+        var token = source.Token;
+        _ = deadline.ContinueWith(expired =>
         {
-            if (Interlocked.Exchange(ref decided, 1) == 0) result.TrySetResult(null);
+            if (Interlocked.Exchange(ref decided, 1) != 0) return;
+            result.TrySetResult(null);
+            // Overrun or caller cancellation: callbacks run off this thread, so none can hold the tick or caller.
+            _ = source.CancelAsync().ContinueWith(t => { _ = t.Exception; source.Dispose(); },
+                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         _ = Task.Run(() => read(target, token), CancellationToken.None).ContinueWith(t =>
         {
@@ -98,7 +108,9 @@ internal sealed class SessionEvidenceGatherer
             var onTime = t.IsCompletedSuccessfully && clock.GetElapsedTime(started) < budget;
             var won = Interlocked.Exchange(ref decided, 1) == 0;
             pending.TryRemove(target, out _);
-            if (won) result.TrySetResult(onTime ? t.Result : null);
+            if (!won) return;
+            source.Dispose();
+            result.TrySetResult(onTime ? t.Result : null);
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return result.Task;
     }
