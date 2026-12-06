@@ -91,20 +91,28 @@ public static class InboxReadCommand
 
     // Console.Out treats a write to a closed pipe as success (EPIPE, ERROR_NO_DATA), so a page nobody received
     // would be committed. A redirected pipe is written through its raw handle, which reports the failure.
-    // A file or terminal has no closed-reader case and keeps Console.Out.
-    public static TextWriter Stdout()
+    // A file or terminal has no closed-reader case and keeps Console.Out. A redirected stdout with no usable handle
+    // must fail the print: there Console.Out is a null writer that reports success.
+    public static TextWriter Stdout() => Stdout(Console.IsOutputRedirected, OperatingSystem.IsWindows() ? GetStdHandle(-11) : 1);
+
+    internal static TextWriter Stdout(bool redirected, nint handle)
     {
-        if (!Console.IsOutputRedirected) { return Console.Out; }
-        var handle = OperatingSystem.IsWindows() ? GetStdHandle(-11) : 1;
-        if (handle is 0 or -1) { return Console.Out; }
+        if (!redirected) { return Console.Out; }
+        if (handle is 0 or -1) { return new NoOutput(); }
         try
         {
             var stream = Raw(handle);
             if (!stream.CanSeek) { return Writer(stream); }
             stream.Dispose();
+            return Console.Out;
         }
-        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { }
-        return Console.Out;
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return new NoOutput(); }
+    }
+
+    sealed class NoOutput : TextWriter
+    {
+        public override Encoding Encoding => Encoding.UTF8;
+        public override void Write(char value) => throw new IOException("stdout is not usable");
     }
 
     [DllImport("kernel32.dll")] static extern nint GetStdHandle(int which);

@@ -627,7 +627,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |
 | 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
-| 31 | the page could not be printed (including to a pipe whose reader has closed) and was not committed |
+| 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
 ### The MCP server (`mcp/`)
 

@@ -60,7 +60,7 @@ public sealed class InboxReadCommandTests
 
     // The runtime's console stream reports a write to a closed pipe as success (EPIPE, ERROR_NO_DATA), so a page
     // nobody received would be committed. The redirected writer must surface it.
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task A_page_written_to_a_pipe_whose_reader_closed_is_a_print_failure_and_commits_nothing()
     {
         using var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
@@ -70,7 +70,7 @@ public sealed class InboxReadCommandTests
         Assert.DoesNotContain("inbox.commit", events);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task A_page_written_to_an_open_pipe_arrives_exactly_then_is_committed()
     {
         var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
@@ -85,6 +85,16 @@ public sealed class InboxReadCommandTests
             Assert.Equal(Page + Environment.NewLine, await read);
         }
         Assert.Contains("inbox.commit", events);
+    }
+
+    // Without a usable stdout handle Console.Out is a null writer that reports success, so a page nobody saw was committed.
+    [Theory, InlineData(0), InlineData(-1)]
+    public async Task A_redirected_stdout_without_a_usable_handle_is_a_print_failure_and_commits_nothing(int handle)
+    {
+        using var error = new StringWriter();
+        var output = InboxReadCommand.Stdout(redirected: true, handle);
+        Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+        Assert.DoesNotContain("inbox.commit", events);
     }
 
     [Theory]
