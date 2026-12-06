@@ -4,7 +4,7 @@ namespace AgentBridge.Host.Fleet;
 
 internal static class FleetSessionMatch
 {
-    public static bool Active(string state) => state is "idle" or "working" or "waiting" or "agents" or "shell" or "errored" or RegistrySessionStates.AwaitingAnswer;
+    public static bool Active(string state) => state is "idle" or "working" or "waiting" or "agents" or "shell" or "errored" or "parked" or RegistrySessionStates.AwaitingAnswer;
     public static bool IsId(string? id) => FleetSessionId.IsCanonical(id)
         || id is { Length: 16 } && Hex(id)
         || id is { Length: 29 } && id.StartsWith("agent_bridge_", StringComparison.Ordinal) && Hex(id[13..]);

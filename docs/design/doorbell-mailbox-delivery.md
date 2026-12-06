@@ -129,7 +129,8 @@ Rules:
   through every fence. If the retired one was in fact consumed, the duplicate pointer is harmless:
   it carries no message, and a read of an already-read range finds nothing unread.
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
-  after 10 minutes (**Q6**), through the same fences, with the updated range.
+  after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
+  read resets the backoff. Each goes through the same fences, with the updated range.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
 
@@ -206,7 +207,9 @@ A person's terminal outside any session has no mailbox to read; a person uses `i
 
 **Per-message fences.** Before returning each message the host checks, from the journal (never the
 index): the body MAC, the `mailboxed` record, that the reader's incarnation equals the bound target
-incarnation, the account and current delivery authority. Revoked or changed bindings take the
+incarnation, that the blob's owner flag matches the journal class under admission's own rule (only
+`owner` carries it), the account and current delivery authority; the owner flag is checked before
+authority. Revoked or changed bindings take the
 existing drop outcomes; anything unverifiable is held, logged by id, and not shown.
 
 **Output.** Plain text in three fixed sections, each with a host
@@ -293,11 +296,16 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   60 minutes (a host setting) since host acceptance expires, `urgent` included. Expiry is checked
   at ring, at read, and by a once-a-minute sweep, each as a committed batch. An expired message is
   never shown as live and is journaled `dropped reason=ttl`. A message already read never expires.
-- **Owner messages do not expire (writer's proposal, awaiting a ruling).** A person's words wait
-  until read, purged or the session ends (the existing target-ended drop). Q3 was asked about
-  agent `urgent`; applying the TTL to people's words would hide them from the agent, so this
-  design keeps them. If the ruling is that the TTL covers every class, owner messages expire like
-  the rest and the owner reserve still applies.
+- **Owner messages do not expire (owner ruling Dec 5, 20:04 PT).** A person's words wait
+  until read, purged or the session ends (the existing target-ended drop). Applying the TTL to
+  people's words would hide them from the agent. The owner reserve still applies.
+- **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
+  expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
+  overdue message is held only by a replay of the page already serving it, never by a new page,
+  even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
+  and its durable `parts` record, written only by a page holding it, lets later pages hold it,
+  also after a restart. A journal left uncertain by a
+  failed write holds nothing and reports no `queued` outcome until recovery.
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages
   existed, as a count per sender only; their bodies stay hidden from the agent, and a person can
   still `show` them. An expiry that leaves nothing unread types no doorbell; its counts appear on
@@ -369,7 +377,7 @@ is later work.
 | Cross-session read | Two bindings must agree (named session id and ancestry cross-check), refusal on ambiguity, and per-message incarnation and MAC fences. Knowing another session's id is not enough. Honest limit: same-user code can read the profile; this is a rail. |
 | Agent posing as the user | Sender class comes only from the authenticated ingress principal and is stored in the journal; the read places each message under its class's host heading. Bodies cannot forge a heading or `from` frame (escape). An agent can never land text in the `owner` section. |
 | Injection through bodies | Agent bodies stay untrusted, framed, escaped and labelled as from other agents. Owner bodies are labelled as the user's words only because their class was authenticated at ingress. |
-| Owner words lost or blocked | Owner messages keep a 4 MiB allowance above the cap, do not expire under the section 4 proposal, and fall back to typed delivery like today when no reader is proven. |
+| Owner words lost or blocked | Owner messages keep a 4 MiB allowance above the cap, never expire (section 4, owner ruling), and fall back to typed delivery like today when no reader is proven. |
 | Disk exhaustion | Existing ingress and rate limits, TTL, a 64 MiB mailbox cap including retained blobs, spill quotas and a 1 GiB free-disk floor, refused with a named reason. |
 | Replay | UUID history dedupes re-offers; page replay commits nothing; an old doorbell finds nothing unread. |
 | Torn or tampered state | Journal batches apply only when committed; DPAPI blobs and journal HMACs; the index is a rebuildable cache; damaged entries are held and logged, never shown. |
@@ -398,7 +406,7 @@ sender and one doorbell; a crash inside any batch applies none of it; a reader i
 a doorbell naming another session, an ambiguous ancestry, a missing `--session-id` or a changed
 incarnation gets nothing and commits nothing; an agent body containing `[ab:section=owner]` or
 `from=owner` stays escaped inside the agent section; an owner message does not expire (section 4
-proposal) and is still
+owner ruling) and is still
 accepted while agent offers are refused `storeFull`; a reader that dies before commit leaves
 messages unread; page replay commits
 nothing; an ordinary re-read never re-sends read bodies; a draft holding `[ab:inbox` is never
@@ -427,8 +435,8 @@ Owner answers, about 17:55 PT via Chief S35:
   only the fallback.
 - **Q2** Keep `--session-id` in the doorbell (about 130 characters, cap 150). Ancestry is now a
   cross-check that must agree with it.
-- **Q3** The 60-minute TTL also applies to urgent messages. (Whether owner messages expire is
-  the writer's open proposal in section 4, not an owner answer.)
+- **Q3** The 60-minute TTL also applies to urgent messages. Owner messages never expire (owner
+  ruling Dec 5, 20:04 PT; section 4).
 - **Q4** Expired messages show to the agent as a per-sender count only; a person sees bodies
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
