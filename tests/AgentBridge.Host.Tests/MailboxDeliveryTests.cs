@@ -22,7 +22,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     Action? onMode;
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position;
+    long position; bool current = true; Action? onRing;
 
     public MailboxDeliveryTests()
     {
@@ -53,22 +53,13 @@ public sealed class MailboxDeliveryTests : IDisposable
         public bool SubmitOwnPrefix(string session, string text) => false;
     }
 
-    sealed class Rig(DeliveryJournal journal, DeliveryLaneScheduler lane, List<byte[]> lines, Dictionary<Guid, DeliveryQueueItem> blobs,
-        DoorbellRinger ringer, DeliveryGate gate)
-    {
-        public DeliveryGate Gate => gate;
-        public DeliveryJournal Journal => journal;
-        public DeliveryLaneScheduler Lane => lane;
-        public List<byte[]> Lines => lines;
-        public Dictionary<Guid, DeliveryQueueItem> Blobs => blobs;
-        public DoorbellRinger Ringer => ringer;
-    }
+    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate);
 
-    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null)
+    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
     {
-        var lines = new List<byte[]>();
-        var blobs = new Dictionary<Guid, DeliveryQueueItem>();
-        var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }, null, time: time);
+        var lines = from?.Lines ?? new List<byte[]>();
+        var blobs = from?.Blobs ?? new Dictionary<Guid, DeliveryQueueItem>();
+        var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }, from?.Lines.Select(l => System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
         journals.Add(journal);
         var store = new MailboxStore(Path.Combine(folder, sub ?? "a"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
@@ -76,7 +67,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         MailboxDelivery? mail = null;
         if (withMailbox)
         {
-            mail = new(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal, _ => ++position, time);
+            mail = new(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal, _ => { onRing?.Invoke(); return ++position; }, time);
             mail.Wake += woken.Add;
             mailboxes.Add(mail);
         }
@@ -102,7 +93,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        return rig.Lane.Offer(request, S, sender, body, () => true, durable: keep ? item : null, composerBudget: budget);
+        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerBudget: budget);
     }
 
     [Fact]
@@ -140,7 +131,11 @@ public sealed class MailboxDeliveryTests : IDisposable
         box = (false, true);
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(composer.Typed);
-        box = (true, true);
+        onRing = () => box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (box, onRing) = ((true, true), () => current = false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (current, onRing) = (true, null);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(0, 3, 1, 3, S)), Assert.Single(composer.Typed));
         Assert.Contains("--session-id " + S, composer.Typed[0]);
@@ -205,9 +200,10 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.False(rig.Lane.HasPending(S));
     }
 
-    [Fact]
-    public async Task A_full_store_refuses_both_routes_with_a_named_code_and_types_nothing()
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_full_store_refuses_both_routes_with_a_named_code_and_types_nothing(bool proven)
     {
+        if (!proven) { doors.Close(target); }
         var rig = Open(caps: new MailboxCaps(64, 0, 0));
         var status = Offer(rig);
         Assert.Equal(DeliveryOfferState.Refused, status.State);
@@ -225,6 +221,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         var id = Guid.NewGuid();
         Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
         doors.Close(target);
+        Assert.Equal(S, rig.Lane.BoundTarget(id, new("peer")));
         Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
         Assert.Equal(DeliveryOfferState.Refused, Offer(rig, "other words", id: id).State);
         Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id, keep: false).State);
@@ -232,6 +229,19 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.False(rig.Lane.Uncertain);
         Assert.Empty(rig.Journal.PendingRecords(S));
         Assert.Single(rig.Journal.Mailbox(S));
+    }
+
+    [Fact]
+    public async Task Filed_mail_rings_once_after_a_restart_but_never_past_its_ttl()
+    {
+        var before = Open();
+        (_, _) = (Offer(before), Offer(before, owner: true));
+        time.Advance(TimeSpan.FromMinutes(61));
+        var rig = Open(from: before);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(Doorbell.Format(new(0, 1, 2, 2, S)), Assert.Single(composer.Typed));
+        Assert.Equal("ttl", rig.Journal.Mailbox(S)[0].Reason);
     }
 
     [Fact]

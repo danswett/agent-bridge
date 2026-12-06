@@ -79,6 +79,7 @@ internal sealed partial class DeliveryLaneScheduler
             // The one route decision: sizing and filing never see different proof.
             var choice = durable is not null ? Mailbox?.Choose(durable) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
+            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
             if (!filed && composerBudget is { } budget && budget > 0 && (verifiedPrincipal is null
                 ? FrameBytes(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
                 : Lite.LiteDeliver.FramedBytes(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))) > budget)
@@ -109,7 +110,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
-                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, out var code);
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code);
                     if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
@@ -129,7 +130,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return journal.Find(request) is { } record && SameSender(record, record.Session, sender) ? record.Session : null;
+            return (journal.Find(request) ?? journal.Mailbox().FirstOrDefault(e => e.Id == request)?.Accepted) is { } r && SameSender(r, r.Session, sender) ? r.Session : null;
         }
     }
 
@@ -212,8 +213,9 @@ internal sealed partial class DeliveryLaneScheduler
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
         {
-            // The doorbell is this round's one handoff; its keys are typed outside the scheduler lock.
-            try { return mail.Ring(doorbell) ? LaneResult.HandedOff : LaneResult.Waiting; }
+            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it) after a recheck under the mailbox lock.
+            try { return mail.Ring(doorbell, () => !cancellation.IsCancellationRequested && screen(session) is { Idle: true, Empty: true } &&
+                mail.Authorized(session)) ? LaneResult.HandedOff : LaneResult.Waiting; }
             finally { lock (sync) { dispatching.Remove(session); } }
         }
         var attempt = Guid.NewGuid();

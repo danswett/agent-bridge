@@ -71,7 +71,7 @@ internal sealed partial class DeliveryLaneScheduler
             using var snapshot = BeginFence?.Invoke();
             if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null || parked.ContainsKey(session) ||
                 mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
-                screen(session) is not { Idle: true, Empty: true }) { return null; }
+                screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
             dispatching.Add(session);
             return target;
         }

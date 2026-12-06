@@ -58,7 +58,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
 
     // "rung", or the closed reason nothing was typed. A person's `inbox ring` passes served pages: it skips only the backoff and expires first.
-    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null)
+    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
@@ -73,6 +73,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
+            if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
             // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
