@@ -21,24 +21,22 @@ public sealed partial class FleetList
         if (data.TryGetProperty("state", out var value))
         {
             state = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            if (!DiscoveryState(state))
-            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending or errored"); }
+            if (!FleetDiscoveryIndex.IsState(state))
+            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending, agents, shell, errored or parked"); }
         }
         var content = data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "content";
         return new(known, state, content);
     }
 
-    static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending" or "errored";
-
     object Discover(FleetRosterSnapshot snapshot, DiscoveryFilter filter)
     {
-        var (sessions, machines) = Project(snapshot.Machines, filter.WithNames, (time ?? TimeProvider.System).GetUtcNow());
-        var candidates = sessions.Where(s => s.MachineOnline && s.DisplayRole == filter.DisplayRole && DiscoveryState(s.State)
-            && (filter.State is null || s.State == filter.State)
-            && !(s.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == JsonValueKind.True))
-            .OrderBy(s => s.Node, StringComparer.Ordinal).ThenBy(s => s.Machine, StringComparer.Ordinal)
-            .ThenBy(s => s.State, StringComparer.Ordinal).ThenBy(s => s.Name, StringComparer.Ordinal)
-            .Select(s => new DiscoveryCandidate(s.Node, s.State, filter.DisplayRole, s.Name)).ToList();
+        var machines = ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow());
+        var candidates = snapshot.Machines.Where(m => m.Online)
+            .SelectMany(m => FleetDiscoveryIndex.Find(m.Sessions, filter.DisplayRole, filter.State).Select(s => (m, s)))
+            .Where(p => !(p.s.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == JsonValueKind.True))
+            .OrderBy(p => p.s.Node, StringComparer.Ordinal).ThenBy(p => p.m.Id, StringComparer.Ordinal)
+            .ThenBy(p => p.s.State, StringComparer.Ordinal).ThenBy(p => filter.WithNames ? p.s.Name : null, StringComparer.Ordinal)
+            .Select(p => new DiscoveryCandidate(p.s.Node, p.s.State, filter.DisplayRole, filter.WithNames ? p.s.Name : null)).ToList();
         // Descriptive candidates carry no holder/trust claim, even when there is exactly one.
         return new { result = "candidates", fleetScope = snapshot.FleetScope, candidates, machines };
     }
