@@ -416,7 +416,8 @@ session, code, queuedAt, changedAt, keptUntil }`. `launched` is a started sessio
 `launching` are pending. A finished record is kept 15 minutes (`keptUntil`). It needs a live
 credential with `read+reply+launch` scope; otherwise, a request id that is not a UUID, a damaged or
 unavailable launch request record, or an id this caller has no kept record of (another caller's id,
-one that expired, one never sent) is refused. A pipe launch that was launching when the host stopped
+one never sent) is refused. The caller's own id whose outcome has expired is refused `requestUsed`;
+it is never launched again. A pipe launch that was launching when the host stopped
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
