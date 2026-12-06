@@ -15,6 +15,7 @@ public sealed partial class SessionView
     // From opening a session until the person scrolls: whatever grows the conversation keeps it at its end.
     bool pinEnd;
     int pinReleases;
+    readonly Queue<string> pinReleased = new(), pinRequests = new();
     string? shownHistory;
     string? rowsOf;
     int historyVisible = 1;
@@ -36,7 +37,7 @@ public sealed partial class SessionView
         history = Card?.Stored;
         var key = Card?.Row?.Key ?? Card?.Id;
         var opening = shownHistory != key;
-        if (opening) { shownHistory = key; pinEnd = true; RecoverReading(); navigationPending = null; seen = null; openPrompts.Clear(); historyVisible = 1; }
+        if (opening) { shownHistory = key; SetEndPin(true); RecoverReading(); navigationPending = null; seen = null; openPrompts.Clear(); historyVisible = 1; }
         if (history is not null) { history.Changed += OnHistoryChanged; }
         ShowHistory(opening);
         if (history is not null) { _ = history.LoadNewestAsync(); }
@@ -82,21 +83,19 @@ public sealed partial class SessionView
         }
         var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn);
         historyVisible = Math.Max(1, turns.Count - from);
-        var line = history is null ? null : HistoryDraw.Line(history.State, rows.Count, !string.IsNullOrEmpty(Card?.UserMessage), history.Start);
         var scroll = ConversationScroll;
         // Measured before the rows change: the pane collapsing under the view must not read as scrolled back.
         var atEnd = HistoryAtEnd();
         var offset = scroll?.VerticalOffset ?? 0;
         var reading = atEnd ? null : ReadingHistory();
-        var changed = HistoryRowSync.Apply(historyShown, rows);
+        var (session, releases) = (shownHistory, pinReleases);
+        if (atEnd) { SetEndPin(true); }
+        var changed = DuringConversationLayout(() => HistoryRowSync.Apply(historyShown, rows) | ShowHistoryHeader(rows.Count, from > 0));
         rowsOf = shownHistory;
-        // Nothing moved when no row changed, and a scroller left from another session says nothing of where this one is.
-        if (changed || opening) { if (atEnd) { pinEnd = true; anchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
-        HistoryLine.Text = line ?? "";
-        HistoryLine.Visibility = line is null ? Visibility.Collapsed : Visibility.Visible;
-        HistoryRetry.Visibility = history?.State == HistoryLoad.Failed ? Visibility.Visible : Visibility.Collapsed;
-        HistoryEarlier.Visibility = Ui.Show(history?.HasOlder == true && history.State != HistoryLoad.Failed);
-        HistoryEarlier.Content = history?.State == HistoryLoad.Loading ? "Loading earlier messages…" : "Load earlier messages";
+        // Nothing moved when no row or header line changed, and a scroller left from another session says nothing of where this one is.
+        // A failed page or a start reached moves only the header above the turns, and the reader stays where they were (#1593).
+        if ((changed || opening) && session == shownHistory && releases == pinReleases)
+        { if (atEnd) { anchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
         if (from > 0)
         {
             if (historyDraw is null)
@@ -130,10 +129,26 @@ public sealed partial class SessionView
         else { historyDraw?.Stop(); }
     }
 
+    // The lines above the stored turns: the meta line, Try again and Load earlier. Whether any of them moved the turns below.
+    bool ShowHistoryHeader(int drawn, bool earlierUndrawn)
+    {
+        var line = history is null ? null : HistoryDraw.Line(history.State, drawn, !string.IsNullOrEmpty(Card?.UserMessage), history.Start, earlierUndrawn);
+        var retry = Ui.Show(history?.State == HistoryLoad.Failed);
+        var earlier = Ui.Show(history?.HasOlder == true && history.State != HistoryLoad.Failed);
+        var moved = HistoryLine.Text != (line ?? "") || HistoryLine.Visibility != Ui.Show(line is not null)
+            || HistoryRetry.Visibility != retry || HistoryEarlier.Visibility != earlier;
+        HistoryLine.Text = line ?? "";
+        HistoryLine.Visibility = Ui.Show(line is not null);
+        HistoryRetry.Visibility = retry;
+        HistoryEarlier.Visibility = earlier;
+        HistoryEarlier.Content = history?.State == HistoryLoad.Loading ? "Loading earlier messages…" : "Load earlier messages";
+        return moved;
+    }
+
     void DrawEarlier()
     {
         if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return; }
-        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || scrolling && anchoring is null || panning || keyTarget is not null) { return; }
+        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return; }
         var turns = history?.Turns ?? [];
         var first = historyShown.FirstOrDefault();
         var end = first is null ? turns.Count - 1 : 0;
@@ -142,15 +157,28 @@ public sealed partial class SessionView
         var from = Math.Max(0, end - 2);
         var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
         var scroll = ConversationScroll;
+        // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
+        if (scroll is not null) { UpdateConversationLayout(HistoryColumn); }
         var atEnd = HistoryAtEnd();
-        var offset = scroll?.VerticalOffset ?? 0;
+        // Where the view is going, not where an earlier prepend's correction has animated to (ConversationKeep.PrependBaseline).
+        var offset = ConversationKeep.PrependBaseline(anchoring, scroll?.VerticalOffset ?? 0);
         var extent = scroll?.ScrollableHeight ?? 0;
         var reading = atEnd ? null : ReadingHistory();
-        if (atEnd) { anchor = null; }
-        for (var i = rows.Count - 1; i >= 0; i--) { historyShown.Insert(0, rows[i]); }
+        var (session, releases) = (shownHistory, pinReleases);
+        if (atEnd) { SetEndPin(true); anchor = null; }
+        DuringConversationLayout(() =>
+        {
+            for (var i = rows.Count - 1; i >= 0; i--) { historyShown.Insert(0, rows[i]); }
+            // The start row joins once the oldest held turn is drawn, inside the extent the place is kept against.
+            if (from == 0) { ShowHistoryHeader(historyShown.Count, earlierUndrawn: false); }
+            return 0;
+        });
         historyVisible = turns.Count - from;
-        KeepPlace(atEnd, offset, reading, extent);
-        if (atEnd) { KeepPlace(true, 0); }
+        if (session == shownHistory && releases == pinReleases)
+        {
+            KeepPlace(atEnd, offset, reading, extent);
+            if (atEnd) { KeepPlace(true, 0); }
+        }
         if (from == 0) { historyDraw?.Stop(); }
     }
 
@@ -191,20 +219,28 @@ public sealed partial class SessionView
     // Skipped if another session was opened, or the person took the view, meanwhile.
     void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null, double? earlierExtent = null, bool opening = false)
     {
-        if (navigationPending is not null || scrollbarPointers.Count > 0) { return; }
-        var (session, releases) = (shownHistory, pinReleases);
+        if (navigationPending is not null || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null) { return; }
+        var (session, releases, anchors) = (shownHistory, pinReleases, responseAnchors);
+        bool Current() => session == shownHistory && releases == pinReleases && restoreReading is null
+            && scrollbarPointers.Count == 0 && !panning && (!ReaderScrolling || anchoring is not null)
+            && keyTarget is null && (opening || !follow.Gripped || !atEnd && !pinEnd);
         void Restore()
         {
-            if (session != shownHistory || releases != pinReleases || restoreReading is not null || scrollbarPointers.Count > 0 || !opening && follow.Held && (atEnd || pinEnd) || ConversationScroll is not { } scroll) { return; }
-            HistoryColumn.UpdateLayout();
+            if (!Current() || ConversationScroll is not { } scroll) { return; }
+            UpdateConversationLayout(HistoryColumn);
+            if (!Current()) { return; }
+            if (!atEnd && !pinEnd && reading is null && anchors != responseAnchors) { return; }
             var target = atEnd || pinEnd ? scroll.ScrollableHeight : Math.Min(offset + (earlierExtent is { } extent ? scroll.ScrollableHeight - extent : 0), scroll.ScrollableHeight);
             if (!atEnd && !pinEnd && reading is { } kept)
             {
                 var index = historyShown.ToList().FindIndex(r => r.Id == kept.Id);
                 if (index >= 0 && HistoryRows.GetOrCreateElement(index) is FrameworkElement row)
                 {
-                    HistoryColumn.UpdateLayout();
-                    target = Math.Clamp(scroll.VerticalOffset + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
+                    UpdateConversationLayout(HistoryColumn);
+                    if (!Current()) { return; }
+                    // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
+                    var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;
+                    target = Math.Clamp(from + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
                 }
             }
             var off = reading is not null || atEnd || pinEnd ? Math.Abs(scroll.VerticalOffset - target) > 0.5 : scroll.VerticalOffset < target - 0.5;

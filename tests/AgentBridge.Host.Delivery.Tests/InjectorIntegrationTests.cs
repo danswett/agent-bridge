@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Windows;
 using Xunit;
 using Xunit.Abstractions;
@@ -222,6 +223,34 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     {
         try { using var p = Process.GetProcessById(pid); return p.WaitForExit(10_000); }
         catch (ArgumentException) { return true; }
+    }
+
+    [WindowsFact]
+    public async Task The_launch_starters_hidden_console_receives_worker_delivery_without_becoming_visible()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var log = Path.Combine(root, "hidden-launch.log");
+        var session = new WindowsAgentStarter(hidden: true).Start(new(
+            Path.Combine(AppContext.BaseDirectory, "agent-bridge-console-echo.exe"), [log], root));
+        using var process = Process.GetProcessById(session.ProcessId);
+        var handle = process.Handle;
+        var owned = process.StartTime.ToUniversalTime() == session.StartedAt.UtcDateTime;
+        try
+        {
+            Assert.True(owned, "the returned process identity must still match before using it");
+            var ready = EchoReady(log, handle);
+            Assert.NotNull(ready);
+            var window = nint.Parse(ready.Split(' ')[2], CultureInfo.InvariantCulture);
+            Assert.NotEqual(0, window);
+            Assert.False(IsWindowVisible(window));
+            var result = await new WorkerInjector(Worker).InjectAsync(session.ProcessId, new KeyPlan([new KeySend("hidden", true, 100, 0)]));
+            Assert.Equal(InjectionStatus.Typed, result.Status);
+            var keys = WaitFor(log, lines => Keys(lines) is { Count: >= 14 } found ? found : null, process: handle);
+            Assert.Equal("hidden\r", new string(keys.Where(k => k.StartsWith("key 1", StringComparison.Ordinal))
+                .Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture)).ToArray()));
+            Assert.False(IsWindowVisible(window));
+        }
+        finally { if (owned) { TerminateProcess(handle, 1); WaitForSingleObject(handle, 5000); } }
     }
 
     [WindowsFact]
@@ -601,7 +630,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new WorkerInjector(Worker),
             new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true });
 
-        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on" });
+        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
 
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Refused, "something is already typed in Copilot's input box at the machine (14 characters: \"half a thought\"); send or clear it there first"), (result.Outcome, result.Reason));
         Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
@@ -844,6 +873,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     [DllImport("kernel32.dll")]
     static extern bool GetProcessTimes(nint process, out long creation, out long exit, out long kernel, out long user);
+
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(nint window);
 
     [DllImport("kernel32.dll")]
     static extern bool GetExitCodeProcess(nint process, out uint exitCode);

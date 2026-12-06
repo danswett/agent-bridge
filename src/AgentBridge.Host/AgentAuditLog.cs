@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -7,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
@@ -21,12 +23,13 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
     string Target, string Outcome, string Reason = "", GateAuditMetadata? Gate = null)
 {
     public string? Grant { get; init; }
+    public FleetRoleAuthorizationAudit? RoleAuthorization { get; init; }
 }
 
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 
 // Agent actions and person host-CLI management, one JSON line per event in <profile>\audit\agents-YYYY-MM-DD.jsonl
-// or launches-YYYY-MM-DD.jsonl for session.launch, with a separate 16 MiB launch-history quota,
+// or launches-YYYY-MM-DD.jsonl for session.launch and fleet.role.accounting, with a separate 16 MiB launch-history quota,
 // in a folder only this user can open. It keeps the SHA-256 and length of any text an event
 // carried and never the text, so reading the log leaks nothing a prompt held. Agent files target
 // 30 days and 64 MiB, oldest files first, never deleting the day's file being written.
@@ -35,9 +38,9 @@ internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 //
 // An unwritable log refuses the action (the #1401 row in design/agent-launch-scope.md): Append
 // returns false and never throws, and the caller must then refuse the action it was auditing
-// and release any slot. A failure (read-only folder, disk full) is said once in the host log and
+// and release any slot. IO failures include diagnostics; other failures are said once in the host log and
 // the next success says it recovered. agent.send appends before dispatch (#1985).
-public sealed class AgentAuditLog
+public sealed partial class AgentAuditLog
 {
     public const string FolderName = "audit";
     public const int KeepDays = 30;
@@ -53,7 +56,8 @@ public sealed class AgentAuditLog
         string Target, string Outcome, string Reason, string? DataSha256, int? TextLength, int V = 1, string PreviousSha256 = "",
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateAuditMetadata? Gate = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -69,6 +73,7 @@ public sealed class AgentAuditLog
     readonly Action<string> log;
     readonly long maxBytes;
     internal AuditLockTiming? LockTiming { get; init; }
+    internal Func<string, FileStreamOptions, FileStream> OpenAppendStream { get; init; } = (file, options) => new(file, options);
     bool failing;
     bool retentionFailing;
 
@@ -76,12 +81,44 @@ public sealed class AgentAuditLog
     {
         profile = profileFolder;
         this.time = time ?? TimeProvider.System;
-        this.log = log ?? (_ => { });
+        // The diagnostic log is a fallback the audit relies on: if it throws, nothing may escape into the caller.
+        this.log = s => { try { log?.Invoke(s); } catch (Exception) { } };
         this.maxBytes = maxBytes;
     }
 
-    // text is only measured and hashed, never kept. Returns whether the line was written.
+    int unauditedHa;
+    internal int PendingUnauditedHa => Volatile.Read(ref unauditedHa);
+
+    // A host diagnostic line through this log's own sink (host.log on a host), for a caller that holds only the audit log.
+    internal void Say(string line) => log(line);
+
+    // An HA action was performed although its audit row could not be written (owner decision: send anyway and log the failure,
+    // design/ha-gate-counters.md). The event goes to the host diagnostic log, never to the audit file that just failed, and an
+    // in-memory count that the next successful write flushes into the audit as one audit_write_failed row. Only a closed action
+    // kind and a sanitized session id are logged: no answer text, no token, no request body.
+    internal void RecordUnauditedHa(string kind, string? session)
+    {
+        Interlocked.Increment(ref unauditedHa);
+        var id = new string((session ?? "").Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-').Take(64).ToArray());
+        log($"audit_write_failed kind={kind} session={(id.Length == 0 ? "unknown" : id)} at={time.GetUtcNow().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)}");
+    }
+
+    // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
+    // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
     public bool Append(AgentAuditEntry entry, string? text = null)
+    {
+        var written = AppendCore(entry, text);
+        lock (gate)
+        {
+            var count = Volatile.Read(ref unauditedHa);
+            if (written && count > 0
+                && AppendCore(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "ha:connector", [], "audit_write_failed", count.ToString(CultureInfo.InvariantCulture), "recorded")))
+            { Interlocked.Add(ref unauditedHa, -count); }
+        }
+        return written;
+    }
+
+    bool AppendCore(AgentAuditEntry entry, string? text = null)
     {
         var now = time.GetUtcNow();
         try
@@ -90,12 +127,16 @@ public sealed class AgentAuditLog
             var chain = (entry.Chain ?? []).Take(MaxChain).Select(c => Cap(c, MaxField)).ToArray();
             var line = new Line(now, Cap(entry.Direction, MaxField), Cap(entry.Request, MaxField), Cap(entry.Principal, MaxField), chain,
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
-                bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length, Grant: entry.Grant);
+                bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
+                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
                 using var folderLock = Lock(folder, timing: LockTiming);
-                if (entry.Gate is not null) { Bootstrap(folder); }
+                Resume(folder);
+                // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
+                var evidence = entry.Gate is not null || entry.Action == "push";
+                if (evidence) { Bootstrap(folder); }
                 if (entry.Gate is { } metadata)
                 {
                     metadata = metadata with { Sequence = checked(new[] { LastGateSequence(folder, false), LastGateSequence(folder, true),
@@ -109,8 +150,8 @@ public sealed class AgentAuditLog
                     }
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
-                var launch = entry.Action == "session.launch";
-                var anchored = entry.Gate is not null || HasHeads(folder);
+                var launch = entry.Action is "session.launch" or "fleet.role.accounting";
+                var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
                 var fault = faults.Contains("coverage-break") ? "coverage-break" : faults.FirstOrDefault(f => f != "none") ?? "none";
@@ -135,7 +176,7 @@ public sealed class AgentAuditLog
                 if (used > limit - data.Length - (torn ? 1 : 0)) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
-                using (var stream = new FileStream(file, options))
+                using (var stream = OpenForAppend(file, options))
                 {
                     // A crash mid-write can leave a partial line: start on a fresh one so it can't swallow this event.
                     if (torn) { stream.Write("\n"u8); }
@@ -160,15 +201,38 @@ public sealed class AgentAuditLog
         {
             lock (gate)
             {
-                if (!failing) { failing = true; log($"agent audit log could not write, so agent actions are not recorded until it can: {e.GetType().Name}"); }
+                if (!failing || e is IOException)
+                {
+                    log($"agent audit log could not write, so agent actions are not recorded until it can: {e.GetType().Name}"
+                        + (e is IOException ? $": HResult=0x{e.HResult:X8}: {e.Message}" : ""));
+                }
+                failing = true;
             }
             return false;
         }
     }
 
-    public (bool Intact, bool LegacyPrefix) Verify(bool launch = false)
+    FileStream OpenForAppend(string file, FileStreamOptions options)
     {
-        lock (gate) { return VerifyProfile(profile, launch, log, synchronize: true); }
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return OpenAppendStream(file, options); }
+            catch (IOException e)
+            {
+                log($"agent audit append open attempt {attempt}/3 failed: IOException HResult=0x{e.HResult:X8}: {e.Message}");
+                if (attempt >= 3 || !(e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021)
+                    || !OperatingSystem.IsWindows() && e.HResult is 11 or 35)) { throw; }
+                // Retry only before any bytes can be written; replaying Write/Flush could duplicate an audit row.
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    public (bool Intact, bool LegacyPrefix) Verify(bool launch = false, bool readOnly = false, P256KeyPair? key = null)
+    {
+        // A read-only check takes neither lock: its caller may hold the folder lock, which Append takes after the gate.
+        if (readOnly) { return VerifyProfile(profile, launch, log, synchronize: false, key: key ?? DeviceKey); }
+        lock (gate) { return VerifyProfile(profile, launch, log, synchronize: true, key: key ?? DeviceKey); }
     }
 
     internal bool Bootstrap()
@@ -179,6 +243,7 @@ public sealed class AgentAuditLog
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
                 using var held = Lock(folder);
+                Resume(folder);
                 Bootstrap(folder);
             }
             return true;
@@ -212,8 +277,57 @@ public sealed class AgentAuditLog
         foreach (var (launch, fault) in candidates) { WriteHead(folder, launch, null, LastGateSequence(folder, launch), fault, adopted: true); }
     }
 
+    // Chain-verification rows only, excluding retention's ScanRuns parsing under the same append lock.
+    [ThreadStatic] internal static long ChainRowsRead;
+
+    // Every append checks both chains (and retention a third time), and fleet.list appends one row per call, so parsing all
+    // retained days each time made a call cost O(history). A chain check therefore remembers, per day file, the state it
+    // proved at the file's last LF, bound to the SHA-256 of those bytes and to the state entering the file. A later check
+    // hashes that prefix and parses only the rows after it; changed bytes, a different entering state or a shorter file
+    // parse the file from its first byte as before. Only proven states are kept, so the verdict is unchanged.
+    readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
+    sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Sha256, ChainState State);
+    static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
+    static readonly Queue<string> ProvenOrder = new();
+
+    // The same lines File.ReadLines gives for bytes [from, to): a BOM is detected only at the file's start, and every
+    // window after the first starts just past an LF, so no line or UTF-8 sequence is split differently.
+    static IEnumerable<string> Lines(FileStream stream, long from, long to, IncrementalHash? sha)
+    {
+        if (from == to) { yield break; }
+        stream.Position = from;
+        using var reader = from == 0 ? new StreamReader(new Window(stream, to, sha), Encoding.UTF8, detectEncodingFromByteOrderMarks: true)
+            : new StreamReader(new Window(stream, to - from, sha), new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+        while (reader.ReadLine() is { } line) { yield return line; }
+    }
+
+    // Reads at most count bytes of a file from its position, hashing what it hands out; it never closes the file.
+    sealed class Window(Stream inner, long count, IncrementalHash? sha) : Stream
+    {
+        long left = count;
+        public override int Read(byte[] buffer, int offset, int length) => Read(buffer.AsSpan(offset, length));
+        public override int Read(Span<byte> buffer)
+        {
+            if (left <= 0 || buffer.IsEmpty) { return 0; }
+            var read = inner.Read(buffer[..(int)Math.Min(buffer.Length, left)]);
+            if (read == 0) { throw new EndOfStreamException("the audit file shrank while it was read"); }
+            left -= read;
+            sha?.AppendData(buffer[..read]);
+            return read;
+        }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int length) => throw new NotSupportedException();
+    }
+
     static (bool Intact, bool LegacyPrefix) VerifyProfile(string profile, bool launch, Action<string> log,
-        bool synchronize = false, bool chainOnly = false)
+        bool synchronize = false, bool chainOnly = false, P256KeyPair? key = null)
     {
         var legacy = false;
         try
@@ -225,37 +339,99 @@ public sealed class AgentAuditLog
                 var gated = false;
                 string? previous = null;
                 var chained = false;
+                var index = 0;
+                var fragment = false;
+                var memoKey = Path.GetFullPath(folder);
+                var known = ImmutableDictionary<string, ChainMemo>.Empty;
+                if (chainOnly)
+                {
+                    lock (Proven)
+                    {
+                        if (Proven.TryGetValue(memoKey, out var streams) && streams.TryGetValue(launch, out var held)) { known = held; }
+                    }
+                }
+                var proven = ImmutableDictionary.CreateBuilder<string, ChainMemo>(StringComparer.Ordinal);
+                ChainState State() => new(previous, chained, legacy, gated, index, fragment);
+                bool Row(string raw)
+                {
+                    ChainRowsRead++;
+                    var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(raw), isFinalBlock: false, state: default);
+                    using var doc = JsonDocument.TryParseValue(ref reader, out var parsed) ? parsed : null;
+                    // Only the next valid link can prove this fragment was bypassed during crash recovery.
+                    if (doc is null) { if (fragment) { return false; } fragment = true; return true; }
+                    if (reader.Read() || reader.BytesConsumed != Encoding.UTF8.GetByteCount(raw)) { return false; }
+                    var root = doc.RootElement;
+                    // A genesis is only ever the stream's first record, and a full verify needs its signature.
+                    if (root.TryGetProperty("rotation", out _) && (previous is not null
+                        || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null))) { return false; }
+                    if (root.TryGetProperty("gate", out var metadata) && metadata.ValueKind != JsonValueKind.Null) { gated = true; }
+                    if (!root.TryGetProperty("v", out var version))
+                    {
+                        if (chained || fragment) { return false; }
+                        legacy = true;
+                    }
+                    else
+                    {
+                        if (!version.TryGetInt32(out var v) || v != 1 || root.TryGetProperty("action", out _) == (index == 0)
+                            || !root.TryGetProperty("previousSha256", out var link) || link.ValueKind != JsonValueKind.String
+                            || link.GetString() is not { Length: 64 } hash || hash.Any(c => !char.IsAsciiHexDigitLower(c))
+                            || previous is not null && previous != hash) { return false; }
+                        chained = true;
+                    }
+                    fragment = false;
+                    previous = Hash(Encoding.UTF8.GetBytes(raw));
+                    index++;
+                    return true;
+                }
+                bool Whole(string file)
+                {
+                    foreach (var raw in File.ReadLines(file).SkipLast(new FileInfo(file).Length > 0 && EndsWithoutNewline(file) ? 1 : 0))
+                    { if (!Row(raw)) { return false; } }
+                    return true;
+                }
+                bool Incremental(string file)
+                {
+                    using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
+                    if (stream.Length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { stream.Dispose(); return Whole(file); }
+                    var name = Path.GetFileName(file);
+                    var length = stream.Length;
+                    var boundary = PreviousNewline(stream, length) + 1;
+                    var entry = State();
+                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    var from = 0L;
+                    if (known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Boundary <= boundary)
+                    {
+                        stream.Position = 0;
+                        new Window(stream, memo.Boundary, sha).CopyTo(Stream.Null);
+                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(memo.Sha256))
+                        { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
+                        else { sha.GetHashAndReset(); }
+                    }
+                    foreach (var raw in Lines(stream, from, boundary, sha)) { if (!Row(raw)) { return false; } }
+                    if (boundary > 0) { proven[name] = new(entry, boundary, sha.GetHashAndReset(), State()); }
+                    // As File.ReadLines with SkipLast: a last line without its LF is not a record yet.
+                    foreach (var raw in Lines(stream, boundary, length, null).SkipLast(boundary < length ? 1 : 0)) { if (!Row(raw)) { return false; } }
+                    return true;
+                }
                 foreach (var file in Files(folder, launch))
                 {
-                    var index = 0;
-                    var fragment = false;
-                    foreach (var raw in File.ReadLines(file).SkipLast(new FileInfo(file).Length > 0 && EndsWithoutNewline(file) ? 1 : 0))
+                    index = 0;
+                    fragment = false;
+                    if (!(chainOnly ? Incremental(file) : Whole(file)) || index == 0 || fragment) { return (false, legacy); }
+                }
+                if (chainOnly)
+                {
+                    lock (Proven)
                     {
-                        var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(raw), isFinalBlock: false, state: default);
-                        using var doc = JsonDocument.TryParseValue(ref reader, out var parsed) ? parsed : null;
-                        // Only the next valid link can prove this fragment was bypassed during crash recovery.
-                        if (doc is null) { if (fragment) { return (false, legacy); } fragment = true; continue; }
-                        if (reader.Read() || reader.BytesConsumed != Encoding.UTF8.GetByteCount(raw)) { return (false, legacy); }
-                        var root = doc.RootElement;
-                        if (root.TryGetProperty("gate", out var metadata) && metadata.ValueKind != JsonValueKind.Null) { gated = true; }
-                        if (!root.TryGetProperty("v", out var version))
+                        if (!Proven.TryGetValue(memoKey, out var streams))
                         {
-                            if (chained || fragment) { return (false, legacy); }
-                            legacy = true;
+                            if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
+                            Proven[memoKey] = streams = [];
+                            ProvenOrder.Enqueue(memoKey);
                         }
-                        else
-                        {
-                            if (!version.TryGetInt32(out var v) || v != 1 || root.TryGetProperty("action", out _) == (index == 0)
-                                || !root.TryGetProperty("previousSha256", out var link) || link.ValueKind != JsonValueKind.String
-                                || link.GetString() is not { Length: 64 } hash || hash.Any(c => !char.IsAsciiHexDigitLower(c))
-                                || previous is not null && previous != hash) { return (false, legacy); }
-                            chained = true;
-                        }
-                        fragment = false;
-                        previous = Hash(Encoding.UTF8.GetBytes(raw));
-                        index++;
+                        streams[launch] = proven.ToImmutable();
                     }
-                    if (index == 0 || fragment) { return (false, legacy); }
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);
             }
@@ -268,7 +444,9 @@ public sealed class AgentAuditLog
         [property: JsonRequired] string Root, [property: JsonRequired] string RootSha256,
         [property: JsonRequired] string Tail, [property: JsonRequired] string TailSha256,
         [property: JsonRequired] long Length, [property: JsonRequired] long Sequence = 0,
-        [property: JsonRequired] string Fault = "none", long RetainedThrough = 0, string? RetiringRoot = null, bool Adopted = false);
+        [property: JsonRequired] string Fault = "none", long RetainedThrough = 0, string? RetiringRoot = null, bool Adopted = false,
+        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null);
+    sealed record AdoptionPrefix(string Root, string RootSha256, string Tail, string TailSha256, long Length, long Sequence, bool Empty = false);
     static string HeadFile(string folder, bool launch) => Path.Combine(folder, launch ? "launches.head" : "agents.head");
     internal static bool HasHeads(string folder) => File.Exists(HeadFile(folder, false)) || File.Exists(HeadFile(folder, true));
     static Head? ReadHead(string folder, bool launch)
@@ -282,7 +460,59 @@ public sealed class AgentAuditLog
         catch (FileNotFoundException) { return null; }
     }
     internal static long RetainedThrough(string folder) => ReadHead(folder, false)?.RetainedThrough ?? 0;
+    internal static long RetainedThrough(string folder, bool launch) => ReadHead(folder, launch)?.RetainedThrough ?? 0;
     internal static bool Adopted(string folder) => ReadHead(folder, false)?.Adopted == true || ReadHead(folder, true)?.Adopted == true;
+    static bool TryCountAdoptedRows(string folder, bool launch, AdoptionPrefix prefix, out long count)
+    {
+        count = 0;
+        try
+        {
+            if (prefix.Empty) { return prefix is { Root: "", RootSha256: "", Tail: "", TailSha256: "", Length: 0, Sequence: 0 }; }
+            var files = Files(folder, launch).Where(f => StringComparer.Ordinal.Compare(Path.GetFileName(f), prefix.Root) >= 0
+                && StringComparer.Ordinal.Compare(Path.GetFileName(f), prefix.Tail) <= 0).ToArray();
+            if (files.Length == 0 || Path.GetFileName(files[0]) != prefix.Root || Path.GetFileName(files[^1]) != prefix.Tail
+                || prefix.Length <= 0 || prefix.Sequence < 0
+                || files.Any(f => new FileInfo(f).Length == 0) || new FileInfo(files[^1]).Length < prefix.Length
+                || Hash(Encoding.UTF8.GetBytes(File.ReadLines(files[0]).First())) != prefix.RootSha256
+                || !PrefixIntact(files[^1], new(1, prefix.Root, prefix.RootSha256, prefix.Tail, prefix.TailSha256, prefix.Length)))
+            { throw new IOException("adopted audit prefix does not match its snapshot"); }
+            long sequence = 0;
+            foreach (var file in files)
+            {
+                using var stream = File.OpenRead(file);
+                var end = file == files[^1] ? prefix.Length : stream.Length;
+                while (end > 0)
+                {
+                    var start = PreviousNewline(stream, end - 1) + 1;
+                    var bytes = new byte[checked((int)(end - start))];
+                    stream.Position = start; stream.ReadExactly(bytes); end = start;
+                    using var doc = JsonDocument.Parse(bytes);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object) { throw new IOException("invalid adopted audit row"); }
+                    if (doc.RootElement.TryGetProperty("gate", out var metadata) && metadata.ValueKind != JsonValueKind.Null)
+                    {
+                        if (metadata.ValueKind != JsonValueKind.Object || !metadata.TryGetProperty("sequence", out var field)
+                            || field.ValueKind != JsonValueKind.Number || !field.TryGetInt64(out var value) || value <= 0)
+                        { throw new IOException("invalid adopted gate sequence"); }
+                        count++; sequence = Math.Max(sequence, value);
+                    }
+                }
+            }
+            if (sequence != prefix.Sequence) { throw new IOException("adopted gate sequence does not match its snapshot"); }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or OverflowException)
+        { return false; }
+    }
+    static AdoptionPrefix? RetireAdoptedPrefix(string folder, Head head, string retiring, string next, string nextHash)
+    {
+        var prefix = head.AdoptedPrefix;
+        if (!head.Adopted || prefix is null || prefix.Empty || prefix.Root != retiring) { return prefix; }
+        if (!TryCountAdoptedRows(folder, false, prefix, out var count) || count != head.AdoptedGatedRows) { return null; }
+        // A positive bootstrap count is never cleared, even after its evidence is retired.
+        if (count != 0) { return prefix; }
+        return prefix.Root == prefix.Tail ? new("", "", "", "", 0, 0, Empty: true)
+            : prefix with { Root = next, RootSha256 = nextHash };
+    }
     static Head CaptureHead(string folder, bool launch, string? retiringRoot = null)
     {
         var files = Files(folder, launch).Where(f => Path.GetFileName(f) != retiringRoot).ToArray();
@@ -342,7 +572,14 @@ public sealed class AgentAuditLog
         // Advancing the head must not bless a suffix after its original root was lost.
         head = head with { Root = previous?.Root ?? head.Root, RootSha256 = previous?.RootSha256 ?? head.RootSha256,
             Sequence = sequence, Fault = fault, RetainedThrough = previous?.RetainedThrough ?? 0,
-            RetiringRoot = previous?.RetiringRoot, Adopted = previous?.Adopted ?? adopted };
+            RetiringRoot = previous?.RetiringRoot, Adopted = previous?.Adopted ?? adopted,
+            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix };
+        if (adopted && previous is null && fault == "none")
+        {
+            var prefix = new AdoptionPrefix(head.Root, head.RootSha256, head.Tail, head.TailSha256, head.Length, sequence);
+            if (TryCountAdoptedRows(folder, launch, prefix, out var count))
+            { head = head with { AdoptedPrefix = prefix, AdoptedGatedRows = count }; }
+        }
         SaveHead(folder, launch, head);
     }
     static void SaveHead(string folder, bool launch, Head head)
@@ -454,7 +691,7 @@ public sealed class AgentAuditLog
 
     // The folder's DACL is inherited by new files, but a file already there can carry a looser one.
     [SupportedOSPlatform("windows")]
-    static void NarrowFileWindows(string file)
+    internal static void NarrowFileWindows(string file)
     {
         var me = WindowsIdentity.GetCurrent().User!;
         var info = new FileInfo(file);
@@ -495,6 +732,8 @@ public sealed class AgentAuditLog
             var folder = Path.Combine(profile, FolderName);
             if (!HasHeads(folder)) { throw new IOException("missing durable audit head"); }
             using var held = Lock(folder);
+            // A pending rotation retires these bytes: finish it before any day moves.
+            Resume(folder);
             foreach (var launch in new[] { false, true })
             {
                 if (Files(folder, launch).Any() && ReadHead(folder, launch) is null
@@ -509,6 +748,63 @@ public sealed class AgentAuditLog
     // is never a candidate. The age cutoff never runs ahead of the newest earlier file by more
     // than a day, so a clock that jumped forward can't age out the whole history. Deleting stops
     // at the first file that can't be deleted, so newer days are never lost while an older one stays.
+    // A run is ACTIVE when any row carries its run id and no gate.seal row for it exists; a run unsealed this long is counted as abandoned
+    // (counted and shown only, never expired here). A row whose run or seal cannot be read, or a file that cannot be read, holds its day.
+    static readonly TimeSpan AbandonedAfter = TimeSpan.FromDays(7);
+    sealed record ActiveRuns(int Active, int Abandoned, HashSet<string> Held);
+    static bool Member(JsonElement element, string name, out JsonElement value)
+    {
+        foreach (var property in element.EnumerateObject()) { if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) { value = property.Value; return true; } }
+        value = default;
+        return false;
+    }
+    // Said when it changes, not on every append (Retain runs after each one).
+    string? runsSaid;
+    void SayOnce(string line)
+    {
+        if (runsSaid != line) { runsSaid = line; log(line); }
+    }
+    ActiveRuns ScanRuns(string folder, DateTimeOffset now)
+    {
+        var days = new Dictionary<Guid, HashSet<string>>();
+        var newest = new Dictionary<Guid, DateTimeOffset>();
+        var sealedRuns = new HashSet<Guid>();
+        var unreadable = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var launch in new[] { false, true })
+        {
+            foreach (var file in Files(folder, launch))
+            {
+                var name = Path.GetFileName(file);
+                try
+                {
+                    foreach (var line in File.ReadLines(file).Where(l => l.Length > 0))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(line);
+                            // The reader's own rules (Web defaults) match property names whatever their letter case, so this does too.
+                            if (!Member(doc.RootElement, "gate", out var gate)) { continue; }
+                            if (gate.ValueKind != JsonValueKind.Object || !Member(gate, "run", out var id) || !id.TryGetGuid(out var run)) { unreadable.Add(name); continue; }
+                            if (run == Guid.Empty) { continue; }
+                            (days.TryGetValue(run, out var set) ? set : days[run] = new(StringComparer.Ordinal)).Add(name);
+                            var at = Member(doc.RootElement, "at", out var when) && when.TryGetDateTimeOffset(out var parsed) ? parsed : now;
+                            if (!newest.TryGetValue(run, out var seen) || at > seen) { newest[run] = at; }
+                            // Any gate.seal control row for the run ends it, whatever its outcome (sealed or invalidated: a new run is needed either way).
+                            if (Member(gate, "phase", out var phase) && phase.GetString() == "control"
+                                && Member(doc.RootElement, "action", out var action) && action.GetString() == "gate.seal") { sealedRuns.Add(run); }
+                        }
+                        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { unreadable.Add(name); }
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unreadable.Add(name); }
+            }
+        }
+        var active = days.Keys.Where(r => !sealedRuns.Contains(r)).ToArray();
+        var held = new HashSet<string>(unreadable, StringComparer.Ordinal);
+        foreach (var run in active) { held.UnionWith(days[run]); }
+        return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held);
+    }
+
     int Retain(string folder, DateTimeOffset now, bool archive = false)
     {
         var expected = ReadHead(folder, false);
@@ -528,10 +824,16 @@ public sealed class AgentAuditLog
         var earlier = files.Where(f => f.Day < today).Select(f => f.Day).DefaultIfEmpty(today).Max();
         var anchor = earlier.AddDays(1) < today ? earlier.AddDays(1) : today;
         var count = 0;
+        // Read only once a day is a candidate: most appends have nothing to retire.
+        ActiveRuns? scanned = null;
         foreach (var (day, info) in files)
         {
             if (day >= today) { break; }
             if (day > anchor.AddDays(-KeepDays) && (archive || total <= maxBytes)) { break; }
+            // Active-run evidence never leaves the live files (#2971): not deleted and not archived. Stopping here keeps the oldest-first order.
+            var runs = scanned ??= ScanRuns(folder, now);
+            if (runs.Active > 0) { SayOnce($"agent audit: {runs.Active} active gate run(s), {runs.Abandoned} abandoned (no seal after {AbandonedAfter.TotalDays:0} days); none is expired"); }
+            if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
             var size = info.Length;
             string? destination = null;
             if (archive)
@@ -544,7 +846,9 @@ public sealed class AgentAuditLog
             {
                 var next = files.First(f => f.Day > day).Info;
                 var removed = LastGateSequence(folder, false, info.FullName);
-                expected = expected with { Root = next.Name, RootSha256 = Hash(Encoding.UTF8.GetBytes(File.ReadLines(next.FullName).First())),
+                var nextHash = Hash(Encoding.UTF8.GetBytes(File.ReadLines(next.FullName).First()));
+                expected = expected with { Root = next.Name, RootSha256 = nextHash,
+                    AdoptedPrefix = RetireAdoptedPrefix(folder, expected, info.Name, next.Name, nextHash),
                     RetiringRoot = info.Name, RetainedThrough = Math.Max(expected.RetainedThrough, removed), Sequence = Math.Max(expected.Sequence, removed) };
                 // Commit the exact authorized retirement before removing evidence; a crash may leave this one file present.
                 SaveHead(folder, false, expected);

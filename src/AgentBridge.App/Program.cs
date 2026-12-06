@@ -45,7 +45,9 @@ public static class Program
             .Run();
 
         var options = AppOptions.Parse(args);
+        if (options.HistoryScrollPreserve) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "scroll-preserve-logs"); }
         if (options.LiveListReplay) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "live-list-logs"); }
+        if (options.WheelNotch) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "wheel-notch-logs"); }
         if (options.SelfTest is not null) { SelfTestTrace.Start(); }
 
         // One window per profile: a second start shows the first one's window and leaves.
@@ -91,7 +93,7 @@ public static class Program
     static int InstallHandedOver(InPlaceHandoff handoff)
     {
         System.Diagnostics.Process Start(string exe, IReadOnlyList<string> a) =>
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, a) { WorkingDirectory = handoff.Root })!;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, a) { WorkingDirectory = handoff.Root, CreateNoWindow = true })!;
         return handoff.Run(LifecycleGuard.Refusal, AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar) + "-staged",
             a => { using var p = Start(Path.Combine(handoff.Root, "Update.exe"), a); p.WaitForExit(); return p.ExitCode; },
             () => InstallBlockers.HeldFiles(handoff.Root), a => Start(Path.Combine(handoff.Root, "current", "AgentBridge.exe"), a).Dispose(), AppLog.Write);

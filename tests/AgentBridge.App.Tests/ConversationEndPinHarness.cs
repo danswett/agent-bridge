@@ -63,28 +63,44 @@ namespace Microsoft.UI.Dispatching
         readonly Queue<Action> pending = [];
         public bool TryEnqueue(Action action) { pending.Enqueue(action); return true; }
         public bool TryEnqueue(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
-        public DispatcherQueueTimer CreateTimer() => new();
+        public List<DispatcherQueueTimer> Timers { get; } = [];
+        public DispatcherQueueTimer CreateTimer() { var timer = new DispatcherQueueTimer(); Timers.Add(timer); return timer; }
         public void Drain() { while (pending.TryDequeue(out var action)) { action(); } }
     }
 
     public sealed class DispatcherQueueTimer
     {
         public TimeSpan Interval { get; set; }
+        public bool IsRepeating { get; set; } = true;
         public bool IsRunning { get; private set; }
-        public event EventHandler<object> Tick { add { } remove { } }
+        public event EventHandler<object>? Tick;
         public void Start() => IsRunning = true;
         public void Stop() => IsRunning = false;
+        // Elapses once, as the dispatcher would after Interval: a one-shot timer stops first.
+        public void Elapse()
+        {
+            if (!IsRunning) { return; }
+            if (!IsRepeating) { IsRunning = false; }
+            Tick?.Invoke(this, new());
+        }
     }
+}
+
+namespace Microsoft.UI.Input
+{
+    public sealed class PointerPointProperties { public int MouseWheelDelta { get; init; } }
+    public sealed class PointerPoint { public PointerPointProperties Properties { get; init; } = new(); }
 }
 
 namespace Microsoft.UI.Xaml.Input
 {
     public sealed record Pointer(uint PointerId, bool IsInContact);
 
-    public sealed class PointerRoutedEventArgs(Xaml.DependencyObject source, uint pointer = 1, bool contact = false)
+    public sealed class PointerRoutedEventArgs(Xaml.DependencyObject source, uint pointer = 1, bool contact = false, int wheel = 0)
     {
         public object OriginalSource => source;
         public Pointer Pointer { get; } = new(pointer, contact);
+        public UI.Input.PointerPoint GetCurrentPoint(UIElement? relativeTo) => new() { Properties = new() { MouseWheelDelta = wheel } };
     }
 
     public delegate void PointerEventHandler(object sender, PointerRoutedEventArgs args);
@@ -92,12 +108,18 @@ namespace Microsoft.UI.Xaml.Input
 
 namespace Microsoft.UI.Xaml.Controls
 {
+    public enum ItemsUpdatingScrollMode { KeepItemsInView, KeepLastItemInView }
+    public sealed class ItemsStackPanel
+    {
+        public ItemsUpdatingScrollMode ItemsUpdatingScrollMode { get; set; }
+    }
+
     public sealed class ScrollViewer : UIElement
     {
         readonly List<(object Event, Input.PointerEventHandler Handler, bool HandledToo)> handlers = [];
         public double VerticalOffset { get; set; } = 100;
         public double ScrollableHeight { get; set; } = 200;
-        public double ViewportHeight { get; } = 100;
+        public double ViewportHeight { get; set; } = 100;
         public List<double> Targets { get; } = [];
         public bool AcceptChange { get; set; } = true;
 
@@ -105,15 +127,16 @@ namespace Microsoft.UI.Xaml.Controls
             handlers.Add((routedEvent, (Input.PointerEventHandler)handler, handledEventsToo));
 
         public void Press(DependencyObject source, uint pointer = 1) => Raise(PointerPressedEvent, source, pointer, true);
-        public void Wheel() => Raise(PointerWheelChangedEvent, this);
+        // Positive turns the wheel away from the person (up the conversation), as WinUI reports it.
+        public void Wheel(int delta = 120) => Raise(PointerWheelChangedEvent, this, wheel: delta);
         public void EndGesture(string end, uint pointer = 1, bool contact = false) =>
             Raise(end switch { "release" => PointerReleasedEvent, "cancel" => PointerCanceledEvent, _ => PointerCaptureLostEvent }, this, pointer, contact);
 
-        void Raise(object routedEvent, DependencyObject source, uint pointer = 1, bool contact = false)
+        void Raise(object routedEvent, DependencyObject source, uint pointer = 1, bool contact = false, int wheel = 0)
         {
             foreach (var hook in handlers.Where(h => h.Event == routedEvent && h.HandledToo))
             {
-                hook.Handler(this, new(source, pointer, contact));
+                hook.Handler(this, new(source, pointer, contact, wheel));
             }
         }
 
@@ -162,6 +185,7 @@ namespace AgentBridge.App
         double? anchoring;
         double? keyTarget = null;
         double anchorAt;
+        int responseAnchors = 0;
         Core.ScrollAnchor? anchor;
         readonly Microsoft.UI.Dispatching.DispatcherQueue DispatcherQueue = new();
         readonly Microsoft.UI.Xaml.FrameworkElement HistoryLine = new(), HistoryRetry = new(), HistoryEarlier = new();
@@ -173,11 +197,19 @@ namespace AgentBridge.App
         public SessionView()
         {
             pinEnd = true;
-            HistoryColumn = new() { Layout = () => Scroller.ScrollableHeight = 100 + historyShown.Count * 100 };
+            HistoryColumn = new() { Layout = () =>
+            {
+                Scroller.ScrollableHeight = MeasuredExtent ?? 100 + historyShown.Count * 100;
+                LayoutDuringMeasure?.Invoke();
+            } };
             HookConversationInput(Scroller);
         }
         public Microsoft.UI.Xaml.Controls.ScrollViewer Scroller => ConversationScroll!;
+        public double? MeasuredExtent { get; set; }
+        public Action? LayoutDuringMeasure { get; set; }
         public bool Pinned => pinEnd;
+        public Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode NativeMode =>
+            ((Microsoft.UI.Xaml.Controls.ItemsStackPanel)ConversationList.ItemsPanelRoot).ItemsUpdatingScrollMode;
         public bool IsScrolling => scrolling;
         public int Releases => pinReleases;
         public double AnchorAt => anchorAt;
@@ -185,7 +217,8 @@ namespace AgentBridge.App
         public Core.ConversationFollow FollowState => follow;
         public void ResetSessionForProbe() => ResetScrollbarGestures();
         public void Follow() => FollowPinnedEnd();
-        public void Moved(double offset) { Scroller.VerticalOffset = offset; PinViewChanged(Scroller); anchoring = null; }
+        public void Moved(double offset, bool final = true) { Scroller.VerticalOffset = offset; PinViewChanged(Scroller, final); if (final) { anchoring = null; } }
+        public void LayoutForProbe(Action layout) => DuringConversationLayout(() => { layout(); return 0; });
         public void Scrolling(double? correction = null) { scrolling = true; anchoring = correction; }
         public void StopScrolling() { scrolling = false; CompleteNavigation(); }
         public bool HasAnchor => anchor is not null;
@@ -193,9 +226,24 @@ namespace AgentBridge.App
         public bool HistoryDrawing => historyDraw?.IsRunning == true;
         public void FirstFrameForProbe() => historyFirstFrame?.Invoke(this, new());
         public void DrawEarlierForProbe() => DrawEarlier();
+        public void KeepPlaceOfTurnForProbe(string id, double top) { KeepPlace(false, Scroller.VerticalOffset, (id, top)); DrainForProbe(); }
+        public void RealizeRowsForProbe(Func<int, Microsoft.UI.Xaml.UIElement?> realize) => HistoryRows.Realize = realize;
         public void ProgrammaticBringForProbe(Microsoft.UI.Xaml.UIElement target, double alignment) => ScrollProgrammatically(() => Scroller.Bring(target, alignment));
         public void AnchorForProbe(double to) => Anchoring(Scroller, to);
+        public void TakeAnchorForProbe(double top) { anchor = new(0, top); anchorAt = Scroller.VerticalOffset; anchorHeld = false; }
+        public void LaidOutForProbe() => KeepAnchoredBlock();
+        public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
+        public Microsoft.UI.Dispatching.DispatcherQueueTimer DispatcherTimersForProbe => DispatcherQueue.Timers[^1];
+        public void LapseWheelForProbe() { foreach (var timer in DispatcherQueue.Timers.Where(t => t.Interval == WheelStart).ToList()) { timer.Elapse(); } }
+        public void KeepPlaceForProbe() => KeepPlace(false, Scroller.VerticalOffset);
+        public void ReplyForProbe() => KeepPlace(HistoryAtEnd(), Scroller.VerticalOffset);
+        public void GestureForProbe(string gesture)
+        {
+            panning = gesture == "pan";
+            scrolling = gesture == "scroll";
+            keyTarget = gesture == "key" ? 50 : null;
+        }
         public void DetachForProbe() => UnwatchHistory();
         public void SwitchForProbe()
         {
@@ -204,12 +252,13 @@ namespace AgentBridge.App
             WatchHistory();
             Scroller.VerticalOffset = 0;
         }
-        public void PrepareHistoryForProbe()
+        public void PrepareHistoryForProbe(int olderTurns = 0)
         {
             var connection = new Core.HostConnection(
                 _ => Task.FromException<AgentBridge.Local.LocalChannel>(new InvalidOperationException("Offline probe cannot connect.")),
                 new LockedDispatcher());
             var stored = new Core.SessionHistory(connection, "probe");
+            for (var i = olderTurns; i > 0; i--) { stored.AddLive(new() { Id = $"older{i}", At = default, Prompt = new() { Text = $"Older prompt {i}" } }); }
             stored.AddLive(new() { Id = "older", At = default, Prompt = new() { Text = "Older prompt" } });
             stored.AddLive(new() { Id = "newer", At = default, Prompt = new() { Text = "Newer prompt" } });
             Card = new("probe", stored);
@@ -218,6 +267,8 @@ namespace AgentBridge.App
             DrainForProbe();
             Scroller.Targets.Clear();
         }
+        public void ObserveHistoryForProbe(Action changed) => historyShown.CollectionChanged += (_, _) => changed();
+        public void AppendHistoryForProbe() => Card!.Stored!.AddLive(new() { Id = "latest", At = default, Prompt = new() { Text = "Latest prompt" } });
         static double Top(Microsoft.UI.Xaml.UIElement element, Microsoft.UI.Xaml.UIElement viewport) => element.Top;
         sealed record ProbeCard(string Id, Core.SessionHistory? Stored, string? UserMessage = null)
         {
@@ -229,15 +280,18 @@ namespace AgentBridge.App
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement
         {
+            public object ItemsPanelRoot { get; } = new Microsoft.UI.Xaml.Controls.ItemsStackPanel();
             public bool Available = true;
-            public object? ContainerFromIndex(int index) => Available ? new Microsoft.UI.Xaml.FrameworkElement { Top = 40 } : null;
+            public double BlockTop { get; set; } = 40;
+            public object? ContainerFromIndex(int index) => Available ? new Microsoft.UI.Xaml.FrameworkElement { Top = BlockTop } : null;
             public void ScrollIntoView(object item) => Scrolled?.Invoke();
             public Action? Scrolled { get; set; }
         }
         sealed class ProbeRows
         {
-            public Microsoft.UI.Xaml.UIElement? TryGetElement(int index) => null;
-            public Microsoft.UI.Xaml.UIElement? GetOrCreateElement(int index) => null;
+            public Func<int, Microsoft.UI.Xaml.UIElement?>? Realize { get; set; }
+            public Microsoft.UI.Xaml.UIElement? TryGetElement(int index) => Realize?.Invoke(index);
+            public Microsoft.UI.Xaml.UIElement? GetOrCreateElement(int index) => Realize?.Invoke(index);
         }
     }
 

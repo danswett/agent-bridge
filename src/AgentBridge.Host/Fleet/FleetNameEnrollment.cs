@@ -34,7 +34,8 @@ internal sealed class FleetNameEnrollment(ISessionSource source, FleetNames name
         Task<FleetRosterSnapshot>? reading = null;
         try
         {
-            reading = roster.ReadScopedAsync(cancel.Token);
+            // Require a fully published local view; this is not a new relay read or a uniqueness reservation.
+            using (RegistryReads.Scope(true)) { reading = roster.ReadScopedAsync(cancel.Token); }
             var completed = await Task.WhenAny(reading, deadline, closed);
             if (closed.IsCompleted) { throw new OperationCanceledException("session.rename: caller disconnected"); }
             if (completed != reading || time.GetElapsedTime(started) >= limit)

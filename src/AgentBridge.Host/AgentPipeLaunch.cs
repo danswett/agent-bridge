@@ -3,25 +3,43 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
+public sealed record AgentLaunchStatus(string Request, string State, string? Session, string? Code,
+    DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil);
+
 // #3237 S3: session.launch on the pipe from a live read+reply+launch agent credential, with the
-// caller's request id on the record HA's launch card uses (#2743).
+// caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
 // The record keeps no principal, so an id is kept under a hash of the principal and the id:
 // another caller's id never matches, and reading it finds nothing.
 public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
-    AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null)
+    AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
 {
     readonly AgentLaunchCallerCheck callers = new(audit, time);
     readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
-    readonly Dictionary<Guid, (string Principal, string Request, string Key)> unconfirmed = [];
+    readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
 
+    public const string StatusOp = "launch.status";
     const string Prefix = "pipe-";
+    internal LaunchRequestStore? Requests => store;
 
-    static string Key(string principal, string request) =>
+    internal static string Key(string principal, string request) =>
         Prefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(principal + "\n" + request)))[..59];
+
+    internal static Guid LaunchId(string principal, string request) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes("launcher\n" + Key(principal, request))).AsSpan(0, 16));
+
+    // At host start, before any pipe launch: the store's open already settles a launching record as
+    // failed "restarted"; a pipe launch still queued is settled here as unconfirmed, never launched
+    // later. Only this host's own "pipe-" records; HA's are left to HA's restore.
+    public static void Restore(LaunchRequestStore? store)
+    {
+        foreach (var r in store?.All().Where(r => !r.Finished && r.Id.StartsWith(Prefix, StringComparison.Ordinal)).ToList() ?? [])
+        { Save(() => store!.Fail(r.Id, "unconfirmed")); }
+    }
 
     // Again at dispatch, after the launch service's own waits: the credential, grant and policy as they are now.
     string? Still(AgentCredential caller, LaunchRequest r)
@@ -35,42 +53,88 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         return credentials.LaunchGate.CheckPolicy() is { Allowed: false } off ? off.Reason ?? "agent launch is off on this machine" : null;
     }
 
-    public async Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data)
+    // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.
+    internal readonly record struct LaunchCaller(string Principal, string[] Chain, AgentCredential? Credential);
+    LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
+
+    public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
+    public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data) =>
+        GrantedAsync(Local(caller), data, (grants, input) => grants.PrepareAsync(caller, input));
+    internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
+        GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null),
+            JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed));
+    // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
+    // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
+    internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
-        var principal = credentials.PrincipalOf(caller);
-        if (store is null) { throw Refused(caller, data, $"the launch request record can't be used ({storeProblem ?? "not open"}); no request with an id is launched"); }
+        try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
+        catch (InvalidOperationException) { return "audit-unavailable"; }
+        return reason;
+    }
+    async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
+        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare)
+    {
+        FleetLaunchInput? input = null;
+        FleetLaunchContext? context = null;
+        try
+        {
+            input = FleetGrantLaunch.Parse(data);
+            if (fleetGrants is null) { throw new FleetLaunchDenied("unavailable"); }
+            context = await prepare(fleetGrants, input);
+            if (context.Replay is { } replay) { return replay; }
+            var result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(context.Request, ProtocolJson.Options), context);
+            return fleetGrants.Finish(context, result);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException or TimeoutException)
+        {
+            if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
+            var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
+            try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
+            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
+                : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
+        }
+    }
+    async Task<LaunchResult> LaunchAsync(LaunchCaller caller, JsonElement data, FleetLaunchContext? fleet)
+    {
+        // Grant refusals are audited once by the outer catch, using the same limiter as legacy launches.
+        InvalidOperationException Refusal(string why) =>
+            fleet is null ? Refused(caller.Credential!, data, why) : new($"refused: {why}");
+        var principal = caller.Principal;
+        if (store is null) { throw Refusal($"the launch request record can't be used ({storeProblem ?? "not open"}); no request with an id is launched"); }
         LaunchRequest? request = null;
         try { request = data.ValueKind == JsonValueKind.Object ? data.Deserialize<LaunchRequest>(ProtocolJson.Options) : null; }
         catch (JsonException) { }
         if (request is null || !Guid.TryParseExact(request.Request, "D", out var asked))
-        { throw Refused(caller, data, "a launch needs its own request id, a UUID"); }
+        { throw Refusal("a launch needs its own request id, a UUID"); }
         request = request with { Request = asked.ToString("D") };
         var (settings, settingsProblem) = HostSettings.Load(folder);
         var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
-        if (settingsProblem is not null || policyProblem is not null) { throw Refused(caller, data, "the launch settings cannot be read safely"); }
-        if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : []) is { } invalid)
-        { throw Refused(caller, data, invalid); }
+        if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
+        if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
+        { throw Refusal(invalid); }
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
         var approved = settings.Launch.Workspaces.Where(w => w.Isolate && grant is not null
             && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
             .Select(w => w.Label).ToArray();
-        if (callers.Check(caller, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
+        // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
+        if (caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
         if (grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
-        { throw Refused(caller, data, "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
+        { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
 
         var key = Key(principal, request.Request);
         var gate = credentials.LaunchGate;
-        if (gate.CheckPolicy() is { Allowed: false } off) { throw Refused(caller, data, off.Reason ?? "agent launch is off on this machine"); }
-        var binding = LaunchService.RequestBinding(request);
+        if (gate.CheckPolicy() is { Allowed: false } off) { throw Refusal(off.Reason ?? "agent launch is off on this machine"); }
+        var binding = fleet?.Binding ?? LaunchService.RequestBinding(request);
         EnqueueResult held;
-        try { held = store.Enqueue(key, binding); }
+        try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { throw Refused(caller, data, "the launch request record could not be written; nothing was launched"); }
+        { throw Refusal("the launch request record could not be written; nothing was launched"); }
         if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!); }
         if (held.Status != EnqueueStatus.Added)
         {
-            throw Refused(caller, data, held.Status switch
+            throw Refusal(held.Status switch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
@@ -85,21 +149,32 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             // The gate audits its own rate and live-limit refusals.
             if (verdict.Reason is AgentLimitVerdict.RateLimited || verdict.Reason?.StartsWith(AgentLimitVerdict.LiveLimited, StringComparison.Ordinal) == true)
             { throw new InvalidOperationException($"refused: {why}"); }
-            throw Refused(caller, data, why ?? "agent launch is refused");
+            throw Refusal(why ?? "agent launch is refused");
         }
         // The launcher hears an id of this caller's own, so no other launch (HA's or another caller's)
         // shares its events or audit rows. Pending first: a registration may come before the launch returns.
-        var id = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("launcher\n" + key)).AsSpan(0, 16));
-        Pending(id, principal, request.Request, key);
+        var id = LaunchId(principal, request.Request);
+        if (fleet is not null)
+        {
+            try { fleetGrants!.Admit(fleet); }
+            catch (FleetLaunchDenied) { gate.LaunchFinished(principal, request.Request); Save(() => store.Refuse(key, "refused")); throw; }
+        }
+        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed));
+        Pending(id, principal, request.Request, key, fleet);
         // Launching on the record first: a restart from here reads it as unconfirmed, never as one to start.
         try { store.Begin(key); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
-            throw Refused(caller, data, "the launch request record could not be written; nothing was launched");
+            throw Refusal("the launch request record could not be written; nothing was launched");
         }
         // An exception from here leaves the record launching and the slot held: something may have started.
-        var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit, () => Still(caller, request));
+        if (fleet is not null) { fleet.Starting = true; }
+        var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
+            () => fleet is null ? Still(caller.Credential!, request)
+                : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
+            confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true));
+        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session })
         {
             // A registration is told before its outcome, so one still pending here is the audit's replay of
@@ -120,12 +195,42 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         return result;
     }
 
-    // The launcher's word on a launch (ISessionLauncher's events), also after it answered unconfirmed.
-    public void Registered(Guid id, string session)
+    // Reads only the caller's own record: the key hashes the principal, so another caller's id finds nothing.
+    public AgentLaunchStatus Status(AgentCredential caller, JsonElement data)
     {
-        if (Take(id) is not { } p) { return; }
-        try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session); } catch (InvalidOperationException) { }
+        if (caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { throw new InvalidOperationException("refused: reading a launch's outcome needs read+reply+launch scope"); }
+        if (store is null) { throw new InvalidOperationException($"refused: the launch request record can't be used ({storeProblem ?? "not open"})"); }
+        var asked = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("request", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+        if (!Guid.TryParseExact(asked, "D", out var id)) { throw new ArgumentException($"{StatusOp} needs the launch's request id, a UUID"); }
+        var request = id.ToString("D");
+        var record = store.Get(Key(credentials.PrincipalOf(caller), request))
+            ?? throw new InvalidOperationException($"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
+        return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
+            record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
+    }
+
+    public async Task<AgentLaunchStatus> WatchAsync(AgentCredential caller, JsonElement data, Task closed)
+    {
+        var (request, deadline) = LaunchWatch.Read(data);
+        Status(caller, data);
+        using var stop = new CancellationTokenSource();
+        var watching = store!.WatchAsync(Key(credentials.PrincipalOf(caller), request), deadline, stop.Token);
+        await Task.WhenAny(watching, closed);
+        if (closed.IsCompleted) { stop.Cancel(); }
+        await watching;
+        if (!credentials.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+        return Status(caller, data);
+    }
+
+    // The launcher's word on a launch (ISessionLauncher's events), also after it answered unconfirmed.
+    public void Registered(Guid id, string session) => Registered(id, session, confirmed: false);
+
+    void Registered(Guid id, string session, bool confirmed)
+    {
+        if (Take(id, unverifiedRegistration: !confirmed) is not { } p) { return; }
+        try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { }
         Save(() => store!.Launched(p.Key, session));
+        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
 
     public void Failed(Guid id)
@@ -133,6 +238,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (Take(id) is not { } p) { return; }
         credentials.LaunchGate.LaunchFinished(p.Principal, p.Request);
         Save(() => store!.Fail(p.Key, "failed"));
+        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Failed, "policy")); }
     }
 
     // A record write that fails after the launch decided keeps the record as it was; the gate is settled regardless.
@@ -142,11 +248,16 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
-    void Pending(Guid id, string principal, string request, string key) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key); } }
+    void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet); } }
 
-    (string Principal, string Request, string Key)? Take(Guid id)
+    (string Principal, string Request, string Key, FleetLaunchContext? Fleet)? Take(Guid id, bool unverifiedRegistration = false)
     {
-        lock (unconfirmed) { return unconfirmed.Remove(id, out var p) ? p : null; }
+        lock (unconfirmed)
+        {
+            if (!unconfirmed.TryGetValue(id, out var p) || unverifiedRegistration && p.Fleet is not null) { return null; }
+            unconfirmed.Remove(id);
+            return p;
+        }
     }
 
     static LaunchResult Told(LaunchRequestRecord r) => r.State switch

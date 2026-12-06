@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using AgentBridge.Host.Delivery.Windows;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -10,9 +11,6 @@ namespace AgentBridge.Host.Delivery.Launch;
 // what) the host's own environment the agent inherits. A null value removes a variable.
 public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
 
-// How a launched agent's console is shown, apart from the Windows calls so it can be tested
-// anywhere: normally, so that Windows Terminal, when it is the default terminal, takes the
-// console over. Minimized (#1160) it did not, and sessions opened as bare console windows.
 internal static class ConsoleStartup
 {
     public const int UseShowWindow = 0x1;
@@ -22,11 +20,30 @@ internal static class ConsoleStartup
     public readonly record struct Shape(int Flags, short Show);
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
+
+    public static ConsoleGeometry Size(short largestColumns, short largestRows, short columns, short rows)
+    {
+        var width = (short)Math.Min(160, (int)largestColumns);
+        var height = (short)Math.Min(50, (int)largestRows);
+        return new(Math.Max(columns, width), Math.Max(rows, height), 0, 0, (short)(width - 1), (short)(height - 1));
+    }
+
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
+
+    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
+    {
+        var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
+        if (client is null) { return null; }
+        var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+        var helper = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe");
+        var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
+        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden) : null;
+    }
 }
 
 // A started process, by id and start time (which tells it from a later one given the same id),
 // or why nothing started.
-public sealed record Started(int ProcessId, DateTimeOffset StartedAt, bool Unverified = false, long Generation = 0);
+public sealed record Started(int ProcessId, DateTimeOffset StartedAt);
 
 // Starts an agent in a console window of its own on the person's desktop. The real one is
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
@@ -40,6 +57,19 @@ public interface IAgentStarter
 
     Started Start(StartSpec spec);
 
+    // Discovery waits only from client creation through register, never for asynchronous setup.
+    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    {
+        creation?.Wait();
+        try
+        {
+            var started = Start(spec);
+            register(started);
+            return Task.FromResult(started);
+        }
+        finally { creation?.Release(); }
+    }
+
     // Whether the process started is still the one running under its id.
     bool Running(Started started);
 
@@ -47,19 +77,11 @@ public interface IAgentStarter
     // which may start the agent's own binary); null when that cannot be told, as when the
     // process started has gone.
     bool? Owns(Started started, int processId) => null;
-    // Owns for fleet authority: the started process's creation time exactly as recorded (no tolerance); unreadable is null.
-    bool? OwnsExactly(Started started, int processId) => null;
+    // Owns for fleet reply authority (relay A): the session's process at its exact creation time, no tolerance and no unread time
+    // anywhere in the walk; unreadable is null.
+    bool? OwnsExactly(Started started, Started process) => null;
 }
 
-// Exactly as agent-ha-bridge starts one on Windows (Start-BridgeCopilotSession: Start-Process,
-// which is CreateProcess with CREATE_NEW_CONSOLE): a visible console of the agent's own, in
-// the working directory, with this host's environment. Whatever the user has as the default
-// terminal (Windows Terminal or the console host) shows it. The window is deliberately
-// visible: a session started from a phone is still one a person can walk over to and take
-// over at the keyboard. It is shown normally, never minimized: Windows Terminal, when it is the
-// default terminal, takes over only a console started that way, and one started minimized
-// opened as a bare console window with no tabs that a person could not type into (#1160).
-//
 // The agent inherits this process's token, desktop and environment, so this host must itself
 // run as the user, unelevated, on the interactive desktop. Started from Explorer, a shortcut
 // or a logon task it is; started elevated, as a service or over SSH it is not, and then it
@@ -81,24 +103,96 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem)?.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem)?.Console.CommandLine;
 
-    public Started Start(StartSpec spec)
+    public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
+
+    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        var line = WindowsCommandLine.For(spec.Executable, spec.Arguments, out var problem) ?? throw new InvalidOperationException(problem);
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+        var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
         var command = new StringBuilder(line.CommandLine, line.CommandLine.Length + 1);
         var environment = spec.Environment is { Count: > 0 } extra ? Marshal.StringToHGlobalUni(EnvironmentBlock(extra)) : 0;
         try
         {
-            if (!CreateProcessW(line.Application, command, 0, 0, false, CreateNewConsole | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
+            if (!CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            return Finish(started);
+            using var exited = new CancellationTokenSource();
+            using var process = new ProcessWait(started.Process);
+            var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            catch { TerminateProcess(started.Process, 1); throw; }
+            finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
         finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
+    }
+
+    public static int RunConsoleClient(string pipe)
+    {
+        Console.CancelKeyPress += SessionConsole.KeepAlive;
+        ProcessInformation child = default;
+        var resumed = false;
+        try
+        {
+            return SessionConsole.Run(pipe, client =>
+            {
+                var shape = ConsoleStartup.For(client.Hidden);
+                var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
+                ShowWindow(GetConsoleWindow(), shape.Show);
+                SizeConsole();
+                if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (!CreateProcessW(client.Application, new StringBuilder(client.CommandLine), 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child))
+                { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return Finish(child);
+            }, () =>
+            {
+                if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                resumed = true;
+            });
+        }
+        finally
+        {
+            if (child.Process != 0)
+            {
+                if (!resumed) { TerminateProcess(child.Process, 1); }
+                CloseHandle(child.Thread); CloseHandle(child.Process);
+            }
+        }
+    }
+
+    static void SizeConsole()
+    {
+        using var screen = CreateFileW("CONOUT$", 0xC0000000, 3, 0, 3, 0, 0);
+        if (!ConsoleSizeResult(!screen.IsInvalid, "open output")) { return; }
+        if (!ConsoleSizeResult(GetConsoleScreenBufferInfo(screen, out var before), "read buffer")) { return; }
+        var largest = GetLargestConsoleWindowSize(screen);
+        if (largest.X <= 0 || largest.Y <= 0)
+        {
+            Console.Error.WriteLine("session console sizing failed: largest window size is unavailable");
+            return;
+        }
+        var target = ConsoleStartup.Size(largest.X, largest.Y, before.Size.X, before.Size.Y);
+        // Preserve larger buffers, so only the window can shrink; buffer growth always goes first.
+        if ((target.Columns != before.Size.X || target.Rows != before.Size.Y)
+            && !ConsoleSizeResult(SetConsoleScreenBufferSize(screen, new Coord { X = target.Columns, Y = target.Rows }), "grow buffer")) { return; }
+        var window = new SmallRect { Left = target.Left, Top = target.Top, Right = target.Right, Bottom = target.Bottom };
+        ConsoleSizeResult(SetConsoleWindowInfo(screen, true, ref window), "set window");
+    }
+
+    static bool ConsoleSizeResult(bool success, string operation)
+    {
+        if (!success) { Console.Error.WriteLine($"session console sizing failed: {operation}, Win32 {Marshal.GetLastWin32Error()}"); }
+        return success;
+    }
+
+    sealed class ProcessWait : WaitHandle
+    {
+        public ProcessWait(nint process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process, false);
     }
 
     // This process's environment with extra over it, as CreateProcess takes one: name=value
@@ -119,17 +213,9 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     static Started Finish(ProcessInformation process)
     {
-        try { return Identity(process.ProcessId, GetProcessTimes(process.Process, out var created, out _, out _, out _) ? created : null); }
-        finally
-        {
-            CloseHandle(process.Thread);
-            CloseHandle(process.Process);
-        }
+        if (!GetProcessTimes(process.Process, out var created, out _, out _, out _)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return new Started(process.ProcessId, DateTimeOffset.FromFileTime(created).ToUniversalTime());
     }
-
-    // An unread creation time is a clock reading marked Unverified: never a fleet identity, whatever a later read says.
-    internal static Started Identity(int processId, long? created) => created is { } at
-        ? new(processId, DateTimeOffset.FromFileTime(at).ToUniversalTime()) : new(processId, DateTimeOffset.UtcNow.ToUniversalTime(), Unverified: true);
 
     public bool Running(Started started)
     {
@@ -145,11 +231,18 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         finally { CloseHandle(process); }
     }
 
-    // The handle's creation time to the tick, before and after the walk (a launch whose own read failed never matches).
-    public bool? OwnsExactly(Started started, int processId) => started.Unverified ? false : Exactly(started) is not true and var at ? at : Owns(started, processId) is not true and var own ? own : Exactly(started);
+    public bool? Owns(Started started, int processId) => Walk(started, processId, strict: false);
+
+    // Running allows a second and an unread time, so a recycled id could pass: the started process and the session's process must each
+    // hold their exact creation time before and after the walk, and every process walked must have a readable one.
+    public bool? OwnsExactly(Started started, Started process)
+    {
+        bool? Ends() => Exactly(started) is not true and var root ? root : Exactly(process) == true ? true : null;
+        return Ends() is not true and var before ? before : Walk(started, process.ProcessId, strict: true) is not true and var own ? own : Ends();
+    }
     static bool? Exactly(Started started) => CreatedAt(started.ProcessId) is { } at ? at == started.StartedAt : null;
 
-    public bool? Owns(Started started, int processId)
+    bool? Walk(Started started, int processId, bool strict)
     {
         if (!Running(started)) { return null; }
         var parents = Parents();
@@ -162,6 +255,7 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             if (!parents.TryGetValue(current, out var parent) || parent == 0 || parent == current) { return false; }
             // An id recycled since: a parent cannot have started after its child.
             var parentCreated = CreatedAt(parent);
+            if (strict && (created is null || parentCreated is null)) { return null; }
             if (created is { } c && parentCreated is { } pc && pc > c) { return false; }
             (current, created) = (parent, parentCreated);
         }
@@ -202,7 +296,7 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return GetUserObjectInformationW(station, UoiName, buffer, buffer.Length * 2, out var needed) ? new string(buffer, 0, Math.Max(0, needed / 2 - 1)) : null;
     }
 
-    const uint CreateNewConsole = 0x10;
+    const uint DetachedProcess = 0x8;
     const uint CreateUnicodeEnvironment = 0x400;
     const int UoiName = 2;
     const uint ProcessQueryLimitedInformation = 0x1000;
@@ -253,6 +347,36 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         public int ProcessId, ThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct Coord { public short X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SmallRect { public short Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ScreenBufferInfo
+    {
+        public Coord Size, Cursor;
+        public ushort Attributes;
+        public SmallRect Window;
+        public Coord MaximumWindowSize;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetConsoleScreenBufferInfo(SafeFileHandle output, out ScreenBufferInfo info);
+
+    [DllImport("kernel32.dll")]
+    static extern Coord GetLargestConsoleWindowSize(SafeFileHandle output);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleScreenBufferSize(SafeFileHandle output, Coord size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleWindowInfo(SafeFileHandle output, bool absolute, ref SmallRect rectangle);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
         uint flags, nint environment, string? currentDirectory, ref StartupInfo startupInfo, out ProcessInformation processInformation);
@@ -262,6 +386,21 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(nint handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(nint process, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(nint thread);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetConsoleTitleW(string title);
+
+    [DllImport("kernel32.dll")]
+    static extern nint GetConsoleWindow();
+
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(nint window, int show);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);

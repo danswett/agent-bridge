@@ -30,13 +30,14 @@ import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, rowAt, sessionStatus, statusLabel } from '../status.js';
-import { awayWords, detailRows } from '../details-rows.js';
+import { awayWords, compactionText, detailRows } from '../details-rows.js';
 import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderResolved } from './question-view.js';
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
 import { answerability } from '../answers.js';
 import { escapedApprove } from '../escaped.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
+import { SessionWindow } from './session-window.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
@@ -49,7 +50,7 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, liveMessageTimes } from './history-view.js';
+import { HistoryView, currentReply, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
@@ -70,8 +71,8 @@ export function cardStatusFacts(s, words, stale = false) {
     const index = s.id.split('').reduce((n, c) => (n + c.charCodeAt(0)) % SPINNER_VERBS.length, 0);
     facts[0] = SPINNER_VERBS[index];
   }
-  const n = s.activity.compactions;
-  if (n > 0) { facts.push(n === 1 ? 'compacted once' : `compacted ${n} times`); }
+  const compactions = compactionText(s.activity.compactions);
+  if (compactions) { facts.push(compactions); }
   return facts;
 }
 
@@ -483,6 +484,7 @@ export class SessionCard {
   #replyDraft = { hostId: null, text: '' };
   #stop = null;
   #stopHost = null;
+  #window = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -743,8 +745,13 @@ export class SessionCard {
     e.facts = h('dl', { class: 'facts' });
     // End session lives in Details (ui.md §6.2), last and furthest from Send.
     e.stop = h('div', { class: 'stop-slot' });
+    this.#window = new SessionWindow({ machineName: this.machineName, show: () => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.window.show')) { throw new Error('the session window is no longer available'); }
+      return ctx.showWindow(this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -955,8 +962,9 @@ export class SessionCard {
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
-    if (this.#changed('response', voice.response ?? '')) {
-      e.response.replaceChildren(renderMarkdown(voice.response ?? ''));
+    const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
+    if (this.#changed('response', response)) {
+      e.response.replaceChildren(renderMarkdown(response));
     }
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
@@ -1217,9 +1225,10 @@ export class SessionCard {
     e.user.hidden = true;
     e.userText.textContent = '';
     e.prompt.dataset.from = origin.from;
+    e.promptFacts.title = origin.from === 'unverified' ? origin.spoken : '';
     e.prompt.toggleAttribute('data-repeat', origin.repeat);
     if (this.#changed('promptLabel', [origin.icon, origin.facts, origin.by])) {
-      e.promptIcon.replaceChildren(origin.icon === 'clock' ? designIcon('clock', { size: 16 }) : drivenBadge());
+      e.promptIcon.replaceChildren(...(origin.icon ? [origin.icon === 'clock' ? designIcon('clock', { size: 16 }) : drivenBadge()] : []));
       setFacts(e.promptFacts, origin.facts);
       e.promptBy.textContent = origin.by ?? '';
       e.promptBy.hidden = !origin.by;
@@ -1532,6 +1541,7 @@ export class SessionCard {
     this.#reply?.destroy();
     this.#reply = null;
     this.#stop?.destroy();
+    this.#window?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -1725,6 +1735,8 @@ export class SessionCard {
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
+    const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
+    if (this.#changed('response', response)) { e.response.replaceChildren(renderMarkdown(response)); }
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
@@ -1759,6 +1771,8 @@ export class SessionCard {
   // End session, while the connected machine can end sessions.
   #renderStop(s) {
     const ctx = this.answering();
+    this.#window.update({ offered: ctx?.capabilities?.includes('sessions.window.show') && typeof ctx.showWindow === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'shown') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
     if (this.#stopHost !== hostId || (hostId && !this.#stop)) {
       this.#stop?.destroy();
@@ -2040,7 +2054,7 @@ export class SessionCard {
     // A scroll the app makes leaves the header as it was.
     if (this.collapse) { this.collapse.appScroll(scroll); } else { scroll(); }
     this.#guard();
-    if (!moves || behavior !== 'smooth') { release(); return; }
+    if (!moves || behavior !== 'smooth') { release(); this.#retainReveal(view, behavior); return; }
     // Every step of the scroll re-arms it, so it runs out only after the question has stopped
     // moving: `scroll` fires in every engine, where `scrollend` isn't in Safari yet. Listening
     // stops at `scrollend`, once the steps stop, or as soon as the person takes the scroller
@@ -2069,6 +2083,22 @@ export class SessionCard {
     sc.addEventListener('scrollend', () => { this.#guard(); done(); }, { signal });
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) { this.view.addEventListener(type, () => done(), { signal, passive: true, capture: true }); }
     setTimeout(() => done(), 3 * QUESTION_ARRIVAL_GUARD_MS);
+  }
+
+  // A reveal that needed no scroll, or a jump, is kept as a smooth one is: older turns drawn above the question just after it was brought into sight (the opening session's
+  // history) push it out of sight, and a view a few pixels off the end does not follow them. Until the reader takes over, or a little while has passed, whatever moves it is
+  // answered by bringing it back (the draw's and the anchor's `#revealing`). #4408's taller reply area made WebKit lose this race.
+  #retainReveal(view, behavior) {
+    const sc = this.els.scroll;
+    if (!sc.getClientRects().length) { return; }
+    const ended = this.#scrollEnd = new AbortController();
+    const reveal = this.#revealing = { view, behavior };
+    const stop = () => {
+      ended.abort();
+      if (this.#revealing === reveal) { this.#revealing = null; }
+    };
+    for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) { this.view.addEventListener(type, stop, { signal: ended.signal, passive: true, capture: true }); }
+    setTimeout(stop, 3 * QUESTION_ARRIVAL_GUARD_MS);
   }
 
   // A finger on the conversation holds it until the last finger lifts. Touch events, not pointer
