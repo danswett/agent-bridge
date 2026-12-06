@@ -47,7 +47,8 @@ internal sealed class MailboxReader
     }
 
     // Under the caller's session lock, like Locked: expiry advances the grace too, so an ended binding's page expires.
-    IReadOnlySet<Guid> Served(string session) { lock (gate) { Prune(live()); } return InFlight(session); }
+    IReadOnlySet<Guid> Served(string session) { Age(); return InFlight(session); }
+    void Age() { lock (gate) { Prune(live()); } }
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
@@ -64,9 +65,13 @@ internal sealed class MailboxReader
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
-    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run) =>
-        Bind(session, caller, out var refused) is not { } bound ? refused : store.Locked(bound.Id, () => { lock (gate) { var alive = live(); Prune(alive);
-        return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
+    // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
+    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run)
+    {
+        if (Bind(session, caller, out var refused) is not { } bound) { Age(); return refused; }
+        return store.Locked(bound.Id, () => { lock (gate) { var alive = live(); Prune(alive);
+            return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
+    }
 
     // A binding's pages outlive a brief omission from the roster: only one seen absent at every call for Grace is pruned.
     void Prune(IReadOnlyList<InboxSession> alive)
@@ -85,11 +90,11 @@ internal sealed class MailboxReader
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
         var entries = journal.Mailbox(bound.Id);
-        // A changed binding's message no page holds, whose incarnation is not newer than the reader's, is dropped once and
-        // never shown to the new one: account-changed, else target-ended. Nothing to drop writes nothing.
+        // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
+        // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
         var flight = InFlight(bound.Id);
         var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
-                !store.Held(bound.Id, e.Id) && !(e.Accepted.Mailbox!.StartedAt > bound.Process.StartedAt?.UtcTicks))
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
         {

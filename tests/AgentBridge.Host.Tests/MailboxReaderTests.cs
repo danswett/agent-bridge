@@ -309,6 +309,32 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
+    public void A_message_accepted_with_an_unknown_start_is_held_never_dropped_as_a_changed_binding()
+    {
+        DeliveryQueueItem[] unknown = [new(Guid.NewGuid(), "s1", "s1", new("peer", Owner: true), "unknown words", "account", new(42, null), time.GetUtcNow()),
+            new(Guid.NewGuid(), "s1", "s1", new("peer"), "unknown other words", "other", new(42, null), time.GetUtcNow())];
+        Assert.All(unknown, i => Assert.Equal(MailboxAdmission.Queued, store.Accept(i, i.Sender.Owner ? "owner" : "agent", "normal")));
+        var count = lines.Count;
+        var reply = reader.Read("s1", InS1);
+        Assert.Equal(count, lines.Count); Assert.Equal(["mailboxed", "mailboxed"], States());
+        Assert.All(unknown, i => Assert.Contains($"inbox message held: session=s1 seq=m{journal.Mailbox("s1").Single(e => e.Id == i.Request).M} id={i.Request:D}", logs));
+        Assert.DoesNotContain(logs, l => l.Contains("dropped", StringComparison.Ordinal));
+        Assert.DoesNotContain("words", reply.Text);
+    }
+
+    [Fact]
+    public void A_session_refused_while_omitted_ages_its_own_pages_without_another_session_calling()
+    {
+        live.RemoveAt(1); Offer("agent", "alone words"); var page = reader.Read("s1", InS1); var s1 = live[0];
+        live.Clear();
+        Assert.Equal("session-mismatch", reader.Read("s1", InS1).Refused);
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal("session-mismatch", reader.Replay("s1", InS1, page.Page!).Refused);
+        live.Add(s1);
+        Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+    }
+
+    [Fact]
     public void A_brief_live_omission_keeps_a_sessions_pages_and_only_an_absence_past_the_grace_prunes_them()
     {
         Offer("agent", "flap words"); var page = reader.Read("s1", InS1); var s1 = live[0]; var s2 = Caller(new PeerProcess(43, started, "b"));
