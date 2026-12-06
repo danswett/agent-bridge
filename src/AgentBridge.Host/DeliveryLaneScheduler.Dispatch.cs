@@ -20,6 +20,7 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<IDisposable>? BeginFence { private get; init; }
     public Func<string, string?>? TargetFailure { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
+    internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
@@ -36,7 +37,8 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
-                if (journal.Terminal(request, target, sender) is null && journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
+                if (!journal.MailboxDamaged && !journal.MailboxOwns(request) && journal.Terminal(request, target, sender) is null &&
+                    journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
                 return Query(request, target, sender);
             }
@@ -95,7 +97,7 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview);
             return Query(request, target, sender);
         }
     }
@@ -114,6 +116,13 @@ internal sealed partial class DeliveryLaneScheduler
         {
             if (journal.Find(request) is not { } record || !SameSender(record, target, sender))
             { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
+            // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
+            if (journal.MailboxOwns(request))
+            {
+                if (journal.MailboxOutcome(request, target, sender) is not { } mail) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
+                var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
+                return new(mailed, $"Mailbox: {mail.Outcome}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
+            }
             var terminal = journal.Terminal(request, target, sender);
             var state = terminal?.Outcome switch
             {
@@ -173,7 +182,7 @@ internal sealed partial class DeliveryLaneScheduler
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; Authority authority;
+        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
         List<LaneNotice> notices = [];
         try
         {
@@ -217,7 +226,8 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 var box = screen(session);
-                var selected = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                agent = Adapter(session);
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -240,7 +250,9 @@ internal sealed partial class DeliveryLaneScheduler
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
                     (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
-                    (handedOff.Count > 0 || QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
+                    Adapter(session) == agent &&
+                    (handedOff.Count > 0 ||
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
         string Handoff()
@@ -271,7 +283,8 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 StillCurrent = Current, HandoffText = Handoff,
                 LimitHandoff = columns => { lock (sync) { batch = BatchFor(session, item, batch, columns, checkAuthority: false);
                     var fits = (authority.Principal is null ? FrameBytes(item) :
@@ -285,7 +298,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 foreach (var member in handedOff)
                 {
-                    var state = result.Outcome == AnswerOutcome.Delivered && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
+                    var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
                     if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
                 }

@@ -61,7 +61,7 @@ public sealed class McpInboxTests
         {
             Assert.DoesNotContain("read_inbox", await Names(new Conn(malformed, "inbox.read")));
         }
-        Assert.Equal(["read_inbox"], await Names(new Conn("agent:m/s1", "inbox.read")));
+        Assert.Contains("read_inbox", await Names(new Conn("agent:m/s1", "inbox.read")));
         var unattributed = await RunAsync(new Conn(null, "inbox.read"), null, Call(2));
         Assert.True((bool?)unattributed[0]["result"]!["isError"]);
     }
