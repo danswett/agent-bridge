@@ -275,8 +275,8 @@ its last page with `--page last`) or a person's `show`, both only while the blob
 (7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
 restart: it is rebuilt from its journal evidence and returned only if its text hashes to what was
 served, so a page another page partly committed is refused, never changed. After a restart
-`--page last` names the newest committed page that read a message; an uncommitted page is not
-kept, and its messages stay unread.
+`--page last` names the newest committed page that read a message, and is refused if that page
+cannot be rebuilt; an uncommitted page is not kept, and its messages stay unread.
 
 **What the sender sees.** The journal state is the source. An agent sender learns it through the
 existing same-UUID query where its client has one; a person sees it in the sending app, whose

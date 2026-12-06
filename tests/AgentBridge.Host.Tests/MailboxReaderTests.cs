@@ -237,7 +237,7 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
-    public void After_a_restart_a_summary_only_page_stays_reported_and_a_page_another_page_partly_committed_is_refused_not_changed()
+    public void After_a_restart_a_summary_only_page_stays_reported_and_a_page_another_page_partly_committed_is_refused_not_changed_even_as_last()
     {
         var old = Offer("agent", "w", sender: "x"); store.Commit("s1", [new(old.Request, "dropped", "ttl")]);
         var summary = reader.Read("s1", InS1); Assert.Contains("expired from=x", summary.Text);
@@ -249,6 +249,8 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal((summary, narrow), (after.Replay("s1", InS1, summary.Page!), after.Replay("s1", InS1, narrow.Page!)));
         Assert.Equal("page", after.Replay("s1", InS1, wide.Page!).Refused);
         Assert.DoesNotContain("expired", after.Read("s1", InS1).Text);
+        // The ordinary read cached an empty page; it must not stand in for the newest committed page.
+        Assert.Equal("page", after.Replay("s1", InS1, "last").Refused);
     }
 
     [Fact]

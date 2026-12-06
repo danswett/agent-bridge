@@ -131,7 +131,7 @@ internal sealed class MailboxReader
 
     // A page belongs to the binding it was served to: a new incarnation or account of the session never sees it.
     Page? Find(InboxSession bound, string token) => token == "last"
-        ? pages.LastOrDefault(p => p.Bound == bound && !p.Empty) ?? Durable(bound, null) ?? pages.LastOrDefault(p => p.Bound == bound)
+        ? pages.LastOrDefault(p => p.Bound == bound && !p.Empty) ?? Durable(bound, null)
         : pages.FirstOrDefault(p => p.Bound == bound && p.Token == token) ?? Durable(bound, token);
 
     // A committed page rebuilt from its journal evidence (`last`: the newest one that read a message). It is returned
@@ -141,6 +141,8 @@ internal sealed class MailboxReader
         if (journal.Uncertain) { return null; }
         var own = journal.Mailbox(bound.Id).Where(e => e.Page is not null && Owns(bound, e.Accepted.Mailbox!)).ToArray();
         token ??= own.Where(e => e.State == "read").MaxBy(e => e.Order)?.Page!.Split(' ')[0];
+        // Only when no committed page read a message may a cached empty page stand in for `last`.
+        if (token is null) { return pages.LastOrDefault(p => p.Bound == bound); }
         var members = own.Where(e => e.Page!.Split(' ')[0] == token).ToArray();
         if (members.Length == 0 || members.Any(e => e.Page != members[0].Page) || members[0].Page!.Split(' ') is not [_, var through, var more, var hash])
         { return null; }
