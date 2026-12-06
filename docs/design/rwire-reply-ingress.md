@@ -66,10 +66,40 @@ or URL validity. Its new parse failures must be explicit, not silently enable it
 
 The requested `homeAssistant.durableReplyIngress` gate is absent from inspected
 main. Its historical R-ON prerequisite must be reconciled or supplied separately;
-this note does not claim that flag shipped. False, absent or unreadable retains
-the existing relay route, including today's independently gated lane behavior,
-and emits no new acceptance field. Local-pipe, attachment, person clear/approval,
-launch and authorization contracts are not widened.
+this note does not claim that flag shipped. Preserve the
+[accepted R-ON default](https://github.com/danswett/agent-bridge/issues/2780#issuecomment-6965911162):
+true, including an absent setting; explicit false disables new durable admission.
+An unreadable setting reports an explicit fixed-code failure, not legacy fallback.
+Local-pipe, attachment, person clear/approval, launch and authorization contracts
+are not widened.
+
+**Gate-independent custody prerequisite:** before either relay route can reach
+legacy keys, inspect retained ingress admission and the bound lane/claim handoff
+state, even with both ingress and lanes off. Serialize that inspection and any
+permitted handoff through the same custody authority and exact-target handoff
+latch; hold that latch through legacy typing too. A gate change or concurrent
+admission must not race a negative lookup into direct typing. Legacy behavior,
+including its independently gated lane selection, is available with explicit
+false only when validated initialization/retention evidence rules out prior
+custody for the exact request binding and any unresolved predecessor for that
+target/incarnation. A different rid cannot type past retained queued work or an
+uncertain target reservation. An empty lookup alone is not that proof
+when an initialized store is missing, unreadable or lacks coverage; hold visibly,
+with no direct or memory-only fallback. Install this protection before wiring
+either route or a rollback path.
+
+A retained acceptance stays with its original coordinator, never migrates to
+legacy typing. With false or unreadable, hold never-handed-off accepted work;
+with true (including absent), only its original fenced dispatcher may resume it.
+Any possible-handoff or uncertain reservation remains non-replayable under every
+gate state. Disabling ingress cannot delete, release or bypass that reservation;
+only the verified no-keys evidence and committed transition below may release it.
+Held retries and new rids blocked by target custody get an explicit fixed-code
+held/uncertain response consistent with retained key disposition, not delivery
+or proof of no keys; result encoding belongs to the transport-result ruling below.
+Metadata-only settlement, including proven Lite expiry before reservation, may
+continue under false; it cannot release possible handoff without verified no-keys
+evidence. An unreadable gate never permits legacy keys, even with no prior custody.
 
 **OPEN before runtime integration:** Engineering must bind this ingress to the
 existing host-lane authority, or explicitly rule that the historical R-WIRE issue
@@ -77,10 +107,11 @@ is superseded by that lane. Two independent queues/claims must never own the sam
 relay handoff. With lanes enabled, a future binding must reuse the existing
 protected payload/journal and dispatcher, not add a competing drain or type
 behind its unresolved handoff latch. The exact composed-store transaction and
-HA-record separation need that ruling before slices 3-6; no default-off scaffold
+HA-record separation need that ruling before slices 3-6; no inert scaffold
 is permission to activate a second authority.
 
-**Other pre-integration rulings:** the exact queued ReplyResult representation,
+**Other pre-integration rulings:** the exact queued/held/uncertain representations
+in ReplyResult and LiteAck, including retained key disposition on blocked retries,
 the current device-authorization producer for recovered `session.reply`, and the
 120-second Lite lifetime below. These are prerequisites, not invented permissions.
 
@@ -111,10 +142,13 @@ sender text, a callback, a guessed process or an unprotected payload.
    member. ReplyResult currently has only Delivered, Unconfirmed, Stale, Busy and
    Refused: **OPEN**, Product must bind a truthful existing outcome or approve a
    compatible queued outcome before slice 4. Do not report Delivered/Unconfirmed
-   merely for admission or disguise rejection as success. No local-pipe or
-   flag-off result gets the new field.
+   merely for admission or disguise rejection as success. No local-pipe,
+   explicit-false or unreadable-gate result gets the new field; retained acceptance
+   and no-replay custody still apply.
 4. An authenticated identical retry returns the original acceptance field without
-   another enqueue or dispatch, including after restart within valid authority.
+   another enqueue or dispatch, including after restart within valid authority
+   when the gate is true. With false or unreadable, retain its custody without
+   adding the field or passing the retry to a legacy replier.
    A valid re-sealed Lite retry of the same rid/content may re-ack a retained
    acceptance, but cannot replace its original envelope, renew dispatch authority
    or reopen a terminal record. An expired incoming envelope fails authentication
@@ -158,7 +192,8 @@ the busy/restart goal before activation; this design does not extend the protoco
 For queued `session.reply`, initially admit only ordinary text steering requests:
 clear/draft confirmation, attachments, other modes and requested progress/timings
 refuse explicitly before enqueue rather than snapshot live consent or pretend
-queued acknowledgement is dispatch timing. Gate-off behavior remains unchanged.
+queued acknowledgement is dispatch timing. Explicit-false legacy behavior is
+unchanged only after the gate-independent custody prerequisite is satisfied.
 Begin take-back tracking only at real dispatch, and invoke push.Replied/TakeBack
 only on the existing Delivered/Unconfirmed completion conditions, never admission.
 Do not keep a live channel or progress callback as restartable state.
@@ -167,7 +202,8 @@ Do not keep a live channel or progress callback as restartable state.
 |---|---|
 | Bad identity, signature, target or unsupported request | Existing explicit refusal, no enqueue, acceptance field or keys. |
 | Enqueue/protection failure, malformed state, capacity or lock exhaustion | Explicit fixed-code failure; no new acceptance field and no memory-only/direct fallback. A missing previously initialized store must not silently recreate accepted custody. |
-| Crash after acceptance, before acknowledgement | Restart discovers the committed binding; an authenticated same-rid retry repeats acceptance without dispatching twice. |
+| Crash after acceptance, before acknowledgement | Restart discovers the committed binding; with true, an authenticated same-rid retry repeats acceptance without dispatching twice. False/unreadable retains custody without the field or legacy dispatch. |
+| Restart with ingress false, absent or unreadable; lanes off | Inspect existing custody before either relay route can type. False/unreadable holds retained work without a new acceptance field; absent keeps the accepted true default. Possible handoff remains uncertain under all three states; failed inspection holds, never releases or bypasses a reservation. |
 | Busy, question, draft, unknown screen or temporary source hold | Retain accepted work and its position. Recheck on the existing wake/pass mechanism; never type into or answer the protected prompt. |
 | Positive account/process revocation or ended exact target | Commit an explicit terminal disposition through the bound store. Do not silently migrate to a successor or label the discarded reply delivered. |
 | Proven original Lite expiry before reservation | Commit terminal expired/no-keys, retaining historical acceptance; then advance FIFO. Failed terminal persistence blocks advancement, not an expiry retry of keys. |
@@ -196,7 +232,21 @@ advancement, not successful delivery after that window.
 Inject failures before each persistence boundary and after each handoff boundary.
 Prove no acceptance field before admission, no keys after a failed write, no
 replay after a possible handoff, and no dequeue past an unresolved predecessor.
-Test false/absent gate equivalence against both legacy routes, additive
+Test explicit-false legacy equivalence only with proven no prior custody, absent
+as default true, and unreadable as explicit failure. For both actual relay entry
+points with lanes off, admit with the gate on, restart with false, absent and
+unreadable, then authenticate an identical same-rid retry. Cover retained acceptance
+both before reservation and after possible handoff, including failed completion
+persistence. False/unreadable must hold never-handed-off work; absent may resume
+only the original dispatch once. No retry may cause a second key attempt, and no
+gate state may release or replay an unresolved reservation. Also prove a
+missing/unreadable previously initialized custody store and an inspection/admission race cannot reach
+legacy keys, and a different rid cannot pass the same target's retained queued
+work or unresolved reservation. For Lite, keep the incoming retry inside its valid
+envelope window so authentication refusal cannot mask a custody bypass. With
+false/unreadable on both routes, test held same-rid retries and different-rid
+target holds return the ruled response without the additive field, preserving retained uncertainty without
+advertising delivery or safe resend of retained work. Test additive
 serialization with old readers, original-envelope expiry/revocation, source wakes,
 target/incarnation changes, capacity/pruning, corruption and fixture-secret exclusion.
 These tests, both required independent exact-head families and green CI are
@@ -211,12 +261,16 @@ not fit. Every behavioral cut starts with focused failing tests. New filenames
 below are proposed; integrate existing helpers instead when the ruling binds one.
 
 1. **Gate prerequisite, target 180.** Reconcile R-ON before adding anything.
-   If still missing, default-off setting/wiring in
+   If still missing, preserve default true (absent true, explicit false rollback)
+   in setting parsing in
    `src/AgentBridge.HomeAssistant/HaSettings.cs`, `src/AgentBridge.Host/HostSettings.cs`
    and `src/AgentBridge.Host/Program.cs`; existing
    `tests/AgentBridge.HomeAssistant.Tests/SettingsTests.cs` and
    `tests/AgentBridge.Host.Tests/HostSettingsTests.cs`.
-   Test absent/false/unreadable and both legacy routes unchanged.
+   Test absent/false/unreadable parsing. Keep route changes inert until the
+   custody inspection/reservation seam in slices 2-3 is bound; neither false nor
+   parse failure may wire a legacy shortcut. Slices 4-7 must prove both routes'
+   gate-transition/restart cases above before integration.
    Overlap: [3454](https://github.com/danswett/agent-bridge/pull/3454) owns Program;
    this requires a released writer window, not a concurrent edit.
 2. **Inert store seam, target 280.** `src/AgentBridge.HomeAssistant/DurableInbox.cs`,
@@ -229,7 +283,8 @@ below are proposed; integrate existing helpers instead when the ruling binds one
    `src/AgentBridge.Host/DurableReplyBinding.cs` and
    `tests/AgentBridge.Host.Tests/DurableReplyBindingTests.cs`; the ruled shared
    inbox/protected-store adapter. Test immutable authenticated binding, conflict,
-   orphan refusal, prior-store loss and crash/no-replay transitions.
+   orphan refusal, gate-independent custody inspection, prior-store loss and
+   crash/no-replay transitions.
    Existing queue/journal writers must own any composed-store changes.
 4. **First relay route and additive result, target 350.** After the ruling,
    `src/AgentBridge.Host/SessionService.cs`, ReplyResult in
@@ -237,7 +292,11 @@ below are proposed; integrate existing helpers instead when the ruling binds one
    `tests/AgentBridge.Protocol.Tests/ReplyTests.cs`,
    `tests/AgentBridge.Host.Tests/ReplyChannelTests.cs`, and
    `docs/protocol/agent-operations.md`. Test secure relay selection, local-pipe
-   exclusion, successful/failed admission, queued-not-delivered and gate-off;
+   exclusion, successful/failed admission, queued-not-delivered and explicit-false
+   legacy behavior only after proven absence of prior request custody and
+   unresolved target predecessors;
+   false/unreadable held retry/new-rid responses preserving retained uncertainty
+   without the field;
    refusal of queued clear/attachments/progress and dispatch-only take-back/push.
    Overlap: 3454 owns SessionService, 4333 owns Sessions;
    [3892](https://github.com/danswett/agent-bridge/pull/3892)
@@ -246,7 +305,10 @@ below are proposed; integrate existing helpers instead when the ruling binds one
    `src/AgentBridge.Host/Lite/LiteReceiver.cs`, LiteDeliver's ruled ingress seam,
    `tests/AgentBridge.Host.Tests/Lite/LiteReceiverTests.cs` (including wire vectors), and
    `docs/protocol/agent-lite.md`. Test present/absent field, duplicate re-ack,
-   failed-write silence and unchanged signature/rate/replay refusals.
+   failed-write silence, custody-checked explicit-false legacy behavior,
+   false/unreadable held retry/new-rid responses preserving retained uncertainty
+   without the field,
+   unchanged signature/rate/replay refusals.
    Overlap: 3454 and [5301](https://github.com/danswett/agent-bridge/pull/5301)
    own LiteDeliver; 3892 also owns agent-lite. Await their integration.
 6. **Readiness and recovery wiring, target 350.** Proposed
