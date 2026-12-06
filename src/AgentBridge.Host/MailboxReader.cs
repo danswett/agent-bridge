@@ -15,7 +15,8 @@ internal sealed record InboxReply(string? Text = null, string? Page = null, stri
     string? Refused = null);
 
 // docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, replay
-// and the commit ack. The CLI and MCP doors, parts and durable pages are later slices of #5870.
+// and the commit ack; committed pages replay after a restart from their journal evidence. The CLI and MCP doors and
+// parts are later slices of #5870.
 internal sealed class MailboxReader
 {
     const int MaxPages = 16, MaxSummarySenders = 16;
@@ -30,7 +31,6 @@ internal sealed class MailboxReader
     readonly Func<IReadOnlyList<InboxSession>> live; readonly Action<string> log;
     readonly object gate = new();
     readonly List<Page> pages = [];
-    readonly HashSet<Guid> reported = [];
     readonly HashSet<(InboxSession Bound, Guid Id)> held = [];
 
     sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply)
@@ -64,11 +64,12 @@ internal sealed class MailboxReader
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
         var entries = journal.Mailbox(bound.Id);
         var open = entries.Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet(); held.RemoveWhere(h => h.Bound == bound && !open.Contains(h.Id));
-        var unread = entries.Where(e => e.State == "mailboxed" && e.M <= limit).ToArray();
-        var ordered = unread.Where(e => e.Class == "owner").Concat(unread.Where(e => e.Class == "system"))
-            .Concat(unread.Where(e => e.Class == "agent").GroupBy(e => e.Accepted.Mailbox!.SenderId).SelectMany(g => g));
+        var ordered = Ordered(entries.Where(e => e.State == "mailboxed" && e.M <= limit).ToArray());
         var token = "p" + RandomNumberGenerator.GetHexString(16, lowercase: true);
-        var (summary, expired) = Summary(entries, bound);
+        // Unreported TTL expiries of this binding inside the retention window; a commit stamps them reported.
+        var expired = entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && e.Closed > store.RetainedSince &&
+            Owns(bound, e.Accepted.Mailbox!)).ToArray();
+        var summary = Summary(expired);
         // Escaping is per character, so a reply's size is its wrapper plus the escaped size of each piece of text;
         // more=false is the longer flag, so this bounds the reply that is finally sent.
         int Size(long last, int text) =>
@@ -87,16 +88,13 @@ internal sealed class MailboxReader
             (used, top) = (used + cost, Math.Max(top, e.M));
             chosen.Add((e, frame));
         }
-        var text = new StringBuilder();
-        // chosen is already in section order (owner, system, agent), so grouping keeps it.
-        foreach (var g in chosen.GroupBy(c => c.Entry.Class))
-        { text.Append(Heading(g.Key)); foreach (var c in g) { text.Append(c.Frame).Append("\n\n"); } }
-        if (chosen.Count == 0) { text.Append("No unread messages.\n\n"); }
         var last = chosen.Count > 0 ? top : Math.Min(limit, entries.Select(e => e.M).DefaultIfEmpty(0).Max());
-        text.Append(summary).Append(End(token, last, more));
-        var reply = new InboxReply(text.ToString(), token, "m" + last, more);
+        // Sender groups follow the shown messages only, as Durable rebuilds them; the size is order-independent.
+        var frames = chosen.ToDictionary(c => c.Entry.Id, c => c.Frame);
+        chosen = Ordered(chosen.Select(c => c.Entry).OrderBy(e => e.M).ToArray()).Select(e => (e, frames[e.Id])).ToList();
+        var reply = new InboxReply(Body(chosen) + summary + End(token, last, more), token, "m" + last, more);
         if (Wire(reply) > ProtocolJson.MaxMessageBytes) { return Refuse("pageBudget", $"session={bound.Id} page={token}"); }
-        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired, reply));
+        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(), reply));
         // Per session, never the newest; empty pages go first, then committed ones. An evicted unread page may hold
         // messages no newer page has (a narrower `through`), so they stay in flight until they leave mailboxed.
         var kept = pages.Where(p => p.Bound == bound).SkipLast(1).ToArray();
@@ -111,14 +109,18 @@ internal sealed class MailboxReader
         !journal.Uncertain && journal.Mailbox(bound.Id).Count(e => p.Ids.Contains(e.Id) && e.State is "mailboxed" or "read" && Frame(e, bound) is not null) == p.Ids.Length
             ? p.Reply : Refuse("page", $"session={bound.Id}"));
 
-    // The ack boundary: the reader emitted the page, so its still-unread messages become read in one batch.
+    // The ack boundary: the reader emitted the page, so in one batch its still-unread messages become read and its
+    // expiries reported, each stamped with the page's evidence so the page replays after a restart.
     internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
-        var changes = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" && page.Ids.Contains(e.Id))
-            .Select(e => new MailboxChange(e.Id, "read")).ToArray();
+        var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {Hash(page.Reply.Text!)}";
+        var entries = journal.Mailbox(bound.Id);
+        var changes = entries.Where(e => e.State == "mailboxed" && page.Ids.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "read", Page: evidence))
+            .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && page.Expired.Contains(e.Id))
+                .Select(e => new MailboxChange(e.Id, "reported", Page: evidence))).ToArray();
         if (changes.Length > 0) { store.Commit(bound.Id, changes); }
-        page.Committed = true; reported.UnionWith(page.Expired);
+        page.Committed = true;
         return new InboxReply(Page: token);
     });
 
@@ -129,8 +131,42 @@ internal sealed class MailboxReader
 
     // A page belongs to the binding it was served to: a new incarnation or account of the session never sees it.
     Page? Find(InboxSession bound, string token) => token == "last"
-        ? pages.LastOrDefault(p => p.Bound == bound && !p.Empty) ?? pages.LastOrDefault(p => p.Bound == bound)
-        : pages.FirstOrDefault(p => p.Bound == bound && p.Token == token);
+        ? pages.LastOrDefault(p => p.Bound == bound && !p.Empty) ?? Durable(bound, null) ?? pages.LastOrDefault(p => p.Bound == bound)
+        : pages.FirstOrDefault(p => p.Bound == bound && p.Token == token) ?? Durable(bound, token);
+
+    // A committed page rebuilt from its journal evidence (`last`: the newest one that read a message). It is returned
+    // only when its text hashes to what was served, so a page another page partly committed is refused, never changed.
+    Page? Durable(InboxSession bound, string? token)
+    {
+        if (journal.Uncertain) { return null; }
+        var own = journal.Mailbox(bound.Id).Where(e => e.Page is not null && Owns(bound, e.Accepted.Mailbox!)).ToArray();
+        token ??= own.Where(e => e.State == "read").MaxBy(e => e.Order)?.Page!.Split(' ')[0];
+        var members = own.Where(e => e.Page!.Split(' ')[0] == token).ToArray();
+        if (members.Length == 0 || members.Any(e => e.Page != members[0].Page) || members[0].Page!.Split(' ') is not [_, var through, var more, var hash])
+        { return null; }
+        List<(MailboxEntry Entry, string Frame)> chosen = [];
+        foreach (var e in Ordered(members.Where(e => e.State == "read").ToArray()))
+        { if (Frame(e, bound) is not { } frame) { return null; } chosen.Add((e, frame)); }
+        var expired = members.Where(e => e.State == "dropped").ToArray();
+        var text = Body(chosen) + Summary(expired) + $"end page={token} through={through} more={more}";
+        return Hash(text) != hash ? null : new(token!, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(),
+            new(text, token, through, more == "true")) { Committed = true };
+    }
+
+    // Section order: owner, system, then agent messages grouped by sender.
+    static IEnumerable<MailboxEntry> Ordered(MailboxEntry[] unread) => unread.Where(e => e.Class == "owner").Concat(unread.Where(e => e.Class == "system"))
+        .Concat(unread.Where(e => e.Class == "agent").GroupBy(e => e.Accepted.Mailbox!.SenderId).SelectMany(g => g));
+
+    // chosen is already in section order, so grouping keeps it.
+    static string Body(List<(MailboxEntry Entry, string Frame)> chosen)
+    {
+        var text = new StringBuilder();
+        foreach (var g in chosen.GroupBy(c => c.Entry.Class))
+        { text.Append(Heading(g.Key)); foreach (var c in g) { text.Append(c.Frame).Append("\n\n"); } }
+        return chosen.Count == 0 ? "No unread messages.\n\n" : text.ToString();
+    }
+
+    static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16];
 
     InboxReply Refuse(string reason, string ids) { log($"inbox read refused: reason={reason} {ids}"); return new(Refused: reason); }
 
@@ -174,16 +210,15 @@ internal sealed class MailboxReader
 
     // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
     static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
-    // Only the binding's own, counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
-    (string Text, Guid[] Ids) Summary(MailboxEntry[] entries, InboxSession bound)
+    // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
+    static string Summary(MailboxEntry[] expired)
     {
-        var expired = entries.Where(e => e.State == "dropped" && e.Reason == "ttl" && Owns(bound, e.Accepted.Mailbox!) && !reported.Contains(e.Id)).ToArray();
         var senders = expired.GroupBy(e => (e.Class, Id: e.Class == "system" ? "system" : e.Accepted.Mailbox!.SenderId ?? ""))
             .Select(g => (Sender: Clip(g.Key.Id), Count: g.Count())).OrderByDescending(g => g.Count).ThenBy(g => g.Sender, StringComparer.Ordinal).ToArray();
         var text = new StringBuilder();
         foreach (var (sender, count) in senders.Take(MaxSummarySenders)) { text.Append(CultureInfo.InvariantCulture, $"expired from={sender} count={count}\n"); }
         if (senders.Length > MaxSummarySenders) { text.Append(CultureInfo.InvariantCulture, $"+{senders.Length - MaxSummarySenders} more senders\n"); }
-        return (text.ToString(), expired.Select(e => e.Id).ToArray());
+        return text.ToString();
     }
 
     // Escaped ASCII, at most 64 bytes, so 17 summary lines stay well inside the 4 KiB fixed cap.
