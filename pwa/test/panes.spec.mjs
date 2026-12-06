@@ -124,7 +124,7 @@ async function scrollsOnItsOwn(page, pane) {
   const box = await pane.boundingBox();
   const slot = await page.locator('.session-view:not([hidden]) .reply-slot').boundingBox();
   const foot = slot && slot.y < box.y + box.height ? slot.y - box.y : box.height;
-  await pane.hover({ position: { x: box.width / 2, y: foot - 12 } });
+  await pane.hover({ position: { x: 24, y: foot - 12 } });
   await page.mouse.wheel(0, 120);
   await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   expect(await page.evaluate(() => scrollY)).toBe(0);

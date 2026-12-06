@@ -1448,13 +1448,21 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .question-slot > .question { margin: 0; }
 /* The bar over the reply box while an open question is scrolled out of sight (#1657). */
 .question-waiting {
-  flex: none; align-self: center; min-height: 36px; margin: var(--ab-space-2) var(--ab-space-4) 0; padding: 0 var(--ab-space-4);
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: var(--ab-space-2); z-index: 3;
+  min-height: 36px; margin: 0; padding: 0 var(--ab-space-4);
   border: 1px solid currentColor; border-radius: 999px; background: Canvas; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
 }
 .question-waiting[hidden] { display: none; }
-@media (max-width: 759px) {
-  .question-waiting { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--foot-h) + var(--ab-space-2)); margin: 0; z-index: 3; }
+.jump-row { position: relative; flex: none; height: 0; z-index: 3; }
+.jump-latest {
+  position: absolute; left: 0; right: 0; bottom: var(--ab-space-2); margin-inline: auto; width: fit-content;
+  min-height: var(--tap); max-width: calc(100% - 2 * var(--ab-space-4)); padding: 0 var(--ab-space-4);
+  border: 1px solid var(--ab-stroke2); border-radius: 999px; background: var(--ab-card); color: var(--ab-text);
+  font: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
 }
+.jump-latest[data-question] { color: var(--ab-needs-text); border-color: currentColor; }
+@media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2)); } }
+:root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2)); }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
 .tool-line { margin: var(--ab-space-2) 0 0; display: flex; gap: var(--ab-space-2); align-items: baseline; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }
 .tool-line .glyph { align-self: center; }

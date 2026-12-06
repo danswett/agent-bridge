@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ScrollFollow } from '../../js/ui/scroll-follow.js';
+import { awayFrom, jumpText } from '../../js/ui/jump-latest.js';
 
 class Pane extends EventTarget {
   #top = 900;
@@ -152,3 +153,109 @@ for (const growth of ['later response', 'same-frame response', 'padding', 'newly
     assert.equal(pane.scrollTop, 1240);
   });
 }
+
+class JumpPane extends Pane {
+  scrolled = [];
+  scrollTo({ top, behavior }) {
+    this.scrolled.push({ top, behavior });
+    if (behavior !== 'smooth') { this.scrollTop = top; }
+  }
+}
+const turn = (id) => ({ activity: { turn: id } });
+const at = (pane, top) => { pane.scrollTop = top; pane.dispatchEvent(new Event('scroll')); };
+const jumping = (t, options = {}) => {
+  const pane = new JumpPane();
+  const follow = new ScrollFollow(pane, options);
+  t.after(() => follow.dispose());
+  return { pane, follow };
+};
+
+test('away is more than a screen above the end, said once for each change, from what it already remembers', (t) => {
+  const seen = [];
+  const { pane, follow } = jumping(t, { onPosition: (state) => seen.push(state) });
+  const awayAt = (top, max = 1000) => awayFrom({ top, max, client: 400 });
+  assert.deepEqual([1000, 700, 600, 599, 0].map((top) => awayAt(top)), [false, false, false, true, true]);
+  assert.equal(awayAt(0, 300), false, 'less than a screen of scroll never shows the pill');
+  assert.equal(follow.away, false, 'it opens at the end');
+  pane.scrollTop = 0;
+  follow.remember();
+  assert.equal(follow.away, false, 'a layout that has not reached the end yet is not the reader going back');
+  pane.scrollTop = 900;
+  follow.remember();
+  for (const [top, away] of [[850, false], [800, false], [799, true], [300, true], [100, true], [900, false]]) {
+    at(pane, top);
+    assert.equal(follow.away, away, `at ${top}`);
+  }
+  assert.deepEqual(seen, [{ away: true, count: 0 }, { away: false, count: 0 }], 'one report for each change, not each scroll');
+  at(pane, 300);
+  Object.assign(pane, { scrollHeight: 0, clientHeight: 0 });
+  follow.remember();
+  assert.equal(seen.length, 3, 'a view with no height (hidden) says nothing: it cannot hide the pill of a reader still back');
+});
+test('turns arriving while away are counted; the live turn, and turns at the end, are not; reading to the end clears it', (t) => {
+  const seen = [];
+  const { pane, follow } = jumping(t, { onPosition: (state) => seen.push(state) });
+  assert.deepEqual([{}, { count: 0 }, { count: 1 }, { count: 12 }, { question: true }, { count: 3, question: true }].map(jumpText),
+    ['Jump to latest', 'Jump to latest', '1 new · Jump to latest', '12 new · Jump to latest', 'Question · Jump to latest', 'Question · Jump to latest']);
+  follow.display(turn('t1'));
+  at(pane, 300);
+  for (const id of ['t2', 't3', 't3']) { follow.display(turn(id)); }
+  assert.equal(follow.newCount, 2, 'the same turn twice is one');
+  follow.display({ activity: { turn: 't1' }, extra: 'the live words of the turn on screen' });
+  assert.equal(follow.newCount, 2, 'the turn on screen growing is not new');
+  at(pane, 900);
+  assert.equal(follow.newCount, 0);
+  assert.deepEqual(seen.at(-1), { away: false, count: 0 });
+});
+test('jump goes to the end and draws what waits there; a smooth one scrolls once, and a wheel takes it over', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = new EventTarget();
+  let drawn = 0;
+  const { pane, follow } = jumping(t, { input, onFollow: () => { drawn += 1; pane.scrollHeight += 200; } });
+  follow.display(turn('t1'));
+  at(pane, 300);
+  follow.display(turn('t2'));
+  follow.jump('auto');
+  assert.equal(drawn, 1, 'the waiting turn is drawn');
+  assert.equal(pane.scrollTop, pane.scrollHeight - pane.clientHeight, 'at the end, past the turn it drew');
+  assert.deepEqual([follow.following, follow.away, follow.newCount], [true, false, 0]);
+  at(pane, 300);
+  follow.jump('smooth');
+  assert.deepEqual([pane.scrolled.at(-1), pane.scrollTop], [{ top: 1100, behavior: 'smooth' }, 300], 'the browser animates it; nothing is set at once');
+  input.dispatchEvent(new Event('wheel'));
+  assert.equal(follow.following, false, 'a touch that stops it, with no scroll after it, is the person reading');
+  at(pane, 500);
+  assert.deepEqual([follow.following, follow.away], [false, true], 'the person is reading again');
+  let moves = 0;
+  follow.jump('smooth', () => { moves++; });
+  follow.dispose();
+  at(pane, 600);
+  pane.dispatchEvent(new Event('scrollend'));
+  t.mock.timers.tick(1500);
+  input.dispatchEvent(new Event('wheel'));
+  assert.deepEqual([pane.scrollTop, moves, follow.following], [600, 1, true], 'dispose removes the jump listeners and timeout');
+});
+test('a smooth jump rejoins a growing end, even with a question hold, unless interrupted', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [completion, grew, held] of [['landing', false, false], ['scrollend', false, false], ['scrollend', true, false], ['timeout', true, false], ['scrollend', true, true], ['timeout', true, true], ['wheel', true, true]]) {
+    const { pane, follow } = jumping(t, { canFollow: () => !held });
+    at(pane, 300);
+    const moved = [];
+    follow.jump('smooth', () => moved.push(pane.scrollTop));
+    at(pane, 600);
+    assert.deepEqual(moved, [300, 600], `${completion}: guard starts before moving and follows each step`);
+    if (grew) { pane.scrollHeight += 300; }
+    at(pane, 900);
+    if (['wheel', 'scrollend'].includes(completion)) { pane.dispatchEvent(new Event(completion)); }
+    t.mock.timers.tick(1500);
+    assert.equal(pane.scrollTop, completion === 'wheel' ? 900 : pane.scrollHeight - pane.clientHeight, completion);
+    assert.deepEqual([follow.following, follow.away], [completion !== 'wheel', completion === 'wheel'], completion);
+    if (completion === 'wheel') { continue; }
+    assert.equal(moved.at(-1), pane.scrollTop, `${completion}: guard restarts at the actual landing`);
+    if (!held) {
+      pane.scrollHeight += 120;
+      follow.after();
+      assert.deepEqual([follow.away, pane.scrollTop], [false, pane.scrollHeight - pane.clientHeight], `${completion}: and following it`);
+    }
+  }
+});
