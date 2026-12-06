@@ -39,7 +39,11 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
             if (share && source.Held is not null) { return false; }
-            var usable = snapshot.Select(s => (Session: s, Node: HaContract.NodeId(s.Id))).Where(entry =>
+            var usable = snapshot.Select(s =>
+            {
+                var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
+                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, Since: form?.AskedAt ?? s.StatusSince);
+            }).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
@@ -52,15 +56,14 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                 launch = null;
             }
             else { invalidOffersReported = false; }
-            var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
+            (string Id, object Item) Project((Session Session, string Node, Question? Form, DateTimeOffset Since) entry, string? observedAt)
                 {
-                    var (s, node) = entry;
+                    var (s, node, form, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var displayName = name?.Invoke(s.Id)?.Trim();
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
-                    var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
                     return (id, new
                     {
                         id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
@@ -69,7 +72,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                         displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
                             : JsonNamingPolicy.CamelCase.ConvertName(s.Status.ToString()),
-                        since = form?.AskedAt ?? s.StatusSince,
+                        since,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),

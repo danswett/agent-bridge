@@ -7,6 +7,34 @@ using Xunit;
 public sealed partial class FleetPublisherTests
 {
     [Theory]
+    [InlineData(65536, true)]
+    [InlineData(16384, true)]
+    [InlineData(65536, false)]
+    [InlineData(16384, false)]
+    public async Task Recent_forms_survive_session_count_and_byte_budget_truncation(int budget, bool supportsAwaitingAnswer)
+    {
+        source.Sessions = Enumerable.Range(1, 65).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var question = Ask(QuestionKind.Form) with { AskedAt = Fixture.T0.AddMinutes(2) };
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working, Question = question };
+        var publisher = new FleetPublisher(source, "machine", _ => new string('n', 64), time);
+        Assert.True(await publisher.PublishAsync(Put, relayRecordMaxBytes: budget, relaySupportsAwaitingAnswer: supportsAwaitingAnswer));
+        var record = Assert.Single(sent);
+        var sessions = Published(record);
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.Equal(65, record.GetProperty("total").GetInt32());
+        if (budget == 65536) { Assert.Equal(64, sessions.Length); }
+        else { Assert.InRange(sessions.Length, 1, 63); }
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(record.GetRawText()), 1, budget);
+        Assert.Equal("0000000000000001", sessions[0].GetProperty("id").GetString());
+        Assert.Equal(supportsAwaitingAnswer ? "awaitingAnswer" : "waiting", sessions[0].GetProperty("state").GetString());
+        Assert.Equal(question.AskedAt, sessions[0].GetProperty("since").GetDateTimeOffset());
+        var timestamps = sessions.Select(s => s.GetProperty("since").GetDateTimeOffset()).ToArray();
+        Assert.Equal(timestamps.OrderDescending(), timestamps);
+        Assert.DoesNotContain(sessions, s => s.GetProperty("id").GetString() == "0000000000000002");
+    }
+
+    [Theory]
     [InlineData(SessionStatus.Working)]
     [InlineData(SessionStatus.Waiting)]
     [InlineData(SessionStatus.Idle)]
