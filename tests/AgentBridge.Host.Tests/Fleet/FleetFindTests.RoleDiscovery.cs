@@ -27,7 +27,7 @@ public sealed partial class FleetFindTests
     public async Task Display_role_discovery_without_a_session_id_reads_the_full_scoped_roster()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
+        var row = new FleetSession(Node, "Builder", "errored", Started, DisplayRole: "builder");
         var roster = new DiscoveryRoster(new("account-a", [DiscoveryMachine("a", row)]));
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
         var result = await Find(op, new { displayRole = "builder" });
@@ -75,13 +75,14 @@ public sealed partial class FleetFindTests
     [InlineData("waiting", 0)]
     [InlineData("ending", 1)]
     [InlineData("awaitingAnswer", 1)]
+    [InlineData("errored", 1)]
     public async Task Display_role_discovery_applies_the_exact_optional_state(string state, int expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
         var result = await Find(Op(DiscoveryMachine("a", row,
             row with { Node = "working", State = "working" }, row with { Node = "ending", State = "ending" },
-            row with { Node = "question", State = "awaitingAnswer" })),
+            row with { Node = "question", State = "awaitingAnswer" }, row with { Node = "error", State = "errored" })),
             new { displayRole = "builder", state });
         var candidates = result.GetProperty("candidates").EnumerateArray().ToArray();
         Assert.Equal(expected, candidates.Length);

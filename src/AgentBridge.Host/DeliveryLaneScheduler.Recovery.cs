@@ -4,7 +4,7 @@ internal sealed partial class DeliveryLaneScheduler
 {
     internal string[] PendingTargets()
     {
-        lock (sync) { return sessions.Keys.Where(id => Head(id) is not null).ToArray(); }
+        lock (sync) { return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id)).ToArray(); }
     }
 
     internal void Restore(IEnumerable<DeliveryQueueItem> payloads,

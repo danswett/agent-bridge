@@ -1,4 +1,6 @@
 # Message delivery: envelope, lanes and journal (#2568)
+
+Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter, judged on a fresh screen and live state, logging `lane recovered` without confirming the original UUID. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Backlog expiry/coalescing remain the "4791 backlog policy" follow-up under [issue 4791](https://github.com/danswett/agent-bridge/issues/4791).
 Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 
@@ -117,8 +119,11 @@ and each member's own session-bound journal MAC. An agent-containing batch spend
 one target handoff slot; a full window never blocks an owner/system-only prefix.
 Before reservation, the visible composer further bounds the batch using conservative UTF-8
 sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
-An item larger than the visible composer stays pending before reservation or typing,
-until a larger window can safely show it; nothing is pasted into a known undersized box.
+A head larger than a readable visible composer is refused once, before reservation or typing, as
+`tooLargeToVerify` (#5875), and later items drain; an unreadable (zero) budget keeps it pending.
+Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
+sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
+Nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
 footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working
 footer; an idle-required handoff retains its no-turn guard unless the background-only wait

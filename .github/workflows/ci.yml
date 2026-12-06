@@ -410,7 +410,8 @@ jobs:
     runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
-    timeout-minutes: 30
+    # Keep Windows shard 4's job cap from cancelling its longer test step.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 30 }}
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -552,7 +553,11 @@ jobs:
           }
           . ./quality/product-test-retry.ps1
           exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
-        timeout-minutes: 20
+        # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
+        # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
+        # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
+        # Follow up by rebalancing Host.Tests; keep the per-test 5m hang timeout.
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
       - name: Coverage and timing report
