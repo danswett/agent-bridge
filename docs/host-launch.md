@@ -729,8 +729,8 @@ Prompts and attachment names are never logged, only their length and count.
 
 ## Fleet script launch grant
 
-A person at the machine may run `agent-bridge-host scripts grant-fleet <name>` or
-`scripts revoke-fleet <name>` (optionally `--profile <name>`); agents and script connections cannot.
+A person at the machine ticks or unticks it in the app (Settings > Script credentials, "Allow launching"); the host command
+line no longer does (`scripts grant-fleet` exits 4). Agents and script connections cannot.
 The separate `launch:fleet` grant is off for each newly minted credential.
 Dispatch also needs the owner's route switch, `agents.fleetLaunch.enabled` (off by default), and is bounded by the fleet caps (see "Fleet launch caps" below);
 enabling a credential's grant alone does not enable dispatch.
