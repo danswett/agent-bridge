@@ -122,7 +122,9 @@ depth-one successor inheritance remains unavailable until its separate slice.
 
 ## Home Assistant fleet-route refusal
 
-The HA connector re-reads `agents.fleetRoleLaunch.enabled` for each launch. When
+The HA connector re-reads `agents.fleetRoleLaunch.enabled` for each launch, at
+admission and again just before dispatch, so a request queued behind discovery or
+another start cannot outlive a policy change. When
 enabled, it refuses explicit builder/reviewer roles, configured lead roles,
 known `sessionRole` markers and resumes with any retained fleet/role provenance
 (an ordinary resume never erases an earlier fleet marker),

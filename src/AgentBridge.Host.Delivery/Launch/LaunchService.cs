@@ -21,6 +21,9 @@ public interface ISessionLauncher
     Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default);
 
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default);
+    // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
+    Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAsync(request, peer, cancellationToken);
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) =>
@@ -841,6 +844,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
         LaunchOnceAsync(request, peer, null);
+    public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        LaunchOnceAsync(request, peer, null, dispatch: dispatch);
     public Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) => LaunchOnceAsync(request, principal, prepare, fleet: true);
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);

@@ -197,5 +197,8 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
             complete(result.Session!);
             return result;
         }
+        public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+            Func<string?> dispatch, CancellationToken cancellationToken = default) => dispatch() is { } denied
+            ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAuditedAsync(request, peer, prepare, cancellationToken);
     }
 }

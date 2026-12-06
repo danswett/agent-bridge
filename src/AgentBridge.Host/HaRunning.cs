@@ -43,13 +43,17 @@ public sealed class HaRunning : IAsyncDisposable
         Func<(FleetRoleLaunchPolicy Policy, string? Problem)>? fleetRoleLaunch = null) =>
         (request, ct) =>
         {
-            var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
-            if ((policy.Enabled || problem is not null) && FleetRefusal(launcher, request, policy, problem) is { } refused)
+            // Asked at admission and again at dispatch (#5612): a request waiting on discovery or another start must not outlive a
+            // policy change, on any path, audited or not.
+            LaunchResult? Refusal()
             {
-                return Task.FromResult(refused);
+                var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
+                return policy.Enabled || problem is not null ? FleetRefusal(launcher, request, policy, problem) : null;
             }
-            return audit is null ? launcher.LaunchAsync(request, "home-assistant", ct)
-                : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct);
+            if (Refusal() is { } refused) { return Task.FromResult(refused); }
+            Func<string?> dispatch = () => Refusal()?.Reason;
+            return audit is null ? launcher.LaunchAsync(request, "home-assistant", dispatch, ct)
+                : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct, dispatch: dispatch);
         };
 
     // The code rides in the reason too: the connector publishes only the reason as Home Assistant's note.

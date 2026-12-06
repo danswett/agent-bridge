@@ -24,7 +24,7 @@ public sealed class HaAuditedPathGuardTests
     [
         ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
         ": stops.StopAsync;",
-        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", ct)",
+        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
     ];
 
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
