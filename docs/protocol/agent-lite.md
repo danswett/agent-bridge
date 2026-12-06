@@ -343,12 +343,21 @@ sender-status propagation/reconnect handling, and Fleet's wait are separate rema
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
-   mode off. A machine offline at the kill learns it at its next lite send, so run the kill there as well.
+   mode off. A machine offline at the kill learns it at its next lite exchange, including a message received
+   while already off: the trusted peer's higher epoch is saved before the mode check or envelope processing.
+   A lower epoch never re-enables it. Untrusted peers' epochs are ignored and logged, even while off.
 3. One machine only: set `agentMessaging.remote` (or `agentMessaging.scope`) to `off`; it holds from the next message, and the
    default never overrides an explicit `"off"` in either key.
 4. Turning back on takes a person at that machine setting `agentMessaging.remote` to `own-account`. Nothing remote
    can, and after a recorded kill removing the key (`config unset`) does not either, nor does `agentMessaging.scope`
    (even `same-person`): that explicit `remote` value is the only thing that does.
+
+Verification while on is the receiver's acceptance boundary. A kill before that boundary refuses `off`;
+an accepted delivery may finish and acknowledge `delivered` after the flip. A sender still waiting when
+its mode turns off returns `unconfirmed` with reason `mode switched off`, including when the acknowledgement
+itself carries the newer kill epoch. The next sender call returns `off` without opening a channel.
+An off receiver may acknowledge a refusal before verifying a request id; that still reports `refused: off`,
+not an unreadable acknowledgement, unless its epoch first switches the sender off.
 
 **Roll back at once** on any one of: more than 1 percent of messages late or lost; p99 delivery over 250 ms for
 10 minutes; the relay down for more than 2 minutes; or any message delivered to the wrong session. Then tell the
