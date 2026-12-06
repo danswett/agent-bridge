@@ -273,7 +273,7 @@ public sealed class StopService : ISessionStopper
             if (probe.Active() is { } changed) { return Refused(changed); }
             var current = source.GetForStop(session.Id) ?? (rootExited ? session : null);
             if (source.Held is not null || current is null
-                || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle))
+                || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             var instance = source.ProcessOf(session.Id);
@@ -336,7 +336,8 @@ public sealed class StopService : ISessionStopper
                     string? Proceed()
                     {
                         fenceRefusal = CheckAgent();
-                        if (fenceRefusal is null && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
+                        // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
+                        if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }

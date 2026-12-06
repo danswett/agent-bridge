@@ -81,6 +81,8 @@ instead. A lane error arriving at the injector fence suppresses typing and leave
 the operation unconfirmed with its recovery holds retained.
 The same injector fence also refuses an ordinary idle end if a lane error appears
 after its initial safety read; it does not submit that draft or escalate to recovery.
+If the typing wait times out instead, the pre-termination check refuses that lane
+error too, so an ordinary end never terminates a parked lane.
 
 ## Request ids
 

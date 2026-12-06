@@ -41,7 +41,15 @@ public sealed partial class FleetStopTests
         }
     }
 
-    [Theory]
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
+    }
+
+    [WindowsTheory("fleet list and find are refused off Windows")]
     [InlineData("errored", false)]
     [InlineData("parked", false)]
     [InlineData("working", false)]
@@ -195,6 +203,27 @@ public sealed partial class FleetStopTests
         };
         var receipt = await End(Provenance((_, _) => true));
         Assert.Equal(("refused", "person-required", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+        Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+
+    [Fact]
+    public async Task Idle_end_refuses_a_lane_error_arriving_while_its_typing_wait_times_out_without_terminating()
+    {
+        Own();
+        // The stop's second open is the one just before it waits for the typing slot, which another typist holds.
+        control.Before = () =>
+        {
+            if (control.Opens != 2) { return; }
+            source.Sessions[0] = source.Sessions[0] with
+            {
+                QueueDeferral = new("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" }
+            };
+        };
+        await deliveryGate.WaitToTypeAsync();
+        FleetStopReceipt receipt;
+        try { receipt = await End(Provenance((_, _) => true)); }
+        finally { deliveryGate.DoneTyping(); }
+        Assert.Equal(("refused", "person-required", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
         Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }
 }
