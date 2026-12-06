@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class FleetListCommandTests
@@ -114,6 +115,74 @@ public sealed class FleetListCommandTests
             (op, _) => Task.FromResult(op == "fleet.list" ? Page([Session(A)], [Machine(A, complete: changed)],
                 pages++, changed ? 2 : 1, changed ? 2 : 1, changed && pages == 2 ? "other" : "fixture") : Json(new { })));
         Assert.Equal(expected, code); Assert.Empty(output.ToString()); Assert.NotEmpty(error.ToString());
+    }
+
+    [Fact, Trait("Category", "Network")]
+    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter()
+    {
+        using var f = new Fixture();
+        Directory.CreateDirectory(Path.Combine(f.Root, "default"));
+        using var output = new StringWriter(); using var error = new StringWriter();
+        await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "default")), (_, op, _) =>
+            Task.FromResult<object?>(op switch
+            {
+                Ops.Hello => new HelloResult(ProtocolJson.Version, new(A, "fake-source", "windows", "0.1.10000.0"), []),
+                "fleet.list" => Page([], [new { machine = B, state = "online", complete = true,
+                    health = new { hostVersion = new { value = "0.1.9999.0", observedAt = DateTimeOffset.UtcNow } } }]),
+                _ => new { }
+            }));
+        Assert.Equal(0, await FleetListCommands.RunAsync(["fleet", "list", "--json"], f.Root, output, error,
+            endpoint => LocalClient.ConnectAsync(endpoint), "fixture-token"));
+        using var row = JsonDocument.Parse(output.ToString());
+        Assert.Equal("outdated", row.RootElement.GetProperty("buildStatus").GetString());
+        Assert.Equal("0.1.10000.0", row.RootElement.GetProperty("minimumHostVersion").GetString());
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
+    public async Task Listing_marks_old_current_and_unknown_host_builds_in_text_and_json()
+    {
+        foreach (var json in new[] { false, true })
+        {
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var now = DateTimeOffset.UtcNow;
+            object Row(string id, string? version) => new
+            {
+                machine = id,
+                machineName = "fake-host",
+                state = "online",
+                complete = true,
+                health = version is null ? null : new { hostVersion = new { value = version, observedAt = now } }
+            };
+            var code = await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
+                output, error, "fixture-token", (op, _) => Task.FromResult(op switch
+                {
+                    "hello" => Json(new { machine = new { hostVersion = "0.1.10000.0" } }),
+                    "fleet.list" => Page([], [Row(A, "0.1.9999.0"), Row(B, "0.1.10000.0"), Row(new string('c', 32), null)]),
+                    _ => Json(new { })
+                }));
+            Assert.Equal(0, code); Assert.Empty(error.ToString());
+            if (json)
+            {
+                var rows = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line)).ToArray();
+                try
+                {
+                    Assert.Equal("outdated", rows[0].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("0.1.9999.0", rows[0].RootElement.GetProperty("hostVersion").GetString());
+                    Assert.Equal("0.1.10000.0", rows[0].RootElement.GetProperty("minimumHostVersion").GetString());
+                    Assert.Equal("compatible", rows[1].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("unknown", rows[2].RootElement.GetProperty("buildStatus").GetString());
+                }
+                finally { foreach (var row in rows) { row.Dispose(); } }
+            }
+            else
+            {
+                Assert.Contains("0.1.9999.0\toutdated", output.ToString());
+                Assert.Contains("0.1.10000.0\tcompatible", output.ToString());
+                Assert.Contains("unknown\tunknown", output.ToString());
+                Assert.Contains("minimum=0.1.10000.0", output.ToString());
+            }
+        }
     }
 
     [Fact]

@@ -11,8 +11,12 @@ public static class FleetListCommands
     public const string Usage = "agent-bridge-host fleet list [--json] [--profile <name>]";
     internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines);
 
-    public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
+    public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        Func<LocalEndpoint, Task<LocalChannel>>? connect = null) =>
+        RunAsync(args, root, output, error, connect, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"));
+
+    internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        Func<LocalEndpoint, Task<LocalChannel>>? connect, string? token)
     {
         var rest = args.ToList();
         var p = rest.IndexOf("--profile");
@@ -25,8 +29,8 @@ public static class FleetListCommands
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
-            return await ExecuteAsync(rest, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"),
-                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
+            return await ExecuteAsync(rest, output, error, token,
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync(), ProtocolJson.Options) : await channel.CallAsync(op, data));
         }
         catch (Exception e) when (SessionsFindCommands.Failure(e))
         { return SessionsFindCommands.Report("connect", e, rest.Contains("--json"), output, error, "fleet list"); }
@@ -42,7 +46,9 @@ public static class FleetListCommands
         var stage = Ops.Hello;
         try
         {
-            await request(Ops.Hello, null);
+            var hello = await request(Ops.Hello, null);
+            var minimum = FleetHostBuild.Minimum(hello.TryGetProperty("machine", out var host) && host.TryGetProperty("hostVersion", out var version)
+                ? version.GetString() ?? throw new InvalidDataException("missing minimum host build") : FleetHostBuild.LocalVersion);
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
             await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
@@ -53,11 +59,22 @@ public static class FleetListCommands
             {
                 var id = SessionsFindCommands.Text(machine, "machine");
                 var sessions = byMachine[id].ToList();
+                var build = FleetHostBuild.Read(machine.TryGetProperty("health", out var health) ? MachineHealth.Read(health) : null,
+                    minimum, DateTimeOffset.UtcNow);
                 if (args.Contains("--json"))
-                { output.WriteLine(JsonSerializer.Serialize(new { machine, sessions }, ProtocolJson.Options)); }
+                {
+                    output.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        machine,
+                        sessions,
+                        build.HostVersion,
+                        build.MinimumHostVersion,
+                        buildStatus = build.Status
+                    }, ProtocolJson.Options));
+                }
                 else
                 {
-                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}");
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}");
                     foreach (var row in sessions) { WriteSession(row, output); }
                 }
             }
