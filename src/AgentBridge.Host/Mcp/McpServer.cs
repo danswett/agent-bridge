@@ -24,8 +24,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         "use these tools instead of any other messaging route; they carry your identity and the permissions the owner gave you. " +
         "If a tool answers \"refused\", you may not do that here: say so rather than working around it.";
 
-    // name, capability needed, whether an unattributed connection may use it, description, input schema
-    static readonly (string Name, string Needs, bool Unattributed, string Description, string Schema)[] Tools =
+    // name, capability needed (null: none, as agent.send asks only for the principal), whether an unattributed connection may use it, description, input schema
+    static readonly (string Name, string? Needs, bool Unattributed, string Description, string Schema)[] Tools =
     [
         ("list_agent_sessions", "sessions.read", true, "List the agent sessions on this machine: status, title, repository and branch (no working folder). include \"content\" adds the working folder (cwd), latest response and question of each session.",
             """{"type":"object","properties":{"include":{"type":"string","enum":["content"],"description":"Add each session's latest response and question. Default: status only."}}}"""),
@@ -33,6 +33,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" reply_to_agent_session returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("reply_to_agent_session", "sessions.reply", false, "Send a message to another agent session on this machine.",
             """{"type":"object","required":["session_id","text"],"properties":{"session_id":{"type":"string","description":"Session id."},"text":{"type":"string","description":"The whole message, up to 16 KiB. It arrives as one line."}}}"""),
+        ("send_to_agent_session", null, false, "Send a message to an agent session on one of your own machines (this one or another signed in as the same person), through this machine's host. outcome is delivered, refused with the host's code, undeliverable (nothing was queued), queued or pending (accepted, may still arrive: never resend it), unconfirmed (it may have arrived: never resend it) or off.",
+            """{"type":"object","required":["machine","session_id","text"],"properties":{"machine":{"type":"string","description":"The target machine's exact device id (32 hex digits); never a name."},"session_id":{"type":"string","description":"The target session's node id: agent_bridge_ and 16 lowercase hex digits."},"text":{"type":"string","description":"The whole message, up to 4096 characters."}}}"""),
         ("launch_agent_session", "sessions.launch", false, "Start (or resume) an agent session on this machine.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label."},"profile":{"type":"string","description":"Agency profile."},"resume":{"type":"string","description":"Id of a resumable session."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"]},"role":{"type":"string","description":"Worker role (letters, digits, hyphens). Omitted: default. Cost/context control, not a security boundary. Null or blank roles are rejected."}}}"""),
         ("read_launch_result", "sessions.launch", false, "What a launch made through this server came to.",
@@ -65,8 +67,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         return 0;
     }
 
-    static bool Allowed(IMcpConnection conn, (string Name, string Needs, bool Unattributed, string Description, string Schema) tool) =>
-        conn.Has(tool.Needs) && (conn.Principal is not null || tool.Unattributed);
+    static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
+        (tool.Needs is null || conn.Has(tool.Needs)) && (conn.Principal is not null || tool.Unattributed);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -140,6 +142,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
                 "list_agent_sessions" => await McpTools.ListSessionsAsync(conn, (string?)a["include"] == "content", ct),
                 "read_agent_session" => await McpTools.ReadSessionAsync(conn, (string)a["session_id"]!, (string?)a["since"], Math.Min(600, a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) ? d : 0), ct: ct),
                 "reply_to_agent_session" => await McpTools.ReplyAsync(conn, (string)a["session_id"]!, (string)a["text"]!, ct),
+                "send_to_agent_session" => await McpTools.SendAsync(conn, (string)a["machine"]!, (string)a["session_id"]!, (string)a["text"]!, ct),
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct),
                 "read_launch_result" => ledger.Read((string)a["request"]!),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
@@ -183,6 +186,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
                 if (a.ContainsKey("wait_seconds") && !(a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) && double.IsFinite(d))) { throw new McpToolException("wait_seconds must be a number."); }
                 break;
             case "reply_to_agent_session": Str("session_id"); Str("text", MaxText); break;
+            case "send_to_agent_session":
+                Str("machine"); Str("session_id");
+                // Refused at send time with the host verb's own words and code (#5875), so an oversize message is never sent to wait.
+                if (a["text"] is JsonValue tv && tv.TryGetValue<string>(out var text) && text.Length > Lite.LiteAgentSend.MaxText)
+                { throw new McpToolException($"refused: textTooLong: text is over {Lite.LiteAgentSend.MaxText} characters", McpFailure.Refused); }
+                Str("text", MaxText);
+                break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
                 foreach (var key in new[] { "agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
