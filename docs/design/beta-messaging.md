@@ -83,6 +83,13 @@ No new code is needed for the rule. A message from another person is `notSameAcc
 `LiteReceiver` and `agent.send` today. PR2 adds the test that proves each is returned for the case that earns it, and nothing returns
 free text. A code a client does not know is shown as a generic refusal.
 
+**Sending side (#5881).** The host verb `agent.send` with a `machine` refuses an id that is not a present host as `noSuchMachine`
+before any channel opens. It then judges the opened relay channel by the receiver's own rule (`SamePersonSend`) before anything
+leaves: a peer that is not a present host of this person's account is `refused` with `notSameAccount`, and a host whose key does not
+match its id is `refused` with `notPeer`; neither is sent or queued.
+The cross-machine leg is the `ICrossMachineDelivery` seam (today the relay channel); the mailbox (#5863) replaces it there, and the
+rule and outcomes do not change. The MCP `machine` argument (section 4) is #5882.
+
 ## 4. Sends from an agent: the MCP server
 
 Today `reply_to_agent_session` and `list_agent_sessions` act on this machine only ([mcp-fleet-mode.md](mcp-fleet-mode.md),

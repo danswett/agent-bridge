@@ -61,6 +61,15 @@ test('signed native launch metadata preserves session rows without granting or e
   assert.deepEqual(await s.read(offered), []);
 });
 
+test('lane parking errors are signed closed metadata, never prompt text or idle', async () => {
+  const s = await setup();
+  const error = { kind: 'not-responding', code: 'lane-parked', reason: 'foreign-draft' };
+  const parked = { ...oracle.record.sessions[0], state: 'errored', error, startedAt: '2026-11-17T18:00:00Z' };
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, text: 'draft' } }] })), []);
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, reason: 'draft' } }] })), []);
+  assert.equal((await s.read(s.make({ sessions: [parked] })))[0].sessions[0].state, 'errored');
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';

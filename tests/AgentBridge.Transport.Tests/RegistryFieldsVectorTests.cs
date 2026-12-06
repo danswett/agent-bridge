@@ -117,6 +117,31 @@ public sealed class RegistryFieldsVectorTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Shared_expiry_announces_erased_records_once_after_clock_rollback(bool enumerateFirst)
+    {
+        var vectors = Vectors();
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse(vectors["now"]!.GetValue<string>()));
+        var time = new OffsetClock(clock);
+        var machine = vectors["machine"]!.GetValue<string>();
+        foreach (var item in vectors["expiry"]!.AsArray())
+        {
+            var test = item!.AsObject();
+            var registry = new SessionRegistry(time);
+            Assert.Null(registry.Put("fixture-account", machine, JsonSerializer.SerializeToElement(Record(vectors, test))));
+            time.Offset = TimeSpan.FromSeconds(test["seconds"]!.GetValue<int>());
+            Assert.False(Assert.Single(registry.Read("fixture-account")).Fresh);
+            time.Offset = TimeSpan.Zero;
+            Assert.False(Assert.Single(registry.Read("fixture-account")).Fresh);
+            if (enumerateFirst) { Assert.Equal(("fixture-account", machine), Assert.Single(registry.Expired())); }
+            Assert.True(registry.MarkExpired("fixture-account", machine));
+            Assert.False(registry.MarkExpired("fixture-account", machine));
+            Assert.Empty(registry.Expired());
+        }
+    }
+
     [Fact]
     public void Shared_offline_streams_keep_roster_metadata_and_reject_replayed_payloads()
     {

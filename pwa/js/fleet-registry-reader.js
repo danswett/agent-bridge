@@ -8,7 +8,9 @@ import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
 
 const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'sig'];
-const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt'];
+const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error'];
+const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
+  && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const members = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((k) => allowed.includes(k));
 const canonical = (n, root = false) => {
@@ -29,7 +31,8 @@ function schema(r, machine) {
     && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions) && r.sessions.length <= 64
     && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
-      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending'].includes(s.state)
+      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
+      && (s.error === undefined || laneError(s.error))
       && typeof s.since === 'string' && isUtc(s.since)
       && (!Object.hasOwn(s, 'startedAt') || (typeof s.startedAt === 'string' && s.startedAt.length === 20 && isUtc(s.startedAt)))
       && (s.name === undefined || (typeof s.name === 'string' && /^[\x20-\x7e]{1,64}$/.test(s.name))));

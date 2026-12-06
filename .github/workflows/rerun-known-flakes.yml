@@ -6,7 +6,7 @@ name: Re-run known flakes
 # log, a run that was already re-run, or a newer push run on main all leave the run alone.
 # Each re-run is logged on the issue of every test it concerned.
 #
-# This runs main's copy of quality/rerun-known-flakes.ps1 (workflow_run always uses the default
+# This builds and runs main's native quality tool (workflow_run always uses the default
 # branch's workflow and checkout) and never checks out or runs the code of the run it reads.
 # Its token can re-run workflows and comment on issues, nothing else.
 
@@ -39,10 +39,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build native quality tool
+        shell: bash
+        run: dotnet build tools/AgentBridge.Quality -c Release -m:1
       - name: Re-run once if every failed test is a known flake
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           REPOSITORY: ${{ github.repository }}
-        run: pwsh -NoProfile -File quality/rerun-known-flakes.ps1 -RunId $env:RUN_ID -Repository $env:REPOSITORY
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll rerun-known-flakes --run-id "$RUN_ID" --repository "$REPOSITORY"

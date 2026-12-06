@@ -34,7 +34,7 @@ public static class RosterFields
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
     static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending", "errored"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -156,14 +156,14 @@ public sealed class SessionRegistry(TimeProvider time)
     public List<(string Account, string Machine)> Expired()
     {
         var now = time.GetUtcNow();
-        return [.. held.Where(h => !h.Value.Announced && now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow).Select(h => h.Key)];
+        return [.. held.Where(h => !h.Value.Announced && (h.Value.Erased || now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow)).Select(h => h.Key)];
     }
 
     // True once, when the entry is still the quiet one and is now marked announced. A later put replaces it and rearms.
     public bool MarkExpired(string account, string machine)
     {
         var key = (account, machine);
-        return held.TryGetValue(key, out var h) && !h.Announced && time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow
+        return held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
             && held.TryUpdate(key, h with { Announced = true, Erased = true, Json = ExpiredJson(h) }, h);
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
