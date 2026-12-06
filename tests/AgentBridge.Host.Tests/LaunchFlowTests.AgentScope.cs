@@ -114,7 +114,7 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(tick ? AgentProtocol.ScopeReadReplyLaunch : AgentProtocol.ScopeRead, caller!.Scope);
         Assert.Equal(("quality-lead", "session", 0, true), (launcher.LaunchRole(caller.Session), caller.Kind, caller.Depth, credentials.IsLive(caller)));
         var resumed = new List<ResumeAsk>();
-        var handler = new FleetResumeCommands(folder, credentials, launcher.LaunchRole, _ => true, _ => false,
+        var handler = new FleetResumeCommands(folder, credentials, launcher.LaunchRole, _ => "quality-lead", _ => true, _ => false,
             _ => new RestoreLaunch("copilot", "App", null, null, null, null, null, LaunchProtocol.Ask),
             (ask, _) => { resumed.Add(ask); return Task.FromResult(new LaunchResult(LaunchOutcome.Started, null) { Session = ask.Id }); });
         var receipt = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new { version = 1, request = Guid.NewGuid(), session = Guid.NewGuid().ToString() }));

@@ -17,9 +17,10 @@ agent. A builder or any other agent stays refused, as agent-launch-scope.md's `r
 narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which stays: a launch request never carries
 `resume`) instead of lifting it: only the new `fleet.resume` op, and only for a coordinator caller, may resume.
 
-## State: resume stays on HOLD
+## State on main (December 5, 2026): local operation, not fleet recovery
 
-`fleet.resume` is in main (#4325, #4360), but **the default-empty role list keeps it off and nobody should turn it on**:
+`fleet.resume` is in main ([#4325](https://github.com/danswett/agent-bridge/pull/4325),
+[#4360](https://github.com/danswett/agent-bridge/pull/4360)); this does **not** make remote recovery usable:
 
 - **Built (#4460): the launch field and app tick can mint the required scope.** A person's new supported session with
   `agentScope: read+reply+launch` reaches `AgentCredentials.PrepareScoped`, which mints that scope at depth 0 after the
@@ -28,12 +29,24 @@ narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which s
 - **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, slipgates-fleet
   `docs/owner-decisions.md`): the owner chose "Leads only (Recommended)". The meaning, as relayed there: the Chief, Engineering and
   Quality leads may resume sessions in their own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
-- **Built since:** a person's launch can name a coordinator role (`coordinatorRole`, the app's Role box, #4433).
-  **Not built:** a trusted launch path that records a worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one;
-  merging it alone would not lift the HOLD).
-- **HOLD** (Chief ruling relayed on #4318, Nov 29): `agents.resume.roles` stays unset/empty until trusted own-lane enforcement
-  exists. Nobody supplies an enabling step. `fleet.resume` does not read `agents.launch.enabled`; switching launch off
-  does not revoke an existing scoped credential or serve as a resume barrier.
+- **Coordinator role recording is on main:** [#4433](https://github.com/danswett/agent-bridge/pull/4433) added a
+  person-only `coordinatorRole` launch field and app Role box. It is separate from the "May start agents" tick and scope
+  added by [#4460](https://github.com/danswett/agent-bridge/pull/4460).
+- **Own-lane enforcement is not on main:** [#4517](https://github.com/danswett/agent-bridge/pull/4517) adds the check,
+  but no production launch path records a trusted lane. Script fleet launches have no coordinator role; agent grant launches
+  do not have fleet provenance. A script-supplied role is not a trusted lane.
+- **No remote resume channel exists:** the operation accepts only a local live session credential. There is no `fleet resume`
+  CLI verb, remote sender or receiver; the signed fleet action verifier accepts only launch and end. A PowerShell wrapper
+  alone cannot safely route this operation or impersonate the coordinator on another host.
+- **Dead leads are not eligible targets:** only fleet-launched workers qualify. A person-launched coordinator, including one
+  with `coordinatorRole`, is refused with `scope`; recording its role does not change that provenance.
+- **Chief S24 lifted the Nov 29 HOLD on `agents.resume.roles`** in the December 1, 20:30 PT assignment.
+  That releases the administrative hold, not the missing implementation or existing authorization checks. No machine setting
+  alone enables the requested dead-lead recovery. The owner-controlled list is per machine, exact case-sensitive recorded
+  role names, for example `["chief","engineering-lead","quality-lead"]` if those are the names the person's launches recorded.
+  Empty remains off; setting it neither assigns roles to old sessions nor supplies lanes, scope or a remote route.
+- **The agent launch switch is not a resume barrier:** `fleet.resume` does not read `agents.launch.enabled`;
+  switching launch off does not revoke an existing scoped credential.
 
 The Nov 23 decision above, on which coordinators may resume, is narrowed by the Nov 24 decision.
 
@@ -48,12 +61,11 @@ a folder-trust question waiting, the folder still approved, one launch at a time
 
 ## Who is a coordinator (by recorded role, never by name)
 
-The launch record (`LaunchProvenance`) keeps a role only when a PERSON's launch names `coordinatorRole`; the worker `role`
-a launch may carry (which narrows MCP servers) is not recorded. A person-set host setting, `agents.resume.roles`, lists the
-role names that count as coordinators on this machine. A caller is a coordinator only when its own session's launch records
-carry one role and that role is in the list. The default is an empty list, so resume is off until the person lists the roles
-(fail closed; setting `agents.resume.roles` is the owner's step, on HOLD, see above); a caller with no recorded role,
-including one a person launched without `coordinatorRole`, is refused. No name, title or fleet-name lookup is ever used.
+The host records a person's `coordinatorRole` at launch in `LaunchProvenance`; the worker `role` field and the display name
+are not coordinator authority. The person-set host setting `agents.resume.roles` names the coordinator roles on this
+machine. A caller is a coordinator only when its own session's recorded role is in that list. The default is an empty
+list, so resume is off until the person lists the roles (fail closed; setting `agents.resume.roles` is the owner's per-machine step, see above); a caller with no recorded role, or one launched by a
+person without a role, is refused. No name, title or fleet-name lookup is ever used.
 
 A role is recorded only by a PERSON launch. The owner decision above, item 2, says NEW coordinator sessions still need the
 owner's direct approval and only EXISTING sessions may be resumed or restarted, so a launch by an agent or a script that
@@ -77,7 +89,7 @@ launches not yet seen (256) clears them, even once the session is judged ended. 
 gone, the usual 60-second drop applies. Where the host holds none, the resume is refused and the owner resumes the session
 by hand.
 **The default-empty `agents.resume.roles` still refuses callers with `policy`, including scoped sessions.**
-It stays on HOLD until trusted own-lane enforcement exists.
+It must remain off until trusted own-lane enforcement is usable.
 
 ## Rules (each is a test)
 
@@ -91,6 +103,11 @@ It stays on HOLD until trusted own-lane enforcement exists.
 2. **Refused:** an unknown id; a session only a person launched; any session another person's host record names (nothing
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
    force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller or session (selected by its id) or excluded workspace (the lists fleet.end honours), or a workspace not approved.
+2a. **Own lane (owner decision, leads only).** A coordinator resumes only workers launched by a coordinator of its own ROLE. At launch the host
+   records, on a fleet worker launched by an agent session, the launching coordinator's recorded role (the lane), never its session id, so a
+   one-for-one successor with the same role keeps its workers. A resume keeps the lane it already had. `fleet.resume` refuses with `lane`
+   (and an audit row) a worker whose recorded lane differs from the caller's role, and a worker with no recorded lane (a launch by a person or
+   a script, or an older record), fail closed. A worker launched on another machine's grant records none here, so it is not resumable here.
 3. **The caller widens nothing; a resume can still be wider than the original (see Known limits).** The resume uses the settings the host recorded when the session was launched
    (agent, profile, model, effort, context, and permissions as launched), plus the machine's current `extraArgs` (Known
    limits), never anything the caller supplies. A setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
@@ -113,7 +130,7 @@ It stays on HOLD until trusted own-lane enforcement exists.
    no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.
    (No durable intent row: the resume is not an op the gate audit knows; a follow-up if Quality wants it.)
 6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
-   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a launcher failure is
+   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running`, `busy` and `lane`; a launcher failure is
    `unconfirmed` / `failed`.
 
 ## Known limits (not built in this change)
@@ -135,7 +152,8 @@ It stays on HOLD until trusted own-lane enforcement exists.
   worktree is not repeated.
 - **Sessions with no recorded role cannot call `fleet.resume`.** As targets they need no role (see "Who is a coordinator");
   the default-empty coordinator role list keeps resume off even for scoped sessions.
-- **`agents.resume.roles` is the owner's step, on HOLD (see above):** empty (the default) means resume is off.
+- **Older workers have no recorded lane:** the own-lane check refuses them even if a scoped coordinator can call it.
+- **`agents.resume.roles` is the owner's per-machine step (see above):** empty (the default) means resume is off.
 - **No new coordinators:** a coordinator session is only ever started by a person (owner decision, item 2).
 
 ## Defaults taken (owner CHANGE if wrong)
