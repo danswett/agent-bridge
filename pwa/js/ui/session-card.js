@@ -38,6 +38,8 @@ import { escapedApprove } from '../escaped.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
+import { SessionInbox, confirmInbox } from './inbox-view.js';
+import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
@@ -485,6 +487,7 @@ export class SessionCard {
   #stop = null;
   #stopHost = null;
   #window = null;
+  #inbox = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -750,8 +753,13 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.window.show')) { throw new Error('the session window is no longer available'); }
       return ctx.showWindow(this.#s.id);
     } });
+    this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
+      return ctx.inbox(verb, this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#inbox.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -1542,6 +1550,7 @@ export class SessionCard {
     this.#reply = null;
     this.#stop?.destroy();
     this.#window?.destroy();
+    this.#inbox?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -1773,6 +1782,8 @@ export class SessionCard {
     const ctx = this.answering();
     this.#window.update({ offered: ctx?.capabilities?.includes('sessions.window.show') && typeof ctx.showWindow === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'shown') });
+    this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
     if (this.#stopHost !== hostId || (hostId && !this.#stop)) {
       this.#stop?.destroy();
