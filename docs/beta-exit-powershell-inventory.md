@@ -136,7 +136,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/ci-speed.ps1` | Collect CI timings and calculate gate/queue durations | Quality catalog; documented measurement interface | Offline evaluator [PR 5288][p5288]; native collection/command/cutover remain | [4956][i4956] | not started |
 | `quality/efficiency-active-session.Tests.ps1` | Adapter-driven rates/cancel/viewer fixtures | `EfficiencyActiveSessionTests` | QA native adapter/parity tests | [4956][i4956] | not started |
 | `quality/efficiency-active-session.ps1` | Drive active-session efficiency through adapters | Companion fixtures, efficiency recipe | QA native efficiency driver; not the retired baseline calculator | [4956][i4956] | not started |
-| `quality/fixtures/product-retry-trx.ps1` | Synthesize adapter TRX evidence | `test-product-retry.ps1` | QA native fixture builders | [4956][i4956] | not started |
+| `quality/fixtures/product-retry-trx.ps1` | Synthesize adapter TRX evidence | `test-product-retry.ps1` | QA `adapter-trx-fixture` writes synthetic failed/passed/skipped adapter TRX offline; script and caller retirement remain | [4956][i4956] | not started (source/caller retirement) |
 | `quality/fixtures/watchdog-logs.ps1` | Synthesize hang/crash/sequence evidence | Retry fixtures | QA native fixture builders, preserve killed-vs-crashed cases | [4956][i4956] | not started |
 | `quality/lab/agent-sim.ps1` | Simulated agent transcript/hook driver | Beta acceptance and fixtures | QL native simulator, never fake product acceptance | [4956][i4956] | not started |
 | `quality/lab/beta-acceptance.ps1` | Published-installer acceptance harness | `beta-acceptance.yml` | QL native harness; incomplete stages must remain NOT RUN | [4956][i4956] | not started |
