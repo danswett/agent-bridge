@@ -302,7 +302,7 @@ public enum AgentKind { Copilot, Claude, Codex, Unknown }
 
 [UnknownAs(Idle)]
 // Ending: the host is ending the session (session.stop), until its process has gone.
-public enum SessionStatus { Working, Waiting, Idle, Ending }
+public enum SessionStatus { Working, Waiting, Idle, Ending, Errored }
 
 // Who drives the session's current turn: the person, or an agent acting through the host (the
 // purple edge). Absent on the wire means Person, and a host sends it only as Agent, so an older
@@ -484,7 +484,12 @@ public sealed record Session
 }
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
-    long OldestAgeSeconds, bool DraftBlocked);
+    long OldestAgeSeconds, bool DraftBlocked)
+{
+    public string? LaneError { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PendingCount { get; init; }
+}
 
 // session.attention (#800, v1-sessions.md "Attention"). Which fields a kind uses is the spec's;
 // a reader takes whatever is there. Nothing in it is a credential, a sign-in code or a link:
@@ -492,6 +497,8 @@ public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTime
 // never the agent's words (#841), shown as text only.
 public sealed record Attention
 {
+    public string? Code { get; init; }
+    public string? Reason { get; init; }
     public required AttentionKind Kind { get; init; }
     // When it began: the error's time, or for NotResponding the last event's.
     public required DateTimeOffset Since { get; init; }
@@ -963,6 +970,8 @@ public sealed record ComposerInput(string Text, IReadOnlyList<IReadOnlyList<int>
 // The same outcomes as an answer, read the same way.
 public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
 {
+    [JsonIgnore]
+    public Func<Task<string?>>? ResumeHandoff { get; init; }
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }
