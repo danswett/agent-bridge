@@ -20,7 +20,8 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
         if (Numeric(minimum) is not { } required) { throw new InvalidDataException("invalid minimum host build"); }
         var observed = health?.Fresh(now)?.HostVersion?.Value;
         if (observed is null || Numeric(observed) is not { } version) { return new(null, minimum, "unknown"); }
-        var old = version < required || version == required && observed.Contains('-') && !minimum.Contains('-');
+        var old = version < required || version == required
+            && observed.Split('+')[0].Contains('-') && !minimum.Split('+')[0].Contains('-');
         return new(observed, minimum, old ? "outdated" : "compatible");
     }
 

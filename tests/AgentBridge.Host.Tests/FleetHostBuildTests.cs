@@ -20,6 +20,7 @@ public sealed class FleetHostBuildTests
     [InlineData("0.1.10000.0", false, true)]
     [InlineData("0.1.10000", false, true)]
     [InlineData("0.1.10001.0+commit", false, true)]
+    [InlineData("0.1.10000.0+git-hash", false, true)]
     [InlineData("0.1.10000.0-preview", false, false)]
     [InlineData(null, false, true)]
     [InlineData("unavailable", false, true)]
@@ -68,6 +69,14 @@ public sealed class FleetHostBuildTests
         }
         Assert.True(Assert.Single(LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!.All()).Finished);
         Assert.Equal(authorityRefusal ? 0 : roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);
+    }
+
+    [Fact]
+    public void Prerelease_remains_outdated_when_the_minimum_has_build_metadata()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var health = new MachineHealth(new("0.1.10000.0-preview", now), null);
+        Assert.Equal("outdated", FleetHostBuild.Read(health, Minimum + "+git-hash", now).Status);
     }
 
     static FleetPlacementCandidate Candidate(string id, double queue = 0) => new(id,
