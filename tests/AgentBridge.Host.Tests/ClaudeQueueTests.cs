@@ -41,7 +41,8 @@ public sealed class ClaudeQueueTests : IDisposable
             Line(new { type = "user", message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "t1", content = Frame(Req) } } } }),
             Line(new { type = "user", isSidechain = true, promptSource = "queued", message = new { role = "user", content = Frame(Req) } }),
             Line(new { type = "user", isMeta = true, message = new { role = "user", content = Frame(Req) } }),
-            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) } } } }));
+            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) } } } }),
+            Line(new { type = "user", message = new { role = "user", content = "please inspect request " + Req + " now" } }));
         Assert.False(ClaudeQueue.Taken(path, 0, Req));
     }
 
@@ -64,4 +65,53 @@ public sealed class ClaudeQueueTests : IDisposable
         Append("not json at all", "{\"type\":\"user\"");
         Assert.False(ClaudeQueue.Taken(path, 0, Req));
     }
+
+    // D2b-2c: the slot a host restart forgot. A relay prompt enqueued since the Claude process started and not taken since still holds it.
+    static string EnqueueAt(string request, string at) => Line(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = Frame(request) });
+    static readonly DateTimeOffset Since = DateTimeOffset.Parse("2026-11-23T10:00:00Z");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_relay_enqueue_is_unconsumed_until_later_consumption_even_if_the_same_request_was_taken_earlier(bool takenEarlier)
+    {
+        if (takenEarlier) { Append(QueuedTaken(Req)); }
+        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"));
+        Assert.True(ClaudeQueue.Unconsumed(path, Since));
+        Append(QueuedTaken(Req));
+        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+    }
+
+    [Fact]
+    public void Rows_older_than_the_process_a_persons_own_enqueue_and_a_missing_transcript_are_not_unconsumed_but_a_row_with_no_time_is()
+    {
+        Append(EnqueueAt(Req, "2026-11-23T09:00:00.000Z"));
+        Append(Line(new { type = "queue-operation", operation = "enqueue", timestamp = "2026-11-23T10:30:00.000Z", content = "please also add tests" }));
+        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+        Assert.False(ClaudeQueue.Unconsumed(path + ".none", Since));
+        Append(Line(new { type = "queue-operation", operation = "enqueue", content = Frame("33333333-3333-3333-3333-333333333333") }));
+        Assert.True(ClaudeQueue.Unconsumed(path, Since));   // no timestamp: held, the safe side
+    }
+
+    [Fact]
+    public void A_prompt_typed_while_idle_or_taken_for_another_request_does_not_clear_an_unconsumed_one()
+    {
+        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), IdlePrompt("22222222-2222-2222-2222-222222222222"), QueuedTaken("44444444-4444-4444-4444-444444444444"));
+        Assert.True(ClaudeQueue.Unconsumed(path, Since));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_incomplete_or_unreadable_existing_transcript_cannot_prove_the_queue_empty(bool unreadable)
+    {
+        File.WriteAllText(path, unreadable ? "" : Enqueue(Req));
+        using (var locked = unreadable ? File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+        {
+            Assert.True(ClaudeQueue.Unconsumed(path, Since));
+        }
+        File.AppendAllText(path, "\n" + QueuedTaken(Req) + "\n");
+        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+    }
+
 }
