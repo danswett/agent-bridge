@@ -197,6 +197,9 @@ var defaults = readRoots ?? SessionSourceOptions.ForCurrentUser();
 // profile has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
 var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default")
     : command == "ha" && arguments.ElementAtOrDefault(1) == "shadow" ? LoadIdentity().Folder : null;
+// A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
+// an added profile is never written (#5883).
+if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
