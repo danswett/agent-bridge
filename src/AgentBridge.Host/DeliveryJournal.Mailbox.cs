@@ -84,12 +84,18 @@ public sealed partial class DeliveryJournal
                 ? Sealed(session, e.Accepted.Header, c.State, "", new("mailbox", Batch: batch), c.Reason) : null).ToArray();
             if (Uncertain || members.Length == 0 || members.Any(r => r is null) || !Valid(members!))
             { throw new InvalidOperationException("Mailbox transition lacks durable evidence."); }
-            var marker = new DeliveryHeader("system", batch, null, Now(), "normal", members.Length);
-            AppendMailbox(Sealed(session, marker, "batch-begin", "", new("mailbox", Batch: batch)));
-            var written = members.Select(r => AppendMailbox(r!)).ToArray();
-            AppendMailbox(Sealed(session, marker, "batch-commit", "", new("mailbox", Batch: batch)));
-            foreach (var r in written) { Apply(r); }
+            AppendBatch(session, batch, members!);
         }
+    }
+
+    // Caller holds the gate and validated the members.
+    void AppendBatch(string session, string batch, IReadOnlyCollection<DeliveryJournalRecord> members)
+    {
+        var marker = new DeliveryHeader("system", batch, null, Now(), "normal", members.Count);
+        AppendMailbox(Sealed(session, marker, "batch-begin", "", new("mailbox", Batch: batch)));
+        var written = members.Select(AppendMailbox).ToArray();
+        AppendMailbox(Sealed(session, marker, "batch-commit", "", new("mailbox", Batch: batch)));
+        foreach (var r in written) { Apply(r); }
     }
 
     // Replay applies only authentic records and committed batches. A rejected record holds its UUID and
@@ -144,9 +150,14 @@ public sealed partial class DeliveryJournal
     // True when an agent or system offer to this session must be refused for damaged history.
     internal bool MailboxDamaged(string session) { lock (gate) { return Damaged(session); } }
 
+    // Host-wide, whatever a session's repair: migration and the restart drop need every record to be readable.
+    internal bool HistoryDamaged { get { lock (gate) { return mailboxDamaged; } } }
+
     // A held UUID is quarantined for every sender; an unrepaired session refuses all but owner words.
     internal bool Quarantined(DeliveryQueueItem item, string senderClass)
     { lock (gate) { return held.Contains(item.Request.ToString("D")) || senderClass != "owner" && Damaged(item.Target); } }
+
+    internal bool MailboxOwns(Guid id) { lock (gate) { return Migrated(id.ToString("D")); } }
 
     bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
 
@@ -155,8 +166,25 @@ public sealed partial class DeliveryJournal
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
     static string Canon(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id;
 
-    bool Valid(IReadOnlyCollection<DeliveryJournalRecord> members) =>
-        members.Select(r => r.Header.Id).Distinct(StringComparer.Ordinal).Count() == members.Count && members.All(Applies);
+    // Distinct UUIDs, each applying, except that a migration batch may expire a member it files (#5934): one
+    // `dropped` ttl after its `mailboxed`, never for owner words. Filed sequence numbers rise within the batch.
+    bool Valid(IEnumerable<DeliveryJournalRecord> members)
+    {
+        var seen = new Dictionary<string, DeliveryJournalRecord>(StringComparer.Ordinal);
+        var last = 0L;
+        foreach (var r in members)
+        {
+            if (seen.TryAdd(r.Header.Id, r))
+            {
+                if (!Applies(r) || r.State == "mailboxed" && r.Mailbox!.M!.Value <= last) { return false; }
+                if (r.State == "mailboxed") { last = r.Mailbox!.M!.Value; }
+            }
+            else if (seen[r.Header.Id] is not { State: "mailboxed" } filed || filed.Mailbox!.Class == "owner" ||
+                r is not { State: "dropped", Reason: "ttl" } || r.Session != filed.Session) { return false; }
+            else { seen[r.Header.Id] = r; }
+        }
+        return true;
+    }
 
     bool Applies(DeliveryJournalRecord r)
     {
@@ -189,9 +217,9 @@ public sealed partial class DeliveryJournal
     // Hmac binds the body when one is given; TerminalHmac, domain-separated, authenticates the
     // metadata so replay can verify every mailbox record without its payload.
     DeliveryJournalRecord Sealed(string session, DeliveryHeader header, string state, string body, MailboxFields fields,
-        string? reason = null)
+        string? reason = null, DateTimeOffset? at = null)
     {
-        var record = new DeliveryJournalRecord(session, header, state, Now(), "", Reason: reason) { Mailbox = fields };
+        var record = new DeliveryJournalRecord(session, header, state, at ?? Now(), "", Reason: reason) { Mailbox = fields };
         record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
         return record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) };
     }

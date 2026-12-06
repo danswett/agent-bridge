@@ -574,6 +574,41 @@ An unwritable attempt or terminal audit fails closed as `refused: auditUnwritabl
 never a successful receipt. Older hosts with no op also fail closed; absence of
 support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
+### `inbox.read` and `inbox.commit` (#5918)
+
+The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).
+The host does not wire a mailbox yet (activation is #5865), so every call is refused `unavailable`.
+The `inbox read` command (#5919) and MCP `read_inbox` (#5920) are the doors that will use these ops.
+Pipe only. A script credential is refused, as it is for every op except `fleet.list`, `fleet.find`,
+`agent.send` and the fleet launch.
+
+```json
+{ "id": 4, "op": "inbox.read", "data": { "session": "<id>", "through": "m122" } }
+{ "id": 5, "op": "inbox.read", "data": { "session": "<id>", "page": "<token>|last" } }
+{ "id": 6, "op": "inbox.commit", "data": { "session": "<id>", "page": "<token>" } }
+```
+
+**Who can read.** The named `session` and the caller's process ancestry must resolve to the same live
+session.
+
+**Reading.** `inbox.read` without `page` serves the next page of unread messages, up to `through`.
+With `page` it replays that earlier page instead. Either way it commits nothing.
+
+**Committing.** `inbox.commit` is the ack: it marks that page's messages as `read`. Commit only after
+the page has been printed.
+
+**The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
+`{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
+`ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget` or `page`.
+`request` means the data was malformed: a field other than `session`, `through` or `page`, a field
+that isn't a string, `through` sent with `page`, or a commit without a page. A commit for `last` is
+refused `page`. A refusal returns no messages and commits nothing. Its log line holds ids and the
+reason only, never a body or a sender.
+
+**Page text.** `text` holds the host-headed `owner`, `system` and `agent` sections. An empty mailbox
+reads `No unread messages.`. Expired messages appear only as per-sender counts. The text always ends
+with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pipe message (48 KiB).
+
 ### The MCP server (`mcp/`)
 
 An agent reaches this pipe through `mcp/src/server.mjs`, an MCP server it starts as a stdio child
@@ -589,7 +624,15 @@ answers, so an agent falls back to whatever else it has. A reply or launch the h
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
 are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
-are ignored.
+are ignored, except by the .NET server's `send_to_agent_session` (#5882). With an `agent.hello`
+principal (no capability is needed) it takes `machine`, `session_id` and `text` and asks this host
+for [`agent.send`](#agentsend-ap5-lite) with them, so the host signs, judges (same person) and
+audits the send. Text over 4096 characters is refused as `refused: textTooLong: ...` before any
+pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
+`queued` and `pending` (accepted, may still arrive: never resent). A host error starting
+`refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
+("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is
+`unconfirmed`, never resent.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`

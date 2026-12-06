@@ -158,8 +158,10 @@ internal sealed class MailboxReader
         var f = e.Accepted.Mailbox!;
         var item = load(e.Id);
         // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
+        // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
         // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
-        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || !Owns(bound, f) || !authorized(item))
+        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ||
+            !Owns(bound, f) || !authorized(item))
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
             return null;
