@@ -65,7 +65,19 @@ internal sealed class SessionTracker
             _ => new CodexParser(_state, time),
         };
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
+        _parser.PromptRead += prompt =>
+        {
+            ReadPrompts.Add(prompt);
+            _promptChars += prompt.Text.Length;
+            // Bounded by count and size; a prompt is dropped whole, never cut, and the newest kept (its mismatch blocks a false label).
+            while (ReadPrompts.Count > HistoryLimits.Kept || (_promptChars > PromptChars && ReadPrompts.Count > 1))
+            { _promptChars -= ReadPrompts[0].Text.Length; ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
+        };
+        _parser.PromptsLost += () => PromptsDiscarded = true;
     }
+
+    const long PromptChars = (long)HistoryLimits.Kept * HistoryLimits.Prompt;
+    long _promptChars; bool _readFromStart;
 
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
@@ -146,6 +158,9 @@ internal sealed class SessionTracker
 
     Session UpdateCore(DiscoveredSession discovered)
     {
+        ReadPrompts.Clear();
+        _promptChars = 0;
+        PromptsDiscarded = false;
         TranscriptRead = false;
         TranscriptComplete = false;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
@@ -181,6 +196,8 @@ internal sealed class SessionTracker
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
             var outcome = _tail.Read(_parser);
+            // A read from the start after the first (reset, or another file) may hold rows changed since an arm.
+            if (outcome == TailOutcome.Restarted) { PromptsDiscarded |= _readFromStart; _readFromStart = true; }
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
@@ -605,6 +622,8 @@ internal sealed class SessionTracker
     // Which prompt the session's userMessage is, for the driver (#489): its record where the parser
     // knows it, beside its words, so the same words sent again are another prompt.
     public string? PromptKey => _state.UserMessage is { } text ? (_state.UserMessageKey ?? "") + "\n" + text : null;
+    internal List<DriverPrompt> ReadPrompts { get; } = [];
+    internal bool PromptsDiscarded { get; private set; }
 
     // How many prompts the transcript has had, so the driver can tell when more than one came in one
     // read, and so cannot know which of them a reply's arm was for.
