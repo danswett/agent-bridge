@@ -5,7 +5,8 @@ namespace AgentBridge.Host.Fleet;
 
 // Routing metadata only. The actual send still checks the peer's channel key and signed envelope.
 internal sealed record LiteFleetConnection(string Account, IReadOnlyList<PresenceEntry> Presence,
-    Func<CancellationToken, Task<FleetRosterSnapshot>> ReadAsync, Func<bool> Current);
+    Func<CancellationToken, Task<FleetRosterSnapshot>> ReadAsync, Func<bool> Current,
+    Func<string, string?, CancellationToken, Task<FleetRosterSnapshot>>? ReadForIdAsync = null);
 
 internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate) : IScopedFleetRoster
 {
@@ -13,15 +14,23 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
 
     public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
 
-    public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
+    public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => ReadScopedAsync(null, null, ct);
+    public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(id, machine, ct);
+
+    async Task<FleetRosterSnapshot> ReadScopedAsync(string? id, string? machine, CancellationToken ct)
     {
         CheckOn();
         var captured = connection() ?? throw new InvalidOperationException("refused: notSameAccount: no signed-in relay connection");
         CheckAccount(captured);
         FleetRosterSnapshot snapshot;
-        try { snapshot = await captured.ReadAsync(ct); }
+        try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
         finally { CheckOn(); CheckAccount(captured); }
         var hosts = captured.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        var machines = snapshot.Machines.Select(m => m with
+        {
+            Online = m.Online && hosts.Contains(m.Id), Verified = false,
+            MessagingTrust = m.Online && hosts.Contains(m.Id) ? Trust : null,
+        }).ToList();
         // Sign-in and reload share this gate. Never hold it across the relay read.
         lock (accountGate)
         {
@@ -33,13 +42,8 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             }
             return snapshot with
             {
-                Completion = build => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } },
-                Machines = snapshot.Machines.Select(m => m with
-                {
-                    Online = m.Online && hosts.Contains(m.Id),
-                    Verified = false,
-                    MessagingTrust = m.Online && hosts.Contains(m.Id) ? Trust : null,
-                }).ToList(),
+                Completion = build => snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } }),
+                Machines = machines,
             };
         }
     }

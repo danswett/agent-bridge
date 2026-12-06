@@ -88,8 +88,9 @@ the third-party connector API that Home Assistant is the first client of.
   explicitly `ask` (§5.2, §5.3). The owner's opt-ins (§5.7) add a per-message approval, a
   same-account setting the owner enables knowingly, a time-limited coordination group the owner
   approves with presence, and read-only cross-account access.
-* **G4. Owner control per machine.** Each machine's policy is set at that machine (the app's
-  Settings, or `agent-bridge-host config`, refused inside agent sessions, local-pipe.md:85-141).
+* **G4. Owner control per machine.** Each machine's policy is set at that machine, today by editing its
+  `config.json` (`agent-bridge-host config set` accepts no `agents.*` key; a control in the app's
+  Settings is proposed, not built).
 * **G5. Bounded automation.** Hop limits, conversation budgets and rate limits stop agent loops
   (A → B → A → …) and fan-out (an agent launching agents launching agents).
 * **G6. Federation-ready.** The envelope, policy and display carry an account from day one, so
@@ -195,18 +196,25 @@ The credential replaces `AGENT_HA_AGENT_TOKEN`, as design.md:495 planned.
     (additive to `session.launch`, default: the policy's);
   * a launch made **by an agent** can never widen its sender's scope, and inherits its
     conversation `chain`, in which the launched session counts as one more distinct session (§5.4).
-* **Expiry.** A token is valid while its session's bound process lives, and for at most
-  `agents.credentialDays` (default **7**, Q42). A longer-lived session is renewed with one press
-  at the machine, or **remotely** from a person's device with presence. A remote renewal is
-  for the **same live process** (id and start time), never increases the scope, rechecks the
-  policy, and never resurrects a credential whose process has ended.
+* **Expiry and renewal.** A token is valid while its session's bound process lives and until its expiry, 7 days after issue.
+  **Owner decision, 2026-11-29 (the Chief recording an owner decision):** the session that holds a credential may renew it. A session that
+  passes `agent.hello` extends its own record with `agent.renew` on that connection; the caller is read again, the same binding
+  rule applies, and anything unverifiable is refused with nothing changed (audit first, then the store). Only the expiry moves,
+  to at most `min(7, agents.credentialDays)` days from now, never added up, and only for a day's gain (half a one-day length).
+  Scripts do not renew. **Deliberate narrowing:** only `read` and `read+reply` renew. There is no outer cap. An attacker gains
+  **time only**: a token held inside the session's process tree can renew while the root lives, so "every credential ends within
+  7 days without a person" no longer holds; remedies: `agent-bridge-host agents revoke <session>` at the machine, or end the
+  session. An expired or removed record is never recreated. This replaces the person-press renewal for the session's own case.
+  Renewal reads only `agents.credentialDays` (any problem in the `agents` section refuses it), not `agents.enabled` or
+  `agents.issue.*`: nothing implements §3.4's revocation on a policy change, and 7 days no longer bounds that gap.
 
 ### 3.4 Local agent → host authentication
 
 **Script caller slice (#2346, Windows).** A registered script uses the same hashed token store
 but authenticates as `script:<machine>/<name>`, without a session/process binding. Its complete,
-traceable ancestry must contain no named or host-known agent process. Only `fleet.list` and
-`fleet.find` are enabled, with the host's own account scope; unsigned results stay `unverified`.
+traceable ancestry must contain no named or host-known agent process. #2763 permits only
+`fleet.list`, `fleet.find` and `agent.send` with `read+reply` scope, on the host's own account;
+unsigned lookup results stay `unverified`. Launch still requires a separate person-set fleet grant.
 The connection retains its script restriction after expiry, record removal or a store fault,
 so it never falls back to person authority. See [script-credentials.md](script-credentials.md)
 for protected files, expiry and successful-read rotation. Session binding below is unchanged.
@@ -224,9 +232,9 @@ The host accepts it only if all of these hold:
 2. **The caller is positively inside that session**, or the request is refused. It fails closed:
    * **Windows:** the pipe's ancestry read (local-pipe.md:101-112) finds the credential's bound
      process (`rootPid` with `rootStartUtc`) among the caller's ancestors, read **in full**.
-     Alternatively, and better, the caller's process is in the **Job object** the host created for
-     that launch (`IsProcessInJob`), without breakaway. That holds even for a process started
-     detached from its parent, which ancestry can't follow.
+     Or the caller's process is a member of the **session job** the host made for that launch (see
+     *Session job* below): that holds for a shell whose parent has exited, which ancestry can't follow.
+     The ancestor rule is unchanged, and membership is only ever a second way in for the same credential.
    * **An ancestry read only in part is a refusal**, not a fallback. `AGENT_BRIDGE_SESSION` is
      never proof: any process of the user can set it. It only *names* the session the caller
      claims, which step 2 then has to prove.
@@ -294,6 +302,36 @@ local-pipe.md:93-98).
   other acting op.
 * This is a protocol change, shipped in AP8.
 
+**Session job (Windows).** *Why:* the ancestor rule needs the session's root process in the caller's parent-pid chain. Windows records
+a process's parent id and nothing more, so once an intermediate parent has exited the walk ends there ("parent gone") and a valid
+credential is refused with `credential presented from outside its session`. A long-lived tool shell host, or any detached or orphaned
+shell, loses fleet messaging until the session is relaunched, with an error that does not say why.
+
+*What:* when the host binds a credential to a launch's root process (`Bind`) it puts that process in a Job object, and `Check`
+accepts a caller that is a member of that job when the chain does not reach the root. Children inherit membership, so an orphan stays in.
+* **No name, no DACL to get wrong.** The job is unnamed and the host keeps the only handle, in memory, keyed by the credential's hash. A
+  named job vanishes from its namespace when the last handle closes (a host restart), and any process of the user can open, squat or
+  guess a name. With no name there is nothing another session can open, join or trust; the only ways in are this handle and inheriting
+  membership from a process already in the job. A job is never believed by name.
+* **The handle is not inheritable**, and no limit or security attribute is set that would make it so: a child the host starts (with handle inheritance on) does not receive it. Process start times are checked on the handle each call opened (`Enroll` before the process is assigned, `Contains` for the root and for the caller), never on a separate lookup, so the process that is checked is the process that is asked about. `Contains` holds a reference to the job's handle for the whole question, so a release that races it cannot close the handle or let its value be recycled. A credential revoked while its job is being made leaves no job held: `Bind` lets it go.
+* **Believed only with the recorded root in it.** `Contains` asks about this credential's own job and requires the recorded root
+  (`rootPid` with `rootStartUtc`) to be in it, and the caller by pid *and* start time, and neither to have exited. A recycled id, a
+  missing start time, a partial ancestry read, a dead root, or another credential's job each refuse. A job never overrides step 2's
+  "read in full" rule or the root-alive check; it replaces only "the root is among the ancestors".
+* **Limits.** Only permission to break away: never kill-on-close, so a host restart cannot end a session. A child that breaks away
+  still starts, outside the job, and has the ancestor rule alone (it is a foreign caller as far as the job is concerned).
+* **Nested jobs.** The agent CLI may already run its children in a job of its own. Windows 8 and later nest jobs, so our job is made
+  the root's job as well, and `IsProcessInJob` is true for the root and for anything in a descendant job. If the root cannot be enrolled
+  (access denied, a job that does not nest, a process that has gone) nothing fails: the launch is still bound and the ancestor rule alone
+  applies; one line says so, never the token.
+* **Restart.** Handles die with the host, and a job with no handle and no name cannot be reached again. At start the host enrols each
+  live bound root again in a new job, so what that session starts from then on is a member. Shells that were already running before
+  the restart, and sessions launched before this shipped, keep the ancestor rule alone until the session is resumed or relaunched.
+  The handle is let go when the credential is removed (ended, revoked, replaced by a resume, expired); the job itself lives on while
+  its processes do and nothing is ended.
+* **Foreign callers.** A process in neither the chain nor the job is refused exactly as before, with the same log line. Another
+  session's job does not admit a caller to this one. Adopted sessions and macOS/Linux are unchanged (no job, ancestor rule).
+  A refusal logs the caller's chain as pids and image file names only (sanitised, at most 12), never a command line, path or token.
 **macOS and Linux.** See step 2: no agent credentials there until peer identification and
 ancestry exist. That is a prerequisite for launched and adopted sessions alike.
 
@@ -306,10 +344,19 @@ closed when:
 * the policy changes in a way that removes the scope (the record is re-scoped, or deleted when
   the scope is empty);
 * the store can't be read at host start (fail closed: unreadable is not absence);
-* `agents.credentialDays` passes.
+* its expiry passes (7 days after issue, or later if the session renewed it, §3.3).
 
 A host restart doesn't revoke a credential whose bound process is still the same (Q4). Every
 revocation is in the audit log (§5.6).
+
+*Saying why (#4287).* Every removal, a replacement at resume or relaunch included, writes a host-log line with the credential id,
+the principal and the reason. The newest 256 are also kept by token hash in `agent-credentials-ended.json`, a file of its own
+(a new field in the store would fault it on an older host), so when such a token is presented again the host log says whether it
+expired, was replaced, outlived its process or was revoked. The caller gets the same refusal as for any unknown token
+([local-pipe.md](../protocol/local-pipe.md#agent-principals-agenthello)). The file is never read to accept a token.
+`agent.hello` returns the credential's `expiresAt`, so a session can see the end coming; this renews nothing. A bound process
+the host merely cannot read is refused, but only a process known to have ended (no such id, exited, or the id given to a later
+process) loses its record.
 
 **Rotation.** The environment of a running process can't be changed, so the bootstrap token isn't
 rotated in place. What rotates is the *use*: each `agent.hello` creates a new connection-scoped
@@ -337,6 +384,11 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
 
 ### 3.6 How #45's MCP server fits
 
@@ -686,12 +738,15 @@ non-disclosing first). Each refusal is audited with its reason:
 
 ### 5.1 The per-machine policy
 
-The policy lives in the machine's `config.json` under `agents`. Like `launch.remoteFolderTrust`,
-it is changed only at the machine: in the app's Settings, or with `agent-bridge-host config`,
-both refused inside agent sessions (local-pipe.md:85-141; v1-launch.md:212-215). A remote device
-can read it (so a client can say why something was refused) but never change it. An unreadable or
-malformed policy denies every agent command, inbound and outbound. A setting someone may have
-meant as off is never read as on (host-config.md:139-141).
+The policy lives in the machine's `config.json` under `agents`. **Today it is changed
+only by a person editing that file at the machine:** `agent-bridge-host config set`
+accepts no `agents.*` key, and neither an agent nor another device can change it.
+The [host-config schema](../host-config.md#schema-version-1) distinguishes implemented
+checks from this design's proposed policy below; several parsed fields are not
+enforced, and `agents.enabled` does not stop `agent.send` or Home Assistant launches.
+The proposed person app editor in §5.1.1 does not change those facts or bypass
+LifecycleGuard. In the full policy design, an unreadable or malformed policy denies
+every agent command, inbound and outbound; never treat an intended off as on.
 
 ```json
 "agents": {
@@ -744,7 +799,7 @@ meant as off is never read as on (host-config.md:139-141).
 | `inbound.*.coordinationGroups` | `false`, or `{ maxHours: 4..24, perMemberPerDay, perGroupPerMinute }` | Whether this machine's sessions may be members of an owner-approved **standing coordination group** (§5.7 C), and the ceilings on any group's length and budgets here. Set only at this machine. Honoured only in roster `enforce` mode; `inbound.remote` waits for #55 and AP5. Never for another account, a connector, a federated or `homeassistant:` principal. **Default: `false`** in both. When enabled, the app proposes `{ maxHours: 24, perMemberPerDay: 200, perGroupPerMinute: 10 }` |
 | `inbound.*.launch` | `false`, or `{ workspaces: "approved" \| [labels], permissions: "ask", agents: [ids], profiles: [names] }` | Where an agent may launch. The request must state `permissions` **explicitly** (§5.2). An **unattended** launch is `ask` only. `allowAll` is possible only as a **new gated launch** (§5.7 G): the person approves the exact manifest, prompt, base commit and fresh worktree with presence, so it stays a person's decision, as design.md §5.6 requires even from a phone. `agents` and `profiles` are **allowlists**, empty by default except the machine's default agent and profile, each checked not to grant allow-all (§5.2) |
 | `inbound.remote.fromMachines` | `any` \| `[add hash]` | Which of the account's machines may send. `any` means any active, non-probationary rostered host. A list names **add entries**, which the app picks by machine name, never bare device ids. A machine that is re-enrolled or displaced has a new add hash, so it drops out until the owner re-selects it (§8.10, V3, V4) |
-| `inbound.exclude` | session ids and workspace labels | Never reachable by any agent, local or remote. A person can mark a private session or workspace this way |
+| `inbound.exclude` | session ids and workspace labels ([host-config.md](../host-config.md) says what consults it today) | Never reachable by any agent, local or remote. A person can mark a private session or workspace this way |
 | `limits.*` | integers | §5.4, §5.5 |
 | `label` | `prefix` \| `none` | Whether delivered text carries the provenance prefix (§6.4). `prefix` is forced for cross-account |
 | `links` | `[]` | Federation (§7). Must be empty in v1 |
@@ -761,6 +816,147 @@ instead of failing. The own-account setting (O), coordination groups (C) and the
 are listed separately, off, each with its warning. Until a host is in roster
 `enforce` mode, `inbound.remote` is ignored and treated as `none` (decision 4).
 
+#### 5.1.1 Person-confirmed remote app-policy contract (proposed)
+
+**Design/scenario contract only, not a shipped editor, capability or host verb.**
+This is the AP6 Settings extension for
+[issue 4915](https://github.com/danswett/agent-bridge/issues/4915), under the
+[beta fleet exit tracker](https://github.com/danswett/agent-bridge/issues/4859)
+and canonical [AP6 issue 724](https://github.com/danswett/agent-bridge/issues/724).
+It reuses this policy model, not a parallel agent-policy document or generic remote
+JSON setter. The beta goal is a person's app flow instead of hand-editing `agents.*`;
+merging this contract is not that goal's implementation or an exit-criterion pass.
+
+**Field classification.** Display the receiver's actual configured value, effective
+value, validation problems and enforcement status, not this design's sample defaults.
+P = explicitly person-editable in the proposed flow, only after the receiver
+advertises support for that exact field and version. R = displayed/read-only in
+this cut. **Every row is forbidden to agents to write**, including via scripts,
+connectors, agent grants or an app launched from agent ancestry. Parsed does not
+mean enforced or editable; missing support is R, never a fallback to raw JSON.
+Paths below are relative to `agents` and map the existing `AgentPolicy`,
+`AgentInboundPolicy`, `AgentPolicyLimits` and `AgentLaunchLimits` fields.
+
+| Existing field/path | Class | Proposed app constraint and required explanation |
+|---|---|---|
+| `enabled`, `launch.enabled`, `fleetLaunch.enabled` | P | Separate toggles; summarize affected routes. `enabled: false` is not a messaging kill and does not revoke credentials. Enabling fleet launch policy can admit already-authorized script launches; it issues no new grant. |
+| `credentialDays` | P | Whole number 1..7; affects session renewal only today, not initial issue or existing expiry. Editing a policy duration never mints, renews, rotates or revokes a credential. |
+| `fleet.workspaces` | P | Explicit existing workspace labels, also approved and isolated in `launch.workspaces`; never add a folder, trust it or broaden its path. |
+| `inbound.local.launch` (`workspaces`, `permissions`, `agents`, `profiles`, `allowAllLaunch`) | P | `false` or the supported structured selection; `permissions` explicitly `ask`. Show exact approved labels/agent/profile IDs; separately warn and confirm an `allowAllLaunch` change. This sets a ceiling, not a launch or grant. |
+| `inbound.exclude.sessions`, `inbound.exclude.workspaces` | P | Explicit exclusions; validate the entire list, reject over 64 distinct entries rather than silently truncating. Explain that exclusions do not currently constrain messaging, script or HA launches. |
+| `limits.launchesPerOriginPerHour`, `limits.launchesPerMachinePerHour`, `limits.launchAttemptsPerOriginPerHour`, `limits.liveAgentLaunched` | P | Positive whole numbers within existing ceilings 3, 10, 20, 6 respectively. Enabling launch requires the full valid required-limit set, including read-only `limits.agentLaunchedIdleHours`; a missing prerequisite blocks enabling, never auto-populates it. No unlimited interpretation or counter reset. |
+| `limits.fleetPerHour`, `limits.liveFleetWorkers` | P | Positive whole numbers, at most existing hard ceiling 60; show shared route impact, current usage and any temporary raise. No implicit default, clamping or budget reset on save. |
+| `issue.launched`, `issue.adopted`, `outbound.remote`, `outbound.allowAgentLaunchedToLaunch` | R | Parsed but not enforced today. Show actual credential/messaging behavior separately; these values cannot promise to narrow it. |
+| `inbound.local.read/reply/gate/allowAllTargets/coordinationGroups`; all `inbound.remote.*` including `fromMachines` and `launch` | R | Parsed but not read today. Include the nested coordination budgets and launch selections; do not imply remote allowlists, gates or roster enforcement already work. |
+| `resume.roles` | R | Resume remains on HOLD; a role string is not authority. |
+| `limits.maxDepth`, `limits.conversationMessages`, `limits.conversationMinutes`, `limits.perPairPerMinute`, `limits.perTargetPerMinute`, `limits.agentLaunchedIdleHours` | R | Parsed but not enforced by running consumers today. Do not promise loop limits, automatic stopping or rate enforcement from a save. |
+| `limits.raise.fleetPerHour`, `limits.raise.liveFleetWorkers`; derived `HasRaise` and effective expiry | R | Temporary-raise state is inspect-only; expiry is host-stamped, never an app-selected timestamp. |
+| `label`, `links` | R | Label is parsed but not read; links must remain empty in this version. No federation or attribution opt-out is enabled. |
+
+Unknown/future fields, the sample's unimplemented limit keys, and
+`inbound.local.fromMachines` are not new editable paths. Preserve unrelated bytes
+and settings; if the receiver cannot safely preserve them, refuse the transaction.
+The proposed writer rejects duplicate/unknown/wrong-case keys, wrong types,
+out-of-range values and incomplete structured values before commit, even where
+today's file reader falls back, clamps or drops entries. It never uses a fallback
+value as consent to repair a malformed baseline.
+
+**Inspect, draft, review, confirm.** A verified receiver snapshot identifies the
+signed-in account, exact target host device ID and profile, schema/capabilities,
+configured/effective policy, problems, and current full-config revision plus
+monotonic generation. Device names are display only. Do not redirect to a new
+device after re-enrollment or switch profiles behind a draft. The receiver derives
+the baseline from actual stored config, not an app hash or cache; capability,
+authorization and enforcement facts must be verified, not caller-set booleans.
+Drafts run in the person's app, bound to that target/baseline. If that app leaves,
+the draft is discarded or retained privately for explicit reopening and refresh,
+never handed to an agent, another machine or a background sender.
+
+The final confirmation is a host-derived, app-verified summary of exact old/new
+values, effective scope changes, inactive fields, affected routes, enforcement
+gaps, target/account/profile and baseline/generation. It states whether each
+setting applies at the next check or needs a separately approved restart, and
+does not promise to undo actions already admitted. Cancel is selected by default;
+dismissal, timeout and app closure do not submit. Editing any field or changing
+the target/baseline invalidates the summary and requires a fresh confirmation.
+
+**Receiver authority and commit requirements (not implemented here).**
+Reuse the device-signed person-command verification described in
+[person management](../protocol/v1-sessions.md#existing-person-management),
+with the approved roster binding of signer/account/device kind and fresh
+person-presence confirmation over the exact target, old revision/generation,
+bounded patch, summary digest, request ID, expiry and action. Same-account sign-in,
+relay presence, self-declared `kind: app`, an agent envelope or a role label is
+not person proof. Final receiver integration must define and independently
+review that proof/capability binding before any P field becomes writable; this
+note reserves no operation name and accepts no unverified reader.
+
+At commit, recheck current signer authority/revocation, target profile, supported
+field set, person proof/expiry and durable replay binding; re-read actual config
+and compare revision/generation atomically with the write. Revalidate the complete
+candidate with existing policy constraints and applicable remote-management,
+read-only/off/kill and LifecycleGuard boundaries. Never classify an agent as a
+person, weaken a guard, or queue an authority check for later. A refusal leaves
+config unchanged and returns a sanitized reason, not a success-shaped default.
+
+Before mutation, persist an authenticated audit intent with protected old/new
+policy, actor account and signing device ("who"), target device/profile, old/new
+revisions/generations, request/confirmation digest and time. Persist the matching
+terminal outcome after applying/verifying the write and before reporting success.
+Use bounded, replay-safe, crash-reconcilable storage and an independent
+audit witness against whole-store rollback/loss. Missing/full/unverified audit
+refuses; a partial transaction remains visibly unconfirmed and blocks further
+writes until verified reconciliation, never automatic repair or a fresh baseline.
+The receiver owns policy and history in its private profile, not a central VM,
+repository, shared worktree or HA entity; when it leaves, writes stop.
+
+**Completion and undo.** Submission is only pending. Show Applied only after an
+authenticated receiver result binds the request/digest, target, old/new generation,
+durable terminal audit and verified readback of configured/effective values.
+Show remaining enforcement gaps even after Applied. A lost response is
+Unconfirmed, not Failed or Applied; retain the request identity and offer an
+explicit verified history/readback check, never resend with a new ID.
+Offer one-step Undo for a verified applied change, but require a new person
+confirmation of the inverse diff and the current baseline. Undo is another
+audited, guarded transaction, not file restoration, a grant revoke, counter reset
+or credential/trust rollback. If newer edits overlap or the generation changed,
+refuse Undo and preserve its draft for fresh inspection; never overwrite a later
+edit or silently merge. An undo of a narrowing may widen authority and receives
+the same warning/confirmation as any widening.
+
+| Scenario | Required app-visible result and receiver effect |
+|---|---|
+| Supported valid change, exact fresh baseline, current person authority | Explicit confirm; one guarded/audited commit, verified readback, Applied with old/new/who and Undo. No restart, grant or agent action is implied. |
+| Cancel/default, dismissal or confirmation expiry | No submission/write; show Cancelled or keep an unsent draft. Never auto-confirm. |
+| Stale baseline before confirmation/commit | Conflict; no write, retain draft, require explicit refresh/review/reconfirmation. Never rebase consent onto new values. |
+| Device offline before send | Offline, unsent draft retained; no durable remote queue, fallback transport or retry when it reconnects. |
+| Person authority revoked, signer replaced or presence proof expired | Refused; no write. Keep draft only for explicit fresh authorized review; no credential or trust repair. |
+| Capability/version/field unsupported | Read-only with reason; preserve draft if relevant. No legacy setter, shell, file-edit or unverified-reader fallback. |
+| Malformed baseline or candidate, unknown key, oversized list or invalid number | Show validation problem; no write or default/clamp/truncation repair. Keep candidate draft; baseline repair is separate work. |
+| Two people/apps confirm the same generation concurrently | Only one may commit; the loser sees Conflict and retains its draft. No last-writer-wins or silent merge/retry. |
+| Agent/script/connector tries the person path or replays its confirmation | Refused before mutation; no promotion through a grant, app label or cached proof. Exact duplicates never apply twice. |
+| Audit unavailable/full, rollback evidence, crash or disconnect after submission | Refused before intent, otherwise Unconfirmed; preserve evidence and request ID, reconcile explicitly, never infer success or retry the mutation. |
+| Undo after another edit, revocation, offline state or missing before-state | Conflict/refused/offline as appropriate; no restore. Fresh baseline and person confirmation required; unavailable history cannot manufacture an inverse. |
+
+**Non-substitutable boundaries and dependencies.** Editing a policy ceiling is not
+issuing/renewing a grant, accepting workspace/hook/folder trust, changing credentials,
+repairing a kill switch, changing host setup, restarting a host or enabling a rollout.
+Those remain separate authorized flows; no Save button bundles them. This design
+does not enlarge the Phase A No-RDP `agentMessaging.laneDelivery`-only writable
+allowlist in [issue 4834](https://github.com/danswett/agent-bridge/issues/4834);
+that route is also person-only, not an agent-granted policy editor.
+
+The [fleet-grants G7b production verified-reader/adapter integration](fleet-grants.md)
+remains open, with grant UI wiring tracked in
+[PR 3658](https://github.com/danswett/agent-bridge/pull/3658) and
+[PR 3677](https://github.com/danswett/agent-bridge/pull/3677).
+This contract cannot enable **New grant**, satisfy G7 readiness or substitute an
+unverified snapshot/adapter. Live policy editing separately needs accepted
+receiver/person authorization, verified snapshot/capability integration, atomic
+baseline/generation checks, audit/witness/replay and undo implementation, plus
+app scenario tests and independent review. The dormant laneDelivery-only journal
+is prior art, not storage approval for `agents.*` or a shipped policy receiver.
+
 ### 5.2 Allowed actions
 
 | Action | Agent may? | Enforced by |
@@ -772,7 +968,7 @@ are listed separately, off, each with its warning. Until a host is in roster
 | `session.answer`: an approval (Copilot permission, Claude permission, Codex approval) | **Never** | Not in the action set (§4.3), and refused on the pipe for agent connections (`LocalApi.cs:44-47`'s rule kept) |
 | `session.answer`: an `ask_user` or `AskUserQuestion` form | **No in v1** (Q3) | As above. Decision 1 lists read, reply and launch only |
 | `launch.trust.answer` (folder trust, Bypass Permissions warning) | **Never** | Relay person-device only (v1-launch.md:216-219), and not in the action set |
-| `session.stop` | **No in v1** (Q12) | Not in the action set |
+| `session.stop` | **No**; `fleet.end` only for an agent-launched session (Q12, #2741) | Not in the action set; the launch record decides |
 | `attachment.*` | **No in v1** | Not in the action set |
 | `update.*`, `push.*`, `host.*`, `machine.forget`, `pairing.*`, roster ops, settings | **Never** | Not in the action set. Pipe management ops are already refused inside agent sessions |
 
@@ -789,7 +985,9 @@ connector `act` profile, Q26):
 supersedes the idle-only/`notIdle`/no-queue rule below, §5.3's working-only exclusion,
 and AP1's idle-only exit criterion for authorized agent senders on that path (Q35).
 The other guards still apply to the chosen submit key, Enter or Ctrl+Q.
-Hosts without the capability, and the separate AP5-lite profile, retain the old rule.
+Hosts without the capability retain the old rule. The separate AP5-lite profile
+retains it except for the guarded Copilot background-only wait
+([agent-lite.md](../protocol/agent-lite.md#copilot-background-only-wait)).
 
 1. **Base v1: idle only.** It is delivered only while the target is `idle` with no turn running
    (`status: idle`, no `activity.background`, no question). That is re-checked immediately before
@@ -901,6 +1099,14 @@ listing them (Q47):
   see) receives an agent's message **only** if the target's owner approves that exact message
   with presence (§5.7 G), or enabled own-account allow-all targets (§5.7 O). Otherwise it is
   refused. Forced-ask becomes an optimisation (no prompt needed), not the only safety boundary.
+
+**Current AP1 refusal slice:** an `ask` launch flag, even in an authenticated live-process
+record, does not prove (A). The lite target gate and its dispatch/recovery fence default to
+no forced-ask proof and refuse that route as `notReplyTarget` (gate reason
+`forcedAskUnproven`). No production isolation provider is implemented yet. Existing
+person-enabled allow-all target grants are unchanged; no grant is inferred or enabled.
+The narrower v1 [launch contract](agent-launch-scope.md#3-what-an-agent-launch-may-contain)
+still permits personal settings and is not an unattended-reply isolation attestation.
 
 **What isolation has to neutralise.** The table is the inventory that (A) is checked against, not
 a list the host reads one by one:
@@ -1179,6 +1385,11 @@ restart also costs the sender time:
 | `launchesPerOriginPerHour` | 3 | origin session |
 | `launchesPerMachinePerHour` | 10 | target machine, from all agents |
 | reads | 60/min per origin session | `session.read` with a wait counts once per wait |
+
+Launch defaults remain 3/origin/hour and 10/machine/hour; a person can configure
+each up to 60, and the shared live cap from 6 up to 60. Attempts default to 20 and
+can be set up to 120. Invalid agent-launch limits fail closed; existing grants
+remain narrowed by their own caps. See [host tuning](../host-launch.md#tuning-the-limits-2768).
 
 Refusals are `rate-limited` with `retryAfter` seconds. The MCP server surfaces that to the agent
 rather than retrying silently.
@@ -2083,17 +2294,28 @@ unchanged. Only the principal and its source change.
 * The receiving host sets `driver`, `driverFrom` and `userMessageFrom` from the **verified
   principal** (step 5) and its **own roster** (machine name). The envelope's free text and the
   reply's words can't set them.
-* **Relay delivery arms the prompt (AP6a, #3732).** `LiteDeliver` arms the session's driver with the
-  exact framed words it types and a `userMessageLabel` of `"<session> on <machine>"` (or
-    `"script <id>"`), built only from the verified envelope principal (the machine as its envelope
-    names it, until a roster name is wired in), cleaned of brackets, `·` and
-  hidden characters and cut to 64 bytes. The prompt is marked `userMessageFrom=agent` (live
-  `activity` and `session.history` `prompt.from`/`label`) only when the transcript's prompt is those
-  exact words inside the arm window. An arm whose delivery did not go is put back, so an owner who
-  types the same words later is still the owner. Nothing in the text sets or clears it, and the
-  prompt's text is kept as typed, header included. Missing provenance means no field, and clients
-  show the owner's text as typed. The mark is held in memory with the session's turns, as for Home
-  Assistant replies: after a host restart, earlier relayed prompts carry no mark and show as typed.
+* **Relay delivery arms the prompt (AP6, #3732, #3740).** `LiteDeliver` arms the session's driver
+  with the exact framed words it types and a `userMessageLabel` of `"<session> on <machine>"` (or
+  `"script <id>"`), built only from the verified envelope principal (the machine as its envelope
+  names it, until a roster name is wired in), cleaned of brackets, `·` and hidden characters and cut
+  to 64 bytes. The arm is made only once the typing slot is held and the keys are about to go
+  (`ReplyRequest.KeysGoing`), so a delivery that is refused, busy, stale or answered without typing
+  (a signed resend of a request already delivered) never arms, and owner text typed while the slot
+  is awaited is not marked. The prompt is marked `userMessageFrom=agent` (live `activity` and
+  `session.history` `prompt.from`/`label`) only when the transcript's prompt is those exact words
+  inside the arm window. An arm still waiting when the delivery ends other than Delivered (including
+  Unconfirmed or an exception) is put back, but only while it is still the arm that delivery made (a
+  generation check under the driver lock), so an owner who types the same words later is still the
+  owner and a newer arm is never overwritten. Lane deliveries (the queueable lane) are not armed:
+  their prompts show as typed. Nothing in the text sets or clears the mark, and the prompt's text is
+  kept as typed, header included. Clients use the host's `from`/`label` for the agent-coloured
+  sender chip, never the text's claimed sender. Explicit person or untrusted provenance leaves the
+  owner's text unchanged. With both fields absent, only a strict legacy envelope gets a neutral chip
+  explicitly labelled **unverified** (including tooltip and accessible name); its full original text,
+  header included, remains available. That hint is never identity, an agent colour, or an input to
+  scheduling or notification decisions. The mark is held in memory with the session's turns, as for
+  Home Assistant replies: after a host restart, earlier relayed prompts carry no mark and can show
+  only this unverified hint, not verified attribution.
 * **Which display fields are trusted.** Only names from a verified source are shown as identity:
   * the machine name from the receiving host's own roster;
   * for another account, the **GitHub login verified by T2** (§7.11.3), or the **name the
@@ -2476,11 +2698,11 @@ list.
 | | v1 stub | Full design |
 |---|---|---|
 | Envelope | `account` and `target.account` present and checked equal. Any other value is refused with `federation-unsupported` | As §7.3 |
-| Policy | `agents.links` accepted only as `[]`. Anything else is a config error that denies every agent command (fail closed) | Link statements |
+| Policy | `agents.links` accepted only as `[]`. Anything else is a problem in the `agents` section, which refuses what reads the policy (agent grant and script fleet launches, `scripts grant-fleet`, `grants issue`, `fleet.end`, `fleet.resume`, `agent.renew`, an agent's `launch.options`); `agent.send` and Home Assistant launches carry on ([host-config.md](../host-config.md)) | Link statements |
 | Display | `driverFrom.account`, `login` and `federated` defined, never set. Client vectors render a federated sender with the external marker, so the UI exists before it is reachable | Live |
 | Relay | No change | `guest` admission and link records |
 | Projection | Defined in the protocol doc as a named type, unused | Served |
-| Tests | A foreign-account envelope is refused, a non-empty `links` denies, and a federated `driverFrom` renders as external | Full matrix |
+| Tests | A foreign-account envelope is refused, a non-empty `links` is a policy problem that refuses what the Policy row says (no test pins this yet), and a federated `driverFrom` renders as external | Full matrix |
 
 ### 7.10 Full-design slices (after owner approval and a separate security review)
 
@@ -3116,7 +3338,7 @@ grants because both are "not a person".
 | Authenticates as | `AGENT_BRIDGE_TOKEN` + process ancestry on the local pipe (§3.4); its host's channel for remote | Noise static key (full key, not routing id), plus a **key-bound scoped relay credential** for admission (#394, "Grant and enforcement") | Noise static key as a relay guest (§7.3), plus the envelope signature | Noise static key, plus the account token |
 | Grants | read, reply, launch (`ask`) through the owning host, under the target's policy (§5) | **First grant: read-only on one selected host** (§8.6). Nothing else, whatever agents may do | Each side's `expose` scope (§7.4) | design.md §5.6 |
 | Never | Approvals, folder trust, stop, transfer, allow-all, administration | Approvals, folder trust, **any write**, administration, blobs, push, usage, delegation | All of those | Person-only actions need person commands (#391 §7.2) |
-| Lifetime | The session's process, ≤ 7 days (§3.3) | An owner-set grant expiry at the host. Short access credentials renewed by proving the same key, never extending the grant (#394 "Expiry, revocation and failures": ≤ 15 min proposed) | Link expiry (30 days) | Until removed |
+| Lifetime | The session's process; 7 days, renewable by the session (§3.3) | An owner-set grant expiry at the host. Short access credentials renewed by proving the same key, never extending the grant (#394 "Expiry, revocation and failures": ≤ 15 min proposed) | Link expiry (30 days) | Until removed |
 | Revoked by | Process exit, resume, owner at the machine, policy change, expiry (§3.4) | **The owner at the host, even with the relay down**. Also relay revocation of the credential, and roster removal after #55. Closes its channels and subscriptions at once (#394) | Either owner, alone (§7.7) | Roster removal (#391 §6) |
 | Restart and restore | Hash records bound to pid and start time. A session's process can outlive the host, so a store-only restore can leave a restored record matching a live process: the conversation is then `unknown:<machine>` (§8.4), but the restore also undoes an owner's `agents revoke` or narrowed scope while that process runs, a residual of same-user store access (§1.3) | Host store fails closed when unreadable. A restore needs an owner trust reset and re-approval: no automatic reactivation of old grants (#394; #407's store generations) | Statement versions are monotone, and an older version is refused | #391 §6.3 freshness, §7.2 replay floor |
 | Rotation | A new process gets a new credential | A new key is a new enrollment and generation; the old one is revoked | A new link statement version | Remove and re-add |
@@ -3148,7 +3370,7 @@ without it.
 | **Principal and key-purpose separation** | `"agent-bridge agent command v1"` and the host `hostSign` key's purposes (§4.2, §8.5, §8.10 V1-V2) | Connector key purposes: Noise, admission proof, claim proof (#394) | `"agent-bridge link v1"`, link keys | Shared registry, kept by #55 (§8.5) | No (a document and vectors) | Yes: the label registry and negative vectors |
 | **Owner-controlled issuance** | Launch or adoption at the machine (§3.2, §3.5) | Full-key approval at the selected host (#394 steps 1-3) | Link code plus a presence-signed statement on each side | Per kind: #519, #388, #519 | Agents' local issuance: no. Connector production: §8.7. Links: yes (person commands) | Agent issuance: AP1. Connector: disposable hosts only (#407) |
 | **Narrowly scoped host policy**, at one entry point | `agents` policy (§5) | `connector` grant: exact allowlist (§8.6) | `links[].expose` (§7.4) | One host authorization module, extending #407's `RemoteAuthorization`: device kinds #55, connector grants #388, agent policy #519 | The module: no (#407 exists). Its roster-backed lookup: yes | Yes, behind #407's floor on disposable hosts |
-| **Expiry and renewal** | Credential ≤ process, ≤ 7 days | Grant expiry at the host. Access credential ≤ 15 min, renewal by proving the key, no widening (#394) | Link 30 days, statements 24 h freshness | Per kind | No | Design and tests |
+| **Expiry and renewal** | Credential ≤ process; 7 days, renewable by the session (§3.3) | Grant expiry at the host. Access credential ≤ 15 min, renewal by proving the key, no widening (#394) | Link 30 days, statements 24 h freshness | Per kind | No | Design and tests |
 | **Replay and lost-reply rules** | Durable `(add hash, request)` store and `agent.outcome` (§4.4) | Reads are idempotent. Subscriptions recover with snapshot and seq (v1-sessions.md "Channel framing"). Enrollment claims bind request id, key, scope and host, and a lost reply never enrolls twice (#394 steps 3, 5) | As agents | Durable store: #55 (R6). Claim rules: #388 | Durable store: **yes** (R6) | Connector claim design: yes |
 | **Durable revocation and freshness** | Credential deletion (local). Host removal via roster (§4.7) | Host-side grant generations, durable and fail-closed (#407). Relay revocation across every serving deployment (#394). Roster removal after #55 | Unilateral link removal. Peer statement freshness (§7.5) | #55 (roster freshness). #388 (grant and credential revocation). #519 (links) | Roster freshness: yes. Host-side grant revocation: no (#407) | Yes, for host-side grants |
 | **Restart, rotation and rollback** | §8.2 row | §8.2 row: restore requires an owner trust reset | §8.2 row | Per kind, with a common rule (below) | No | Yes |
@@ -3780,8 +4002,10 @@ Each has a recommendation. None is decided by this note.
 11. **Q11. Use the trusted-peer floor (#407) as an interim for cross-machine agent messaging?**
     **Recommended: no.** Decision 4 says wait for the roster, and the floor is for disposable
     evaluation (host-config.md:145-148). It may host AP5's tests on disposable hosts only.
-12. **Q12. May an agent stop a session?** **Recommended: not in v1** (decision 1). Revisit
-    allowing a session to stop sessions *it launched*, which is the useful case.
+12. **Q12. May an agent stop a session?** **Corrected (#2741, owner Nov 16):** yes, but only a
+    session the host's own launch record shows an agent started through the fleet launch route
+    (`fleet.end`, docs/host-launch.md), never a person-started one, and fail closed with no record.
+    `session.stop` itself stays person-only.
 13. **Q13. Read scope within the account.** **Recommended:** the same `Session` a person's device
     gets (decision 2: "any session"), minus `inbound.exclude`. Cross-account uses the projection
     (§7.4).
@@ -3940,7 +4164,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        except for the guarded Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an
@@ -3988,7 +4213,7 @@ Decisions the reviews of `f3559996` asked to make explicit:
 41. **Q41. The workspace-to-repo binding.** **Recommended:** pinned at acceptance by the person,
     by workspace label and path. A remote change suspends the link until the person re-confirms.
     Never derived per message from live git settings (§7.11.5).
-42. **Q42. `credentialDays` and sub-agents.** **Recommended:** 7 days, then one press at the
+42. **Q42. `credentialDays` and sub-agents.** *(Renewal superseded 2026-11-29: the session may renew, §3.3.)* **Recommended:** 7 days, then one press at the
     machine, or a presence-confirmed remote renewal for the same live process with no scope
     increase and no resurrection (§3.3). Sub-agents share the parent session's credential, since they are the
     same process tree and the same principal. The audit records the sub-agent where the host can

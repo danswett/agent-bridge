@@ -1,3 +1,4 @@
+using AgentBridge.Relay;
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -242,7 +243,7 @@ public sealed class RosterFieldsTests
         var w = new Wirer(host);
 
         Assert.Equal("bad-record", await w.PutAsync(host, Record("bbbbbbbbbbbbbbbb")));
-        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 20_000))));
+        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 100_000))));
         Assert.Null(await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 2)));
@@ -250,16 +251,65 @@ public sealed class RosterFieldsTests
     }
 
     [Fact]
-    public async Task RegistryGetAsync_returns_the_machines_then_a_second_read_inside_two_seconds_is_refused_readably()
+    public async Task RegistryGetAsync_returns_the_machines_then_a_read_past_the_socket_burst_is_refused_readably()
     {
-        await using var relay = await TestRelay.StartAsync();
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Time = new FakeTimeProvider(DateTimeOffset.UtcNow));
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
         Assert.Null(await new Wirer(host).PutAsync(host, Record(host.Id)));
         var machines = await host.Relay.RegistryGetAsync(CancellationToken.None);
         Assert.Equal("dev-box", Assert.Single(machines).GetProperty("name").GetString());
+        for (var i = 1; i < RegistryReadLimit.SocketBurst; i++) { await host.Relay.RegistryGetAsync(CancellationToken.None); }
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() => host.Relay.RegistryGetAsync(CancellationToken.None));
         Assert.StartsWith("refused:", e.Message);
+        Assert.Contains("the relay allows one registry read every", e.Message); // the fleet tools match this text
         Assert.Contains("try again in a few seconds", e.Message);
+    }
+
+    // #1396: the socket may burst, then reads at a steady rate; one account's sockets share a ceiling.
+    static async Task<int> ReadsAllowedAsync(Wirer w, Device d, int tries)
+    {
+        var allowed = 0;
+        for (var i = 0; i < tries; i++) { if (!(await w.GetAsync(d)).Any(f => f.TryGetProperty("error", out _))) { allowed++; } }
+        return allowed;
+    }
+
+    [Fact]
+    public async Task A_socket_may_read_its_burst_at_once_and_then_one_token_per_refill_interval()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Time = time);
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        var w = new Wirer(host);
+        Assert.Equal(RegistryReadLimit.SocketBurst, await ReadsAllowedAsync(w, host, RegistryReadLimit.SocketBurst + 5));
+        time.Advance(TimeSpan.FromSeconds(1.0 / RegistryReadLimit.SocketRefillPerSecond));
+        Assert.Equal(1, await ReadsAllowedAsync(w, host, 3));
+    }
+
+    [Fact]
+    public async Task An_idle_socket_never_banks_more_than_its_burst()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Time = time);
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(RegistryReadLimit.SocketBurst, await ReadsAllowedAsync(new Wirer(host), host, RegistryReadLimit.SocketBurst + 5));
+    }
+
+    [Fact]
+    public async Task One_accounts_sockets_share_the_account_ceiling_and_another_account_is_untouched()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Time = time);
+        var perSocket = RegistryReadLimit.SocketBurst;
+        var sockets = new List<Device>();
+        for (var i = 0; i < 4; i++) { sockets.Add(await relay.ConnectAsync(relay.TokenFor(1, "octo"), "box-" + i, "host")); }
+        var total = 0;
+        foreach (var d in sockets) { total += await ReadsAllowedAsync(new Wirer(d), d, perSocket); }
+        Assert.Equal(RegistryReadLimit.AccountBurst, total);
+        await using var other = await relay.ConnectAsync(relay.TokenFor(2, "mona"), "other-box", "host");
+        Assert.Equal(perSocket, await ReadsAllowedAsync(new Wirer(other), other, perSocket));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await ReadsAllowedAsync(new Wirer(sockets[3]), sockets[3], perSocket) > 0);
     }
     [Fact]
     public async Task A_machine_that_leaves_is_not_online_and_one_that_goes_quiet_for_a_minute_loses_its_record()
@@ -306,6 +356,11 @@ public sealed class RosterFieldsTests
         var plainWire = new Wirer(plain);
         var strangerWire = await SubscribedAsync(stranger);
         var put = new Wirer(host);
+        var baseline = await watcher.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Contains("registryStreamV1", watcher.Relay.Capabilities);
+        var generation = Assert.Single(baseline).GetProperty("generation").GetString();
+        Assert.Matches("^[0-9a-f]{16}$", generation!);
+        Assert.Equal(0, baseline[0].GetProperty("revision").GetInt64());
 
         Assert.Null(await put.PutAsync(host, Record(host.Id, seq: 1, name: "first")));
         Assert.Equal("stale", await put.PutAsync(host, Record(host.Id, seq: 1, name: "refused")));
@@ -316,6 +371,10 @@ public sealed class RosterFieldsTests
         Assert.Equal(host.Id, first.GetProperty("machine").GetString());
         Assert.True(first.GetProperty("online").GetBoolean());
         Assert.Equal(["first", "second"], new[] { first, second }.Select(f => f.GetProperty("record").GetProperty("sessions")[0].GetProperty("name").GetString()));
+        Assert.Equal(new long[] { 1, 2 }, new[] { first, second }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.All(new[] { first, second }, f => Assert.Equal(generation, f.GetProperty("generation").GetString()));
+        var unchanged = await stranger.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Equal(0, Assert.Single(unchanged).GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(plainWire.Drain());
         Assert.Empty(strangerWire.Drain());
@@ -347,6 +406,8 @@ public sealed class RosterFieldsTests
             Assert.False(f.GetProperty("online").GetBoolean());
             Assert.Equal(JsonValueKind.Null, f.GetProperty("record").ValueKind);
         });
+        Assert.Equal(new long[] { 3, 4 }, new[] { left, silent }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.Equal(left.GetProperty("generation").GetString(), silent.GetProperty("generation").GetString());
     }
 
     // Counts the relay's one-second sweeper timers; every other call goes to the wrapped clock.
@@ -438,6 +499,55 @@ public sealed class RosterFieldsTests
         Assert.Equal(2, back.GetProperty("record").GetProperty("seq").GetInt64());
     }
 
+    // Stuck-prompt evidence (owner decision A1): a host sends the evidence members only to a relay that says it takes them.
+    [Fact]
+    public async Task The_relay_advertises_that_it_takes_session_evidence_beside_the_session_id_capability()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.SessionEvidence.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
+    }
+
+    // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
+    // any device of the account returns all of them, each machine's session count equal to what that host published.
+    [Fact]
+    public async Task Two_hosts_publish_and_a_reader_on_a_third_device_lists_both_machines_with_their_own_session_counts()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var hostA = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "box-a", "host");
+        await using var hostB = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "box-b", "host");
+        await using var app = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "win", "app");
+        var a = new Wirer(hostA);
+        var b = new Wirer(hostB);
+        var reader = new Wirer(app);
+
+        var recordB = Record(hostB.Id);
+        var sessions = recordB["sessions"]!.AsArray();
+        foreach (var id in new[] { "bbbbbbbbbbbbbbbb", "cccccccccccccccc" })
+        {
+            var extra = JsonNode.Parse(sessions[0]!.ToJsonString())!;
+            extra["id"] = id; extra["node"] = "agent_bridge_" + id;
+            sessions.Add(extra);
+        }
+        Assert.Null(await a.PutAsync(hostA, Record(hostA.Id)));
+        Assert.Null(await b.PutAsync(hostB, recordB));
+
+        var frames = await reader.GetAsync(app);
+
+        var machines = frames.Where(f => f.TryGetProperty("machine", out _)).ToDictionary(f => f.GetProperty("machine").GetString()!);
+        Assert.Equal(new[] { hostA.Id, hostB.Id }.Order(StringComparer.Ordinal), machines.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(1, machines[hostA.Id].GetProperty("record").GetProperty("sessions").GetArrayLength());
+        Assert.Equal(3, machines[hostB.Id].GetProperty("record").GetProperty("sessions").GetArrayLength());
+        Assert.All(machines.Values, m => Assert.True(m.GetProperty("online").GetBoolean()));
+        var known = frames.Single(f => f.TryGetProperty("known", out _)).GetProperty("known").EnumerateArray().Select(k => k.GetProperty("machine").GetString()).ToArray();
+        Assert.Contains(hostA.Id, known);
+        Assert.Contains(hostB.Id, known);
+        Assert.Equal(4, machines.Values.Sum(m => m.GetProperty("record").GetProperty("sessions").GetArrayLength()));
+        Assert.Single(frames.Select(f => f.GetProperty("generation").GetString()).Distinct());
+        Assert.All(frames, f => Assert.Equal(2, f.GetProperty("revision").GetInt64()));
+    }
+
     [Fact]
     public async Task A_forgotten_machine_is_announced_removed_to_the_subscribers_of_its_own_account_only()
     {
@@ -456,6 +566,7 @@ public sealed class RosterFieldsTests
         var removed = await heard.ChangedAsync(f => f.TryGetProperty("removed", out _));
         Assert.Equal(host.Id, removed.GetProperty("machine").GetString());
         Assert.True(removed.GetProperty("removed").GetBoolean());
+        Assert.Equal(3, removed.GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(strangerWire.Drain());
     }

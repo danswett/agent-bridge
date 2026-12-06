@@ -90,9 +90,11 @@ public sealed partial class SettingsViewModel : Observable
     // says nothing on the rows of the host that came back.
     int hostsGone;
 
-    public SettingsViewModel(HostConnection host, HostManager manager, IUpdater updater, IAppAtSignIn appAtSignIn, Func<AppPreferences> prefs, Action<AppPreferences> savePrefs, string appVersion, string defaultRelay, bool relayEditable = true)
+    public SettingsViewModel(HostConnection host, HostManager manager, IUpdater updater, IAppAtSignIn appAtSignIn, Func<AppPreferences> prefs, Action<AppPreferences> savePrefs, string appVersion, string defaultRelay, bool relayEditable = true, TimeProvider? time = null)
     {
+        clock = time ?? TimeProvider.System;
         this.host = host;
+        ScriptCredentials = new ScriptCredentialsModel(host);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
@@ -123,11 +125,18 @@ public sealed partial class SettingsViewModel : Observable
     // Done with such a page: it stops following the host.
     public void Detach()
     {
+        detached = true;
+        setupExpiryGeneration++;
+        setupExpiry?.Dispose();
+        setupExpiry = null;
         trust.Changed -= Refresh;
         host.Changed -= Refresh;
     }
     public string InstalledText => updater.InstalledVersion is { } v ? $"Installed version {v}" : "Not installed (a development copy): updates are off";
     HostStatus? Status => host.Status;
+
+    // Settings > Script credentials (see ScriptCredentialsModel); the page reads it, the host decides.
+    public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
 
     public string HostState => host.State switch
     {
@@ -185,9 +194,47 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     // "Get started": none while the host can't report agents, so it never guesses.
+    SetupSelection? setupChoices;
+    public SetupSelection? SetupChoices
+    {
+        get => setupChoices;
+        set { if (Set(ref setupChoices, value)) { RaiseAll(); } }
+    }
+    public SetupReadiness SetupReadiness => SetupReadinessReducer.Reduce(
+        SetupChoices ?? new([.. Agents.Where(a => a.IsInstalled).Select(a => a.Id)]),
+        HostRunning, Agents, Status?.AgentVerifications ?? [], clock.GetUtcNow(), VerificationUnavailable);
+    public bool CanFinishSetup => SetupReadiness.CanFinish;
     public IReadOnlyList<SetupStep> SetupSteps => !HostRunning ? SetupGuide.Steps(false, [], false)
-        : Agents is { Count: > 0 } rows ? SetupGuide.Steps(true, rows, Status?.Account is not null, Status?.AgentVerifications) : [];
-    public bool ShowSetupSteps => SetupSteps is { Count: > 0 } steps && !steps.All(s => s.Settled);
+        : Agents is { Count: > 0 } rows ? SetupGuide.Steps(true, rows, Status?.Account is not null, Status?.AgentVerifications,
+            SetupChoices, clock.GetUtcNow(), VerificationUnavailable) : [];
+    public bool ShowSetupSteps => SetupSteps.Count > 0 && !CanFinishSetup;
+    ITimer? setupExpiry;
+    int setupExpiryGeneration;
+    bool detached;
+
+    void ScheduleSetupExpiry()
+    {
+        setupExpiry?.Dispose();
+        setupExpiry = null;
+        var generation = ++setupExpiryGeneration;
+        if (detached || !HostRunning) { return; }
+        var now = clock.GetUtcNow();
+        var left = (Status?.AgentVerifications ?? [])
+            .Where(r => r.State is VerificationState.Verified or VerificationState.NeedsAction && r.CheckedAt <= now)
+            .Select(r => SetupReadinessReducer.VerificationLifetime - (now - r.CheckedAt))
+            .Where(remaining => remaining > TimeSpan.Zero).DefaultIfEmpty(Timeout.InfiniteTimeSpan).Min();
+        if (left == Timeout.InfiniteTimeSpan) { return; }
+        setupExpiry = clock.CreateTimer(_ => host.Ui.Post(() =>
+        {
+            if (detached || generation != setupExpiryGeneration) { return; }
+            ScheduleSetupExpiry();
+            Raise(nameof(SetupReadiness));
+            Raise(nameof(CanFinishSetup));
+            Raise(nameof(SetupSteps));
+            Raise(nameof(ShowSetupSteps));
+        }), null, left, Timeout.InfiniteTimeSpan);
+    }
+
     // Where the app's log is (AppLog in the app).
     public Action<string> LogTo { get; init; } = _ => { };
     readonly HashSet<string> loggedRaw = new(StringComparer.Ordinal);
@@ -309,6 +356,40 @@ public sealed partial class SettingsViewModel : Observable
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }
+                await host.RefreshStatusAsync();
+            });
+        }
+    }
+
+    // agentMessaging.scope (docs/design/beta-messaging.md section 3): on is same-person, off is off. Only this person-pressed
+    // control writes it; the host refuses any other caller, and a kill (agentMessaging.remote off) keeps it off, which the
+    // host reports as a refused change. Disabled while the host does not report a scope (an older host).
+    public bool CanChangeAgentMessaging => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.AgentMessagingScope is "same-person" or "off"
+        && Status.Settings.AgentMessagingOffBy is null;
+
+    // What the toggle cannot say itself: loading or an older host is not "off", and a kill that keeps messaging off is named with the key that clears it.
+    public string AgentMessagingStatus => Status is not { } s ? "Checking this machine's setting"
+        : s.Settings.AgentMessagingOffBy == "kill" ? "Off: a kill is recorded on this machine and agentMessaging.remote is not own-account. Only a person at the machine can turn it back on."
+        : s.Settings.AgentMessagingScope switch { "same-person" => "On", "off" => "Off", _ => "Unknown: this host does not report the setting" };
+
+    // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
+    public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public bool AgentMessagingSamePerson
+    {
+        get => Status?.Settings.AgentMessagingScope == "same-person";
+        set
+        {
+            if (!CanChangeAgentMessaging || AgentMessagingSamePerson == value) { return; }
+            var scope = value ? "same-person" : "off";
+            _ = RunAsync(async () =>
+            {
+                if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
+                {
+                    Raise(nameof(AgentMessagingSamePerson));
+                    return;
+                }
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
         }
@@ -648,7 +729,7 @@ public sealed partial class SettingsViewModel : Observable
     public bool Busy
     {
         get => busy;
-        private set { if (Set(ref busy, value)) { Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
+        private set { if (Set(ref busy, value)) { Raise(nameof(CanApproveWorkspace)); Raise(nameof(WorkspaceApprovalAvailability)); Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanChangeAgentMessaging)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
     }
     // The card's Set up follows what the row's would (CanManageAgents), so it is drawn again wherever the rows are.
     void RaiseOffers() { Raise(nameof(AgentOffers)); Raise(nameof(HasAgentOffers)); Raise(nameof(AgentsNavName)); }
@@ -718,6 +799,8 @@ public sealed partial class SettingsViewModel : Observable
         Reconcile();
         Raise(nameof(UpdateStatus));
         Raise(nameof(UpdateAvailable));
+        Raise(nameof(InstallWaitNote));
+        Raise(nameof(HasInstallWaitNote));
         // Changed on its own (a release downloaded in the background, or gone): said to a screen
         // reader once (ui.md §9.1 A6). Settings' own progress and results are its own actions'.
         // While Settings is busy with something else, it is said once Settings is idle (RunAsync):
@@ -806,6 +889,7 @@ public sealed partial class SettingsViewModel : Observable
 
     public void Refresh()
     {
+        RefreshWorkspaceApproval();
         // A setup's result is about the host that ran it: a host gone (stopped, restarted as it said
         // to) takes the rows' notes with it.
         if (!HostRunning) { agentNotes.Clear(); hookResults.Clear(); hostsGone++; }
@@ -819,6 +903,7 @@ public sealed partial class SettingsViewModel : Observable
         if (Volatile.Read(ref pendingEdits) == 0) { trustWanted = null; }
         CaughtUp();
         DrawDevices();
+        ScheduleSetupExpiry();
         RaiseAll();
         OfferGuide();
     }
@@ -833,8 +918,7 @@ public sealed partial class SettingsViewModel : Observable
     void OfferGuide()
     {
         if (!OpenGuideAtFirstLaunch || !prefs().GuidePending || !HostRunning || Agents.Count == 0) { return; }
-        var steps = SetupSteps;
-        if (steps.Any(s => s.Id == "hooks" && s.State == SetupStepState.Done)) { return; }
+        if (Agents.Any(a => a.IsInstalled && (a.Setup == HookSetup.Completed || a.HooksWorking))) { return; }
         GuideWanted?.Invoke();
         savePrefs(prefs() with { GuidePending = false });
     }
@@ -848,7 +932,7 @@ public sealed partial class SettingsViewModel : Observable
     public Task RestartHostAsync() => RunAsync(async () =>
     {
         if (manager.HostInstalled) { await manager.RestartAsync(); }
-        else if (host.State == LinkState.Connected) { await host.CallAsync(HostOps.Restart); }
+        else if (host.State == LinkState.Connected) { await host.CallAsync(HostOps.Restart, new { asked = true }); }
         else { throw new InvalidOperationException($"the host is not beside the app ({manager.Layout.HostExe})"); }
     });
 
