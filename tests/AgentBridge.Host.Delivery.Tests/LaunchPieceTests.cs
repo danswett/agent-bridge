@@ -396,6 +396,99 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Contains("cmd.exe takes at most 8191", problem);
     }
 
+    [Theory]
+    [InlineData(0, 0, true)]
+    [InlineData(25, 512, true)]
+    [InlineData(101, 512, false)]
+    [InlineData(-1, 0, false)]
+    [InlineData(0, -1, false)]
+    public void Session_caps_are_opt_in_and_invalid_caps_refuse_launching(int cpuPercent, int memoryMiB, bool valid)
+    {
+        var (config, problems) = LaunchConfig.Read(JsonSerializer.SerializeToElement(new { sessionCaps = new { cpuPercent, memoryMiB } }));
+        Assert.Equal(valid, config.Enabled);
+        if (!valid) { Assert.NotEmpty(problems); return; }
+        Assert.Equal(new SessionJobCaps(cpuPercent, memoryMiB), config.SessionCaps);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var limits = SessionJob.LimitsFor(config.SessionCaps);
+        Assert.Equal(0x2000u | (memoryMiB > 0 ? 0x200u : 0u), limits.Basic.Flags);
+        Assert.Equal((nuint)(memoryMiB * 1024L * 1024), limits.JobMemory);
+    }
+
+    [WindowsFact]
+    public void A_handed_off_session_keeps_its_job_until_the_last_descendant_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var counts = new Queue<uint>([2, 1, 1, 0]);
+        var pauses = 0;
+        SessionConsole.WaitForSession(() => counts.Dequeue(), () => pauses++);
+        Assert.Empty(counts);
+        Assert.Equal(3, pauses);
+    }
+
+    [WindowsFact]
+    public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
+    {
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
+            "fixture-pipe", true, out _, new SessionJobCaps())!;
+        Assert.DoesNotContain(AppContext.BaseDirectory, plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void The_console_runtime_is_a_complete_versioned_copy_that_survives_package_replacement()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        var cache = Path.Combine(root, "cache");
+        var manifest = """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"lib/agent.dll":{}},"native":{"runtimes/win-x64/native/hostfxr.dll":{},"createdump.exe":{}}}}}}""";
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll", "hostfxr.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), manifest);
+        var image = SessionConsoleImage.Describe(source, cache);
+        using var held = SessionConsoleImage.Prepare(image);
+        using var again = SessionConsoleImage.Prepare(image);
+        Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
+        File.WriteAllText(Path.Combine(source, "agent.dll"), "updated");
+        var next = SessionConsoleImage.Describe(source, cache);
+        Assert.NotEqual(image.Folder, next.Folder);
+        File.Delete(Path.Combine(source, "hostfxr.dll"));
+        Assert.IsType<FileNotFoundException>(Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(() => SessionConsoleImage.Prepare(next))).InnerException);
+        Assert.False(Directory.Exists(next.Folder));
+        foreach (var file in image.Files) { File.Delete(Path.Combine(source, file)); }
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+        Assert.Equal(manifest, File.ReadAllText(Path.Combine(image.Folder, "agent-bridge-host.deps.json")));
+        Assert.Equal("hostfxr.dll", File.ReadAllText(Path.Combine(image.Folder, "hostfxr.dll")));
+    }
+
+    [WindowsFact]
+    public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
+    {
+        var cache = Directory.CreateDirectory(Path.Combine(root, "pruning")).FullName;
+        var current = new SessionConsoleImage.Snapshot(root, Path.Combine(cache, new string('B', 64)), []);
+        var old = Directory.CreateDirectory(Path.Combine(cache, new string('A', 64))).FullName;
+        var exe = Path.Combine(old, "agent-bridge-host.exe");
+        File.WriteAllText(exe, "fixture");
+        using (var starting = File.Open(old + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete))
+        { SessionConsoleImage.Prune(current); Assert.True(Directory.Exists(old)); }
+        using (var live = File.OpenRead(exe))
+        {
+            SessionConsoleImage.Prune(current);
+            Assert.True(Directory.Exists(old));
+        }
+        File.WriteAllText(Path.Combine(old, "busy.dll"), "fixture");
+        using (var busy = File.OpenRead(Path.Combine(old, "busy.dll")))
+        { SessionConsoleImage.Prune(current); Assert.True(!Directory.Exists(old) || File.Exists(exe)); }
+        var abandoned = Directory.CreateDirectory(old + "." + Guid.NewGuid().ToString("N")).FullName;
+        File.WriteAllText(Path.Combine(abandoned, ".copying"), "");
+        Directory.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));
+        var unrelated = Directory.CreateDirectory(Path.Combine(cache, "unrelated")).FullName;
+        var sameVersion = Directory.CreateDirectory(current.Folder + "." + Guid.NewGuid().ToString("N")).FullName;
+        Directory.SetLastWriteTimeUtc(sameVersion, DateTime.UtcNow.AddHours(-2));
+        using var prepared = SessionConsoleImage.Prepare(current);
+        Assert.False(Directory.Exists(sameVersion));
+        Assert.False(Directory.Exists(old));
+        Assert.False(Directory.Exists(abandoned));
+        Assert.True(Directory.Exists(unrelated));
+    }
+
     [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -403,7 +496,8 @@ public sealed class LaunchPieceTests : IDisposable
     public async Task The_console_bootstrap_authenticates_transfers_and_publishes_before_running_or_fails_closed(bool fail)
     {
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
+        var caps = new SessionJobCaps(25, 512);
+        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _, caps)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);
         var published = false;
         using var creation = new SemaphoreSlim(1, 1);
@@ -414,6 +508,7 @@ public sealed class LaunchPieceTests : IDisposable
             {
                 Assert.False(creation.Wait(0));
                 Assert.Equal((plan.Application, plan.CommandLine, true), (client.Application, client.CommandLine, client.Hidden));
+                Assert.Equal(caps, client.Caps);
                 if (fail) { throw new System.ComponentModel.Win32Exception(2); }
                 return identity;
             }, () => Assert.True(published), connect: (address, options) =>

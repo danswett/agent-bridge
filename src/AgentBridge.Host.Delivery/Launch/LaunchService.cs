@@ -1046,6 +1046,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             return Refused(Withdrawn);
         }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"launch {Short(key)}: {e.Message}");
+            return Refused("the session console runtime is unavailable; repair the host installation before retrying");
+        }
         catch (Exception e)
         {
             log($"launch {Short(key)}: failed before the agent was started: {e.Message}");
@@ -1491,6 +1496,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
+                if (e is SessionConsoleUnavailableException) { throw; }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
