@@ -32,6 +32,10 @@ public static partial class LiteAgentSend
         var session = Field(data, "session");
         var text = Field(data, "text");
         var priority = DeliveryPriorityRequest.Read(data);
+        string? request = null;
+        if (data.TryGetProperty("request", out var id) &&
+            (id.ValueKind != JsonValueKind.String || !AgentLiteSender.ValidRequest(request = id.GetString())))
+        { throw new ArgumentException("refused: badRequest: request must be a nonempty lowercase UUID in D format"); }
         // Each agent.send is a new sealed envelope (signed lifetime at most two minutes), so a tool that retries a busy send over
         // minutes may pass the time of its FIRST request and keep it on every retry (#4435). Optional, additive, and only for ordering
         // and display: Unix seconds, at most two minutes ahead and a day old, else ignored (the send goes as if none was given).
@@ -49,7 +53,7 @@ public static partial class LiteAgentSend
         {
             throw new ArgumentException("refused: badText: text must not be blank or hold control characters other than tab, CR and LF");
         }
-        // This local attempt id is not the relay request id, which the sender creates later.
+        // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
         bool written;
@@ -57,7 +61,7 @@ public static partial class LiteAgentSend
         catch (Exception) { throw AuditUnavailable(); }
         if (!written) { throw AuditUnavailable(); }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -92,5 +96,5 @@ public static partial class LiteAgentSend
 public sealed class LiteOffSender : ILiteSender
 {
     public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
-        Task.FromResult(new LiteOutcome(LiteKind.Off, null, ""));
+        Task.FromResult(new LiteOutcome(LiteKind.Off, null, AgentLiteSender.ValidRequest(input.Request) ? input.Request! : ""));
 }

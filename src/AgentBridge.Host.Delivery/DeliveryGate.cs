@@ -333,7 +333,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     Func<Guid, (bool Known, T Value)>? remembered = null, Func<Guid, T, object?, T>? remember = null, bool allowExclusion = false)
 {
     readonly Lock gate = new();
-    readonly Dictionary<Guid, Entry> requests = [];
+    readonly Dictionary<(Guid Key, string? Scope), Entry> requests = [];
 
     sealed class Entry(DeliveryTimeline? timeline)
     {
@@ -354,7 +354,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            return requests.ContainsKey(key);
+            return requests.ContainsKey((key, null));
         }
     }
 
@@ -368,7 +368,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            return requests.TryGetValue(key, out var entry) && Equals(entry.Owner, owner)
+            return requests.TryGetValue((key, null), out var entry) && Equals(entry.Owner, owner)
                 ? entry.Rechecked ?? entry.Outcome.Task : null;
         }
     }
@@ -386,12 +386,15 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     // repeated: how a repeat's outcome is said, applied to every call that is not the one
     // admission, decided under the same lock as the admission.
     public Task<T> Once(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline> timeline, Func<DeliveryTimeline, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null) =>
-        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated);
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null) =>
+        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated, scope);
 
     Task<T> Run(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline>? timeline, Func<DeliveryTimeline?, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null)
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null)
     {
+        if (scope is not null && (remembered is not null || remember is not null))
+            throw new InvalidOperationException("Scoped outcome memory cannot use an unscoped persistence callback.");
+        var identity = (key, scope);
         Entry entry = null!;
         bool repeat = false;
         bool divert = false;
@@ -406,7 +409,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            repeat = requests.TryGetValue(key, out var known);
+            repeat = requests.TryGetValue(identity, out var known);
             if (repeat && foreign is not null && !Equals(known!.Owner, owner)) { divert = true; }
             else
             {
@@ -419,7 +422,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
                         // same request for RememberFor even after a stop that did not happen.
                         return Task.FromResult(blocked is null ? throw new InvalidOperationException("no departure refusal was supplied") : blocked());
                     }
-                    try { entry = known ?? (requests[key] = new Entry(timeline?.Invoke()) { Owner = owner }); }
+                    try { entry = known ?? (requests[identity] = new Entry(timeline?.Invoke()) { Owner = owner }); }
                     catch { delivery?.Dispose(); throw; }
                     if (repeat && recheck is not null && entry.Settled is not null)
                     {

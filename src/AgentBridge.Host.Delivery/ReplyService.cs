@@ -229,6 +229,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             return Refused("request must be a UUID");
         }
+        if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);
@@ -239,10 +240,11 @@ public sealed partial class ReplyService : ISessionReplier
             request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
             // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
             request.Intent == ReplyIntent.Steer);
-        var result = await requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), settled =>
+        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), settled =>
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
-            owner: owner, foreign: () => Task.FromResult(
-                Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")));
+            owner: (key, owner), foreign: () => Task.FromResult(
+                Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")),
+            scope: request.ClaimGeneration is null ? null : source.Get(request.Id)?.Id ?? request.Id);
         // Callback identity alone does not prove that its confirmation still permits disclosing escrow.
         var revoked = authority is not null ? !authority.Current()
             : result.Cleared is { } cleared && request.ClearConfirmation is { } confirmation
@@ -255,9 +257,7 @@ public sealed partial class ReplyService : ISessionReplier
     sealed class KeyTrack
     {
         public bool MayHaveBeenSent;
-        // The host's keys-going callback ran: from then a key may have gone, whatever fails next.
-        public bool KeysGoingFired;
-        public Action? Watch(Action? keysGoing) => keysGoing is null ? null : () => { KeysGoingFired = true; keysGoing(); };
+        public Action Watch(Action? keysGoing) => () => { MayHaveBeenSent = true; keysGoing?.Invoke(); };
     }
 
     async Task<ReplyResult> DeliverAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline)
@@ -266,8 +266,7 @@ public sealed partial class ReplyService : ISessionReplier
         var result = await DeliverCoreAsync(request, key, peer, timeline, track);
         // NoKeysSent only where the code proves no key went: every return before a typing attempt, and an attempt that reports KeysWent false. An
         // exception inside an attempt leaves it MayHaveBeenSent. Never inferred from the refusal or its reason.
-        // A result that already says NoKeysSent (the catch below, which only runs before a key) keeps it.
-        return result with { KeyDisposition = track.MayHaveBeenSent && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
+        return result with { KeyDisposition = track.MayHaveBeenSent ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
     }
 
     async Task<ReplyResult> DeliverCoreAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline, KeyTrack track)
@@ -301,7 +300,6 @@ public sealed partial class ReplyService : ISessionReplier
             { return Refused("retry fencing is supported only for Copilot and Claude"); }
             if (!gate.TryClaim(session.Id, key)) { return Busy(); }
             Claim? claim = null;
-            var keysWent = false;
             try
             {
                 if (session.Question is { } asking) { return Asking(asking); }
@@ -311,11 +309,10 @@ public sealed partial class ReplyService : ISessionReplier
                     (claim, var problem) = attachments!.Claim(peer, refs);
                     if (problem is not null) { return Refused(problem); }
                 }
-                track.MayHaveBeenSent = true;   // from here a key could go; an attempt that reports KeysWent false narrows it again
                 var outcome = session.Agent == AgentKind.Copilot
-                    ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request, value => cleared = value)
+                    ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
+                        request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; })
                     : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox);
-                keysWent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
                 typed = outcome.Typed!;
@@ -333,7 +330,7 @@ public sealed partial class ReplyService : ISessionReplier
                 // copies go, and the attachments stay for another try.
                 if (claim is not null)
                 {
-                    if (keysWent) { attachments!.Consume(claim); }
+                    if (track.MayHaveBeenSent) { attachments!.Consume(claim); }
                     else { attachments!.Release(claim); }
                 }
                 gate.Release(session.Id, key);
@@ -341,9 +338,12 @@ public sealed partial class ReplyService : ISessionReplier
         }
         catch (Exception e)
         {
-            // Only reached before anything was typed: CopilotAsync owns its own failures
-            // once a key may have gone.
-            return Failed(AnswerOutcome.Refused, $"reply {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e) with { Cleared = cleared, KeyDisposition = track.KeysGoingFired ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
+            var phase = track.MayHaveBeenSent ? "after keys may have been sent" : "before typing";
+            return Failed(track.MayHaveBeenSent ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused,
+                $"reply {key.ToString()[..8]} to {Short(request.Id)} failed {phase}", e) with
+            {
+                Cleared = cleared,
+            };
         }
 
         // The session is free again once the keys have gone: a question it asks next can be

@@ -307,6 +307,21 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, r.Link.Opened);
     }
 
+    [Theory]
+    [InlineData("before")]
+    [InlineData("signing")]
+    [InlineData("no-key")]
+    public async Task Messaging_off_keeps_the_caller_id_so_the_failure_can_be_correlated(string when)
+    {
+        using var r = new Rig();
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        r.Mode.On = when != "before";
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => { r.Mode.On = false; return when == "no-key" ? null : r.Signer; }, OwnStatic);
+        var o = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        Assert.Equal((LiteKind.Off, "off", request), (o.Kind, o.Code, o.Request));
+        Assert.Equal(0, r.Link.Opened);
+    }
+
     [Fact]
     public async Task A_device_id_names_only_that_host_never_another_host_whose_name_looks_like_it()
     {
