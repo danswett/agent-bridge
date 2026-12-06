@@ -120,6 +120,25 @@ A worker's depth or requested role alone never establishes coordinator authority
 Today's `RoleFor` still strips coordinator roles from agent launches, so actual
 depth-one successor inheritance remains unavailable until its separate slice.
 
+## Home Assistant fleet-route refusal
+
+The HA connector re-reads `agents.fleetRoleLaunch.enabled` for each launch, at
+admission and again just before dispatch, so a request queued behind discovery or
+another start cannot outlive a policy change. When
+enabled, it refuses explicit builder/reviewer roles, configured lead roles,
+known `sessionRole` markers and resumes with any retained fleet/role provenance
+(an ordinary resume never erases an earlier fleet marker),
+before either the audited launcher or its legacy no-audit fallback. The result
+is `refused`, code `ha-fleet-launch-disabled`, with a note directing the caller
+to the native route. Names, prompts and display-only roles are not identity.
+Unreadable or malformed policy refuses identifiable fleet requests with
+`ha-fleet-launch-policy-unavailable` and logs the policy problem. While either
+refusal applies, a resume whose fleet provenance cannot be read is refused with
+`ha-fleet-launch-provenance-unavailable`. Each note Home Assistant shows ends
+with its code. Valid disabled
+policy and non-fleet HA requests retain their existing launch behavior.
+This restriction grants no native authority and enables no native ingress.
+
 ## Fleet-wide state and succession
 
 One switch in the app or phone revokes launch, end and successor authority.
