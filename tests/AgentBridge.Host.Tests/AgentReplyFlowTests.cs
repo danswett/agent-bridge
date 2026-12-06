@@ -346,7 +346,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, going);
         Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, late.KeyDisposition);
     }    [Fact]
-    public async Task A_Claude_reply_whose_fence_fails_inside_the_injector_is_stale_and_one_with_a_handoff_is_refused()
+    public async Task A_Claude_reply_whose_fence_fails_is_stale_and_a_strict_handoff_waits_for_idle()
     {
         console.Rows = ClaudeIdle();
         var current = true;
@@ -355,7 +355,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Stale, (await (replier ??= Replier()).ReplyAsync(stale, Peer)).Outcome);
         Assert.Empty(console.Plans);
 
-        var handoff = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", StillCurrent = () => true, HandoffText = () => "x" };
+        var handoff = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", RequireIdle = true, StillCurrent = () => true, HandoffText = () => throw new InvalidOperationException("must not reserve while busy") };
         Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(handoff, Peer)).Outcome);
         Assert.Empty(console.Plans);
     }
@@ -744,6 +744,208 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
 
     // ---- Codex ----
 
+    [Theory]
+    [InlineData(ClaudeId, "Please test Enter to confirm")]
+    [InlineData(CodexId, "Would you like to review this change?")]
+    public async Task A_lane_handoff_accepts_dialog_phrases_only_inside_its_reserved_input(string id, string phrase)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        console.Rows[2] = "Previous output: " + phrase;
+        var frame = phrase + new string('x', 110);
+        var typed = ""; var reserved = 0;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(),
+            Text = "not reserved", RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true,
+            HandoffText = () => { reserved++; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(frame, typed);
+        Assert.Equal(1, reserved);
+        Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
+    }
+    [Theory]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    public async Task An_urgent_lane_handoff_ignores_output_and_spinner_redraws_outside_the_unchanged_composer(string id, bool afterTyping)
+    {
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, second++));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Working, source.Get(id)!.Status);
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        void Redraw()
+        {
+            console.Rows[2] = "Unrelated output quotes: Enter to confirm / Would you like to review";
+            console.Rows[^1] += " · spinner changed";
+        }
+        if (!afterTyping) { console.BeforeInject = Redraw; }
+        var frame = "reserved urgent message"; var typed = ""; var reserved = 0;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+            else if (afterTyping) { console.BeforeInject = Redraw; }
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(),
+            Text = frame, RequireEmptyBox = true, StillCurrent = () => true,
+            HandoffText = () => { reserved++; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(1, reserved);
+        Assert.Equal(frame, typed);
+        Assert.Equal(2, console.Plans.Count);
+    }
+    [Theory]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    [InlineData(ClaudeId, false, "raw-turn")]
+    [InlineData(CodexId, false, "raw-turn")]
+    [InlineData(ClaudeId, true, "raw-turn")]
+    [InlineData(CodexId, true, "raw-turn")]
+    [InlineData(ClaudeId, true, "wrapped-draft")]
+    [InlineData(CodexId, true, "wrapped-draft")]
+    [InlineData(CodexId, false, "empty-footer")]
+    [InlineData(ClaudeId, true, "paragraph-draft")]
+    [InlineData(CodexId, true, "paragraph-draft")]
+    [InlineData(ClaudeId, true, "paragraph-before")]
+    [InlineData(CodexId, true, "paragraph-before")]
+    public async Task A_lane_handoff_blocks_dialogs_turns_and_input_boundary_changes_before_any_write(string id, bool afterTyping, string change = "dialog")
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        void Dialog()
+        {
+            if (change == "paragraph-draft") { console.Rows.InsertRange(id == ClaudeId ? 6 : 5, ["", "foreign first paragraph", "", "foreign second paragraph"]); }
+            else if (change == "paragraph-before") { console.Rows.InsertRange(id == ClaudeId ? 5 : 4, [id == ClaudeId ? "> foreign first paragraph" : "› foreign first paragraph", ""]); }
+            else if (change == "wrapped-draft") { console.Rows[id == ClaudeId ? 6 : 5] = "unexpected wrapped draft"; }
+            else { console.Rows[^1] = change == "raw-turn" ? "eSc To InTeRrUpT" : change == "empty-footer" ? "spinner without empty-box evidence" : "eNtEr To CoNfIrM · eSc To CaNcEl"; }
+        }
+        if (!afterTyping) { console.BeforeInject = Dialog; }
+        console.OnInject = plan =>
+        {
+            console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)) : CodexIdle(Typed(plan));
+            if (change is "paragraph-draft" or "paragraph-before") { Dialog(); }
+            else { console.BeforeInject = Dialog; }
+        };
+        var frame = id == ClaudeId ? "Please test Enter to confirm" : "Would you like to review this change?";
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.Equal(afterTyping ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(afterTyping ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+        Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
+    }
+    [Theory]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var reserved = 0; var typed = "";
+        var frame = "journal envelope q1" + new string('x', 110);
+        console.OnInject = plan =>
+        {
+            Assert.Equal(1, reserved);
+            typed += Typed(plan);
+            Assert.StartsWith(typed, frame);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            var lines = typed.Chunk(8).Select(chars => new string(chars)).ToArray();
+            var row = id == ClaudeId ? 5 : 4;
+            console.Rows[row] = (id == ClaudeId ? "> " : "› ") + lines[0];
+            console.Rows.InsertRange(row + 1, lines.Skip(1));
+            if (record && plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+        };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "not the reserved words",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved++; return frame; } };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.Equal(record ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(1, reserved);
+        Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
+        Assert.Equal(frame, typed);
+        Assert.Equal(0, Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None).EnterDelayMs);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
+    }
+    [Theory]
+    [InlineData(ClaudeId, "authority", true)]
+    [InlineData(CodexId, "authority", true)]
+    [InlineData(ClaudeId, "generation", true)]
+    [InlineData(CodexId, "generation", true)]
+    [InlineData(ClaudeId, "dialog", true)]
+    [InlineData(CodexId, "dialog", true)]
+    [InlineData(ClaudeId, "turn", true)]
+    [InlineData(CodexId, "turn", true)]
+    [InlineData(ClaudeId, "late-dialog", true)]
+    [InlineData(CodexId, "late-dialog", true)]
+    [InlineData(ClaudeId, "draft")]
+    [InlineData(CodexId, "draft")]
+    [InlineData(ClaudeId, "authority")]
+    [InlineData(CodexId, "authority")]
+    [InlineData(ClaudeId, "generation")]
+    [InlineData(CodexId, "generation")]
+    [InlineData(ClaudeId, "turn")]
+    [InlineData(CodexId, "turn")]
+    public async Task A_lane_handoff_rechecks_safety_before_and_after_typing(string id, string change, bool afterTyping = false)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle(change == "draft" ? "private draft" : "") : CodexIdle(change == "draft" ? "private draft" : null);
+        var current = true; var reserved = 0;
+        void Change()
+        {
+            if (change == "authority") { current = false; }
+            if (change == "generation") { f.Processes.Run(id == ClaudeId ? AgentKind.Claude : AgentKind.Codex, id == ClaudeId ? 300 : 400, startedAt: Fixture.T0.AddHours(1)); }
+            if (change == "dialog") { console.Rows = id == ClaudeId ? ClaudePermission() : CodexApproval(); }
+            if (change == "late-dialog") { console.BeforeInject = () => console.Rows[^1] = "Enter to confirm · esc to cancel"; }
+            if (change == "turn")
+            {
+                Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.User("new turn", second++) : Codex.Event(new { type = "task_started" }, second++));
+                source.RefreshAsync().GetAwaiter().GetResult();
+            }
+        }
+        console.AfterRead = _ => { if (!afterTyping && change is "authority" or "generation") { Change(); } };
+        console.OnInject = plan => { console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)) : CodexIdle(Typed(plan)); Change(); };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () =>
+            {
+                reserved++;
+                if (!afterTyping && change == "turn") { Change(); }
+                return new string('x', 110);
+            } };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(afterTyping ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(afterTyping || change == "turn" ? 1 : 0, reserved);
+        if (!afterTyping) { Assert.Empty(console.Plans); return; }
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.All(Assert.Single(console.Plans).Plan.Sends, send => Assert.Equal(SubmitKey.None, send.Submit));
+        Assert.Equal(id == ClaudeId ? 100 : 110, Typed(console.Plans[0].Plan).Length);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Single(console.Plans);
+    }
     [Fact]
     public async Task A_Codex_reply_is_typed_into_its_empty_input_box_and_delivered_once_its_rollout_records_the_same_words()
     {
@@ -970,7 +1172,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             // As the real injector: a fence that fails stops the keys before any are typed.
             if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
             var rows = Rows;
-            if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)))
+            if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
