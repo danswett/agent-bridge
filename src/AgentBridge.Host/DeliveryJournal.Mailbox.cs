@@ -30,22 +30,27 @@ public sealed partial class DeliveryJournal
     // UUIDs named by damaged mailbox history: never read as absent, so never re-admitted, typed or moved on.
     readonly HashSet<string> held = new(StringComparer.Ordinal);
     int mailboxRejected;
+    // A rejected record's UUID is unauthenticated, so the UUID it replaced is unknown: after replay any
+    // rejection refuses every new mailbox or typed route and holds every unread entry.
+    bool mailboxDamaged;
 
     internal MailboxEntry[] Mailbox(string? session = null)
     {
         lock (gate) { return mailbox.Values.Where(e => session is null || e.Accepted.Session == session).OrderBy(e => e.M).ToArray(); }
     }
 
-    // Null for an unrouted UUID; true only when its mailbox record binds this target, class, sender, account and body.
+    // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
     internal bool? SameOffer(DeliveryQueueItem item, string senderClass)
     {
         lock (gate)
         {
             var id = item.Request.ToString("D");
             if (held.Contains(id)) { return false; }
-            if (!mailbox.TryGetValue(id, out var e)) { return Find(item.Request) is null ? null : false; }
-            return e.Accepted.Session == item.Target && e.Class == senderClass && e.Accepted.Mailbox!.SenderId == item.Sender.Id &&
-                e.Accepted.Mailbox.Account == item.Account && Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
+            if (!mailbox.TryGetValue(id, out var e)) { return mailboxDamaged || Find(item.Request) is not null ? false : null; }
+            var f = e.Accepted.Mailbox!;
+            return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
+                f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
+                Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
         }
     }
 
@@ -106,8 +111,14 @@ public sealed partial class DeliveryJournal
     {
         // An open batch is a crash cut, unless damage elsewhere may have been its commit record.
         if (mailboxRejected > 0) { Hold(openBatches.Values.SelectMany(b => b).Select(x => x.Header.Id)); }
+        mailboxDamaged = mailboxRejected > 0;
+        // A rejected terminal may have closed any entry, so no unread entry can be trusted as unread.
+        if (mailboxDamaged) { Hold(mailbox.Keys.ToArray()); }
         if (mailbox.Count > 0 || mailboxRejected > 0 || openBatches.Count > 0)
-        { log($"mailbox replay: messages={mailbox.Count}, uncommitted batches={openBatches.Count}, held={held.Count}"); }
+        {
+            log($"mailbox replay: messages={mailbox.Count}, uncommitted batches={openBatches.Count}, held={held.Count}" +
+                (mailboxDamaged ? "; damaged history refuses new routes" : ""));
+        }
         openBatches.Clear();
     }
 
@@ -119,7 +130,9 @@ public sealed partial class DeliveryJournal
 
     internal bool Routed(Guid id) { lock (gate) { return Mailed(id.ToString("D")) || Find(id) is not null; } }
 
-    bool Mailed(string id) => mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
+    internal bool MailboxDamaged { get { lock (gate) { return mailboxDamaged; } } }
+
+    bool Mailed(string id) => mailboxDamaged || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
     static string Canon(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id;

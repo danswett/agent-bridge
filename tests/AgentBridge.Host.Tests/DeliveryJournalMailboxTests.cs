@@ -36,6 +36,8 @@ public sealed class DeliveryJournalMailboxTests
         Assert.False(journal.SameOffer(agent with { Body = "other words" }, "agent"));
         Assert.False(journal.SameOffer(agent with { Account = "other" }, "agent"));
         Assert.False(journal.SameOffer(agent, "owner"));
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { Id = 43 } }, "agent"));
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddTicks(1) } }, "agent"));
         Assert.Null(journal.SameOffer(Item(), "agent"));
         Assert.Throws<InvalidOperationException>(() => Accept(journal, agent));
         Assert.Equal(2, lines.Count);
@@ -95,6 +97,33 @@ public sealed class DeliveryJournalMailboxTests
         Assert.Throws<IOException>(() => Accept(failing, Item()));
         Assert.True(failing.Uncertain);
         Assert.Throws<InvalidOperationException>(() => Accept(failing, Item()));
+    }
+
+    [Fact]
+    public void A_damaged_uuid_cannot_hide_the_original_so_damaged_history_refuses_all_new_routes()
+    {
+        var a = Item(); var b = Item();
+        using (var journal = Journal()) { Accept(journal, a); Accept(journal, b); }
+        var forged = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(lines[0]).Replace(a.Request.ToString("D"), Guid.NewGuid().ToString("D")));
+        using var reopened = Journal([forged, lines[1]]);
+        Assert.False(reopened.SameOffer(a, "agent"));
+        Assert.Throws<InvalidOperationException>(() => Accept(reopened, a));
+        Assert.Throws<InvalidOperationException>(() => Typed(reopened, a));
+        Assert.Throws<InvalidOperationException>(() => Accept(reopened, Item()));
+        Assert.Equal(["held"], States(reopened));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(b.Request, "read")]));
+    }
+
+    [Fact]
+    public void A_damaged_uuid_on_a_committed_read_cannot_revive_the_message_for_a_second_read()
+    {
+        var a = Item(); var b = Item();
+        using (var journal = Journal()) { Accept(journal, a); Accept(journal, b); journal.CommitMailbox("s1", [new(a.Request, "read")]); }
+        var forged = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(lines[3]).Replace(a.Request.ToString("D"), Guid.NewGuid().ToString("D")));
+        using var reopened = Journal([.. lines.Take(3), forged, lines[4]]);
+        Assert.Equal(["held", "held"], States(reopened));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(a.Request, "read")]));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(b.Request, "dropped", "purged")]));
     }
 
     [Fact]

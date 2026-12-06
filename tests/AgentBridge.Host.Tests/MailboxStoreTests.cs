@@ -99,6 +99,27 @@ public sealed class MailboxStoreTests : IDisposable
         Assert.Empty(blobs);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_held_payload_from_damaged_acceptance_history_keeps_the_store_full_after_restart(bool appendThrew)
+    {
+        var first = Item();
+        var caps = new MailboxCaps(MailboxStore.Charge(first), 0, 0);
+        using (var journal = Journal(append: b => { lines.Add(b); if (appendThrew) { throw new IOException("torn"); } }))
+        {
+            var store = Store(journal, caps);
+            if (appendThrew) { Assert.Throws<IOException>(() => store.Accept(first, "agent", "normal")); }
+            else { Assert.Equal(MailboxAdmission.Queued, store.Accept(first, "agent", "normal")); }
+        }
+        var forged = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(lines[0]).Replace("\"agent\"", "\"owner\""));
+        using var restarted = Journal([forged]);
+        var count = lines.Count;
+        Assert.Equal(MailboxAdmission.StoreFull, Store(restarted, caps).Accept(Item(), "agent", "normal"));
+        Assert.Equal((count, true, 1), (lines.Count, blobs.ContainsKey(first.Request), blobs.Count));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(folder, "mailbox"), "*.pending"));
+    }
+
     [Fact]
     public void A_stale_or_damaged_index_is_rebuilt_from_the_journal_and_never_trusted()
     {
