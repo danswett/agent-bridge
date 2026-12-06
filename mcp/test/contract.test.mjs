@@ -69,7 +69,7 @@ async function fakeHost(spec) {
     });
   });
   await new Promise((resolve) => server.listen(listen, resolve));
-  return { env: id, seen, close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }) };
+  return { env: listen, seen, close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }) };
 }
 
 async function connect(spec) {
