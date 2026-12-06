@@ -38,25 +38,17 @@ rebind plus durable accounting, replay fencing and the existing dispatch gates.
 
 ### Durable accounting core prerequisite
 
-`FleetRoleAccounting` is an inert receiver-owned store. An exclusive receiver file
-lock encloses cap admission, replay and transitions. A flushed staged snapshot is
-committed by its digest in the existing anchored `fleet.role.accounting` launch
-history, then promoted; restart recovers an audited staged update and never resets
-missing, changed or rolled-back state. The first-grant rebind preserves that digest.
-Pending/uncertain entries retain hourly and live capacity. Confirmed exact targets
-spend hourly capacity even after exit; only proven no-start refunds both budgets.
-Caller/process and payload bindings fence replay; backwards time refuses.
-The bounded 4096-request/4-MiB store refuses when full rather than dropping replay
-bindings. Audited compaction plus an ingress-enforced replay horizon is a required
-follow-up before activation: without it, the lifetime bound eventually blocks all
-new requests, and resetting state is not a recovery. Subject credentials are
-hashed, never stored as text.
-
-This is the first slice of [5586](https://github.com/danswett/agent-bridge/issues/5586),
-not launch availability. The trusted adapter must still compose authorization,
-`GateLaunchAudit`, dispatch rechecks and exact no-start/process-exit evidence around
-this store before any ingress activates. Account/seat policy and succession remain
-separate; no live flag, grant, key or ACL policy changes here.
+`FleetRoleAccounting`, the first slice of [5586](https://github.com/danswett/agent-bridge/issues/5586), is an inert
+receiver-owned store under an exclusive file lock. Each flushed staged snapshot is committed by digest in launch
+history, whose head its first snapshot anchors, then promoted; restart recovers an audited staged update and never
+resets missing, changed, rolled-back or unanchored state, and the first-grant rebind keeps the digest. Pending and
+started launches hold live capacity, confirmed targets keep hourly spend after exit, and only proven no-start refunds
+both. Caller and payload bindings fence replay. Backwards time refuses; refusals record the clock at most once a minute
+and exact replays write nothing. Subjects are hashed. The 4096-request/4-MiB store keeps 256 bytes per pending launch
+for its transition and refuses when full rather than drop bindings; audited compaction with an ingress replay horizon,
+covering the 16-MiB launch history, must land before activation (resetting is not recovery). The trusted adapter must
+still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
+flag, grant, key, ACL, seat or succession policy changes.
 
 ## Contract
 

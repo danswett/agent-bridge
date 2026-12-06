@@ -22,7 +22,8 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
     };
     readonly TimeProvider clock = time ?? TimeProvider.System;
     internal Action<int>? Step { get; init; }
-    const int MaxRequests = 4096, MaxBytes = 4 * 1024 * 1024;
+    internal int MaxBytes { get; init; } = 4 * 1024 * 1024;
+    const int MaxRequests = 4096;
     string PathFor(string suffix) => Path.Combine(audit.Profile, "fleet-role-accounting." + suffix);
     static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     static bool Digest(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
@@ -42,26 +43,31 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             || caller.Chain.Any(c => c is null || c.Length > AgentAuditLog.MaxField)) { return new("bad-argument"); }
         var principal = AgentProtocol.Principal(caller.Subject.SourceHost, caller.Subject.Session);
         var subject = Hash(JsonSerializer.SerializeToUtf8Bytes(caller.Subject, Json));
+        var candidate = new FleetRoleReservation(request.Request, principal, subject, binding,
+            caller.RecordedCoordinatorRole, caller.Chain.ToArray(), request.Role, default, "pending");
         return Run((state, now) =>
         {
             var previous = state.Reservations.SingleOrDefault(r => r.Request == request.Request);
-            if (previous is not null)
-            {
-                return (state, previous.Principal == principal && previous.SubjectBinding == subject
-                    && previous.Binding == binding && previous.Role == request.Role
-                    && previous.CallerRole == caller.RecordedCoordinatorRole
-                    ? new("duplicate", previous) : new("binding"));
-            }
-            if (state.Reservations.Length >= MaxRequests) { return (state, new("full")); }
+            if (previous is not null && previous.Principal == principal && previous.SubjectBinding == subject
+                && previous.Binding == binding && previous.Role == request.Role
+                && previous.CallerRole == caller.RecordedCoordinatorRole) { return (state, new("duplicate", previous)); }
+            // Refusals record the clock high-water mark at most once a minute; exact replays stay write-free.
+            if (previous is not null) { return (Observe(state, now), new("binding")); }
+            if (state.Reservations.Length >= MaxRequests) { return (Observe(state, now), new("full")); }
             if (state.Reservations.Count(r => r.State is "pending" or "started") >= policy.LivePerMachine
                 || state.Reservations.Count(r => r.Principal == principal && r.State != "no-start"
                     && now - r.AdmittedAt < TimeSpan.FromHours(1)) >= policy.LaunchesPerCallerPerHour)
-            { return (state, new("cap")); }
-            var row = new FleetRoleReservation(request.Request, principal, subject, binding, caller.RecordedCoordinatorRole,
-                caller.Chain.ToArray(), request.Role, now, "pending");
-            return (state with { ObservedAt = now, Reservations = [.. state.Reservations, row] }, new("none", row));
-        });
+            { return (Observe(state, now), new("cap")); }
+            var row = candidate with { AdmittedAt = now };
+            var next = state with { ObservedAt = now, Reservations = [.. state.Reservations, row] };
+            // Each pending row keeps room for its own Confirm or NoStart (a target adds about 140 bytes).
+            return JsonSerializer.SerializeToUtf8Bytes(next, Json).Length
+                + 256L * next.Reservations.Count(r => r.State == "pending") > MaxBytes
+                ? (Observe(state, now), new("full")) : (next, new("none", row));
+        }, candidate);
     }
+
+    static State Observe(State state, DateTimeOffset now) => now - state.ObservedAt >= TimeSpan.FromMinutes(1) ? state with { ObservedAt = now } : state;
 
     internal FleetRoleAccountingResult Confirm(Guid request, StopTarget target) => Change(request, row =>
         !Target(target) || row.State is not ("pending" or "started")
@@ -87,7 +93,8 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
                     Reservations = state.Reservations.Select(r => r.Request == request ? next : r).ToArray() }, new("none", next));
         });
 
-    FleetRoleAccountingResult Run(Func<State, DateTimeOffset, (State State, FleetRoleAccountingResult Result)> change)
+    FleetRoleAccountingResult Run(Func<State, DateTimeOffset, (State State, FleetRoleAccountingResult Result)> change,
+        FleetRoleReservation? refused = null)
     {
         try
         {
@@ -103,14 +110,14 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             if (now < state.ObservedAt) { return new("clock"); }
             var (next, result) = change(state, now);
             if (ReferenceEquals(next, state)) { return result; }
-            var row = result.Reservation ?? throw new IOException("missing accounting attribution");
+            var row = result.Reservation ?? refused ?? throw new IOException("missing accounting attribution");
             var bytes = JsonSerializer.SerializeToUtf8Bytes(next, Json);
             if (bytes.Length > MaxBytes) { return new("full"); }
             DeviceMacFile.Write(PathFor("pending"), bytes, audit.Say);
             Step?.Invoke(1);
             // The audit digest is the commit point: a crash afterwards must recover this snapshot.
             if (!audit.Append(new("local", row.Request.ToString("D"), row.Principal, row.Chain,
-                "fleet.role.accounting", Hash(bytes), row.State)
+                "fleet.role.accounting", Hash(bytes), result.Problem == "none" ? row.State : result.Problem)
                 { RoleAuthorization = new(LaunchProtocol.Launch, row.CallerRole, "unknown", row.Role,
                     row.Target?.Session, null, null) }))
             { throw new IOException("accounting audit unavailable"); }
@@ -154,7 +161,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
         return state;
     }
 
-    static byte[]? Read(string path)
+    byte[]? Read(string path)
     {
         Plain(path);
         try

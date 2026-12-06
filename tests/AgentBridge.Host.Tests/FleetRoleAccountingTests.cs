@@ -21,36 +21,28 @@ public sealed class FleetRoleAccountingTests : IDisposable
     static readonly StopTarget Target = new("22222222-2222-4222-8222-222222222222", new(43, DateTimeOffset.UnixEpoch));
     static FleetRoleRequest Request() => new(Guid.NewGuid(), LaunchProtocol.Launch, "builder");
     AgentAuditLog Audit() => new(folder, clock, messages.Add) { DeviceKey = key };
-    FleetRoleAccounting Store(Action<int>? step = null, TimeProvider? time = null) => new(Audit(), time ?? clock) { Step = step };
+    FleetRoleAccounting Store(Action<int>? step = null, TimeProvider? time = null, int limit = 4 << 20) =>
+        new(Audit(), time ?? clock) { Step = step, MaxBytes = limit };
+    string Bin => Path.Combine(folder, "fleet-role-accounting.bin");
+    void Commit(string outcome) => Assert.True(Audit().Append(new("local", Guid.NewGuid().ToString("D"),
+        AgentProtocol.Principal(Caller.Subject.SourceHost, Caller.Subject.Session), [], "fleet.role.accounting",
+        Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Bin))).ToLowerInvariant(), outcome)));
     sealed class FixedClock(DateTimeOffset now) : TimeProvider { public override DateTimeOffset GetUtcNow() => now; }
     static string Binding(char c = 'a') => new(c, 64);
     public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
 
     [Fact]
-    public void Pending_and_confirmed_launches_keep_live_capacity_and_hourly_spend_across_restart()
+    public void Pending_and_started_launches_keep_live_capacity_until_exact_exit_and_proven_no_start_refunds_both_budgets()
     {
         var request = Request();
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
         clock.Advance(TimeSpan.FromHours(2));
         Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
         Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
         Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-        Assert.Equal("none", Store().Exited(request.Request, Target).Problem);
-        Assert.Equal("none", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-    }
-
-    [Fact]
-    public void Exact_exit_releases_only_live_capacity_and_proven_no_start_refunds_both_budgets()
-    {
-        var request = Request();
-        Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
         Assert.Equal("binding", Store().Exited(request.Request, Target with { ProcessInstance = new(43, clock.GetUtcNow()) }).Problem);
         Assert.Equal("binding", Store().NoStart(request.Request).Problem);
         Assert.Equal("none", Store().Exited(request.Request, Target).Problem);
-        Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-        clock.Advance(TimeSpan.FromHours(1));
         var next = Request();
         Assert.Equal("none", Store().Reserve(Caller, next, Binding(), Policy).Problem);
         Assert.Equal("none", Store().NoStart(next.Request).Problem);
@@ -62,7 +54,6 @@ public sealed class FleetRoleAccountingTests : IDisposable
     {
         var request = Request();
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("pending", Store().Reserve(Caller, request, Binding(), Policy).Reservation!.State);
         Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
         var replay = Store().Reserve(Caller, request, Binding(), Policy);
         Assert.Equal("duplicate", replay.Problem);
@@ -76,26 +67,49 @@ public sealed class FleetRoleAccountingTests : IDisposable
     }
 
     [Fact]
-    public void Clock_rollback_refuses_even_replay_and_one_caller_cannot_spend_another_callers_hourly_budget()
+    public void Clock_rollback_refuses_even_replay_and_refusals_but_not_exact_replays_advance_the_high_water_mark()
     {
         var request = Request();
+        var start = clock.GetUtcNow();
         var policy = Policy with { LivePerMachine = 2 };
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), policy).Problem);
         var other = Caller with { Subject = Caller.Subject with { Session = Target.Session } };
         Assert.Equal("none", Store().Reserve(other, Request(), Binding(), policy).Problem);
-        var backwards = Store(time: new FixedClock(clock.GetUtcNow().AddSeconds(-1)));
+        var backwards = Store(time: new FixedClock(start.AddSeconds(-1)));
         Assert.Equal("clock", backwards.Reserve(Caller, request, Binding(), policy).Problem);
         Assert.Equal("clock", backwards.NoStart(request.Request).Problem);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var saved = File.ReadAllBytes(Bin);
+        Assert.Equal("duplicate", Store().Reserve(Caller, request, Binding(), policy).Problem);
+        Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), policy).Problem);
+        Assert.Equal(saved, File.ReadAllBytes(Bin));
+        clock.Advance(TimeSpan.FromMinutes(30));
+        Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), policy).Problem);
+        Assert.Equal("clock", Store(time: new FixedClock(start.AddMinutes(15))).NoStart(request.Request).Problem);
     }
 
-    [Fact]
-    public void Noncanonical_sessions_cannot_create_another_hourly_bucket_or_bind_a_target()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Admission_keeps_byte_room_for_every_pending_launch_to_confirm_or_record_no_start(bool confirm)
     {
-        var request = Request();
-        var alias = Caller with { Subject = Caller.Subject with { Session = Guid.Parse(Caller.Subject.Session).ToString("N") } };
-        Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("bad-argument", Store().Reserve(alias, Request(), Binding(), Policy with { LivePerMachine = 2 }).Problem);
-        Assert.Equal("binding", Store().Confirm(request.Request, Target with { Session = Guid.Parse(Target.Session).ToString("N") }).Problem);
+        var policy = Policy with { LivePerMachine = 60, LaunchesPerCallerPerHour = 60 };
+        var admitted = new List<Guid>();
+        long Admit(int limit = 4 << 20)
+        {
+            var request = Request();
+            if (Store(limit: limit).Reserve(Caller, request, Binding(), policy).Problem == "none") { admitted.Add(request.Request); }
+            return new FileInfo(Bin).Length;
+        }
+        var one = Admit();
+        // Four pending rows would fill this limit exactly, leaving none of them room to change state.
+        var limit = (int)(one + 3 * (Admit() - one));
+        Admit(limit);
+        Admit(limit);
+        Assert.InRange(admitted.Count, 2, 3);
+        Assert.All(admitted.Select((id, i) => confirm
+            ? Store(limit: limit).Confirm(id, new(Guid.NewGuid().ToString("D"), new(100 + i, DateTimeOffset.UnixEpoch)))
+            : Store(limit: limit).NoStart(id)), result => Assert.Equal("none", result.Problem));
     }
 
     [Fact]
@@ -110,6 +124,7 @@ public sealed class FleetRoleAccountingTests : IDisposable
         Assert.Equal("binding", Store().Confirm(second.Request, Target).Problem);
         Assert.Equal("binding", Store().Confirm(second.Request, Target with { Session = Caller.Subject.Session }).Problem);
         Assert.Equal("binding", Store().Confirm(second.Request, Target with { ProcessInstance = new(44, DateTimeOffset.UnixEpoch) }).Problem);
+        Assert.Equal("binding", Store().Confirm(second.Request, Target with { Session = Guid.Parse(Target.Session).ToString("N") }).Problem);
     }
 
     [Theory]
@@ -128,13 +143,16 @@ public sealed class FleetRoleAccountingTests : IDisposable
         Assert.NotEmpty(messages);
     }
 
-    [Fact]
-    public void A_crash_after_confirmation_audit_keeps_spend_and_the_exact_started_target()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_crash_after_confirmation_audit_or_the_first_grant_rotation_keeps_spend_and_the_exact_target(bool rotate)
     {
         var request = Request();
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("accounting-unavailable", Store(s => { if (s == 2) { throw new IOException("fixture crash"); } })
+        Assert.Equal(rotate ? "none" : "accounting-unavailable", Store(s => { if (s == 2 && !rotate) { throw new IOException("fixture crash"); } })
             .Confirm(request.Request, Target).Problem);
+        if (rotate) { Assert.Null(AuditRotationTests.Rotate(Audit(), key)); }
         Assert.Equal(Target, Store().Reserve(Caller, request, Binding(), Policy).Reservation!.Target);
         Assert.Equal("none", Store().Exited(request.Request, Target).Problem);
         Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
@@ -144,15 +162,17 @@ public sealed class FleetRoleAccountingTests : IDisposable
     [InlineData("delete")]
     [InlineData("tamper")]
     [InlineData("rollback")]
-    public void Missing_tampered_or_rolled_back_accounting_is_not_reinitialized(string damage)
+    [InlineData("history")]
+    public void Missing_tampered_rolled_back_or_unanchored_accounting_is_not_reinitialized(string damage)
     {
         var request = Request();
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        var path = Path.Combine(folder, "fleet-role-accounting.bin");
-        var old = File.ReadAllBytes(path);
-        Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
-        if (damage == "delete") { File.Delete(path); }
-        else { File.WriteAllBytes(path, damage == "rollback" ? old : [1, 2, 3]); }
+        var old = File.ReadAllBytes(Bin);
+        // The first snapshot anchors launch history, so deleting all of it right then cannot reset accounting.
+        if (damage == "history") { Array.ForEach(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl"), File.Delete); }
+        else { Assert.Equal("none", Store().Confirm(request.Request, Target).Problem); }
+        if (damage is "delete" or "history") { File.Delete(Bin); }
+        else { File.WriteAllBytes(Bin, damage == "rollback" ? old : [1, 2, 3]); }
         Assert.Equal("accounting-unavailable", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
         Assert.NotEmpty(messages);
     }
@@ -161,43 +181,32 @@ public sealed class FleetRoleAccountingTests : IDisposable
     public void Even_an_audit_bound_snapshot_must_have_a_supported_valid_state_shape()
     {
         Assert.Equal("none", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-        var path = Path.Combine(folder, "fleet-role-accounting.bin");
-        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        var state = JsonNode.Parse(File.ReadAllBytes(Bin))!;
         state["version"] = 0;
-        File.WriteAllText(path, state.ToJsonString());
-        var digest = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
-        Assert.True(Audit().Append(new("local", Guid.NewGuid().ToString("D"),
-            AgentProtocol.Principal(Caller.Subject.SourceHost, Caller.Subject.Session), [],
-            "fleet.role.accounting", digest, "pending")));
+        File.WriteAllText(Bin, state.ToJsonString());
+        Commit("pending");
         Assert.Equal("accounting-unavailable", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
     }
 
     [Theory]
-    [InlineData("rows")]
-    [InlineData("bytes")]
-    [InlineData("write")]
-    public void Durable_record_and_byte_limits_fail_closed_without_dropping_replay_bindings(string bound)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Durable_record_and_byte_limits_fail_closed_without_dropping_replay_bindings(bool rows)
     {
-        var json = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
         Assert.Equal("none", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-        var path = Path.Combine(folder, "fleet-role-accounting.bin");
-        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
-        var row = state["reservations"]![0]!;
-        row["state"] = "no-start";
-        var caller = Caller;
-        if (bound == "write")
-        { caller = Caller with { Chain = Enumerable.Repeat(new string('x', 256), 16).ToArray() };
-            row["chain"] = new JsonArray(caller.Chain.Select(c => JsonValue.Create(c[..^1])).ToArray()); }
-        state["reservations"] = new JsonArray();
-        var count = bound == "write" ? (4 * 1024 * 1024 - state.ToJsonString(json).Length) / (row.ToJsonString(json).Length + 1) : 4096;
-        if (bound != "bytes")
-        { state["reservations"] = new JsonArray(Enumerable.Range(0, count).Select(_ =>
-            { var copy = row.DeepClone(); copy["request"] = Guid.NewGuid().ToString("D"); return copy; }).ToArray()); }
-        File.WriteAllText(path, bound == "bytes" ? state.ToJsonString(json).PadRight(4 * 1024 * 1024 + 1) : state.ToJsonString(json));
-        var digest = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
-        Assert.True(Audit().Append(new("local", Guid.NewGuid().ToString("D"),
-            AgentProtocol.Principal(Caller.Subject.SourceHost, Caller.Subject.Session), [], "fleet.role.accounting", digest, "no-start")));
-        Assert.Equal(bound != "bytes" ? "full" : "accounting-unavailable", Store().Reserve(caller, Request(), Binding(), Policy).Problem);
+        if (rows)
+        {
+            var state = JsonNode.Parse(File.ReadAllBytes(Bin))!;
+            var row = state["reservations"]![0]!;
+            row["state"] = "no-start";
+            state["reservations"] = new JsonArray(Enumerable.Range(0, 4096).Select(_ =>
+                { var copy = row.DeepClone(); copy["request"] = Guid.NewGuid().ToString("D"); return copy; }).ToArray());
+            File.WriteAllText(Bin, state.ToJsonString());
+            Commit("no-start");
+        }
+        // Rows refuse admission; an oversized committed snapshot is unreadable rather than truncated.
+        Assert.Equal(rows ? "full" : "accounting-unavailable",
+            Store(limit: rows ? 4 << 20 : 64).Reserve(Caller, Request(), Binding(), Policy).Problem);
     }
 
     [Fact]
@@ -215,24 +224,14 @@ public sealed class FleetRoleAccountingTests : IDisposable
     }
 
     [Fact]
-    public void The_first_person_grant_rotation_preserves_the_accounting_digest_and_spend()
-    {
-        var request = Request();
-        Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
-        Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
-        Assert.Null(AuditRotationTests.Rotate(Audit(), key));
-        Assert.Equal(Target, Store().Reserve(Caller, request, Binding(), Policy).Reservation!.Target);
-        Assert.Equal("none", Store().Exited(request.Request, Target).Problem);
-        Assert.Equal("cap", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
-    }
-
-    [Fact]
     public void Disabled_or_invalid_policy_and_non_launch_inputs_never_create_accounting()
     {
         Assert.Equal("policy", Store().Reserve(Caller, Request(), Binding(), Policy with { Enabled = false }).Problem);
         Assert.Equal("policy", Store().Reserve(Caller, Request(), Binding(), Policy with { LivePerMachine = 0 }).Problem);
         Assert.Equal("policy", Store().Reserve(Caller with { RecordedCoordinatorRole = "Quality" }, Request(), Binding(), Policy).Problem);
         Assert.Equal("bad-argument", Store().Reserve(Caller with { Subject = Caller.Subject with { SourceHost = "invalid" } }, Request(), Binding(), Policy).Problem);
+        // A noncanonical alias of the same session cannot open another hourly bucket.
+        Assert.Equal("bad-argument", Store().Reserve(Caller with { Subject = Caller.Subject with { Session = Guid.Parse(Caller.Subject.Session).ToString("N") } }, Request(), Binding(), Policy).Problem);
         Assert.Equal("bad-argument", Store().Reserve(Caller with { Chain = new string[AgentAuditLog.MaxChain + 1] }, Request(), Binding(), Policy).Problem);
         Assert.Equal("bad-argument", Store().Reserve(Caller, Request() with { Request = Guid.Empty }, Binding(), Policy).Problem);
         Assert.Equal("bad-argument", Store().Reserve(Caller, Request(), "prompt text", Policy).Problem);
