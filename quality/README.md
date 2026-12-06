@@ -959,7 +959,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
-     Legacy scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
+     Legacy marker-producing full drains also checkpoint completion. Probe reads count in `API`.
      Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
      duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
      unreadable checkpoints promote the next writer to a full drain, giving its own shared head one
@@ -968,6 +968,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Timer/manual writers add `--force-sweep`, retaining unconditional drains and recovery probes.
      Recovery targets sub-minute fresh verdicts; runner/API latency is not a hosted guarantee.
      The workflow ignores both checkpoint states to avoid self-triggering.
+     Sweep marker (`merge-rule-sweep`, on clean evaluator main): completed full judgements
+     record `main=<16 hex> heads=<16 hex>`. Main reuses generation evidence; heads hash
+     open PR metadata, status identities by context/creator and waivers, excluding bookkeeping.
+     `--all --if-changed` starts markers and skips only matching App-owned success younger
+     than an hour (not future) plus completed generation. Legacy red runs narrow only after both complete.
+     Force bypasses skipping. Full drains invalidate prior/unknown evidence and refresh
+     markers, including expired ones, even when main is unreadable. Pending carries no completed fingerprint; dry writes none.
+     Checks/suites/reviews are not fingerprinted; the age bound repairs missed events.
+     Fingerprints cap at 1,000 PRs and newest 100 head statuses; uncertainty always judges.
+     Workflow cron/flag changes remain separate; the workflow already ignores this context.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
