@@ -515,6 +515,50 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Equal(reply.Correlation?.ToString("D"), Assert.Single(MarkersOnDisk()));
     }
 
+    // LiteReceiver answers refused/deliveryFailed after a delivery fault, when keys may already have been typed, and
+    // AgentLiteSender keeps that refusal: the question may have arrived, so its marker must stay.
+    [Fact]
+    public async Task Expects_reply_keeps_the_marker_when_the_receiver_faults_after_handoff()
+    {
+        var caller = SessionCaller();
+        sender.Next = new(LiteKind.Refused, LiteReceiver.DeliveryFailed, "r");
+        using var markers = new ReplyMarkers(root, () => Account);
+        var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
+        Assert.Equal(("refused", LiteReceiver.DeliveryFailed), (reply.Outcome, reply.Code));
+        Assert.Equal(Assert.Single(MarkersOnDisk()), reply.Correlation?.ToString("D"));
+    }
+
+    [Theory]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public async Task Expects_reply_that_is_not_a_boolean_is_refused_before_audit_or_sending(string value)
+    {
+        var caller = SessionCaller();
+        using var markers = new ReplyMarkers(root, () => Account);
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => Expect(caller, markers, Expects.Replace("\"expectsReply\":true", $"\"expectsReply\":{value}")));
+        Assert.StartsWith("refused: badExpectsReply:", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+        Assert.Empty(MarkersOnDisk());
+    }
+
+    [Fact]
+    public async Task Expects_reply_with_a_damaged_marker_file_is_refused_as_unwritable_and_leaves_the_file_alone()
+    {
+        var caller = SessionCaller();
+        var path = Path.Combine(root, "reply-expectations", "markers.json");
+        using (new AgentBridge.Host.Delivery.ReplyExpectations(root, TimeProvider.System)) { }
+        byte[] damaged = "{\"version\":1,\"entries\":[{"u8.ToArray();
+        File.WriteAllBytes(path, damaged);
+        using var markers = new ReplyMarkers(root, () => Account);
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Expect(caller, markers));
+        Assert.StartsWith("refused: replyMarkerUnwritable:", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.Equal(damaged, File.ReadAllBytes(path));
+    }
+
     sealed class Sender : ILiteSender
     {
         public List<(AgentCredential Caller, LiteSendInput Input)> Calls { get; } = [];

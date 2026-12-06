@@ -116,6 +116,12 @@ public static class SendCommands
                     (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
                 // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
                 if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
+                // refused/deliveryFailed can follow keys already typed: the host keeps any marker, so report it unconfirmed, not refused.
+                if (expects && response is { Outcome: "refused", Code: LiteReceiver.DeliveryFailed })
+                {
+                    error.WriteLine($"send: unconfirmed; do not resend; {LiteReceiver.DeliveryFailed}");
+                    return response with { Outcome = "unconfirmed" };
+                }
                 return response;
 
                 async Task<JsonElement> FindAsync()

@@ -78,6 +78,25 @@ public sealed class SendCommandsTests
         Assert.Equal(correlation?.ToString("D"), reply.TryGetProperty("correlation", out var id) ? id.GetString() : null);
     }
 
+    // refused/deliveryFailed can follow a delivery fault after keys were typed: with or without a marker it is
+    // unconfirmed (exit 2, do not resend), keeping the marker id when the host wrote one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expects_reply_treats_a_delivery_failed_refusal_as_unconfirmed(bool marked)
+    {
+        Guid? correlation = marked ? Guid.NewGuid() : null;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync(["send", "--session-id", FullId, "--expects-reply", "--text", "hi"], "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == "fleet.find" ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("refused", LiteReceiver.DeliveryFailed, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options))));
+        var reply = SingleReply(output);
+        Assert.Equal("unconfirmed", reply.GetProperty("outcome").GetString());
+        Assert.Equal(correlation?.ToString("D"), reply.TryGetProperty("correlation", out var id) ? id.GetString() : null);
+        Assert.Contains("do not resend", error.ToString());
+    }
+
     [Theory]
     [InlineData(1, "send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "hi")]
     [InlineData(1, "send", "--session-id", FullId, "--expects-reply", "--expects-reply", "--text", "hi")]

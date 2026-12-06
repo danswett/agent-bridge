@@ -53,7 +53,16 @@ public static partial class LiteAgentSend
         }
         // S12b: the marker binds this caller's canonical session and live incarnation to the addressee's full session id, which
         // must name the routed node. A script or unbound caller has nothing to bind, so it is refused before anything is written.
-        var expects = data.TryGetProperty("expectsReply", out var flag) && flag.ValueKind == JsonValueKind.True;
+        // Any value but a JSON boolean is refused: "true", 1 or null must not quietly become a send with no reply tracking.
+        var expects = false;
+        if (data.TryGetProperty("expectsReply", out var flag))
+        {
+            if (flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                throw new ArgumentException("refused: badExpectsReply: expectsReply must be true or false; nothing was sent");
+            }
+            expects = flag.ValueKind == JsonValueKind.True;
+        }
         var addressee = Field(data, "sessionId");
         if (expects && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session) || caller.RootPid <= 0 ||
             caller.RootStartUtc <= DateTimeOffset.UnixEpoch))
@@ -91,8 +100,10 @@ public static partial class LiteAgentSend
         }
         var name = outcome.Kind.ToString().ToLowerInvariant();
         // Proven not sent: withdraw the fresh marker, before the terminal audit so its failure cannot keep one. The reply carries
-        // the id exactly while the marker remains.
-        if (correlation is { } id && outcome.Kind is LiteKind.Off or LiteKind.Refused or LiteKind.Undeliverable)
+        // the id exactly while the marker remains. refused/deliveryFailed is not proof: the receiver returns it after a delivery
+        // fault, when keys may already have been typed.
+        if (correlation is { } id && (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable ||
+            outcome.Kind == LiteKind.Refused && outcome.Code != LiteReceiver.DeliveryFailed))
         {
             try { if (replies!.NotSent(id)) { correlation = null; } }
             catch (Exception) { }
