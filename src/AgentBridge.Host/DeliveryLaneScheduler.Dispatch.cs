@@ -330,7 +330,9 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            if (Head(session)?.Header.Id != item.Header.Id || !fences.ContainsKey((session, item.Header.Id))) { return; }
+            if (Head(session)?.Header.Id != item.Header.Id || !fences.TryGetValue((session, item.Header.Id), out var authority)) { return; }
+            // A revocation since sizing keeps its own code: the next round drops it as revokedAuthority.
+            if (authority.Revoked()) { return; }
             var head = Head(session)!;
             Record(session, head.Header, head.Body, DeliveryState.Refused, "tooLargeToVerify");
             RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));

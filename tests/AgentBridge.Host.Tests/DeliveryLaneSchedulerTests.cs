@@ -417,6 +417,18 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((writes, 1, 1), (f.Disk.Count, f.Sent.Count, f.Dispatches));
     }
 
+    [Fact]
+    public async Task An_oversize_head_revoked_during_sizing_keeps_the_revoked_authority_code()
+    {
+        using var f = new Fake(dispatch: true) { ComposerBudget = 512 };
+        var sender = new DeliverySender("agent"); var big = Guid.NewGuid(); var revoked = false;
+        f.Scheduler.Offer(big, "target", sender, new string('x', 4096), () => true, () => revoked);
+        f.BeforeLimit = () => revoked = true;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal("revokedAuthority", f.Scheduler.Query(big, "target", sender).Code);
+    }
+
     [Theory]
     [InlineData(" /command")]
     [InlineData("!command")]
