@@ -11,14 +11,17 @@ public sealed partial class DeliveryJournal
 
     internal DeliveryJournalRecord[] PendingRecords()
     {
-        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted")
+        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" && !Migrated(record))
             .OrderBy(record => laneOrder[(record.Session, record.Header.Id)]).ToArray(); }
     }
 
     internal DeliveryJournalRecord[] PendingRecords(string session)
     {
-        lock (gate) { return pendingBySession.TryGetValue(session, out var pending) ? pending.Values.ToArray() : []; }
+        lock (gate) { return pendingBySession.TryGetValue(session, out var pending) ? pending.Values.Where(r => !Migrated(r)).ToArray() : []; }
     }
+
+    // A typed record whose UUID a committed migration batch moved to the mailbox (#5934) is no longer pending.
+    bool Migrated(DeliveryJournalRecord record) => mailbox.ContainsKey(record.Header.Id) || held.Contains(record.Header.Id);
 
     // Both replay and committed transitions replace the lane entry; demotion moves it to the tail.
     void SetLatest(DeliveryJournalRecord record)
@@ -56,18 +59,26 @@ public sealed partial class DeliveryJournal
         {
             header = null;
             var key = (session, request.ToString("D"));
-            if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
-                !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
-                unverified.Contains(key) && record.Header.N == 0 ||
-                record.Capability is not null || record.PriorityReason is not null ||
-                record.PriorityPrevious is not null || record.PriorityBinding is not null ||
-                record.Header.Seq is not null || !Matches(record, DeliveryEnvelope.NormalizeBody(body)))
-            { return false; }
+            if (Recoverable(key, request, body) is not { } record) { return false; }
             // A protected body authenticates pending delivery, never quarantined priority authority.
             unverified.Remove(key);
             replayed.Remove(key);
             header = record.Header;
             return true;
         }
+    }
+
+    // Caller holds the gate. A UUID moved to (or held by) the mailbox is never typed again.
+    DeliveryJournalRecord? Recoverable((string, string) key, Guid request, string body)
+    {
+        if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
+            mailbox.ContainsKey(key.Item2) || held.Contains(key.Item2) ||
+            !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
+            unverified.Contains(key) && record.Header.N == 0 ||
+            record.Capability is not null || record.PriorityReason is not null ||
+            record.PriorityPrevious is not null || record.PriorityBinding is not null ||
+            record.Header.Seq is not null || !Matches(record, DeliveryEnvelope.NormalizeBody(body)))
+        { return null; }
+        return record;
     }
 }
