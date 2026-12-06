@@ -38,8 +38,9 @@ Only one expectation matching one prompt is attributed; duplicate or overlapping
 are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
 rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
-override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
-pending expectations are invalidated once for that batch. Delayed box words retain their own send generation.
+override a raw mismatch. If a refresh loses prompt evidence (past the buffer's count or size bound, an
+unreadable or overlong row, skipped bytes, a reread or another file), pending expectations are invalidated
+once for that batch. A refused HA send cancels its own generation. Delayed box words retain their own send generation.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses

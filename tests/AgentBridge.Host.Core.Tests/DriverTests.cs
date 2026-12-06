@@ -442,8 +442,37 @@ public class DriverTests
         Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
-    [Fact]
-    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message()
+    // An unreadable agent prompt, a reread repairing an owner's row, or prompts past the size budget.
+    [Theory]
+    [InlineData("malformed")]
+    [InlineData("repaired")]
+    [InlineData("budget")]
+    public async Task Lost_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(string loss)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        var owner = Copilot.User("continue", 2);
+        Fixture.Append(events, Copilot.User("go", 1), loss == "repaired" ? owner[..^2] : Copilot.User("go on", 2));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Lost");
+        if (loss == "repaired") { File.WriteAllText(events, File.ReadAllText(events).Replace(owner[..^2], owner, StringComparison.Ordinal)); }
+        if (loss == "malformed") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
+        if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
+        await source.RefreshAsync();
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        Fixture.Append(events, Copilot.User("continue", 600));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool refused)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -455,7 +484,8 @@ public class DriverTests
         var driver = drivers.For(Id);
         var failed = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "not sent", "failed");
         driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
-        driver.Restore(failed.Before, failed.Generation);
+        if (refused) { driver.CompleteReply(failed.Generation, null); }
+        else { driver.Restore(failed.Before, failed.Generation); }
         Fixture.Append(events, Copilot.User("not sent", 10), Copilot.User("delivered", 11));
         await source.RefreshAsync();
         var history = await source.HistoryAsync(Id, null, 20);

@@ -67,10 +67,17 @@ internal sealed class SessionTracker
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
         _parser.PromptRead += prompt =>
         {
-            if (ReadPrompts.Count == HistoryLimits.Kept) { ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
             ReadPrompts.Add(prompt);
+            _promptChars += prompt.Text.Length;
+            // Bounded by count and size; a prompt is dropped whole, never cut, and the newest kept (its mismatch blocks a false label).
+            while (ReadPrompts.Count > HistoryLimits.Kept || (_promptChars > PromptChars && ReadPrompts.Count > 1))
+            { _promptChars -= ReadPrompts[0].Text.Length; ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
         };
+        _parser.PromptsLost += () => PromptsDiscarded = true;
     }
+
+    const long PromptChars = (long)HistoryLimits.Kept * HistoryLimits.Prompt;
+    long _promptChars; bool _readFromStart;
 
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
@@ -152,6 +159,7 @@ internal sealed class SessionTracker
     Session UpdateCore(DiscoveredSession discovered)
     {
         ReadPrompts.Clear();
+        _promptChars = 0;
         PromptsDiscarded = false;
         TranscriptRead = false;
         TranscriptComplete = false;
@@ -188,6 +196,8 @@ internal sealed class SessionTracker
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
             var outcome = _tail.Read(_parser);
+            // A read from the start after the first (reset, or another file) may hold rows changed since an arm.
+            if (outcome == TailOutcome.Restarted) { PromptsDiscarded |= _readFromStart; _readFromStart = true; }
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
