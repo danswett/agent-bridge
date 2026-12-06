@@ -50,6 +50,7 @@ internal sealed class LaneNoticeSink : IDisposable
         DeliveryNoticeCause.Overflow => $"dropped id={id:D} reason=overflow",
         DeliveryNoticeCause.RevokedAuthority => $"dropped id={id:D} reason=revoked authority",
         DeliveryNoticeCause.Unconfirmed => $"unconfirmed id={id:D}: may have been delivered; not retried",
+        DeliveryNoticeCause.TooLargeToVerify => $"refused id={id:D} reason=tooLargeToVerify",
         _ => null,
     };
 

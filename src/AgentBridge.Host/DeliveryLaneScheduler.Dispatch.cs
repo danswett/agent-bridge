@@ -222,6 +222,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
+        var tooLarge = false;
         bool Current()
         {
             lock (sync)
@@ -267,9 +268,12 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff,
                 LimitHandoff = columns => { lock (sync) { batch = BatchFor(session, item, batch, columns, checkAuthority: false);
-                    return (authority.Principal is null ? FrameBytes(item) :
-                        Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns; } } }, cancellation);
-            if (handedOff.Count == 0) { return LaneResult.Waiting; }
+                    var fits = (authority.Principal is null ? FrameBytes(item) :
+                        Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns;
+                    // A zero budget is unreadable geometry, not proof the text is too large: keep waiting.
+                    tooLarge = !fits && columns > 0;
+                    return fits; } } }, cancellation);
+            if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
             lock (sync)
             {
@@ -318,5 +322,19 @@ internal sealed partial class DeliveryLaneScheduler
         // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
         void Unconfirmed(DeliveryHeader header) =>
             notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
+    }
+
+    // #5875: a head that alone exceeds the visible composer was retried every 2 s and held the lane forever.
+    // Nothing was typed, so it is refused once, terminally, with a named code; later items drain.
+    void RefuseTooLarge(string session, Item item)
+    {
+        lock (sync)
+        {
+            if (Head(session)?.Header.Id != item.Header.Id || !fences.ContainsKey((session, item.Header.Id))) { return; }
+            var head = Head(session)!;
+            Record(session, head.Header, head.Body, DeliveryState.Refused, "tooLargeToVerify");
+            RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));
+        }
+        notice(new(session, item.Header, $"Target {session}: refused id={item.Header.Id} reason=tooLargeToVerify.", DeliveryNoticeCause.TooLargeToVerify));
     }
 }

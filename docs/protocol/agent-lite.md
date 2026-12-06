@@ -297,7 +297,9 @@ includes `At` and the stable code. A terminal drop remains `Dropped` in that int
 this slice does not copy or enable that PR's target-lifecycle wiring.
 Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
 `laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
-other pre-handoff drops. Invalid identities/UUID collisions never overwrite the admitted request.
+other pre-handoff drops. `tooLargeToVerify` refuses a queued request, once and with nothing typed, whose
+framed text alone exceeds the target's visible composer; it is never retried, and later requests drain.
+Invalid identities/UUID collisions never overwrite the admitted request.
 An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
 same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
