@@ -937,6 +937,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      failing (15 points and 13 REST calls with 25 open on 2026-11-03), plus one REST call for
      main's CI, and prints what it spent. While main is red, every pull request but a
      `fixes-main` one is already failing, so a run costs less.
+     Each command invocation also prints one `GitHub API calls: N.` summary: all GraphQL,
+     REST and status-post attempts across its passes, including recovery probes, failures
+     and gh retries. Coalesced and refused runs report their actual count, including zero;
+     a later invocation starts a new counter. Existing per-pass GraphQL-point/REST diagnostics remain.
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a
@@ -1625,8 +1629,15 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Quality proposes; the owner approves. Record the issue, owner and expiry:
   at most seven days, or three days for ARM with a passes-on-rerun check.
   Tests still run and report; there is no automatic skip or quarantine.
-  This guidance approves no active quarantine. The flake record is the `flaky`
+  This guidance by itself approves no quarantine. The flake record is the `flaky`
   label and its issues, one per test, each with its run links and counts.
+  - **Bounded single-test main-red mitigation**, Chief-assigned under the Fleet register:
+    `DiscoveryTests.Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed`
+    is excluded only from `windows-latest` product until **Dec 6, 2026, 02:25 PT**.
+    Owner: Quality; tracker: [CI follow-ups](https://github.com/danswett/agent-bridge/issues/5218).
+    `ci.yml` reports the exclusion and restores gating automatically at expiry.
+    No `Skip` is added: the original test still runs and reports in the nightly hunt.
+    Product retains an independent closed-file false-positive check, not proof of native open-holder detection.
   - **The nightly flake hunt** (`flake-hunt`, ring 3, [flake-hunt.yml](../.github/workflows/flake-hunt.yml),
     #509) finds them before they turn a pull request or `main` red. At about 02:30 PT it runs
     every .NET test project 10 times on `ubuntu-latest`, `windows-latest` and `windows-11-arm`.

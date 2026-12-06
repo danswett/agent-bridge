@@ -1,0 +1,162 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk }
+
+// Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
+internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60);
+
+// Per-session mailbox over the delivery journal (the authority) and DeliveryQueueStore (the only body
+// store). The index file is a cache for later readers and is never read back for a decision.
+// Store only: no read verb (with its durable in-flight page fence), doorbell or wiring yet (#5864; later leaves of #5863).
+internal sealed partial class MailboxStore
+{
+    // DPAPI adds a header well under this to each blob, so the charged size bounds the stored size.
+    const int BlobOverhead = 1024;
+    static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    static readonly Regex SessionId = new(@"\A[A-Za-z0-9-]{1,64}\z", RegexOptions.CultureInvariant);
+    readonly DeliveryJournal journal;
+    readonly Func<DeliveryQueueItem, bool> save;
+    readonly Action<Guid> remove;
+    readonly Func<long> freeDisk;
+    readonly Action<string> log;
+    readonly TimeProvider time;
+    readonly MailboxCaps caps;
+    readonly string indexFolder;
+    readonly object store = new();
+    readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
+    readonly HashSet<Guid> trimmed = [];
+
+    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log)
+        : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log) { }
+
+    internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
+        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
+    {
+        (this.journal, this.save, this.remove, this.freeDisk, this.log) = (journal, save, remove, freeDisk, log);
+        this.time = time ?? TimeProvider.System;
+        this.caps = caps ?? new();
+        indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
+        // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
+        // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
+        // blob and refuses admission instead). An uncertain journal cannot tell.
+        foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
+        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
+        var entries = journal.Mailbox();
+        trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
+        foreach (var session in entries.Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)))
+        { WriteIndex(session, onlyIfStale: true); }
+    }
+
+    internal static long Charge(DeliveryQueueItem item)
+    {
+        var plain = JsonSerializer.SerializeToUtf8Bytes(item, DeliveryQueueStore.PayloadJson);
+        try { return plain.Length + BlobOverhead; }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
+    internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)
+    {
+        // The class comes from the authenticated ingress principal, so an agent is never filed as owner.
+        if (senderClass is not ("owner" or "system" or "agent") || !OwnerMatches(senderClass, item.Sender) ||
+            priority is not ("urgent" or "normal" or "fyi") || !SessionId.IsMatch(item.Target))
+        { throw new ArgumentException("Mailbox offer lacks its authenticated class or session.", nameof(senderClass)); }
+        lock (sessions.GetOrAdd(item.Target, _ => new()))
+        lock (store)
+        {
+            var same = journal.SameOffer(item, senderClass);
+            if (same == true) { return MailboxAdmission.Known; }
+            // Damaged history may retain payloads no intact entry counts, so the store total is unknown: full.
+            if (same == false && journal.MailboxDamaged) { log("mailbox offer refused: reason=storeFull damaged history"); return MailboxAdmission.StoreFull; }
+            if (same == false) { throw new InvalidDataException("Delivery UUID belongs to another offer."); }
+            if (journal.Uncertain) { throw new InvalidOperationException("Delivery journal is uncertain; no mailbox admission."); }
+            if (freeDisk() < caps.DiskFloor) { log("mailbox offer refused: reason=lowDisk"); return MailboxAdmission.LowDisk; }
+            var size = Charge(item);
+            Trim(size);
+            // The owner reserve keeps an agent flood from locking a person out.
+            if (Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0))
+            { log($"mailbox offer refused: reason=storeFull class={senderClass}"); return MailboxAdmission.StoreFull; }
+            var pending = Path.Combine(indexFolder, item.Request.ToString("N") + ".pending");
+            try
+            {
+                using (var marker = PrivateFolder.CreateNew(pending)) { marker.Flush(true); }
+                if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
+            }
+            catch { Forget(pending); throw; }
+            journal.Mailboxed(item, senderClass, priority, size);
+            Forget(pending);
+            WriteIndex(item.Target);
+            return MailboxAdmission.Queued;
+        }
+    }
+
+    // The one owner rule, on admission and again on read: only the owner class carries the owner flag, so a blob
+    // altered after admission cannot raise an agent to owner (or lower an owner) before authorization.
+    internal static bool OwnerMatches(string senderClass, DeliverySender sender) => (senderClass == "owner") == sender.Owner;
+
+    internal void Commit(string session, IReadOnlyList<MailboxChange> changes)
+    {
+        lock (sessions.GetOrAdd(session, _ => new()))
+        {
+            RefuseHeldDrops(session, changes);
+            journal.CommitMailbox(session, changes);
+            WriteIndex(session);
+        }
+    }
+
+    internal object SessionLock(string session) => sessions.GetOrAdd(session, _ => new());
+    internal void Trim() { lock (store) { Trim(0); } }
+
+    // A reader's fences, page and commit run under the session lock that every mailbox transition takes.
+    internal T Locked<T>(string session, Func<T> read) { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } }
+
+    // Retained terminal blobs go after 7 days, or earlier, oldest first, while over the store cap.
+    // Unread blobs are never removed to make room; journal metadata always stays.
+    void Trim(long need)
+    {
+        var now = time.GetUtcNow();
+        var total = Total();
+        foreach (var e in journal.Mailbox().Where(e => e.Closed is not null && !trimmed.Contains(e.Id)).OrderBy(e => e.Closed))
+        {
+            if (now - e.Closed!.Value < Retention && total + need <= caps.Store) { break; }
+            try { remove(e.Id); }
+            catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+            { log($"mailbox blob trim failed ({x.GetType().Name}); it stays counted"); break; }
+            trimmed.Add(e.Id);
+            total -= e.Size;
+        }
+    }
+
+    long Total() => journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size);
+
+    void WriteIndex(string session, bool onlyIfStale = false)
+    {
+        var path = Path.Combine(indexFolder, session + ".json");
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(journal.Mailbox(session).Select(e => new
+        {
+            seq = "m" + e.M, id = e.Accepted.Header.Id, sender = e.Class, senderId = e.Accepted.Mailbox!.SenderId,
+            priority = e.Accepted.Header.Priority, accepted = e.Accepted.RecordedAt, size = e.Size, state = e.State,
+        }), ProtocolJson.Options);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            if (onlyIfStale && File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) { return; }
+            using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(bytes); stream.Flush(true); }
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        { log($"mailbox index write failed ({x.GetType().Name}); the journal stays authoritative"); }
+        finally { Forget(temp); }
+    }
+
+    // Cleanup is never fatal: a stale marker or temp file is reconciled or ignored on the next start.
+    static void Forget(string path) { try { File.Delete(path); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { } }
+}

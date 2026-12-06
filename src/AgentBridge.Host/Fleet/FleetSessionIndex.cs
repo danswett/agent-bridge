@@ -24,14 +24,26 @@ internal sealed class FleetSessionIndex
         matches.Add(session);
     }
 
-    public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string id)
+    public static FleetSessionIndex Get(IReadOnlyList<FleetSession> sessions)
     {
         // Only immutable published rows are reusable; custom mutable roster implementations
         // must not retain an index after replacing or editing their contents.
-        var index = sessions is ImmutableList<FleetSession> immutable
-            ? cache.GetValue(immutable, static rows => new(rows)) : new(sessions);
+        return sessions is ImmutableList<FleetSession> immutable
+            ? Prepared(immutable) ?? cache.GetValue(immutable, static rows => new(rows)) : new(sessions);
+    }
+
+    public static FleetSessionIndex? Prepared(ImmutableList<FleetSession> sessions) =>
+        cache.TryGetValue(sessions, out var index) ? index : null;
+
+    public IEnumerable<string> LiveIds => rows.Keys.Where(id => Find(id).Any());
+
+    public IEnumerable<FleetSession> Find(string id)
+    {
         var key = id.Length == 16 ? "agent_bridge_" + id : id;
-        return index.rows.TryGetValue(key, out var matches)
+        return rows.TryGetValue(key, out var matches)
             ? matches.Where(s => FleetSessionMatch.Matches(s, id)) : [];
     }
+
+    public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string id) =>
+        Get(sessions).Find(id);
 }

@@ -211,7 +211,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     public Session? GetForStop(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        Session? full;
+        lock (_gate) { full = _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        // Read the lane live, outside the source lock; clearing it must fence recovery immediately.
+        return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
     public long? StopSafetyGeneration
@@ -1512,6 +1515,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         shown = shown with { QueueDeferral = deferral };
+        if (deferral?.LaneError is { } laneError && shown.Status != SessionStatus.Ending && shown.Attention is null && shown.Question is null)
+            shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
+                Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError, Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
+        tier = NotificationClasses.Of(shown, crashed);
+        shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };
