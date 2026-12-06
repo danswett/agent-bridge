@@ -328,11 +328,18 @@ public sealed class StopService : ISessionStopper
                 if (fleetRecovery && held.CaptureTree() is { Complete: false } capture)
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
-                if (ownsTyping && !asking)
+                var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
+                if (ownsTyping && !asking && !parked)
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
-                    string? Proceed() { fenceRefusal = CheckAgent(); return fenceRefusal is null ? null : "agent-stop-refused"; }
+                    string? Proceed()
+                    {
+                        fenceRefusal = CheckAgent();
+                        if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
+                        { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
+                        return fenceRefusal is null ? null : "agent-stop-refused";
+                    }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
                     var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
@@ -351,7 +358,9 @@ public sealed class StopService : ISessionStopper
                 }
                 else if (ownsTyping)
                 {
-                    log(notReady is not null
+                    log(parked
+                        ? $"{Short(session.Id)} (pid {pid}) has a parked lane, so /exit is not typed"
+                        : notReady is not null
                         ? $"{Short(session.Id)} (pid {pid}) has not been seen ready since it was started here, so /exit is not typed"
                         : $"{Short(session.Id)} (pid {pid}) is asking a question, so /exit is not typed");
                 }

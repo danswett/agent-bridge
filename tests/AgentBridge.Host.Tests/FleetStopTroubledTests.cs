@@ -100,7 +100,7 @@ public sealed partial class FleetStopTests
             Assert.Equal("ended", result.GetProperty("outcome").GetString());
             Assert.Equal(fixture.id, result.GetProperty("sessionId").GetString());
             Assert.Empty(refusal.ToString());
-            Assert.Equal((1, many ? 1 : 0), (fixture.injector.Calls, fixture.control.Trees));
+            Assert.Equal((state == "parked" ? 0 : 1, many || state == "parked" ? 1 : 0), (fixture.injector.Calls, fixture.control.Trees));
             Assert.Equal(new GrantUsage(1, 1, 0), fixture.counters.Read(fixture.grant.Id, 1).Usage);
         }
     }
@@ -137,8 +137,26 @@ public sealed partial class FleetStopTests
         var receipt = await End(handler);
         Assert.True(receipt.Outcome == (cleared ? "unconfirmed" : "ended"), receipt.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal((cleared ? "unconfirmed" : "ended", cleared ? "still-running" : null), (receipt.Outcome, receipt.Reason));
-        Assert.Equal((1, cleared ? 0 : 1), (injector.Calls, control.Trees));
+        Assert.Equal((0, cleared ? 0 : 1), (injector.Calls, control.Trees));
         Assert.Equal(cleared ? 1 : 0, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Parked_recovery_never_submits_an_existing_or_late_foreign_draft(bool late)
+    {
+        Own(); Hung(AttentionKind.Error);
+        void Park() => source.Sessions[0] = source.Sessions[0] with
+        {
+            QueueDeferral = new("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" }
+        };
+        if (late) { injector.BeforeSlot = () => { Park(); return Task.CompletedTask; }; }
+        else { Park(); }
+        var receipt = await End(Provenance((_, _) => true));
+        Assert.Equal((late ? "unconfirmed" : "ended", late ? "still-running" : null), (receipt.Outcome, receipt.Reason));
+        Assert.Equal((0, late ? 0 : 1), (injector.Calls, control.Trees));
+        Assert.Equal(late ? 1 : 0, counters.Read(grant.Id, 1).Usage!.Live);
     }
 
     [Theory]

@@ -76,6 +76,9 @@ or working sessions use this same recovery gate. Stop reads include the live loc
 lane error without replacing discovered questions or changing delivery eligibility;
 clearing that error fences further recovery immediately. Roster `errored` and
 `parked` states remain discoverable, but roster state alone never authorizes an end.
+Recovery never types `/exit` into a parked lane; it uses the safely bound tree path
+instead. A lane error arriving at the injector fence suppresses typing and leaves
+the operation unconfirmed with its recovery holds retained.
 
 ## Request ids
 
