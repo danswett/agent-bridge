@@ -100,8 +100,8 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
             $"[ab:from={h.From}|id={h.Id}|seq={h.Seq}|at={h.At:yyyy-MM-ddTHH:mm:sszzz}|pri={h.Priority}|n={h.N}] {body}");
     }
 
-    // Unread and expired bodies into one new private file, at most 8 MiB and cut at a message boundary. Spill files go
-    // after 7 days and at most 10 are kept; the disk floor is the mailbox's. One spill at a time holds the quota.
+    // Unread and expired bodies into one new private file, at most 8 MiB cut at a message boundary (the rest counted, never
+    // loaded). Spill files go after 7 days and at most 10 are kept; the disk floor is the mailbox's. One spill holds the quota.
     InboxPersonReply Spill(string session, Func<MailboxEntry, bool> selected) { lock (SpillGate) { return SpillOne(session, selected); } }
 
     // Deletes spill files 7 days old; spill runs it first, and activation (#5865) at start and on a timer.
@@ -129,11 +129,11 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         try
         {
             using var file = PrivateFolder.CreateNew(path);
-            foreach (var e in entries)
+            for (var i = 0; i < entries.Length; i++)
             {
-                if (Frame(session, e) is not { } frame) { gone++; continue; }
+                if (Frame(session, entries[i]) is not { } frame) { gone++; continue; }
                 var data = Encoding.UTF8.GetBytes(frame + "\n\n");
-                if (omitted > 0 || bytes + data.Length > SpillBytes - NoteBytes) { omitted++; continue; }
+                if (bytes + data.Length > SpillBytes - NoteBytes) { omitted = entries.Length - i; break; }
                 file.Write(data);
                 (bytes, written) = (bytes + data.Length, written + 1);
             }
@@ -161,13 +161,7 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         return new(string.Create(CultureInfo.InvariantCulture, $"purged={purged} skipped={skipped}{(purged > 0 ? $" seq=m{first}-m{last}" : "")}\n"));
     }
 
-    // Skips the backoff only: a pending ring (parked or awaiting its sighting) is never typed over, and expiry runs
-    // first (sparing served pages) so a message past its TTL is never rung.
-    InboxPersonReply Ring(string session)
-    {
-        if (live(session) is not { } at) { return new(Refused: "no-live-session"); }
-        store.Expire(session, () => served(session));
-        var result = ringer.Ring(at.Target, at.Position, manual: true);
-        return result == "rung" ? new("rung\n") : new(Refused: result);
-    }
+    // Skips the backoff only: a pending ring is never typed over, and expiry (sparing served pages) runs under the ring's lock.
+    InboxPersonReply Ring(string session) => live(session) is not { } at ? new(Refused: "no-live-session")
+        : ringer.Ring(at.Target, at.Position, () => served(session)) switch { "rung" => new("rung\n"), var refused => new(Refused: refused) };
 }

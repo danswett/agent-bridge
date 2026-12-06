@@ -93,9 +93,9 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     }
 
     [Fact]
-    public void Spill_stops_at_8_MiB_and_names_what_it_left_out()
+    public void Spill_stops_at_8_MiB_and_names_what_it_left_out_without_loading_it()
     {
-        for (var i = 0; i < 9; i++) { Offer("agent", new string((char)('a' + i), 1 << 20)); }
+        for (var i = 0; i < 9; i++) { broken = Offer("agent", new string((char)('a' + i), 1 << 20)).Request; }
         var spilled = File.ReadAllText(Run("spill").Text!.Split('\n')[0]);
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(spilled), 7 << 20, 8 << 20); Assert.EndsWith("omitted=2 (8 MiB spill cap)\n", spilled);
         var shown = Run("show", text: "m1").Text!; Assert.EndsWith("or use inbox spill]\n", shown);
@@ -113,11 +113,13 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     }
 
     [Fact]
-    public void A_manual_ring_runs_expiry_first_sparing_served_pages_so_a_message_past_its_ttl_never_rings()
+    public void A_manual_ring_runs_expiry_first_sparing_served_pages_and_waits_out_a_deferred_expiry_so_a_message_past_its_ttl_never_rings()
     {
         Offer("agent", "stale"); served.Add(Offer("agent", "served").Request); time.Advance(TimeSpan.FromMinutes(61)); Offer("agent", "fresh");
         Assert.Equal("rung\n", Run("ring").Text); Assert.Equal("dropped:ttl,mailboxed:,mailboxed:", States());
         Assert.Contains(" n=2 seq=m2-m3 ", composer.Typed[^1]);
+        Assert.True(ringer.Sighted(new(S, 42, 1234), composer.Typed[^1], 8)); served.Clear(); Assert.Equal("expiry-deferred", Run("ring").Refused);
+        time.Advance(TimeSpan.FromMilliseconds(1)); Assert.Equal("rung\n", Run("ring").Text); Assert.Contains(" n=1 seq=m3-m3 ", composer.Typed[^1]);
     }
 
     [Fact]
