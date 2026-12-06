@@ -181,4 +181,42 @@ public sealed class MailboxRepairTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s1"));
         Assert.Equal([owner.Request.ToString("D")], typed);
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_restored_message_refused_at_handoff_for_damage_latches_neither_lane_nor_gate_but_a_failed_reservation_does(bool dispatch, bool revoked)
+    {
+        var history = Damaged(out _);
+        var agent = Item();
+        using (var clean = Journal()) { Typed(clean, agent); }
+        var fail = false;
+        using var journal = Journal([lines[^1], .. history], l => { if (fail) { throw new IOException("torn"); } lines.Add(l); });
+        var gate = new DeliveryGate(time);
+        var typed = new List<string>();
+        var lane = new DeliveryLaneScheduler(journal, gate, _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time)
+        { Dispatch = dispatch ? (r, _) => { typed.Add(r.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } : null };
+        lane.Restore([agent], _ => (() => true, () => revoked));
+        Assert.True(lane.HasPending("s1"));
+        Assert.Equal(LaneResult.Waiting, await lane.DeliverNextAsync("s1"));
+        Assert.False(lane.HasPending("s1"));
+        Assert.False(lane.Uncertain);
+        using (var exclusion = gate.TryExclude(TimeSpan.FromSeconds(5), out _)) { Assert.NotNull(exclusion); }
+        void Owner()
+        {
+            var o = Item(owner: true);
+            if (dispatch) { lane.Offer(o.Request, "s1", o.Sender, o.Body, () => true); }
+            else { lane.Enqueue("s1", new(o.Sender.From, o.Request.ToString("D"), null, o.At, "normal", 0), o.Body, DeliveryClass.Owner); }
+        }
+        Owner();
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s1"));
+        Assert.Single(typed);
+        Owner();
+        fail = true;
+        await Assert.ThrowsAsync<IOException>(() => lane.DeliverNextAsync("s1"));
+        Assert.True(lane.Uncertain);
+        Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out var blocker));
+        Assert.Equal(DeliveryGate.Blocker.JournalUncertain, blocker);
+    }
 }

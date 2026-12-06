@@ -150,6 +150,12 @@ public sealed partial class DeliveryJournal
     // True when an agent or system offer to this session must be refused for damaged history.
     internal bool MailboxDamaged(string session) { lock (gate) { return Damaged(session); } }
 
+    // An admission refusal, not a journal failure: the lane drops the item without latching uncertainty.
+    internal bool Refuses(string session, DeliveryHeader header)
+    {
+        lock (gate) { return Refused(header.Id, session, header.From.StartsWith("owner:", StringComparison.Ordinal)); }
+    }
+
     // Host-wide, whatever a session's repair: migration and the restart drop need every record to be readable.
     internal bool HistoryDamaged { get { lock (gate) { return mailboxDamaged; } } }
 

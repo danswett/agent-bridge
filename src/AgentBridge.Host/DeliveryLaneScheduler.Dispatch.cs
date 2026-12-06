@@ -177,6 +177,14 @@ internal sealed partial class DeliveryLaneScheduler
         if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
+    // Damage or a held UUID refuses admission: the item leaves the lane unwritten (any write would throw) and nothing latches.
+    void DropRefused(string session)
+    {
+        if (!sessions.TryGetValue(session, out var lanes)) { return; }
+        foreach (var refused in lanes.Urgent.Concat(lanes.Queueable).Where(m => journal.Refuses(session, m.Header)).ToArray())
+        { RemoveItem(session, refused.Header.Id); fences.Remove((session, refused.Header.Id)); }
+    }
+
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
@@ -189,6 +197,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 using var snapshot = BeginFence?.Invoke();
+                if (!uncertain) { DropRefused(session); }
                 if (admission is null || uncertain || dispatching.Contains(session) || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
@@ -262,6 +271,12 @@ internal sealed partial class DeliveryLaneScheduler
                 if (handedOff.Count > 0 || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
                 if (batch.Any(member => member.Sender == DeliveryClass.Agent) && !TypingRate.Allows(session, spend: true))
                 { throw new TargetRateHeldException(); }
+                // Probe first so a refusal leaves no member reserved; the refused item leaves the lane, never latching it.
+                if (batch.Any(member => journal.Refuses(session, member.Header)))
+                {
+                    DropRefused(session);
+                    throw new MailboxDamagedException();
+                }
                 try
                 {
                     foreach (var member in batch)
@@ -270,7 +285,7 @@ internal sealed partial class DeliveryLaneScheduler
                         handedOff.Add((member, header));
                     }
                 }
-                catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+                catch (Exception x) when (x is not MailboxDamagedException) { uncertain = true; gate.MarkJournalUncertain(); throw; }
                 finally
                 {
                     foreach (var member in handedOff) { RemoveItem(session, member.Header.Id); }
@@ -315,7 +330,7 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
-        catch (TargetRateHeldException) when (handedOff.Count == 0) { return LaneResult.Waiting; }
+        catch (Exception x) when (x is TargetRateHeldException or MailboxDamagedException && handedOff.Count == 0) { return LaneResult.Waiting; }
         catch
         {
             if (handedOff.Count > 0)

@@ -103,6 +103,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                     { return LaneResult.Waiting; }
                     item = lane.OrderBy(i => lane == lanes.Urgent ? (int)i.Sender : 0).First();
                     try { item = item with { Header = journal.ReserveHandoff(session, item.Header, item.Body, lane == lanes.Urgent ? 'u' : 'q') }; }
+                    catch (MailboxDamagedException) { RemoveItem(session, item.Header.Id); fences.Remove((session, item.Header.Id)); return LaneResult.Waiting; }
                     catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
                     lane.RemoveAll(i => i.Header.Id == item.Header.Id);
                 }
