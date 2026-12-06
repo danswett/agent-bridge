@@ -48,21 +48,53 @@ static class RunnerPoolPolicy
               EVENT: ${{ github.event_name }}
             run: |
               $shards = @()
+              $counts = @{}
+              $reason = 'runner inventory unavailable'
               try {
                 $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
                 if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages.runners).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
-                if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
-                $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
-                $idle = @($pages.runners | Where-Object {
-                  $labels = @($_.labels.name)
-                  $_.status -eq 'online' -and $_.busy -eq $false -and
-                    @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
-                })
+                foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
+                  $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
+                  $counts[$pool] = @($pages.runners | Where-Object {
+                    $labels = @($_.labels.name)
+                    $_.status -eq 'online' -and $_.busy -eq $false -and
+                      @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+                  }).Count
+                }
+                if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+                $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
                 $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
-                $shards = @($eligible | Select-Object -First $idle.Count)
+                $shards = @($eligible | Select-Object -First $counts[$pool])
+                $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
               } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
               "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+              "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+              "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+              "reason=$reason" >> $env:GITHUB_OUTPUT
               $global:LASTEXITCODE = 0
+          - id: pool-summary
+            if: always()
+            shell: pwsh
+            env:
+              POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
+              SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+              CREDENTIALS: ${{ steps.pool-credentials.outcome }}
+              KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
+              TOKEN: ${{ steps.pool-token.outcome }}
+              INVENTORY: ${{ steps.runner-pool.outcome }}
+              MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
+              PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+              REASON: ${{ steps.runner-pool.outputs.reason }}
+            run: |
+              $main = $pr = 'unknown'
+              $reason = if ($env:POOLS_ENABLED -ne 'true') { 'runner pools disabled (legacy routing)' }
+                elseif ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+                elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for reserved pools' }
+                elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+                elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+                elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
+                else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
+              "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
         """;
 
     public static IReadOnlyList<string> Violations(string yaml)

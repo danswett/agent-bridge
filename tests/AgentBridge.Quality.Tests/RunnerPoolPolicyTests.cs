@@ -71,6 +71,16 @@ public sealed class RunnerPoolPolicyTests
     }
 
     [Fact]
+    public void The_summary_cannot_skip_failures_or_receive_the_inventory_token()
+    {
+        Assert.NotEmpty(RunnerPoolPolicy.Violations(Rewrite(s =>
+            Set(Step(s, 3), "if", new YamlScalarNode("success()")))));
+        Assert.NotEmpty(RunnerPoolPolicy.Violations(Rewrite(s =>
+            Set((YamlMappingNode)Step(s, 3)["env"], "GH_TOKEN",
+                new YamlScalarNode("${{ steps.pool-token.outputs.token }}")))));
+    }
+
+    [Fact]
     public void Repository_code_cannot_join_the_token_job_or_receive_its_secrets()
     {
         Assert.NotEmpty(RunnerPoolPolicy.Violations(Rewrite(s =>

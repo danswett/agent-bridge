@@ -937,6 +937,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      failing (15 points and 13 REST calls with 25 open on 2026-11-03), plus one REST call for
      main's CI, and prints what it spent. While main is red, every pull request but a
      `fixes-main` one is already failing, so a run costs less.
+     Each command invocation also prints one `GitHub API calls: N.` summary: all GraphQL,
+     REST and status-post attempts across its passes, including recovery probes, failures
+     and gh retries. Coalesced and refused runs report their actual count, including zero;
+     a later invocation starts a new counter. Existing per-pass GraphQL-point/REST diagnostics remain.
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a

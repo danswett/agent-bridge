@@ -74,7 +74,7 @@ public class CiRunnerPoolTests
             new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
             new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
         };
-        Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)));
+        Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)).Shards);
     }
 
     // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
@@ -89,7 +89,7 @@ public class CiRunnerPoolTests
             ? Runner("ab-ci-main")
             : Runner("ab-ci-main", status: i % 2 == 0 ? "offline" : "online", busy: i % 2 == 1)).ToArray();
         var pages = runners.Chunk(100).Take(pagesRead).Select(page => new { total_count = 101, runners = page });
-        Assert.Equal(expected, RunPool("push", JsonSerializer.Serialize(pages), fail));
+        Assert.Equal(expected, RunPool("push", JsonSerializer.Serialize(pages), fail).Shards);
     }
 
     [Theory]
@@ -97,17 +97,61 @@ public class CiRunnerPoolTests
     [InlineData("[{}]", false)]
     [InlineData("[]", true)]
     public void Api_errors_and_unreadable_inventory_fail_open_to_hosted(string pages, bool fail)
-        => Assert.Equal("[]", RunPool("push", pages, fail));
+        => Assert.Equal("[]", RunPool("push", pages, fail).Shards);
 
     [Fact]
     public void A_runner_labelled_for_both_pools_disables_self_hosting_even_with_other_idle_capacity()
     {
         var labels = new[] { "self-hosted", "windows", "x64", "ab-ci", "ab-ci-main", "ab-ci-pr" }.Select(name => new { name });
         var pages = JsonSerializer.Serialize(new[] { new { total_count = 2, runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
-        Assert.Equal("[]", RunPool("pull_request", pages));
+        var result = RunPool("pull_request", pages);
+        Assert.Equal("[]", result.Shards);
+        Assert.Equal("Runner pool: ab-ci-main=0; ab-ci-pr=1; hosted fallback reason: overlapping runner pools", result.Summary);
     }
 
-    static string RunPool(string eventName, string pages, bool fail = false)
+    [Theory]
+    [InlineData("push", 0, "no eligible runners")]
+    [InlineData("push", 2, "insufficient eligible runners")]
+    [InlineData("push", 4, "none")]
+    [InlineData("pull_request", 0, "no eligible runners")]
+    [InlineData("pull_request", 1, "insufficient eligible runners")]
+    [InlineData("pull_request", 2, "none")]
+    public void The_summary_counts_both_disjoint_idle_pools_and_explains_overflow(string eventName, int count, string reason)
+    {
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 4 + count, runners = new[] {
+            Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true),
+            Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main"),
+        }.Concat(Enumerable.Range(0, count).Select(_ => Runner(pool))).ToArray() } });
+        var main = eventName == "push" ? count : 1;
+        var pr = eventName == "push" ? 1 : count;
+        Assert.Equal($"Runner pool: ab-ci-main={main}; ab-ci-pr={pr}; hosted fallback reason: {reason}",
+            RunPool(eventName, pages).Summary);
+    }
+
+    [Theory]
+    [InlineData("POOLS_ENABLED", "false", "runner pools disabled (legacy routing)")]
+    [InlineData("SELF_HOSTED", "false", "self-hosted disabled")]
+    [InlineData("CREDENTIALS", "skipped", "event not eligible for reserved pools")]
+    [InlineData("KEY_AVAILABLE", "false", "pool key absent")]
+    [InlineData("TOKEN", "failure", "token unavailable")]
+    [InlineData("INVENTORY", "failure", "runner inventory unavailable")]
+    public void Skipped_failed_and_timed_out_steps_report_unknown_counts_not_zero(string key, string value, string reason)
+    {
+        var result = RunPool("push", "[{\"runners\":[]}]", scenario: new Dictionary<string, string> { [key] = value });
+        Assert.Equal($"Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: {reason}", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("not json", false)]
+    [InlineData("[{}]", false)]
+    [InlineData("[]", true)]
+    public void Unreadable_inventory_has_a_fixed_reason_without_claiming_known_counts(string pages, bool fail)
+        => Assert.Equal("Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: runner inventory unavailable",
+            RunPool("push", pages, fail).Summary);
+
+    static (string Shards, string Summary) RunPool(string eventName, string pages, bool fail = false,
+        IReadOnlyDictionary<string, string>? scenario = null)
     {
         var folder = Fixture.ScratchFolder();
         try
@@ -120,16 +164,31 @@ public class CiRunnerPoolTests
             start.Environment["POOL_SCRIPT"] = Text(Step("runner-pool"), "run");
             start.Environment["POOL_FAIL"] = fail ? "1" : "0";
             start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            start.Environment["GITHUB_STEP_SUMMARY"] = Path.Combine(folder, "summary");
+            start.Environment["SUMMARY_SCRIPT"] = Text(Step("pool-summary"), "run");
+            foreach (var key in new[] { "POOLS_ENABLED", "SELF_HOSTED", "KEY_AVAILABLE" }) start.Environment[key] = "true";
+            foreach (var key in new[] { "CREDENTIALS", "TOKEN", "INVENTORY" }) start.Environment[key] = "success";
+            if (scenario is not null)
+                foreach (var pair in scenario) start.Environment[pair.Key] = pair.Value;
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
                 // Like gh, all pages come back as one JSON array only with --paginate --slurp.
-                "$ErrorActionPreference = 'Stop'; function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; if ('--paginate' -in $args -and '--slurp' -in $args) { $env:POOL_PAGES } }; & ([scriptblock]::Create($env:POOL_SCRIPT))" })
+                """
+                $ErrorActionPreference = 'Stop'
+                function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; if ('--paginate' -in $args -and '--slurp' -in $args) { $env:POOL_PAGES } }
+                & ([scriptblock]::Create($env:POOL_SCRIPT))
+                $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
+                $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
+                & ([scriptblock]::Create($env:SUMMARY_SCRIPT))
+                """ })
                 start.ArgumentList.Add(arg);
             using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
             var output = process.StandardOutput.ReadToEndAsync();
             var error = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(30000)) { process.Kill(entireProcessTree: true); throw new TimeoutException("Runner pool test timed out."); }
             Assert.True(process.ExitCode == 0, output.Result + error.Result);
-            return File.ReadAllText(Path.Combine(folder, "output")).Trim()["shards=".Length..];
+            var values = File.ReadAllLines(Path.Combine(folder, "output"))
+                .Select(line => line.Split('=', 2)).ToDictionary(pair => pair[0], pair => pair[1]);
+            return (values["shards"], File.ReadAllText(Path.Combine(folder, "summary")).Trim());
         }
         finally { Fixture.Delete(folder); }
     }
