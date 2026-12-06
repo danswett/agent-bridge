@@ -1409,6 +1409,26 @@ public sealed class AgentLiteDeliveryTests
         Assert.Single(f.Typed);
     }
 
+    // #5922: Claude and Codex readiness repeats the handoff's turn and dialog checks, so a stale Idle status over a screen that still
+    // shows "esc to interrupt" holds the lane as busy before any reservation, and delivers once the footer is gone.
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_stale_idle_turn_footer_holds_the_lane_as_busy_before_any_handoff(AgentKind agent)
+    {
+        var idle = agent == AgentKind.Claude ? ClaudeBox : CodexBox;
+        var f = new Fixture { Agent = agent, Rows = [.. idle.SkipLast(1), idle[^1] + " · esc to interrupt"] }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        await r.Send();
+        Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        Assert.DoesNotContain(r.Records, record => record.State == "handoff");
+        Assert.Equal("busy", r.Lane.ReadDeferral(Target)!.Reason);
+        f.Rows = idle;
+        await r.Lane.DeliverNextAsync(Target);
+        Assert.EndsWith("hi", Assert.Single(f.Typed).Text);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

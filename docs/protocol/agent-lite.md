@@ -136,7 +136,8 @@ the UTF-8 burst budget limits a submission, never admission to the durable backl
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
 Claude and unqualified Codex normal handoffs require positive idle and strictly
-empty composers, regardless of `claudeBusyQueue`. Their host-held path reserves
+empty composers, regardless of `claudeBusyQueue`; a stale Idle status whose screen
+still shows an interrupt/stop footer or dialog is busy. Their host-held path reserves
 the journal before keys and never retries Enter. Codex's prepared native key is
 Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles

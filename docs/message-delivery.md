@@ -29,6 +29,8 @@ The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-prior
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 Claude and unqualified Codex normal sends wait for positive idle and a strictly empty
 composer; the legacy Claude busy-queue switch cannot move them onto its mid-turn path.
+Positive idle also needs the screen's handoff checks: a stale Idle status over an
+interrupt/stop footer or dialog defers as `busy` before any reservation.
 They share FIFO batching, journal reservation, authority/process-generation fences and
 draft deferrals. Handoff text is reserved before keys and confirms only by its exact
 new transcript prompt. Host handoffs never retry Enter; uncertainty never replays keys.

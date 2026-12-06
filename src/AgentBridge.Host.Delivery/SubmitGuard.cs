@@ -23,8 +23,11 @@ public static class SubmitGuard
         if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }
         var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
         if (box is null) { return (null, null); }
-        return (session.Question is null && session.Status == SessionStatus.Idle,
-            ComposerReady(session.Agent, box, strictClaude: true));
+        var empty = ComposerReady(session.Agent, box, strictClaude: true);
+        // #5922: a stale Idle status is not readiness while the screen still shows a turn or a dialog; the
+        // handoff repeats these checks before it reserves anything.
+        return (session.Question is null && session.Status == SessionStatus.Idle &&
+            (!empty || box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows))), empty);
     }
 
     public static SubmitScreen ReadCopilot(IReadOnlyList<string> rows)
