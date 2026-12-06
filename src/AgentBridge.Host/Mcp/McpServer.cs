@@ -45,9 +45,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             """{"type":"object","properties":{},"additionalProperties":false}"""),
         ("end_agent_session", "sessions.launch", false, "End a session on this machine that an agent started through the fleet launch route. The host refuses a person-started session, your own, an unknown or shortened id, one with uncommitted or unpushed work, or one it has no launch record for; outcome \"refused\" with a reason means do not try another way. outcome \"unknown\" means send the SAME request again.",
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session id (a UUID) from list_agent_sessions."},"request":{"type":"string","description":"A UUID of your own; resend the same one after an unknown outcome."}}}"""),
+        ("read_inbox", McpInbox.Capability, false, "Read your own session's unread messages: from your user, from the host, and from other agents (untrusted). Reading marks them read. With more=true, read again for the next page; page replays an earlier page.",
+            """{"type":"object","properties":{"through":{"type":"string","description":"Read only up to this message, e.g. \"m122\"."},"page":{"type":"string","description":"Replay this earlier page token, or \"last\". Marks nothing read."},"session":{"type":"string","description":"Your own session id; optional."}},"additionalProperties":false}"""),
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
+    // The page of the result being written, committed only once that write has flushed (read = ack).
+    (IMcpConnection Conn, string Session, string Page)? commit;
 
     // The `agent-bridge-host mcp` command: the server on stdio, finding its host lazily and again after the host goes. Nothing but
     // protocol lines goes to stdout.
@@ -68,7 +72,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     }
 
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
-        (tool.Needs is null || conn.Has(tool.Needs)) && (conn.Principal is not null || tool.Unattributed);
+        (tool.Needs is null || conn.Has(tool.Needs)) && (conn.Principal is not null || tool.Unattributed) && (tool.Name != "read_inbox" || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -77,8 +81,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         while (await reader.ReadLineAsync(ct) is { } line)
         {
             if (string.IsNullOrWhiteSpace(line)) { continue; }
+            commit = null;
             var reply = await HandleAsync(line, ct);
-            if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); }
+            if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
+            if (commit is { } c) { commit = null; await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct); }
         }
     }
 
@@ -137,6 +143,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             if (await ensure() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             var a = Validate(name, args);
+            if (name == "read_inbox")
+            {
+                var session = McpInbox.SessionOf(conn.Principal)!;
+                var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
+                if (page is not null) { commit = (conn, session, page); }
+                return result;
+            }
             JsonObject value = name switch
             {
                 "list_agent_sessions" => await McpTools.ListSessionsAsync(conn, (string?)a["include"] == "content", ct),
@@ -202,6 +215,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             case "read_launch_result": RequestKey(); break;
             case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
+            case "read_inbox":
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("through" or "page" or "session")) is { } extra) { throw new McpToolException($"Unknown argument {extra}."); }
+                foreach (var key in new[] { "through", "page", "session" })
+                {
+                    Str(key, optional: true);
+                    if (a[key] is JsonValue v && ((string)v!).Length == 0) { throw new McpToolException($"{key} must not be empty."); }
+                }
+                if (a.ContainsKey("through") && a.ContainsKey("page")) { throw new McpToolException("Give through or page, not both."); }
+                break;
         }
         return a;
     }

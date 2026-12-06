@@ -12,15 +12,16 @@ internal static class GateLaunchAudit
 {
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
-        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null)
+        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
+        Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
         // Owner decision (b): an HA launch is still started when its audit cannot be written or read; the failure is recorded and counted.
         if (!audit.Bootstrap())
         {
             if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
             audit.RecordUnauditedHa("launch", id.ToString());
-            return await launcher.LaunchAsync(request, peer, ct);
+            return await Unaudited();
         }
         long retained = 0;
         var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, _) => retained = floor);
@@ -31,7 +32,7 @@ internal static class GateLaunchAudit
         if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
             || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
         {
-            if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await launcher.LaunchAsync(request, peer, ct); }
+            if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
             return Refused("the launch audit is incomplete; check for an existing launch at the machine");
         }
         var binding = LaunchService.RequestBinding(request);
@@ -81,7 +82,8 @@ internal static class GateLaunchAudit
             };
         }
         var outcome = fleet ? await launcher.LaunchFleetAsync(request, peer, Prepare, ct)
-            : ingress.Grant is not null || refusal is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
+            : ingress.Grant is not null || refusal is not null || dispatch is not null
+                ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke() ?? dispatch?.Invoke(), ct)
             : await launcher.LaunchAuditedAsync(request, peer, Prepare, ct);
         if (ingress.Grant is not null && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
         { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
