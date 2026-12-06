@@ -65,7 +65,7 @@ static partial class MergeRuleCommand
                         current = statuses.RootElement.EnumerateArray()
                             .Where(s => s.GetProperty("context").GetString() is not (MergeRule.StatusContext or SweepContext or "merge-rule-generation"))
                             .Where(s => seen.Add((s.GetProperty("context").GetString(), Login(s.GetProperty("creator")))))
-                            .Select(s => JsonSerializer.Serialize(new { Context = s.GetProperty("context").GetString(),
+                            .Select(s => JsonSerializer.Serialize(new { Id = s.GetProperty("id").GetInt64(), Context = s.GetProperty("context").GetString(),
                                 State = s.GetProperty("state").GetString(), Description = s.GetProperty("description").GetString(),
                                 Creator = Login(s.GetProperty("creator")) }))
                             .Order(StringComparer.Ordinal).ToArray();

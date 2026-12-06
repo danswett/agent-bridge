@@ -2145,7 +2145,7 @@ public partial class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([.. scope, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.DoesNotContain(github.Posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
-            Assert.Equal(scoped ? [] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
+            Assert.Equal(scoped ? ["pending", "success"] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -2268,7 +2268,7 @@ public partial class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
-            Assert.Empty(github.Checkpoints);
+            Assert.Equal(["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }

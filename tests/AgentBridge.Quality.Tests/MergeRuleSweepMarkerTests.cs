@@ -20,6 +20,8 @@ public partial class MergeRuleTests
         public bool FullMarkerStatuses { get; set; }
         public bool FailMarkerRead { get; set; }
         public bool FailCheckpointRead { get; set; }
+        public bool FailMainRead { get; set; }
+        public int HeadStatusReads { get; private set; }
         public int MarkerPosts { get; private set; }
         public SweepGitHub(bool red = false, bool cut = false)
         {
@@ -34,6 +36,8 @@ public partial class MergeRuleTests
         public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables) => Inner.GraphQL(query, variables);
         public JsonDocument Rest(string path)
         {
+            if (FailMainRead && path.Contains("/actions/workflows/", StringComparison.Ordinal))
+                throw new InvalidOperationException("fake main read failure");
             if (path.Contains("/pulls?state=open", StringComparison.Ordinal))
             {
                 if (Unreadable) throw new InvalidOperationException("fake unreadable open list");
@@ -57,10 +61,10 @@ public partial class MergeRuleTests
                 if (FullMarkerStatuses) while (rows.Count < 100) rows.Add(rows[^1]);
                 return JsonDocument.Parse(JsonSerializer.Serialize(rows));
             }
-            return path.Contains("/statuses", StringComparison.Ordinal)
-                ? JsonDocument.Parse(FullStatuses ? JsonSerializer.Serialize(Enumerable.Repeat(new
-                    { context = "merge-rule", state = "success", description = "bookkeeping", creator = new { login = "github-actions" } }, 100)) : Statuses)
-                : Inner.Rest(path);
+            if (!path.Contains("/statuses", StringComparison.Ordinal)) return Inner.Rest(path);
+            HeadStatusReads++;
+            return JsonDocument.Parse(FullStatuses ? JsonSerializer.Serialize(Enumerable.Repeat(new
+                { context = "merge-rule", state = "success", description = "bookkeeping", creator = new { login = "github-actions" } }, 100)) : Statuses);
         }
         public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl)
         {
@@ -81,6 +85,7 @@ public partial class MergeRuleTests
         var config = WriteConfig();
         try
         {
+            File.WriteAllText(config, File.ReadAllText(config).Replace("posters: [danswett]", "posters: [danswett, agent-bridge-receipts]", StringComparison.Ordinal));
             var output = new StringWriter();
             var code = MergeRuleCommand.Run([.. args ?? ["--all", "--if-changed"], "--config", config, .. post ? new[] { "--post" } : []],
                 output, github, checkout ?? OnMain, () => MainNow);
@@ -116,12 +121,19 @@ public partial class MergeRuleTests
     [InlineData("future")]
     [InlineData("no-time")]
     [InlineData("receipt")]
+    [InlineData("receipt-repost")]
     [InlineData("unreadable")]
     [InlineData("generation")]
     [InlineData("truncated")]
     public void Sweep_changed_or_untrusted_inputs_are_rejudged_even_with_coalescing(string change)
     {
         var github = new SweepGitHub();
+        string Receipts(bool repost) => JsonSerializer.Serialize(new object[]
+        {
+            new { id = repost ? 3 : 1, context = "independent-review", state = "failure", description = "not clean", creator = new { login = "agent-bridge-receipts[bot]" } },
+            new { id = 2, context = "independent-review", state = "success", description = "clean", creator = new { login = "danswett" } },
+        }.OrderByDescending(s => JsonSerializer.SerializeToElement(s).GetProperty("id").GetInt32()));
+        if (change == "receipt-repost") github.Statuses = Receipts(false);
         JudgeSweep(github);
         var reads = github.Inner.Queries.Count;
         switch (change)
@@ -134,7 +146,8 @@ public partial class MergeRuleTests
             case "expired": github.At = MainNow.AddHours(-1); break;
             case "future": github.At = MainNow.AddMinutes(1); break;
             case "no-time": github.At = null; break;
-            case "receipt": github.Statuses = """[{"context":"independent-review","state":"failure","description":"not clean","creator":{"login":"danswett"}}]"""; break;
+            case "receipt": github.Statuses = """[{"id":1,"context":"independent-review","state":"failure","description":"not clean","creator":{"login":"danswett"}}]"""; break;
+            case "receipt-repost": github.Statuses = Receipts(true); break;
             case "unreadable": github.Unreadable = true; break;
             case "generation": github.Inner.Checkpoints.Add((MainCommit, "pending", github.Inner.Checkpoints.Last().Generation)); break;
             case "truncated": github.FullStatuses = true; break;
@@ -174,9 +187,15 @@ public partial class MergeRuleTests
         Assert.DoesNotContain("not judging", JudgeSweep(failed).Text, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void Sweep_force_override_and_bookkeeping_status_preserve_judgement()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Sweep_force_override_and_bookkeeping_status_preserve_judgement(bool force)
     {
+        var unmarked = new SweepGitHub();
+        JudgeSweep(unmarked, ["--all", .. force ? new[] { "--coalesce", "--force-sweep" } : []]);
+        Assert.Equal(0, unmarked.HeadStatusReads);
+        Assert.Null(unmarked.Marker);
         var github = new SweepGitHub();
         JudgeSweep(github);
         Assert.DoesNotContain("not judging", JudgeSweep(github, ["--all", "--if-changed", "--coalesce", "--force-sweep"]).Text, StringComparison.Ordinal);
@@ -187,26 +206,31 @@ public partial class MergeRuleTests
     }
 
     [Theory]
-    [InlineData(false, false, false, false)]
-    [InlineData(true, false, false, false)]
-    [InlineData(false, true, false, false)]
-    [InlineData(true, true, false, false)]
-    [InlineData(true, true, true, false)]
-    [InlineData(false, true, false, true)]
-    public void Sweep_failed_marker_invalidation_leaves_pending_generation_and_cannot_skip_recovery(bool scoped, bool unreadable, bool legacy, bool checkpointUnreadable)
+    [InlineData(false, false, false, false, false)]
+    [InlineData(true, false, false, false, false)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(true, true, false, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(false, true, false, true, false)]
+    [InlineData(false, true, false, true, true)]
+    [InlineData(true, true, false, true, true)]
+    public void Sweep_failed_marker_invalidation_leaves_pending_generation_and_cannot_skip_recovery(bool scoped, bool unreadable, bool legacy, bool checkpointUnreadable, bool mainUnreadable)
     {
         var github = new SweepGitHub(red: legacy);
         JudgeSweep(github);
         github.FailPost = !checkpointUnreadable; github.FailVerdict = true;
         github.FailMarkerRead = unreadable;
         github.FailCheckpointRead = checkpointUnreadable;
+        github.FailMainRead = mainUnreadable;
         Assert.Equal(1, JudgeSweep(github, [.. scoped ? new[] { "--pr", "42" } : ["--all"],
             .. legacy ? [] : new[] { "--coalesce", "--force-sweep" }]).Code);
         Assert.Equal(checkpointUnreadable ? "success" : "pending", github.Inner.Checkpoints.Last().State);
         if (checkpointUnreadable) Assert.Equal("pending", github.MarkerState);
-        github.FailPost = github.FailVerdict = false;
+        github.FailPost = github.FailVerdict = github.FailMainRead = false;
         var reads = github.Inner.Queries.Count;
-        Assert.DoesNotContain("not judging", JudgeSweep(github).Text, StringComparison.Ordinal);
+        var recovery = JudgeSweep(github, legacy ? ["--pr", "42"] : null);
+        if (legacy) Assert.Contains("judging every open pull request", recovery.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("not judging", recovery.Text, StringComparison.Ordinal);
         Assert.True(github.Inner.Queries.Count > reads);
     }
 

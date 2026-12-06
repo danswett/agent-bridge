@@ -431,9 +431,9 @@ static partial class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
-        var markerHead = session.Main.State != "error" && !origin.Dirty && !origin.OtherRules
+        var markerHead = !origin.Dirty && !origin.OtherRules
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head)
-            && (options.ContainsKey("all") || !coalesce && session.Main.State != "success") ? origin.Head : null;
+            && (options.ContainsKey("all") || widened || !coalesce && session.Main.State != "success") ? origin.Head : null;
         var markerReadable = true;
         var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output, out markerReadable);
         var markerCoversMain = marker is { State: "success" } && marker.Main == generation[..16];
@@ -470,13 +470,16 @@ static partial class MergeRuleCommand
             output.WriteLine($"Main evidence generation already drained; duplicate sweep coalesced. API: {session.Cost}.");
             return problems == 0 ? 0 : 1;
         }
-        if (sweep && markerHead is null && session.Main.State != "error" && !origin.Dirty && !origin.OtherRules
+        if (sweep && markerHead is null && !origin.Dirty && !origin.OtherRules
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head))
         {
             markerHead = origin.Head;
             marker = ReadSweepMarker(session, markerHead, output, out markerReadable);
         }
         var markerCheckpoint = markerHead is not null && (marker is not null || !markerReadable);
+        var legacyDrain = !coalesce && (options.ContainsKey("pr") || options.ContainsKey("sha"))
+            && session.Main.State != "success" && (!markerCoversMain || !CompletedGeneration());
+        var legacyCheckpoint = markerHead is not null && !coalesce && (legacyDrain || widened);
         bool Checkpoint(string state)
         {
             try
@@ -499,7 +502,7 @@ static partial class MergeRuleCommand
                 return false;
             }
         }
-        var invalidated = !post || !(options.ContainsKey("all") || sweep || markerCheckpoint && !markerCoversMain) || Checkpoint("pending");
+        var invalidated = !post || !(options.ContainsKey("all") || sweep || legacyCheckpoint || markerCheckpoint && !markerCoversMain) || Checkpoint("pending");
         var probedAt = session.Now();
         bool EvidenceChanged()
         {
@@ -517,13 +520,14 @@ static partial class MergeRuleCommand
         // worst of their verdicts. A held or unreviewed one then can't ride on another's success.
         // Legacy red-main runs always sweep. Coalesced writers drain each changed generation,
         // red or recovered, before queued duplicates; a matching completed generation stays scoped.
-        widened |= (options.ContainsKey("pr") || options.ContainsKey("sha")) && (coalesce ? sweep : session.Main.State != "success" && !markerCoversMain);
+        widened |= (options.ContainsKey("pr") || options.ContainsKey("sha")) && (coalesce ? sweep : legacyDrain);
         if (widened)
             output.WriteLine(session.Main.State == "success" ? "Main evidence needs a full drain after recovery."
                 : $"Main isn't green ({session.Main.State}): judging every open pull request, not only the one asked for.");
+        var completeMarker = marker is not null || options.ContainsKey("if-changed") || widened && !coalesce;
         if (post && markerHead is not null && (options.ContainsKey("all") || widened || sweep))
         {
-            openDigest ??= ReadHeadsFingerprint(session, output);
+            if (completeMarker) openDigest ??= ReadHeadsFingerprint(session, output);
             if ((marker is { State: "success" } || !markerReadable) && !PostSweepMarker(session, markerHead,
                 marker?.Main ?? generation[..16], marker?.Heads ?? openDigest ?? "", "pending", output, options.GetValueOrDefault("target-url")))
                 problems++;
@@ -660,10 +664,10 @@ static partial class MergeRuleCommand
         {
             dirty = dirty || EvidenceChanged();
             dirty |= sweep && !drained && listCut is null && problems == 0;
-            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep || markerCheckpoint)) Checkpoint("success");
+            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep || markerCheckpoint || legacyCheckpoint)) Checkpoint("success");
             if (dirty) output.WriteLine("Main evidence changed during the drain; judging again before releasing the writer.");
             if (!dirty && drained && problems == 0 && markerHead is not null && openDigest is not null
-                && (marker is not null || options.ContainsKey("if-changed") || widened && !coalesce))
+                && completeMarker)
                 PostSweepMarker(session, markerHead, generation[..16], openDigest, "success", output, options.GetValueOrDefault("target-url"));
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
