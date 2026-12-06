@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
@@ -72,5 +73,32 @@ public class StalePwaWorkflowTests
         var checkout = steps.Single(s => s.Children.ContainsKey("uses") && Scalar(s, "uses").StartsWith("actions/checkout@", StringComparison.Ordinal));
         Assert.Equal("false", Scalar(checkout["with"], "persist-credentials"));
         Assert.False(((YamlMappingNode)checkout["with"]).Children.ContainsKey("ref"));
+    }
+
+    // The csproj compiles src/AgentBridge.Transport/ProfileFolders.cs, which the first sparse checkout left out, so every scheduled run failed to build before it read
+    // anything (#5128 review). Any file the project pulls in from outside its own folder must sit under a checked-out cone.
+    [Fact]
+    public void Its_sparse_checkout_holds_every_file_the_quality_tool_project_builds_from()
+    {
+        var steps = Steps();
+        var checkout = steps.Single(s => s.Children.ContainsKey("uses") && Scalar(s, "uses").StartsWith("actions/checkout@", StringComparison.Ordinal));
+        var build = steps.Single(s => s.Children.ContainsKey("name") && Scalar(s, "name") == "Build native quality tool");
+        var cones = Scalar(checkout["with"], "sparse-checkout").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Concat(Scalar(build, "run").Split('\n').Where(l => l.StartsWith("git sparse-checkout add ", StringComparison.Ordinal))
+                .SelectMany(l => l["git sparse-checkout add ".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries)))
+            .Select(c => c.TrimEnd('/') + "/")
+            .ToList();
+
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var project = Path.Combine(root, "tools", "AgentBridge.Quality");
+        var files = XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants()
+            .Where(e => e.Name.LocalName is "Compile" or "EmbeddedResource" or "Content" or "None" or "ProjectReference")
+            .Select(e => (string?)e.Attribute("Include")).OfType<string>()
+            .Select(i => Path.GetRelativePath(root, Path.GetFullPath(Path.Combine(project, i.Replace('\\', Path.DirectorySeparatorChar)))).Replace('\\', '/'))
+            .Append("tools/AgentBridge.Quality/AgentBridge.Quality.csproj")
+            .ToList();
+
+        Assert.True(files.Count > 1, "the csproj read found no item outside the project itself");
+        Assert.All(files, f => Assert.True(cones.Any(c => f.StartsWith(c, StringComparison.Ordinal)), $"{f} is outside the sparse checkout ({string.Join(", ", cones)})"));
     }
 }
