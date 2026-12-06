@@ -74,6 +74,172 @@ Check 'the workflow is dispatch-only, has no cron, secrets or environment, and o
     Assert ($y -notmatch 'secrets\.|environment:') 'the workflow must use no secrets or environment'
     Assert ((([regex]::Matches($y, 'issues: write')).Count -eq 1) -and $y -match '(?s)report:.*issues: write') 'issues: write only on the reporting job'
     Assert ($y -notmatch 'uses: [^\n]+@(?![0-9a-f]{40}\b)') 'an action is not pinned to a SHA'
+    Assert ($y -match 'fetch-depth: 0' -and $y -match "dotnet-version: '10.0.x'") 'Beta source checkout and SDK setup are missing'
+}
+
+. (Join-Path $PSScriptRoot 'beta-pair.ps1')
+Check 'pairing reports actual results and cleans isolated files and only owned processes on every exit' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-pair-test-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory $scratch
+    $normal = Join-Path $scratch 'normal-identity'
+    Set-Content $normal 'untouched'
+    $before = (Get-FileHash $normal).Hash
+    function Assert-BetaIsolation($HostExe) {
+        if ($script:pairCase -eq 'unsupported') { throw 'installed host does not support isolated profiles' }
+    }
+    function Assert-BetaRegistrations {
+        if ($script:pairCase -eq 'registered') { throw 'external agent registrations are present' }
+    }
+    function Invoke-BetaCommand($File, $Arguments, $Environment, $Processes, $Seconds = 120) {
+        if ($File -eq 'git' -and $Arguments -contains 'archive') {
+            Assert ($Arguments[-1] -eq ('a' * 40)) 'source did not use the resolved Beta commit'
+        }
+        if ($File -eq 'dotnet') {
+            Assert ($Environment.DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -eq '0') 'isolated dotnet home can edit PATH'
+            Assert ($Arguments -contains '-nodeReuse:false' -and $Arguments -contains '-p:UseSharedCompilation=false') 'build can leave shared servers behind'
+        }
+        if ($Arguments -contains 'sign-in') {
+            $script:pairRoot = $Environment.AGENT_BRIDGE_PROFILE_ROOT
+            Assert ([IO.Path]::IsPathFullyQualified($script:pairRoot)) 'identity root is not absolute'
+            Assert (Test-Path (Join-Path $script:pairRoot 'default\key.json')) 'ephemeral identity was not created'
+            Assert ($Arguments[-1] -eq 'http://127.0.0.1:12345') 'sign-in did not use the READY loopback relay'
+            if ($script:pairCase -eq 'signin') { throw 'acceptance command failed (exit 4)' }
+        }
+        return ''
+    }
+    function New-BetaProcess($File, $Arguments, $Environment, $Processes) {
+        if ($Arguments -contains 'serve' -and $File -ne 'dotnet') {
+            Assert ($Environment.AGENT_BRIDGE_PROFILE_ROOT -eq $script:pairRoot) 'serve used a different identity'
+            Assert ($Arguments -contains '--copilot-home' -and $Arguments -contains '--claude-home' -and $Arguments -contains '--codex-home') 'serve reads normal agent homes'
+            $own = Split-Path $script:pairRoot
+            Assert ($Environment.TMP -eq $Environment.TEMP -and $Environment.TMP.StartsWith($own)) 'serve reads shared temporary registrations'
+        }
+        $p = [pscustomobject]@{ StartInfo = $true; HasExited = $false
+            StandardOutput = [IO.StringReader]::new(''); StandardError = [IO.StringReader]::new('') }
+        if ($script:pairCase -eq 'exit' -and $Arguments -contains '--name') { $p.HasExited = $true }
+        $p | Add-Member ScriptMethod Kill {
+            param($tree) $this.HasExited = $true; $script:pairStopped++
+            if ($script:pairCase -eq 'cleanup') { throw 'fake cleanup failure' }
+        }
+        $p | Add-Member ScriptMethod WaitForExit { param($ms) return $true }
+        $p | Add-Member ScriptMethod Dispose {
+            $script:pairDisposed++
+            if ($script:pairCase -eq 'dispose') { throw 'fake disposal failure' }
+        }
+        $Processes.Add($p)
+        return $p
+    }
+    function Read-BetaReady($Process) {
+        if ($script:pairCase -eq 'ready') { throw 'relay readiness timed out' }
+        if ($script:pairCase -eq 'invalid') { throw 'relay readiness line is invalid' }
+        if ($script:pairCase -eq 'cancel') { throw [OperationCanceledException]::new('cancelled') }
+        return 'http://127.0.0.1:12345'
+    }
+    function Read-BetaHealth($Relay) {
+        $script:pairHealth++
+        return @{ ok = $true; online = $(if ($script:pairHealth -eq 1 -and $script:pairCase -ne 'occupied') { 0 } else { 1 }) }
+    }
+    try {
+        $codes = @{ unsupported = 'isolation-unsupported'; registered = 'external-registrations'; ready = 'ready-timeout'
+            invalid = 'ready-invalid'; occupied = 'relay-occupied'; signin = 'command-exit-4'; timeout = 'presence-timeout'
+            exit = 'process-exited'; cancel = 'cancelled' }
+        foreach ($case in 'pass', 'unsupported', 'registered', 'ready', 'invalid', 'occupied', 'signin', 'timeout', 'exit', 'cancel', 'cleanup', 'dispose') {
+            $script:pairCase = $case; $script:pairHealth = 0; $script:pairRoot = $null
+            $script:pairStopped = 0; $script:pairDisposed = 0
+            $wait = if ($case -eq 'timeout') { 0 } else { 1 }
+            $r = Invoke-BetaPair 'fake-host' ('a' * 40) $scratch $wait
+            Assert ($r.result -eq $(if ($case -eq 'pass') { 'PASS' } else { 'FAIL' })) "wrong result for ${case}: $($r.detail)"
+            Assert ($r.detail -and $r.result -ne 'NOT RUN') "missing reason for $case"
+            Assert ($r.detail -notlike "*$scratch*" -and $r.detail -notlike "*$script:pairRoot*key*") "private path leaked for $case"
+            if ($codes[$case]) { Assert ($r.detail -clike "* ($($codes[$case]))") "reason for $case is not $($codes[$case]): $($r.detail)" }
+            $owned = if ($case -in 'unsupported', 'registered') { 0 } elseif ($case -in 'pass', 'timeout', 'exit', 'cleanup', 'dispose') { 2 } else { 1 }
+            $stopped = if ($case -eq 'exit') { 1 } else { $owned }
+            Assert ($script:pairStopped -eq $stopped -and $script:pairDisposed -eq $owned) "owned processes leaked for $case"
+            if ($script:pairRoot) { Assert (-not (Test-Path (Split-Path $script:pairRoot))) "isolated identity leaked for $case" }
+            Assert ((Get-FileHash $normal).Hash -eq $before) "normal identity changed for $case"
+        }
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}
+
+Check 'the isolation gate inspects the installed transport for the UTF-16 marker at either byte alignment' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-iso-test-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory $scratch
+    $exe = Join-Path $scratch 'agent-bridge-host.exe'
+    $dll = Join-Path $scratch 'AgentBridge.Transport.dll'
+    $marker = [Text.Encoding]::Unicode.GetBytes('AGENT_BRIDGE_PROFILE_ROOT')
+    function Get-Refusal { try { Assert-BetaIsolation $exe; return $null } catch { return $_.Exception.Message } }
+    try {
+        Assert ((Get-Refusal) -eq 'installed host profile isolation cannot be verified') 'a missing transport was not refused'
+        [IO.File]::WriteAllBytes($dll, [Text.Encoding]::UTF8.GetBytes('AGENT_BRIDGE_PROFILE_ROOT'))
+        Assert ((Get-Refusal) -eq 'installed host does not support isolated profiles') 'a transport without the UTF-16 marker was accepted'
+        foreach ($pad in 2, 3) {
+            [IO.File]::WriteAllBytes($dll, [byte[]](@(0) * $pad + $marker + @(0)))
+            Assert ($null -eq (Get-Refusal)) "a UTF-16 marker at offset $pad was refused"
+        }
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}
+
+Check 'the registration gate refuses sentinel agent-ha-bridge registrations in the runtime or temporary roots' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-reg-test-$([guid]::NewGuid().ToString('N'))"
+    $userHome = Join-Path $scratch 'home'
+    $temp = Join-Path $scratch 'temp'
+    $null = New-Item -ItemType Directory $userHome, $temp
+    try {
+        Assert-BetaRegistrations $userHome $temp
+        foreach ($sentinel in [IO.Path]::Combine($userHome, '.agent-ha-bridge', 'runtime', 'agent-bridge-claude'), (Join-Path $temp 'agent-bridge-codex')) {
+            $null = New-Item -ItemType Directory $sentinel
+            Set-Content (Join-Path $sentinel 'sentinel.json') '{}'
+            $refused = $false
+            try { Assert-BetaRegistrations $userHome $temp } catch { $refused = $_.Exception.Message -eq 'external agent registrations are present' }
+            Assert $refused "a sentinel registration in $(Split-Path $sentinel -Leaf) was not refused"
+            Remove-Item -LiteralPath $sentinel -Recurse -Force
+        }
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}
+
+Check 'READY parsing refuses non-loopback endpoints and accepts only the exact relay line' {
+    foreach ($line in 'READY relay=https://example.com', 'READY relay=http://127.0.0.1:1234/path', 'READY relay=http://127.0.0.1:65536', 'noise') {
+        $p = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new($line) }
+        $refused = $false
+        try { Read-BetaReady $p | Out-Null } catch { $refused = $true }
+        Assert $refused "unsafe READY line accepted"
+    }
+    $p = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new('READY relay=http://127.0.0.1:12345') }
+    Assert ((Read-BetaReady $p) -eq 'http://127.0.0.1:12345') 'valid READY line refused'
+}
+
+Check 'process launch strips job credentials without changing the parent environment' {
+    $tracked = [Collections.Generic.List[object]]::new()
+    $names = 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'
+    $fakeEnv = @{}
+    foreach ($n in $names) { $fakeEnv[$n] = 'acceptance-test-sentinel' }
+    try {
+        $null = Invoke-BetaCommand (Get-Process -Id $PID).Path @('-NoProfile', '-Command', 'exit 0') $fakeEnv $tracked 10
+        foreach ($n in $names) {
+            Assert (-not $tracked[0].StartInfo.Environment.ContainsKey($n)) 'child inherited a job credential'
+            Assert ($fakeEnv[$n] -eq 'acceptance-test-sentinel') 'caller environment was modified'
+        }
+    }
+    finally { foreach ($p in $tracked) { if (-not $p.HasExited) { $p.Kill($true) }; $p.Dispose() } }
+}
+
+Check 'command completion is bounded even when a descendant holds its output pipe open' {
+    $script:pendingOutput = [Threading.Tasks.TaskCompletionSource[string]]::new()
+    function New-BetaProcess($File, $Arguments, $Environment, $Processes) {
+        $stream = [pscustomobject]@{}
+        $stream | Add-Member ScriptMethod ReadToEndAsync { return $script:pendingOutput.Task }
+        $p = [pscustomobject]@{ ExitCode = 0; StandardOutput = $stream; StandardError = $stream }
+        $p | Add-Member ScriptMethod WaitForExit { param($ms) return $true }
+        return $p
+    }
+    $refused = $false
+    try { Invoke-BetaCommand 'fake' @() @{} @() 0 | Out-Null }
+    catch { $refused = $_.Exception.Message -eq 'acceptance output drain timed out' }
+    finally { $script:pendingOutput.SetResult('') }
+    Assert $refused 'open inherited output pipe bypassed the command deadline'
 }
 
 exit ($failures ? 1 : 0)
