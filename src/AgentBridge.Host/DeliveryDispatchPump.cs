@@ -9,7 +9,6 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     sealed class Run
     {
         public readonly object Sync = new();
-        public readonly HashSet<string> Unconfirmed = new(StringComparer.Ordinal);
         public bool Uncertain;
         public DeliveryDispatchPump? Owner;
     }
@@ -17,19 +16,19 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         public Task Flight = Task.CompletedTask;
         public ITimer? Timer;
-        public bool Dirty, Removed, Running;
+        public bool Dirty, Running;
         public int Delay = 250, Epoch;
     }
-    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear its latches.
+    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear journal/worker uncertainty.
     static readonly ConditionalWeakTable<ISessionSource, Run> runs = new();
     readonly Run run;
     readonly LaneComposition lane;
     readonly ISessionSource source;
     readonly Action<string> log;
     readonly Dictionary<string, Slot> slots = new(StringComparer.Ordinal);
-    bool stopping;
+    bool stopping, started;
 
-    public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log)
+    public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
         this.lane = lane; this.source = source; this.log = log;
         run = runs.GetValue(source, _ => new());
@@ -38,26 +37,38 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             if (run.Owner is not null) { throw new InvalidOperationException("The host already owns a lane pump."); }
             run.Owner = this;
         }
+        lane.ObservePump(() => { lock (run.Sync) { return !stopping && !run.Uncertain; } });
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
+        if (!startHeld) { Start(); }
+    }
+
+    internal void Start()
+    {
+        lock (run.Sync)
+        {
+            if (started || stopping) { return; }
+            started = true;
+        }
+        foreach (var target in lane.RecoverTargets()) { Wake(target); }
     }
 
     bool Available()
     {
         if (lane.Uncertain || lane.JournalUncertain) { Stop(true); return false; }
-        lock (run.Sync) { return !stopping && !run.Uncertain; }
+        lock (run.Sync) { return started && !stopping && !run.Uncertain; }
     }
     bool Current(string session, Slot slot)
     {
-        lock (run.Sync) { return !stopping && !run.Uncertain && !slot.Removed && !run.Unconfirmed.Contains(session); }
+        lock (run.Sync) { return !stopping && !run.Uncertain; }
     }
     public void Wake(string session)
     {
-        if (!Available() || !lane.Enabled() || !lane.HasPending(session)) { return; }
+        // Pending work first: Enabled() re-reads the settings file, so a session change with nothing to send never pays for it.
+        if (!lane.HasPending(session) || !Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
         {
-            if (stopping || run.Uncertain || run.Unconfirmed.Contains(session)) { return; }
+            if (stopping || run.Uncertain) { return; }
             if (!slots.TryGetValue(session, out var slot)) { slots[session] = slot = new(); }
-            if (slot.Removed) { return; }
             Cancel(slot); slot.Dirty = true; slot.Delay = 250;
             if (!slot.Running) { Start(session, slot); }
         }
@@ -66,13 +77,14 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         lock (run.Sync)
         {
-            if (slots.TryGetValue(change.Id, out var slot))
-            {
-                slot.Removed = change.Kind == SessionChangeKind.Removed;
-                if (slot.Removed) { Cancel(slot); slot.Dirty = false; }
-            }
+            if (!started || stopping) { return; }
         }
-        if (change.Kind != SessionChangeKind.Removed) { Wake(change.Id); }
+        if (change.Kind != SessionChangeKind.Removed)
+        {
+            if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
+        }
+        // Removal wakes the final journaled refusal; it must not abandon accepted pending work.
+        Wake(change.Id);
     }
     void Notice(LaneNoticeEvent notice) { if (notice.JournalUncertain) { Stop(true); } }
     void Start(string session, Slot slot)
@@ -93,16 +105,11 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 await lane.Screens.RefreshAsync(session);
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
-                if (result == LaneResult.Unconfirmed)
-                {
-                    lock (run.Sync) { run.Unconfirmed.Add(session); slot.Dirty = false; }
-                    _ = Available();
-                    return;
-                }
+                // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)
                 {
-                    if (result == LaneResult.HandedOff) { slot.Delay = 250; }
+                    if (result is LaneResult.HandedOff or LaneResult.Unconfirmed) { slot.Delay = 250; }
                     else if (!slot.Dirty && Current(session, slot))
                     {
                         var epoch = ++slot.Epoch;

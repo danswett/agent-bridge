@@ -12,7 +12,7 @@ public sealed partial class SessionDetails : UserControl
     public SessionDetails()
     {
         InitializeComponent();
-        Loaded += (_, _) => Bindings.Update();
+        Loaded += (_, _) => ReceiptMarkView.Hushed(Bindings.Update);
         // Let go of the card off screen, so a closed flyout or a hidden inspector keeps nothing alive.
         Unloaded += (_, _) => { if (!IsLoaded) { Bindings.StopTracking(); } };
     }
@@ -34,7 +34,7 @@ public sealed partial class SessionDetails : UserControl
 
     void Changed()
     {
-        if (IsLoaded) { Bindings.Update(); }
+        if (IsLoaded) { ReceiptMarkView.Hushed(Bindings.Update); }
     }
 
     // A path cut in the middle to the width it has, keeping its start and the end people tell
@@ -89,5 +89,7 @@ public sealed partial class SessionDetails : UserControl
     }
 
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
+    async void OnSaveFleetName(object sender, RoutedEventArgs e) { if (Card?.FleetName is { } name) { await name.SaveAsync(); } }
+    async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }

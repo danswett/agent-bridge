@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using AgentBridge.AgentEnvelope;
@@ -12,7 +11,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Lite;
 
 // L5 of the temporary AP5-lite mode (#1353): types a verified own-agent message into an idle
-// session, or offers it to the host-only lane adapter when supplied. No production lane is wired.
+// session, or offers it to the host-only lane adapter when supplied. The host lane is wired through LaneComposition (S4).
 // The caller (L4) has verified the signature; the text is re-bound to the envelope here
 // because this is the last step before keys go to a live agent.
 public sealed class LiteDeliver(
@@ -26,14 +25,25 @@ public sealed class LiteDeliver(
     Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery
 {
     public const int MaxChars = 4096;
-    public const int MaxPerMinute = 6;
+    public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
     static readonly string Brand = Product.Name;
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
-    readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> recent = new(StringComparer.Ordinal);
+    readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
     internal DeliveryLaneScheduler? Lane { get; init; }
+    internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
+    // The host's lane (S4): flag-gated, Copilot targets only. Unset or off, delivery is the legacy idle-typing path.
+    internal LaneComposition? Composition { get; init; }
+    // The pump that drains Composition; held so S6 can stop it. Nothing else reads it.
+    internal DeliveryDispatchPump? Pump { get; init; }
     // claudeBusyQueue (docs/message-delivery.md, #3828): read afresh per send; null or throwing means off.
     internal Func<bool>? ClaudeBusyQueue { get; init; }
+    // Memory-only status of busy-Claude sends and the depth cap; used only with ClaudeBusyQueue on.
+    internal BusyQueueStore? BusyStore { get; init; }
+    // Watches held sends for the prompt Claude takes, up to the 120 s watch; null means no active watch (a taken prompt is still found when the slot is next checked).
+    internal BusyQueueWatcher? Watcher { get; init; }
+    // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
+    internal LaneNoticeSink? Notices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
@@ -41,8 +51,15 @@ public sealed class LiteDeliver(
     {
         var body = envelope.Body;
         var target = body.Target.Session ?? "";
-        var outcome = await DecideAsync(envelope, text, target, ct);
         var sender = body.Principal.Kind == "script" ? Clean(body.Principal.SenderId) : $"{Clean(body.Principal.Machine)}/{Clean(body.Principal.Session)}";
+        LiteDelivery outcome;
+        // Every delivery writes its row, also when deciding it fails (a journal write at Offer): the exception still goes to the caller.
+        try { outcome = await DecideAsync(envelope, text, target, ct); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: failed ({e.GetType().Name})");
+            throw;
+        }
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
         return outcome;
     }
@@ -53,11 +70,10 @@ public sealed class LiteDeliver(
     async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false)
     {
         ct.ThrowIfCancellationRequested();
-        if (query && Lane is null) { return Refused(LiteReceiver.Replay); }
         var body = envelope.Body;
+        if (query && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
-        try { safe = Escape(Lane is null ? text : DeliveryEnvelope.NormalizeBody(text)); }
-        catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
+        string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         var id = target;
         Session? session = null;
@@ -69,81 +85,165 @@ public sealed class LiteDeliver(
             if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.Get(id); }
         }
         if (Lane is null) { Resolve(); }
+        // The host lane (S4) carries Copilot targets only, and only while the flag is on; a Claude send, or flag off, stays on the legacy idle-typing path.
+        // A refused journal fails closed here, never to legacy typing.
+        var lane = Lane;
+        if (lane is null && Composition is { } composition && (session is null || session.Agent == AgentKind.Copilot))
+        {
+            var resolved = composition.Resolve();
+            if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
+            { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
+            if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
+            lane = resolved.Scheduler;
+        }
+        // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
+        if (query && lane is null) { return Refused(LiteReceiver.Replay); }
+        // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
+        var receiver = Receiver;
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+        Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
+        try
+        {
+            safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
+            if (lane is not null)
+            {
+                var newline = text.IndexOfAny(['\r', '\n']);
+                preview = Escape(DeliveryEnvelope.NormalizeBody(newline < 0 ? text : text[..newline])).Replace("\uFF20", "(at)", StringComparison.Ordinal);
+            }
+        }
+        catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var request = Guid.Parse(body.Request);
+        // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
+        LiteDelivery Told(DeliveryOfferStatus status)
+        {
+            if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
+            { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
+            return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
+                ? FromLane(status) with { Code = notice } : FromLane(status);
+        }
         // Journal NFKC must not restore an escaped attachment token.
         var laneBody = safe.Replace("\uFF20", "(at)", StringComparison.Ordinal);
         // The text was signed for one account, and a local send checks it only before this await (#3595): an account
         // switch (or no account) while the composer is read or the typing slot is awaited types nothing, here and at both replier fences.
         bool Signed() => account is null || account() == body.Account;
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
-        if (Lane is { } history)
+        if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
             if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
-            if (prior.State != DeliveryOfferState.Refused) { return FromLane(history.Offer(request, id, sender, laneBody, () => false)); }
-            if (query) { return FromLane(prior); }
+            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
+            if (query) { return Told(prior); }
+            if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
-        if (Lane is not null) { Resolve(); }
+        if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
+        if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
+        { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
-        if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }
+        var allowed = await AllowedAsync(envelope, id);
+        if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
+        if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
         var busyQueue = session.Agent == AgentKind.Claude && BusyQueueOn();
         // Copilot and Claude only; Codex and unknown stay refused. The lane's handoff is Copilot's alone (the replier refuses it for Claude).
-        if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude) || session.ProcessId is not { } pid || Lane is not null && session.Agent != AgentKind.Copilot && !busyQueue)
+        if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude) || session.ProcessId is not { } pid || lane is not null && session.Agent != AgentKind.Copilot && !busyQueue)
         { return Refused(LiteCodes.NotReplyTarget); }
         // Owner option 2 (#3866): with laneDelivery on, a Claude keeps this legacy busy-queue typing path, with its own legacy text, guards and replier;
         // only Copilot goes through the lane. Without claudeBusyQueue a Claude stays refused with the lane on, as before.
-        if (Lane is not null && session.Agent == AgentKind.Claude) { safe = Escape(text); }
-        if (Lane is { } lane && session.Agent == AgentKind.Copilot)
+        if (lane is not null && session.Agent == AgentKind.Claude) { safe = Escape(text); }
+        if (lane is not null && session.Agent == AgentKind.Copilot)
         {
+            if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
+            { return Refused(LiteCodes.NotReplyTarget); }
             if (stillAllowed is null) { return Refused(LiteCodes.NotReplyTarget); }
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
-            { return Refused(LiteCodes.Busy); }
+            { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
             var incarnation = source.ProcessOf(id) is { Id: > 0, StartedAt: not null } captured && captured.Id == pid ? captured : null;
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
                 source.Get(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
-            if (!WithinRate(id)) { return Refused(LiteCodes.Busy); }
-            return FromLane(lane.Offer(request, id, sender, laneBody, Current, Revoked));
+            var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
+                body.Account, incarnation, time.GetUtcNow());
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
-        if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy); }
-        if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
+        if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
+        var composer = await ComposerAsync(session, pid, busyQueue, ct);
+        if (composer.Idle != true || composer.Empty != true)
+        {
+            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
+            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+                composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
+        }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
         if (source.Get(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
-        if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy); }
-        if (!WithinRate(id)) { return Refused(LiteCodes.Busy); }
+        if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
+        // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
+        // (never busy, which would allow the one HA fallback and so bypass the cap).
+        var store = busyQueue ? BusyStore : null;
+        var peer = Principal(body.Principal);
+        if (store is not null)
+        {
+            var begin = store.TryBegin(body.Request, peer, id);
+            // A prompt Claude took after the report frees its slot (D2b-2b1, #3856): look at the transcript before refusing a held slot.
+            if (begin == BusyQueueStore.Begin.Held && LateTaken(store, id)) { begin = store.TryBegin(body.Request, peer, id); }
+            switch (begin)
+            {
+                case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
+                case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
+            }
+            var transcript = source.Files(id)?.Transcript;
+            store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), peer);
+        }
+        // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
+        if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
-        var framed = Frame(body.Principal, body.Request, safe);
-        // The prompt this types is the sender's: armed, once the typing slot is held and the keys are
-        // about to go, with the exact words and a label from the verified principal, never from the body,
-        // so userMessageFrom=agent is set by the host alone. A delivery that typed nothing (refused,
-        // busy, or already delivered earlier) never arms, so a prompt the owner types in the same words
-        // stays theirs; one not confirmed puts back an arm still waiting, for the same reason.
-        var driver = Drivers?.For(id);
-        DriverArm? armed = null;
-        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = framed, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+        var keysWent = false;
+        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
-            KeysGoing = driver is null ? null : () =>
+            KeysGoing = () =>
             {
-                var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), framed, SenderLabel(body.Principal));
-                armed = new DriverArm(saved, generation);
+                // After arming: a failure above leaves keysWent false, so an exception that follows frees the slot instead of wedging it.
+                keysWent = true;
+                store?.KeysWent(body.Request, peer);
             } };
-        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
+        // The status record follows what the replier says: queued and unconfirmed stay held (Claude may still take the prompt); a delivered
+        // send frees the slot; a result the replier marks NoKeysSent (it proves no key went: refused before typing, a stop or departure, a foreign request, an injector\r\n        // fence or an exception before any key) frees it and leaves no record; any other result that may have typed stays held. KeysGoing alone proves nothing, since it\r\n        // runs before the injector's own fence; only a thrown exception with no result falls back to it.
+        void Record(ReplyResult? r)
+        {
+            if (store is null) { return; }
+            switch (r)
+            {
+                case { Outcome: AnswerOutcome.Delivered, Stage: ReplyStage.Queued }: store.Settle(body.Request, BusyQueueStore.Queued, null, true, peer); break;
+                case { Outcome: AnswerOutcome.Delivered }: store.Settle(body.Request, BusyQueueStore.Delivered, null, false, peer); break;
+                case { Outcome: AnswerOutcome.Unconfirmed }: store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); break;
+                default:
+                    // KeysGoing runs before the injector's own fence, so it proves nothing by itself: a result carries the replier's word (NoKeysSent frees the slot);
+                    // only a thrown exception, with no result, falls back to whether KeysGoing ran.
+                    var mayHaveBeenSent = r is null ? keysWent : r.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
+                    if (mayHaveBeenSent) { store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); } else { store.Release(body.Request, peer); }
+                    break;
+            }
+            // Queued and unconfirmed sends stay held: watch for the prompt Claude takes, up to the 120 s watch (D2b-2b2).
+            if (store.Get(body.Request, peer) is { Held: true }) { _ = Watcher?.Start(body.Request, peer); }
+        }
         ReplyResult result;
-        try { result = await replier.ReplyAsync(reply, null, ct); }
-        catch { Unarm(); throw; }
-        if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
+        try { result = await ReplyAsAgentAsync(reply, envelope, ct); }
+        catch { Record(null); throw; }
+        Record(result);
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -151,13 +251,61 @@ public sealed class LiteDeliver(
             AnswerOutcome.Delivered => new LiteDelivery(true, null),
             // Keys went but nothing was recorded: the sender is told unconfirmed (never delivered, never resent; docs/message-delivery.md, #3856).
             AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
-            AnswerOutcome.Busy => Refused(LiteCodes.Busy),
+            AnswerOutcome.Busy => Refused(LiteCodes.Busy, result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : LiteRefusalCause.State),
             AnswerOutcome.Stale => Refused(Signed() ? (byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession) : LiteReceiver.NotSameAccount),
-            _ => Refused(result.Refusal switch { ReplyRefusal.Asking or ReplyRefusal.Busy => LiteCodes.Busy, ReplyRefusal.ComposerUnverified or ReplyRefusal.Occupied => LiteCodes.ComposerNotEmpty, _ => LiteCodes.NotReplyTarget }),
+            _ => Refused(result.Refusal switch { ReplyRefusal.Asking or ReplyRefusal.Busy => LiteCodes.Busy, ReplyRefusal.ComposerUnverified or ReplyRefusal.Occupied => LiteCodes.ComposerNotEmpty, _ => LiteCodes.NotReplyTarget },
+                result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
+
+        LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
+        {
+            LiteRefusals.Log(log, target, body.Request, cause ?? LiteRefusals.Cause(code));
+            return new(false, code);
+        }
     }
 
-    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Reason)
+    // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is
+    // never identity; pending offers leave no arm, and uncertainty restores only this send's arm.
+    async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct)
+    {
+        var from = envelope.Body.Principal;
+        var peer = Principal(from);
+        var sent = envelope.SentAt ?? envelope.Body.IssuedAt;
+        long? staleSent = IsStale(peer, request.Id, sent) ? sent : null;
+        var framed = Frame(from, envelope.Body.Request, request.Text!, staleSent, envelope.SentAtIgnored);
+        var driver = Drivers?.For(request.Id);
+        DriverArm? armed = null;
+        var handoff = request.HandoffText;
+        var attributed = request with
+        {
+            Text = framed,
+            HandoffText = handoff is null ? null : () =>
+            {
+                framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored);
+                return framed;
+            },
+            KeysGoing = () =>
+            {
+                if (driver is not null)
+                {
+                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), framed, SenderLabel(from));
+                    armed = new DriverArm(saved, generation);
+                }
+                request.KeysGoing?.Invoke();
+            },
+        };
+        try
+        {
+            var result = await replier.ReplyAsync(attributed, null, ct);
+            if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
+            else { Delivered(peer, request.Id, sent); }
+            return result;
+        }
+        catch { Unarm(); throw; }
+        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
+    }
+
+    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)
     {
         Outcome = status.State switch
         {
@@ -207,7 +355,9 @@ public sealed class LiteDeliver(
     string? FromNodeId(string target) => FromNodeId(target, out _);
 
     // sawHold: discovery was held at either read, so a refusal is "retry", even if the hold has ended since.
-    string? FromNodeId(string target, out bool sawHold)
+    string? FromNodeId(string target, out bool sawHold) => FromNodeId(source, target, out sawHold);
+
+    internal static string? FromNodeId(ISessionSource source, string target, out bool sawHold)
     {
         sawHold = false;
         const string prefix = "agent_bridge_";
@@ -231,7 +381,17 @@ public sealed class LiteDeliver(
         return before is not null && before.Agents.Contains(found.Agent) ? null : found.Id;
     }
 
-    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle || busyQueue && s.Status == SessionStatus.Working);
+    // A relay prompt Claude took after its send was reported: the record becomes delivered and the slot frees. A held send whose transcript
+    // is unknown, or whose prompt has not been taken, stays held.
+    static bool LateTaken(BusyQueueStore store, string session)
+    {
+        var held = store.Holder(session);
+        if (held?.Transcript is not { } path || !ClaudeQueue.Taken(path, held.Offset, held.Request)) { return false; }
+        store.Settle(held.Request, BusyQueueStore.Delivered, null, held: false, principal: held.Principal);
+        return true;
+    }
+    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
+        busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
 
     bool BusyQueueOn()
     {
@@ -239,31 +399,23 @@ public sealed class LiteDeliver(
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
-    bool WithinRate(string target)
-    {
-        var now = time.GetUtcNow();
-        var queue = recent.GetOrAdd(target, _ => new Queue<DateTimeOffset>());
-        lock (queue)
-        {
-            while (queue.Count > 0 && now - queue.Peek() >= TimeSpan.FromMinutes(1)) { queue.Dequeue(); }
-            if (queue.Count >= MaxPerMinute) { return false; }
-            queue.Enqueue(now);
-            return true;
-        }
-    }
+    bool WithinRate(string target) => (Lane?.TypingRate ?? Composition?.TypingRate ?? typingRate).Allows(target, spend: true);
 
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
-    async Task<bool> ComposerEmptyAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
+    // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
+    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
-            return screen.Rows is { } rows && (agent == AgentKind.Claude
-                ? ClaudeComposer.Find(rows) is { } box && (strictClaude ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
-                : CopilotInputBoxReader.Read(rows).Box is not null);
+            if (screen.Rows is not { } rows) { return (null, null); }
+            if (session.Agent == AgentKind.Claude)
+            { return (Ready(session, strictClaude), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            var read = SubmitGuard.ReadCopilot(rows);
+            return read.Readings(session);
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return false; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.
@@ -277,11 +429,41 @@ public sealed class LiteDeliver(
     static string? SenderLabel(AgentPrincipal from) => Limits.KeepStart(
         from.Kind == "script" ? $"script {Clean(from.SenderId)}" : $"{Clean(from.Session)} on {Clean(from.Machine)}", Limits.UserMessageLabel);
 
-    // The provenance line: who sent it, from where, and that the user did not type it.
-    static string Frame(AgentPrincipal from, string request, string escaped) =>
-        from.Kind == "script"
-            ? $"[{Brand} · from script {Clean(from.SenderId)} · request {Clean(request)} · not typed by your user] {escaped}"
-            : $"[{Brand} · from an agent on {Clean(from.Machine)} · session {Clean(from.Session)} · request {Clean(request)} · not typed by your user] {escaped}";
+    // The newest sent time typed to each session by each sender, in memory for this host run (a restart forgets it, which marks fewer
+    // messages, never more). Equal times are not stale. Past the cap it starts again rather than grow.
+    readonly Dictionary<(string Sender, string Session), long> newest = [];
+    const int MaxNewest = 4096;
+
+    bool IsStale(string sender, string session, long sent)
+    {
+        lock (newest) { return newest.TryGetValue((sender, session), out var seen) && sent < seen; }
+    }
+
+    void Delivered(string sender, string session, long sent)
+    {
+        lock (newest)
+        {
+            if (newest.Count >= MaxNewest && !newest.ContainsKey((sender, session))) { newest.Clear(); }
+            newest[(sender, session)] = newest.TryGetValue((sender, session), out var seen) ? Math.Max(seen, sent) : sent;
+        }
+    }
+
+    static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
+
+    // Admission and batching reserve both optional markers, even if the send only becomes stale while queued.
+    internal static int FramedBytes(AgentPrincipal from, string request, string escaped) =>
+        Encoding.UTF8.GetByteCount(Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true));
+
+    // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
+    static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
+    {
+        var stale = staleSent is { } at
+            ? $" · STALE: sent {TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(at), Pacific):HH:mm} PT, a newer message from this sender was delivered first" : "";
+        if (sendTimeIgnored) { stale += " · send time not given"; }
+        return from.Kind == "script"
+            ? $"[{Brand} · from script {Clean(from.SenderId)} · request {Clean(request)}{stale} · not typed by your user] {escaped}"
+            : $"[{Brand} · from an agent on {Clean(from.Machine)} · session {Clean(from.Session)} · request {Clean(request)}{stale} · not typed by your user] {escaped}";
+    }
 
     // Nothing in the body may pass as part of the header or as a key or an attachment.
     static string Escape(string text)
@@ -311,5 +493,4 @@ public sealed class LiteDeliver(
         return sb.ToString().Trim();
     }
 
-    static LiteDelivery Refused(string code) => new(false, code);
 }
