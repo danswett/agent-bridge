@@ -297,7 +297,10 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   until read, purged or the session ends (the existing target-ended drop). Applying the TTL to
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
-  expired, dropped or re-sent, so `--page` replays exactly that page while it is retained.
+  expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
+  overdue message is held only by a replay of the page already serving it, never by a new page,
+  even while its expiry waits for the next journal millisecond. A journal left uncertain by a
+  failed write holds nothing and reports no `queued` outcome until recovery.
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages
   existed, as a count per sender only; their bodies stay hidden from the agent, and a person can
   still `show` them. An expiry that leaves nothing unread types no doorbell; its counts appear on

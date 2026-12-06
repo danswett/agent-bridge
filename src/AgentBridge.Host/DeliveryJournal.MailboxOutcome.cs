@@ -9,16 +9,18 @@ internal sealed record MailboxSenderOutcome(string Request, string Outcome, stri
 public sealed partial class DeliveryJournal
 {
     // Durable: built only from replayed, committed journal records, bound to the target and the authenticated sender.
-    // A held UUID is damaged history: held and logged, never shown.
+    // A held UUID is damaged history: held and logged, never shown, even when it reached read or dropped before
+    // the damage. An uncertain journal may have landed a terminal it never applied, so unread shows nothing.
     internal MailboxSenderOutcome? MailboxOutcome(Guid request, string target, DeliverySender sender)
     {
         lock (gate)
         {
-            if (!mailbox.TryGetValue(request.ToString("D"), out var e) || e.Accepted.Session != target ||
+            var id = request.ToString("D");
+            if (held.Contains(id) || !mailbox.TryGetValue(id, out var e) || e.Accepted.Session != target ||
                 e.Accepted.Mailbox!.SenderId != sender.Id || (e.Class == "owner") != sender.Owner) { return null; }
             (string, string)? mapped = (e.State, e.Reason) switch
             {
-                ("mailboxed", _) => ("queued", "queued"),
+                ("mailboxed", _) when !Uncertain => ("queued", "queued"),
                 ("read", _) => ("read", "delivered"),
                 ("dropped", "ttl") => ("expired", "deliveryDropped"),
                 ("dropped", _) => ("purged", "deliveryDropped"),

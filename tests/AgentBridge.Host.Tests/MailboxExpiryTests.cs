@@ -12,12 +12,20 @@ public sealed class MailboxExpiryTests : IDisposable
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 5, 20, 0, 0, TimeSpan.Zero));
     readonly List<byte[]> lines = [];
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
+    // When set, the next batch-commit record lands and then its append throws, as a torn flush would.
+    bool tear;
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
     DeliveryQueueItem Item(string sender = "peer", bool owner = false, string body = "words") => new(Guid.NewGuid(), "s1", "s1",
         new(sender, Owner: owner), body, "account", new(42, time.GetUtcNow().AddHours(-1)), time.GetUtcNow());
 
-    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], lines.Add, _ => { },
+    void Append(byte[] line)
+    {
+        lines.Add(line);
+        if (tear && System.Text.Encoding.UTF8.GetString(line).Contains("\"batch-commit\"")) { tear = false; throw new IOException("landed"); }
+    }
+
+    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
     MailboxStore Store(DeliveryJournal journal) => new(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
@@ -91,6 +99,49 @@ public sealed class MailboxExpiryTests : IDisposable
         using var reopened = Journal(lines.Select(l => l == drop ? forged : l).ToArray());
         Assert.Equal(["held/"], States(reopened));
         Assert.Null(reopened.MailboxOutcome(item.Request, "s1", item.Sender));
+    }
+
+    [Fact]
+    public void Damage_after_a_committed_terminal_quarantines_it_and_its_outcome_is_never_shown()
+    {
+        var read = Item(); var stale = Item("other");
+        using (var journal = Journal())
+        {
+            var store = Store(journal);
+            store.Accept(read, "agent", "normal"); store.Accept(stale, "agent", "normal");
+            store.Commit("s1", [new(read.Request, "read")]);
+            time.Advance(TimeSpan.FromHours(2));
+            Assert.Equal(1, store.Expire("s1"));
+        }
+        var drop = Assert.Single(lines, l => System.Text.Encoding.UTF8.GetString(l).Contains("\"ttl\""));
+        var forged = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(drop).Replace("\"ttl\"", "\"purge\""));
+        using var reopened = Journal(lines.Select(l => l == drop ? forged : l).ToArray());
+        // Damaged history may hide a later record for any UUID, so the read one is held too, though its state stays read.
+        Assert.Equal(["read/", "held/"], States(reopened));
+        Assert.Null(reopened.MailboxOutcome(read.Request, "s1", read.Sender));
+    }
+
+    [Fact]
+    public void A_commit_that_lands_then_throws_refuses_holds_and_queued_outcomes_until_recovery()
+    {
+        var a = Item(); var b = Item("other");
+        using (var journal = Journal())
+        {
+            var store = Store(journal);
+            store.Accept(a, "agent", "normal"); store.Accept(b, "agent", "normal");
+            Assert.Equal([a.Request], store.Hold("s1", "p1", [a.Request]));
+            tear = true;
+            Assert.Throws<IOException>(() => store.Commit("s1", [new(a.Request, "read")]));
+            store.Release("s1", "p1");
+            // The read landed durably but memory still says mailboxed: serving a again would re-send a read body.
+            Assert.Throws<InvalidOperationException>(() => store.Hold("s1", "p2", [a.Request, b.Request]));
+            Assert.Null(journal.MailboxOutcome(a.Request, "s1", a.Sender));
+            Assert.Null(journal.MailboxOutcome(b.Request, "s1", b.Sender));
+        }
+        using var recovered = Journal(lines.ToArray());
+        Assert.Equal([b.Request], Store(recovered).Hold("s1", "p3", [a.Request, b.Request]));
+        Assert.Equal("read", recovered.MailboxOutcome(a.Request, "s1", a.Sender)!.Outcome);
+        Assert.Equal("queued", recovered.MailboxOutcome(b.Request, "s1", b.Sender)!.Outcome);
     }
 
     [Fact]
@@ -169,9 +220,14 @@ public sealed class MailboxExpiryTests : IDisposable
         var first = store.ExpiredSummary("s1");
         // Selection and hold are one step: an id that expired first is never held or served.
         Assert.Empty(store.Hold("s1", "p2", [a.Request]));
+        // A replay of the page that already serves overdue b still returns it (#5217); no new page may take it.
+        Assert.Equal([b.Request], store.Hold("s1", "p1", [b.Request]));
+        Assert.Empty(store.Hold("s1", "p2", [b.Request]));
         store.Release("s1", "p1");
         var count = lines.Count;
         Assert.Equal(0, store.Expire("s1"));
+        // Expiry is deferred to the next millisecond, so b is never re-held and served as live meanwhile.
+        Assert.Empty(store.Hold("s1", "p1", [b.Request]));
         Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(b.Request, "dropped", "ttl")]));
         Assert.Equal(count, lines.Count);
         time.Advance(TimeSpan.FromMilliseconds(1));

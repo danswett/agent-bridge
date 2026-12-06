@@ -20,14 +20,22 @@ internal sealed partial class MailboxStore
     // Only still-unread ids are held, under the lock expiry takes: the caller serves exactly the returned ids.
     // Holds are owned by page token: overlapping pages each keep their own, so one page's release never
     // exposes a message another page still serves, and a replay of the same page holds nothing twice.
+    // An overdue id is held only by a replay of the page already serving it: expiry may be deferred a
+    // millisecond (TtlBatchedNow), and a new page must never serve it as live meanwhile. An uncertain
+    // journal may have landed a read or TTL batch it never applied, so it holds nothing until recovery.
     internal IReadOnlyList<Guid> Hold(string session, string page, IEnumerable<Guid> ids)
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
-            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet();
-            var held = ids.Where(unread.Contains).Distinct().ToArray();
+            if (journal.Uncertain) { throw new InvalidOperationException("Mailbox journal uncertain; recovery comes first."); }
+            // Sampled under the lock: a wait for it may cross a message's deadline.
+            var cutoff = Cutoff();
             var pages = inFlight.GetOrAdd(session, _ => new(StringComparer.Ordinal));
-            (pages.TryGetValue(page, out var own) ? own : pages[page] = []).UnionWith(held);
+            var own = pages.TryGetValue(page, out var p) ? p : pages[page] = [];
+            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed" && (!Overdue(e, cutoff) || own.Contains(e.Id)))
+                .Select(e => e.Id).ToHashSet();
+            var held = ids.Where(unread.Contains).Distinct().ToArray();
+            own.UnionWith(held);
             return held;
         }
     }
@@ -57,18 +65,26 @@ internal sealed partial class MailboxStore
         return journal.Mailbox(session).Any(e => e.Reason == "ttl" && e.Closed >= now);
     }
 
+    // Owner words never expire; any other unread message is due TTL after host acceptance.
+    static bool Overdue(MailboxEntry e, DateTimeOffset cutoff) => e.Class != "owner" && e.Accepted.RecordedAt <= cutoff;
+
+    DateTimeOffset Cutoff()
+    {
+        // At most the 7-day blob retention, so an expired body is still there for a person's show.
+        if (caps.TtlMinutes is < 1 or > 7 * 24 * 60) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
+        return time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
+    }
+
     // Run at ring, at read and by the sweep. Unread agent and system messages, urgent included, expire TTL
     // after host acceptance as one committed batch. Owner words and read messages never expire.
     internal int Expire(string session)
     {
-        // At most the 7-day blob retention, so an expired body is still there for a person's show.
-        if (caps.TtlMinutes is < 1 or > 7 * 24 * 60) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
         lock (sessions.GetOrAdd(session, _ => new()))
         {
+            var cutoff = Cutoff();
             if (TtlBatchedNow(session)) { return 0; }
-            var cutoff = time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
-            var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && e.Class != "owner" &&
-                e.Accepted.RecordedAt <= cutoff && !Held(session, e.Id)).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+            var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, cutoff) && !Held(session, e.Id))
+                .Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if (due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);
