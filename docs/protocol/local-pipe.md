@@ -624,7 +624,15 @@ answers, so an agent falls back to whatever else it has. A reply or launch the h
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
 are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
-are ignored.
+are ignored, except by the .NET server's `send_to_agent_session` (#5882). With an `agent.hello`
+principal (no capability is needed) it takes `machine`, `session_id` and `text` and asks this host
+for [`agent.send`](#agentsend-ap5-lite) with them, so the host signs, judges (same person) and
+audits the send. Text over 4096 characters is refused as `refused: textTooLong: ...` before any
+pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
+`queued` and `pending` (accepted, may still arrive: never resent). A host error starting
+`refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
+("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is
+`unconfirmed`, never resent.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`

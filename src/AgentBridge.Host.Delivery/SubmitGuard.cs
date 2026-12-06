@@ -16,6 +16,17 @@ public sealed record SubmitScreen(CopilotInputBox? Box, string? Problem, bool Se
 
 public static class SubmitGuard
 {
+    public static bool Supports(AgentKind agent) => agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
+
+    public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows)
+    {
+        if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }
+        var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
+        if (box is null) { return (null, null); }
+        return (session.Question is null && session.Status == SessionStatus.Idle,
+            ComposerReady(session.Agent, box, strictClaude: true));
+    }
+
     public static SubmitScreen ReadCopilot(IReadOnlyList<string> rows)
     {
         var (box, problem, seen, state) = CopilotInputBoxReader.Read(rows);

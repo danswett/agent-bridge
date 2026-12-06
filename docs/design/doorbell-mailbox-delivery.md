@@ -366,6 +366,10 @@ All four are person-only: refused inside an agent session (the existing `Refused
 section 6.3 invariant 13), and never reachable through MCP, the relay or a message. A PWA action
 is later work.
 
+The host owns the journal, so the CLI reaches it over the local pipe op `inbox.person`, behind the
+same person gate as `priority.issue` (host CLI, uncredentialed, person-invoked), refused until #5865
+activates the mailbox. `ring` skips only section 1's backoff; expiry runs first (else `expiry-deferred`).
+
 ## 7. Threat model
 
 | Threat | Defense |
