@@ -493,6 +493,104 @@ public class DriverTests
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Ambiguous_or_expired_word_matches_never_claim_a_persons_prompt(bool twoSends, bool expired)
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "continue");
+        if (twoSends) { d.ArmDriver(SessionDrivers.Agent, Fixture.T0, "another", words: "continue"); }
+        DriverPrompt[] prompts = twoSends || expired
+            ? [new("p1", "continue", null)]
+            : [new("p1", "continue", null), new("p2", "continue", null)];
+        Assert.Empty(d.AttributePrompts(prompts, Fixture.T0.AddHours(expired ? 24 : 0)));
+        Assert.Empty(d.AttributePrompts([new("p3", "continue", null)], Fixture.T0.AddHours(expired ? 24 : 0)));
+    }
+
+    [Fact]
+    public void Repeated_words_are_distinct_prompts_and_an_expectation_is_spent_only_once()
+    {
+        var d = new SessionDrivers().For(Id);
+        DriverPrompt old = new("old", "continue", null);
+        Assert.Empty(d.AttributePrompts([old], Fixture.T0));
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "continue", label: "Builder");
+        Assert.Empty(d.AttributePrompts([old], Fixture.T0));
+        Assert.Equal(("new", "Builder"), Assert.Single(d.AttributePrompts([new("new", "continue", null)], Fixture.T0)));
+        Assert.Empty(d.AttributePrompts([new("owner", "continue", null)], Fixture.T0));
+    }
+
+    [Fact]
+    public void Overlapping_attachment_and_exact_word_matches_are_not_assigned_to_either_sender()
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "continue");
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, "another", words: "@note continue");
+        Assert.Empty(d.AttributePrompts([new("owner", "@note continue", null)], Fixture.T0));
+    }
+
+    [Fact]
+    public void A_native_nonagent_origin_consumes_a_match_without_becoming_the_agents()
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "continue");
+        Assert.Empty(d.AttributePrompts([new("schedule", "continue", UserMessageFrom.Schedule)], Fixture.T0));
+        Assert.Empty(d.AttributePrompts([new("owner", "continue", null)], Fixture.T0));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_full_attribution_queue_refuses_a_new_arm_unless_a_standalone_observer_consumes_it(bool observe)
+    {
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
+        for (var i = 0; i < HistoryLimits.Kept; i++)
+        {
+            d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "queued " + i);
+            if (observe) { d.Observe(At(i, SessionStatus.Working, "queued " + i), Fixture.T0, drivers.Arm); }
+        }
+        if (observe) { Assert.Equal(Principal, d.PromptSender.Label); d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "next"); return; }
+        var saved = d.Save();
+        var generation = d.Generation;
+        Assert.Throws<InvalidOperationException>(() => d.ArmDriver(SessionDrivers.Agent, Fixture.T0, "another", words: "overflow"));
+        Assert.Equal(saved, d.Save());
+        Assert.Equal(generation, d.Generation);
+    }
+
+    [Fact]
+    public void Clearing_a_failed_HA_arm_drops_its_words_without_cancelling_an_earlier_send()
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "earlier");
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, "failed", words: "continue");
+        d.PendingAt = null;
+        Assert.Empty(d.AttributePrompts([new("owner", "continue", null)], Fixture.T0));
+        Assert.Single(d.AttributePrompts([new("earlier", "earlier", null)], Fixture.T0));
+    }
+
+    [Fact]
+    public void Replacing_an_unknown_words_arm_does_not_fill_the_attribution_queue()
+    {
+        var d = new SessionDrivers().For(Id);
+        for (var i = 0; i <= HistoryLimits.Kept; i++)
+        { d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, wordsToCome: true); }
+        d.Expect("continue");
+        Assert.Single(d.AttributePrompts([new("sent", "continue", null)], Fixture.T0));
+    }
+
+    [Fact]
+    public void Late_box_text_cannot_replace_a_newer_sends_known_words_and_sender()
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, wordsToCome: true);
+        d.ArmAgent(Fixture.T0, "verified", "verified message", "Lite");
+        d.Expect("owner message");
+        var matched = d.AttributePrompts([new("owner", "owner message", null), new("lite", "verified message", null)], Fixture.T0);
+        Assert.Equal(("lite", "Lite"), Assert.Single(matched));
+    }
+
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
     // is known by the same record as before: the agent's stays the agent's.
     [Fact]
