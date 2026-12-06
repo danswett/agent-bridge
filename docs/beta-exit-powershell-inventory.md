@@ -97,7 +97,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `build/app-installer-input.ps1` | Bind installer files/notices to same-run input | `ci.yml`, installer-input tests | QB native provenance validator | [4956][i4956] | not started |
 | `build/app-notices.ps1` | Assemble distribution notice evidence | Pack and installer-input helpers | QB native notice staging | [4956][i4956] | not started |
 | `build/app-self-test-desktop.ps1` | Capture/restore desktop state across retries | `app-self-test.ps1` | QB native desktop boundary, preserve fail-closed restoration | [4956][i4956] | not started |
-| `build/app-self-test-join.ps1` | Judge complete, disjoint shard results | Manual helper; its offline test | `app-self-test-join` merged [PR 5011][p5011]; helper removal remains | [4956][i4956] | not started |
+| `build/app-self-test-join.ps1` | Judge complete, disjoint shard results | Manual helper; its offline test | `app-self-test-join` merged [PR 5011][p5011]; native join rejects duplicate JSON property names before interpreting shard evidence; helper removal remains | [4956][i4956] | not started |
 | `build/app-self-test.ps1` | Launch/wait/judge app; collect exit evidence | App CI helper, ARM64 diagnostic workflow | QB native process/evidence orchestration; trace primitive already ported | [4956][i4956] | not started |
 | `build/app-signing.ps1` | Artifact Signing metadata and signature checks | Pack, publish, signed-tool downloader | QB native signer/verification boundary | [4956][i4956] | not started |
 | `build/host-identity.ps1` | Read release/dev build identity | Pack, publish; CI now uses native reader | `host-build-identity` [PR 5002][p5002]; CI cutover [PR 5204][p5204], other callers remain | [4956][i4956] | not started |
@@ -296,6 +296,23 @@ Two historical workflow shell cuts are already merged: `full-red.yml`
 ([PR 5210][p5210]) and `workflow-lint.yml` ([PR 5196][p5196]).
 Their files/automation remain; their retired PowerShell invocation is the closed
 unit, not deletion of either workflow.
+
+After the pinned inventory cut, `rerun-known-flakes.yml` now builds and calls the
+native `rerun-known-flakes` command with bash, without a PowerShell wrapper.
+Its existing trigger, permissions, concurrency and workflow-token scope remain;
+build and command failures still fail the job. This is a caller-only cutover,
+not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
+fixtures still use it. The snapshot counts above and source-retirement rows
+remain open until reconciled with merged-PR evidence.
+
+### Weekly-report caller follow-on
+
+The weekly-report workflow now uses Bash for Pacific schedule selection and
+invocation of the existing native `report` command. Fixed-date tests exercise
+both DST transitions, posting fences, literal report/summary content and native
+failure propagation with a fake reporter only. The historical inventory above
+stays pinned to its source cut; this caller cutover does not certify installed
+product operation, other script retirements or completion of beta exit.
 
 ## Repository task definitions and generated payloads
 

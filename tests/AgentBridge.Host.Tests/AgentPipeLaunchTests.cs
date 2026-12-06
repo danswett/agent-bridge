@@ -159,6 +159,112 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, AgentPipeLaunch.StatusOp, body));
 
     [Fact]
+    public async Task A_watch_waits_forty_seconds_for_the_terminal_record_without_polling()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = LaunchRequestStore.Open(folder, clock);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var pipe = Open(store: store, auditTime: clock);
+        await Launch(pipe, Body());
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", JsonSerializer.SerializeToElement(
+            new { request, deadline = clock.GetUtcNow().AddMinutes(1) }));
+        clock.Advance(TimeSpan.FromSeconds(40));
+        Assert.False(watch.IsCompleted);
+        launcher.RegisterPending!();
+        var terminal = Assert.IsType<AgentLaunchStatus>(await watch.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("launched", terminal.State);
+        Assert.Equal(launcher.RegisteredSession, terminal.Session);
+    }
+
+    [Fact]
+    public async Task A_watch_deadline_returns_pending_and_another_principals_watch_is_refused()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = LaunchRequestStore.Open(folder, clock);
+        launcher.LateRegistration = true;
+        var pipe = Open(store: store, auditTime: clock);
+        await Launch(pipe, Body());
+        var body = JsonSerializer.SerializeToElement(new { request, deadline = clock.GetUtcNow().AddSeconds(40) });
+        var other = Open("other", credentials: pipe.Credentials, store: store);
+        Assert.Contains("no launch request", await Refusal(other, "launch.watch", body));
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", body);
+        clock.Advance(TimeSpan.FromSeconds(40));
+        Assert.Equal("launching", Assert.IsType<AgentLaunchStatus>(await watch.WaitAsync(TimeSpan.FromSeconds(5))).State);
+        var unknown = JsonNode.Parse(body.GetRawText())!.AsObject();
+        unknown["surprise"] = true;
+        await Assert.ThrowsAsync<ArgumentException>(() => pipe.Handle(pipe.Channel, "launch.watch",
+            JsonSerializer.SerializeToElement(unknown)));
+    }
+
+    [Fact]
+    public async Task New_launch_metadata_is_stored_without_changing_the_launch_and_unknown_fields_refuse()
+    {
+        var pipe = Open();
+        var body = JsonNode.Parse(Body().GetRawText())!.AsObject();
+        body["claim"] = "agent-bridge#2743|builder";
+        body["endWhenIdle"] = true;
+        body["displayRole"] = "builder";
+        body["queueDeadline"] = DateTimeOffset.UtcNow.AddMinutes(10);
+        body["followingDeadline"] = DateTimeOffset.UtcNow.AddMinutes(30);
+        Assert.Equal(LaunchOutcome.Started, (await Launch(pipe, JsonSerializer.SerializeToElement(body))).Outcome);
+        var reopened = LaunchRequestStore.Open(folder, TimeProvider.System).Store!;
+        var saved = JsonSerializer.SerializeToElement(Assert.Single(reopened.All()), ProtocolJson.Options);
+        var accepted = JsonSerializer.SerializeToElement(body.Deserialize<LaunchRequest>(ProtocolJson.Options), ProtocolJson.Options);
+        foreach (var field in new[] { "claim", "endWhenIdle", "displayRole", "queueDeadline", "followingDeadline" })
+        { Assert.Equal(accepted.GetProperty(field).GetRawText(), saved.GetProperty(field).GetRawText()); }
+        Assert.DoesNotContain("hello", File.ReadAllText(Path.Combine(folder, LaunchRequestStore.FileName)));
+        body["claim"] = "different";
+        Assert.Contains("requestReused", await Refusal(pipe, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(body)));
+        body["surprise"] = true;
+        Assert.Contains("unsupported", await Refusal(pipe, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(body)));
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close)
+    {
+        var pipe = Open(grantOnly: true);
+        var caller = pipe.Credentials.Of(pipe.Channel)!;
+        var key = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(caller), request);
+        pipe.Launch.Requests!.Enqueue(key, "fixture");
+        var body = JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) });
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", body);
+        Assert.False(watch.IsCompleted);
+        if (close)
+        {
+            pipe.Channel.Gone.SetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        else
+        {
+            pipe.Credentials.Revoke("parent", "test");
+            pipe.Launch.Requests.Refuse(key, "fixture");
+            Assert.Contains("no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)))).Message);
+        }
+    }
+
+    [Fact]
+    public async Task Native_grant_metadata_survives_translation_and_its_terminal_record_is_watchable()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { Claim = "agent-bridge#2743|builder", EndWhenIdle = true, QueueDeadline = DateTimeOffset.UtcNow.AddMinutes(10) };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        var record = Assert.Single(pipe.Launch.Requests!.All());
+        Assert.Equal(input.Claim, record.Claim);
+        Assert.True(record.EndWhenIdle);
+        Assert.NotNull(record.QueueDeadline);
+        pipe.Launch.Requests.Fail(record.Id, "fixture");
+        var terminal = Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, "launch.watch",
+            JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) })));
+        Assert.Equal("failed", terminal.State);
+    }
+
+    [Fact]
     public async Task Launch_status_reads_a_started_launch_and_keeps_it_for_the_retention_window()
     {
         var pipe = Open();
@@ -1480,13 +1586,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
     }
 
-    sealed class Chan : IProtocolChannel
+    internal sealed class Chan : IProtocolChannel
     {
         public string PeerId => "untrusted-wire-id";
         public string PeerName => "fixture";
         public string PeerKind => "fixture";
         public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
+        public readonly TaskCompletionSource Gone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Closed => Gone.Task;
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

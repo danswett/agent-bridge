@@ -8,6 +8,8 @@ namespace AgentBridge.Protocol;
 public static class RegistryStreamProtocol
 {
     public const string RelayCapability = "registryStreamV1";
+    public const string MetadataCapability = "rosterMetadataV1";
+    public const string DisplayRoleCapability = "rosterMetadataDisplayRoleV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;
@@ -17,6 +19,12 @@ public static class RegistryStreamProtocol
     // Absent, malformed or below the legacy bound reads as no advert; a peer never raises our own ceiling.
     public static int ReadCap(JsonElement message, string field, int legacy, int ceiling) =>
         Cap(message, field) is int n && n >= legacy ? Math.Min(n, ceiling) : legacy;
+
+    // The signed-record budget for this connection, from the relay's ready: its advertised record cap
+    // clamped to ours, or exactly 16 KiB unless it advertises a valid record and frame cap.
+    // R2 uses the same budget to select enrichment.
+    public static int RecordBudget(JsonElement ready) =>
+        Cap(ready, "maxFrameBytes") > LegacyMaxRecordBytes ? ReadCap(ready, "maxRecordBytes", LegacyMaxRecordBytes, MaxRecordBytes) : LegacyMaxRecordBytes;
 
     static int? Cap(JsonElement message, string field) =>
         message.ValueKind == JsonValueKind.Object && message.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Relay;
 
@@ -31,9 +32,9 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "startedAt", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", .. SessionEvidence.Members];
+    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending", "errored"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -56,6 +57,7 @@ public static class RosterFields
         if (!Is(record.GetProperty("seq"), JsonValueKind.Number) || !record.GetProperty("seq").TryGetInt64(out seq) || seq < 1) { return "bad-record"; }
         if (!TryTime(record.GetProperty("at"), out at)) { return "bad-record"; }
         if (seen.Contains("launch") && !FleetLaunchOffers.Valid(record.GetProperty("launch"))) { return "bad-record"; }
+        if (seen.Contains("health") && MachineHealth.Read(record.GetProperty("health")) is null) { return "bad-record"; }
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
@@ -76,6 +78,8 @@ public static class RosterFields
         foreach (var p in s.EnumerateObject())
         {
             if (!SessionMembers.Contains(p.Name) || !seen.Add(p.Name)) { return false; }
+            // The metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
         if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
@@ -89,11 +93,11 @@ public static class RosterFields
             || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
         if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        if (seen.Contains("startedAt") && (s.GetProperty("startedAt").ValueKind != JsonValueKind.String
-            || s.GetProperty("startedAt").GetString() is not { Length: 20 } started
-            || !DateTimeOffset.TryParseExact(started, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _))) { return false; }
-        try { _ = SessionEvidence.Read(s); }
+        try
+        {
+            _ = SessionEvidence.Read(s);
+            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
+        }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }
         // Printable ASCII only: a name is display text from an untrusted source.

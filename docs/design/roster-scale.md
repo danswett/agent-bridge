@@ -50,6 +50,12 @@ ledger owns roster state. New snapshots replace, rather than union, old rows:
 ended/dead rows disappear on the next publication, bypassing ordinary coalescing.
 Idle rows remain visible across pages, never evicted to make space.
 
+The current v1 publication loop bypasses its ordinary 75 ms coalescing window on
+`session.remove`, including during an existing window or an in-flight put. The
+next successful snapshot replaces the old rows, so readers drop the removed row
+while retained idle rows remain listed. Discovery holds and failed-put backoff
+still apply; an `ending` state alone is not proof that a session has gone.
+
 ## Lookup index and first slice
 
 Index immutable per-machine session rows by exact node and node-bound canonical
@@ -69,10 +75,17 @@ or fleet-wide uniqueness against omitted rows; the authenticated send still
 checks the target machine/channel. Machine pins continue to restrict scope.
 V1 publication truncation remains until the page producer/consumer slices land.
 
-Current `fleet.find` deliberately rejects names. A future discovery index can
-add exact display-name and role keys with candidate sets and freshness, but
-names never become messaging authority. Successor-stable role-ID routing needs
-its own holder contract; this slice does not reinterpret display roles.
+Current `fleet.find` deliberately rejects names. Its separate
+[display-role discovery branch](../protocol/agent-operations.md#display-role-discovery-never-routing)
+indexes immutable per-machine rows by exact normalized `displayRole` and optional
+state, including `errored` and `parked`. Like the ID index it is weakly cached by
+collection identity and rebuilt for mutable custom rosters. Current online/stale
+checks and completeness projection remain outside the index.
+It returns stable candidate rows, never a holder or send
+target; incomplete machines remain marked without suppressing other candidates.
+Names retain the content gate. The Fleet adapter remains a follow-up,
+not a duplicate of the exact-ID index or end-to-end SLO harness. Successor-stable
+role-ID routing still needs its own binding/holder contract.
 
 ## Follow-on slices and verification
 
@@ -84,7 +97,7 @@ its own holder contract; this slice does not reinterpret display roles.
    that currently require whole-machine pages; never return an oversized page.
 4. Consumer field inventory in `roster-contract.md`, per-field freshness, health
    producers/relay allow-list, then migrate side-read consumers.
-5. Discovery/role indexes and end-to-end offline p95 measurements at 1,500 and
+5. Successor-stable role indexes and end-to-end offline p95 measurements at 1,500 and
    5,000 sessions. Target list/find <300 ms per the expanded epic.
 
 The first slice's bounded in-process test covers roster-core list/find and JSON
@@ -92,3 +105,37 @@ at 1,500 rows across 10 machines; API regressions pin the old truncated-machine
 denial. It excludes auth/audit/disk/transport and is not proof of paged
 publication, end-to-end latency or complete epic performance. No live hosts,
 fleet traffic, synthetic agent processes or load/soak tests are involved.
+
+## Offline SLO measurement
+
+`RosterSloTests` in `tests/AgentBridge.Host.Tests/Fleet` measures
+[5320](https://github.com/danswett/agent-bridge/issues/5320) without sockets,
+live hosts, profiles or agent processes. It runs in the existing Host CI suite:
+`dotnet test tests/AgentBridge.Host.Tests -c Release --filter FullyQualifiedName~RosterSloTests`.
+Ten real publication loops, an in-memory relay registry and ten reducers share
+a fake clock. Ten committed state changes each measure the slowest reader;
+the simulated fan-out takes 10 ms per peer. CI asserts fleet-wide p99 <=2 s.
+This tests publication cadence and reduction, not real network performance.
+
+The shared large-roster fixture supplies 1,500 and 5,000 sessions on ten machines.
+Twenty bounded roster-core samples assert find p95 <300 ms and list p95 <1 s,
+including JSON projection, excluding authorization, audit, transport and frame
+admission. These issue-specific SLO assertions use wall time for CPU work, not
+fake zero-duration measurements; they are not load/soak tests or end-to-end proof.
+Published-scale probes also run through the actual publisher and relay, pinning
+the same latency thresholds over twenty directed samples per operation. Their
+five-nines assertion alone is explicitly skipped against the parent epic's
+64-row completeness gap; measurements still run and report failures, not green SLOs.
+
+Output starts `OFFLINE`, identifies scope/counts, reports correct/total reads,
+availability against 99.999%, fractional allowed/remaining read-error budget,
+PASS/FAIL, freshness p99 and operation p95. Each miss has its own numbered line:
+`truncated`, `stale`, `relay_read_failed` or `timeout`; exception text is omitted.
+A read is one complete list or exact lookup, not one row; incomplete/incorrect
+answers consume budget. At 100,000 reads one miss exhausts the budget.
+Small directed samples are regression evidence, not a five-nines production claim.
+
+Discovery-index regressions compare all four roles and every supported state with
+a linear oracle over 1,500 sessions on ten machines, including incomplete/offline
+neighbors and both name gates. Twenty bounded authenticated/audited discovery
+samples assert p95 <300 ms; they exclude transport and live hosts.

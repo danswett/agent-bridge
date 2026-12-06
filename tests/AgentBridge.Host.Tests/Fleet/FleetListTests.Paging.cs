@@ -97,6 +97,66 @@ public sealed partial class FleetListTests
         await Refused(op, chan, Next(next));
     }
 
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public void An_expired_snapshot_releases_roster_and_projected_rows_without_another_request()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(15));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Replacing_a_snapshot_releases_it_without_expiring_the_new_snapshot_at_the_old_deadline()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, oldMachines, oldSessions) = TakeHeldSnapshot(op, chan);
+        time.Advance(TimeSpan.FromSeconds(10));
+        var (cursor, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.False(oldMachines.IsAlive);
+        Assert.False(oldSessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await List(op, chan, Next(cursor));
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(10));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        await Refused(op, chan, Next(cursor));
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    (string Cursor, WeakReference Machines, WeakReference Sessions) TakeHeldSnapshot(FleetList op, Chan chan)
+    {
+        roster.Machines = BigFleet();
+        var machines = new WeakReference(roster.Machines);
+        var page = Assert.IsType<FleetList.Page>(op.HandleAsync(chan, Body(First)).GetAwaiter().GetResult());
+        var sessions = new WeakReference(page.Sessions);
+        roster.Machines = [];
+        return (page.Info.Next!, machines, sessions);
+    }
+
+    static void CollectHeldData()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
     [Fact]
     public async Task A_bad_foreign_or_superseded_cursor_is_refused()
     {
@@ -142,6 +202,27 @@ public sealed partial class FleetListTests
         Assert.Contains("notSameAccount", refusal.Message);
         open = true;
         await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task Held_pages_recheck_health_record_and_observation_age_without_changing_sessions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        roster.Machines = BigFleet().Select((m, i) => m with
+        {
+            HasRegistryRecord = true, Order = ("0123456789abcdef", 1, i == 0 ? Started : time.GetUtcNow()),
+            Health = new(new("0.1.0", i == 0 ? time.GetUtcNow() : Started), i == 3 ? new("current", Started.AddSeconds(120)) : null),
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.True(m.TryGetProperty("health", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        var before = await List(op, chan, Next(cursor));
+        time.Advance(TimeSpan.FromSeconds(10));
+        var after = await List(op, chan, Next(cursor));
+        Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
+        Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
     }
 
     [Fact]

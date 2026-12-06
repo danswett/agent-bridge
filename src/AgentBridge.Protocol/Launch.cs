@@ -41,6 +41,7 @@ public static partial class LaunchProtocol
     // the values name something this machine offers is the host's (launch.options).
     public static string? Check(LaunchRequest launch)
     {
+        if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -49,6 +50,7 @@ public static partial class LaunchProtocol
             if (Encoding.UTF8.GetByteCount(value) > MaxName) { return $"the {name} is longer than {MaxName} bytes"; }
             if (value.Any(char.IsControl)) { return $"the {name} holds control characters"; }
         }
+
         // Model, effort and context reach a command line, so they are refused outright unless
         // they look like what an agent names its own: never a space, a quote or a leading dash.
         foreach (var (name, value) in new[] { ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -73,6 +75,8 @@ public static partial class LaunchProtocol
             if (DisplayRoles.Known(launch.DisplayRole) is null) { return "unknown displayRole"; }
             if (launch.Resume is not null || launch.Transfer is not null) { return "displayRole is only for a new session"; }
         }
+        if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
+        { return "claim must be 1 to 200 characters without control characters"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -109,6 +113,18 @@ public static partial class LaunchProtocol
             _ => null,
         };
     }
+
+    public static string? CheckMcpProfiles(IReadOnlyList<string>? profiles)
+    {
+        if (profiles is null) { return null; }
+        if (profiles.Count > MaxChoices) { return $"mcpProfiles carries at most {MaxChoices} task profiles"; }
+        if (profiles.Any(p => p is null || Encoding.UTF8.GetByteCount(p) > MaxName || p == "fleet-base" || !FleetProfileName().IsMatch(p)))
+        { return "mcpProfiles must contain fleet task-profile names, not fleet-base"; }
+        return profiles.Distinct(StringComparer.Ordinal).Count() == profiles.Count ? null : "mcpProfiles contains duplicate task profiles";
+    }
+
+    [GeneratedRegex(@"\Afleet-[a-z][a-z0-9-]*\z")]
+    private static partial Regex FleetProfileName();
 
     // The prompt as it reaches the agent: every control character, line breaks included, and
     // the Unicode line and paragraph separators become spaces, and the ends are trimmed. A
@@ -148,6 +164,8 @@ public sealed record LaunchRequest
     public string? Resume { get; init; }
     public string? FleetName { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
@@ -171,12 +189,20 @@ public sealed record LaunchRequest
     // With sessions.transfer: a session from another machine, resumed here as one of its own
     // (docs/protocol/v1-transfer.md). Not with resume; needs workspace.
     public LaunchTransfer? Transfer { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? QueueDeadline { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? FollowingDeadline { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started
 // with, after the machine's defaults filled what the request left out.
 public sealed record LaunchResult(LaunchOutcome Outcome, string? Reason = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
     public string? Session { get; init; }
     public LaunchedWith? Launched { get; init; }
     // With unconfirmed or busy because a launched agent is asking whether to trust its folder:
@@ -197,6 +223,8 @@ public sealed record LaunchedWith
     public string? Cwd { get; init; }
     public bool? Worktree { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }

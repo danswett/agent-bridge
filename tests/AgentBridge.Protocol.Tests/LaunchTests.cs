@@ -19,6 +19,24 @@ public class LaunchTests
         Assert.Null(LaunchProtocol.Check(Launch(model: "")));
     }
 
+    [Theory, InlineData("\"fleet-ado\""), InlineData("[null]"), InlineData("[3]")]
+    public void Task_profile_selection_cannot_be_lossily_read_as_default(string value)
+    {
+        var data = JsonSerializer.Deserialize<JsonElement>($$"""{"request":"{{Uuid}}","agent":"agency","mcpProfiles":{{value}}}""");
+        Assert.Throws<MalformedRecordException>(() => Received.Read<LaunchRequest>(data));
+    }
+
+    [Fact]
+    public void A_claim_is_opaque_but_bounded_and_watch_inputs_are_strict()
+    {
+        Assert.Null(LaunchProtocol.Check(Launch() with { Claim = new string('x', 200), EndWhenIdle = true }));
+        Assert.Contains("claim", LaunchProtocol.Check(Launch() with { Claim = new string('x', 201) }));
+        foreach (var json in new[] { "{}", """{"request":"REQ","deadline":"tomorrow"}""",
+            """{"request":"REQ","deadline":"2026-12-04T07:00:00Z","other":true}""",
+            """{"request":"REQ","request":"REQ"}""" })
+        { Assert.Throws<ArgumentException>(() => LaunchWatch.Read(JsonSerializer.Deserialize<JsonElement>(json.Replace("REQ", Uuid)))); }
+    }
+
     [Fact]
     public void A_launch_names_only_launchers_and_permissions_the_protocol_knows()
     {

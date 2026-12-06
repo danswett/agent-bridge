@@ -86,8 +86,11 @@ public sealed class AgentCredentialJobTests : IDisposable
         var lines = new List<string>();
         var store = Store(jobs, lines);
         var (token, _) = Launched(store, jobs);
-        Assert.Null(store.Check(token, Orphan(pid: 999)).Accepted);
-        Assert.Contains(lines, l => l.Contains("credential presented from outside its session"));
+        var decision = store.Check(token, Orphan(pid: 999));
+        Assert.Null(decision.Accepted);
+        Assert.Equal("callerOutsideSession: the session's process is absent from the caller's ancestry and membership in its session Job could not be verified; a matching token alone does not identify the caller", decision.Refusal);
+        Assert.Contains(lines, l => l.Contains(decision.Refusal!, StringComparison.Ordinal));
+        Assert.All(lines, l => Assert.DoesNotContain(token, l));
     }
 
     [Fact]
@@ -112,8 +115,31 @@ public sealed class AgentCredentialJobTests : IDisposable
         var keyOfSecond = jobs.Enrolled.Single(e => e.Pid == 200).Key;
         jobs.Members.Remove((jobs.Enrolled.Single(e => e.Pid == 100).Key, 300));
         jobs.Members.Add((keyOfSecond, 300));
-        Assert.Null(store.Check(first, Orphan()).Accepted);
+        var decision = store.Check(first, Orphan());
+        Assert.Null(decision.Accepted);
+        Assert.StartsWith("callerOutsideSession:", decision.Refusal);
         Assert.Equal("sess-2", store.Check(second, Orphan()).Accepted!.Session);
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("enrollment failed")]
+    [InlineData("membership unreadable")]
+    public void An_unverified_job_reports_the_missing_proof_without_claiming_known_nonmembership(string what)
+    {
+        var jobs = new FakeJobs();
+        if (what == "enrollment failed") { jobs.EnrollFails = new InvalidOperationException("fixture"); }
+        var store = Store(what == "unavailable" ? null : jobs);
+        var token = store.Prepare("sess-1", "launch-1")!;
+        store.Bind("launch-1", 100, Started);
+        if (what == "membership unreadable") { jobs.ContainsFails = new InvalidOperationException("fixture"); }
+
+        var decision = store.Check(token, Orphan());
+
+        Assert.Null(decision.Accepted);
+        Assert.StartsWith("callerOutsideSession:", decision.Refusal);
+        Assert.Contains("membership in its session Job could not be verified", decision.Refusal);
+        Assert.NotNull(store.Check(token, Inside()).Accepted);
     }
 
     [Fact]
@@ -123,7 +149,9 @@ public sealed class AgentCredentialJobTests : IDisposable
         var alive = true;
         var store = Store(jobs, alive: (_, _) => alive);
         var (token, _) = Launched(store, jobs);
-        Assert.Null(store.Check(token, Orphan(complete: false)).Accepted);
+        var partial = store.Check(token, Orphan(complete: false));
+        Assert.Null(partial.Accepted);
+        Assert.Equal("credential presented from outside its session: the caller's ancestry could only be read in part", partial.Refusal);
         Assert.Empty(jobs.Asked);
         alive = false;
         Assert.Null(store.Check(token, Orphan()).Accepted);

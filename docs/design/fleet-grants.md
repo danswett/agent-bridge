@@ -45,8 +45,10 @@ superseding the person-signed command first proposed for #3566); no cutoff is in
   The record holds a UUID request, reason `automatic-first-grant`, the grant id, time, each stream's length,
   SHA-256 and `TailHash` tail, and an HMAC under this host's device key. The issue result prints one notice line.
 - Verify: a genesis is only ever a stream's first, newline-terminated record and its MAC and reason verify; a
-  retired file still present must match its length and SHA-256. A missing one is accepted: grants never read
-  retired history. Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
+  retired file still present must match its length and SHA-256. After rotation completion, a missing one is accepted:
+  grants never read retired history. Pending completion requires the sealed launch history, including when its
+  genesis is already written, to preserve the latest [role-accounting digest](fleet-launch-by-role.md#first-grant-accounting-rebind-prerequisite).
+  Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
   sequence checks; otherwise a profile with no grant history is `RotationRequired` ("rotation-required") and any
   other is AuditIncomplete. A second rotation is refused.
 - Crash safety: `audit/rotation.pending` journals the MACed record first; the next issue, or any audit write,

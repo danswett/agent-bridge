@@ -25,6 +25,7 @@ namespace AgentBridge.Host.Delivery.Copilot;
 public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Content)
 {
     public bool Empty => Content.Length == 0;
+    public int ViewportHeight { get; init; }
 }
 
 // What the screen shows of the one input box it holds, whatever is in it, for a caller that
@@ -125,7 +126,7 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Couldn't check Copilot's input box at the machine, so nothing was typed; reply at the machine", false, state);
         }
-        return (box, null, true, state);
+        return (box with { ViewportHeight = rows.Count }, null, true, state);
     }
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),
@@ -183,6 +184,9 @@ public static partial class CopilotInputBoxReader
     // Whether the window is under 80 columns (`V5.compact`), measured by the box's own bottom
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
+
+    // What a handoff may type and still verify: the visible wrapped composer, not just its first row. Bytes overestimate display cells.
+    public static int Budget(CopilotInputBox box) => Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3);
 
     // What the box's first text row starts with, leading spaces aside, when its text starts with
     // '!' (the frame-off box's shell glyph, or a '!' the CLI has not yet taken as shell mode).

@@ -23,10 +23,25 @@ public static class WindowsCommandLine
     public static bool IsBatch(string file) => Path.GetExtension(file).ToLowerInvariant() is ".cmd" or ".bat";
 
     // What to start and with what command line: the program itself, or cmd.exe for a batch file.
-    // Null with a reason when the line is too long for it.
+    // Null with a reason when the line cannot be represented or is too long for it.
     public static (string Application, string CommandLine)? For(string file, IReadOnlyList<string> arguments, out string? problem)
     {
+        var line = Build(file, arguments, out problem);
+        if (line is null && !file.Contains('\0') && IsBatch(file) &&
+            Path.GetFileNameWithoutExtension(file).Equals("copilot", StringComparison.OrdinalIgnoreCase) &&
+            arguments.Count >= 2 && arguments[^2] is "-i" or "-p")
+        {
+            problem = $"Copilot resolved to a {Path.GetExtension(file).ToLowerInvariant()} launcher; prompt length {arguments[^1].Length} characters: {problem}";
+        }
+        return line;
+    }
+
+    static (string Application, string CommandLine)? Build(string file, IReadOnlyList<string> arguments, out string? problem)
+    {
         problem = null;
+        // CreateProcessW's NUL-terminated strings would silently drop the rest, including later arguments.
+        if (file.Contains('\0')) { problem = "the executable path contains NUL, which would truncate the launch"; return null; }
+        if (arguments.Any(a => a.Contains('\0'))) { problem = "an argument contains NUL, which would truncate the launch"; return null; }
         if (IsBatch(file))
         {
             // As Rust does: the script's own path goes in plain quotes, so one that a quote or a
