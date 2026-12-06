@@ -762,8 +762,7 @@ public sealed partial class AgentAuditLog
         return false;
     }
     // The case-insensitive reader keeps the last of duplicate "action" aliases; any alias naming the batch op is batch evidence.
-    static bool BatchRow(JsonElement row) => row.ValueKind == JsonValueKind.Object && row.EnumerateObject().Any(p => p.Name.Equals("action", StringComparison.OrdinalIgnoreCase)
-        && p.Value.ValueKind == JsonValueKind.String && string.Equals(p.Value.GetString(), FleetEndBatch.Op, StringComparison.OrdinalIgnoreCase));
+    static bool BatchRow(JsonElement row) => row.ValueKind == JsonValueKind.Object && row.EnumerateObject().Any(p => p.Name.Equals("action", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String && string.Equals(p.Value.GetString(), FleetEndBatch.Op, StringComparison.OrdinalIgnoreCase));
     // Said when it changes, not on every append (Retain runs after each one).
     string? runsSaid;
     void SayOnce(string line)

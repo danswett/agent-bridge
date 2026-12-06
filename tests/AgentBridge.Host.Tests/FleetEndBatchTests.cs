@@ -227,8 +227,7 @@ public sealed class FleetEndBatchTests : IDisposable
     [Fact]
     public async Task A_full_journal_refuses_new_work_instead_of_discarding_request_bindings()
     {
-        var folder = Path.Combine(Folder, AgentAuditLog.FolderName);
-        Directory.CreateDirectory(folder);
+        var folder = Directory.CreateDirectory(Path.Combine(Folder, AgentAuditLog.FolderName)).FullName;
         var previous = JsonSerializer.Serialize(new { v = 1, previousSha256 = new string('0', 64) });
         var text = new System.Text.StringBuilder(previous + "\n");
         for (var n = 0; n < 4096; n++)
@@ -253,9 +252,7 @@ public sealed partial class FleetStopTests
     [Fact]
     public async Task A_receiving_batch_uses_real_single_end_provenance_idle_and_person_protection_gates()
     {
-        var busy = Guid.NewGuid().ToString("D");
-        var person = Guid.NewGuid().ToString("D");
-        var unknown = Guid.NewGuid().ToString("D");
+        string busy = Guid.NewGuid().ToString("D"), person = Guid.NewGuid().ToString("D"), unknown = Guid.NewGuid().ToString("D");
         var events = f.CopilotSession(busy, 701);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
         source.Sessions.Add(source.Sessions[0] with { Id = busy, ProcessId = 701, Status = SessionStatus.Working });

@@ -19,8 +19,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
     internal async Task<FleetEndBatchReceipt> HandleAsync(AgentCredential caller, FleetEndBatchRequest request)
     {
         var input = request with { Sessions = request.Sessions.ToArray() };
-        FleetEndBatchReceipt Refused(string reason)
-        { audit.Say($"fleet end batch refused: {reason}"); return new(input.Request, [], reason); }
+        FleetEndBatchReceipt Refused(string reason) { audit.Say($"fleet end batch refused: {reason}"); return new(input.Request, [], reason); }
         // A canonical ID and its 16-hex alias resolve to one target, so they count once.
         if (input.Request == Guid.Empty || input.Sessions.Count is < 1 or > 200
             || input.Sessions.Any(s => !(FleetSessionId.IsCanonical(s) || input.Grant != Guid.Empty && s is { Length: 16 }
@@ -47,19 +46,15 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 if (intents.Length != 1 || intents[0].Reason != digest || recorded.Any(r => r.Principal != principal(caller)))
                 { return Refused("duplicate-id"); }
                 var terminals = recorded.Where(r => r.Outcome != "reserved").ToArray();
-                if (terminals.Any(r => !input.Sessions.Contains(r.Target, StringComparer.Ordinal)
-                    || !Valid(r.Outcome, r.Reason))
+                if (terminals.Any(r => !input.Sessions.Contains(r.Target, StringComparer.Ordinal) || !Valid(r.Outcome, r.Reason))
                     || terminals.Select(r => r.Target).Distinct(StringComparer.Ordinal).Count() != terminals.Length)
                 { return Refused("audit-unavailable"); }
                 return new(input.Request, input.Sessions.Select(s => terminals.FirstOrDefault(r => r.Target == s) is { } row
                     ? new FleetEndBatchResult(s, row.Outcome, row.Reason is { Length: > 0 } reason ? reason : null) : Missing(s)).ToArray());
             }
-            if (rows.Count(r => r.Action == Op && r.Outcome == "reserved") >= 4096)
-            { return Refused("journal-full"); }
-            // Bind every target before any stop; missing results on replay
-            // are uncertainty, never permission to dispatch again.
-            if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest)))
-            { return Refused("audit-unavailable"); }
+            if (rows.Count(r => r.Action == Op && r.Outcome == "reserved") >= 4096) { return Refused("journal-full"); }
+            // Bind every target before any stop; missing results on replay are uncertainty, never permission to dispatch again.
+            if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest))) { return Refused("audit-unavailable"); }
             var results = new List<FleetEndBatchResult>();
             var recording = true;
             foreach (var session in input.Sessions)
@@ -82,8 +77,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                         "unconfirmed" when receipt.Reason is { Length: > 0 and <= 200 } => new(session, "unproved", receipt.Reason),
                         _ => new(session, "unproved", "invalid-receipt")
                     };
-                if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? "")))
-                { recording = false; result = Missing(session); }
+                if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? ""))) { recording = false; result = Missing(session); }
                 results.Add(result);
             }
             return new(input.Request, results);

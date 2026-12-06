@@ -241,18 +241,17 @@ does not abort the remaining sessions. Existing grant/launch-record authority,
 idle/process/provenance, exclusion, kill-switch and audit checks remain unchanged;
 this is not activation of the role-end admission described above.
 
-An anchored, attributed audit intent binds the request ID to the ordered payload,
-exact live caller credential and grant generation before dispatch. Single-end caller
-eligibility, grant validity/subject and the kill-switch gate reservation and every
-replay; grantless batches take canonical IDs only. Restart/retry returns recorded
-results, including refusals; a changed payload/principal refuses. Interrupted results
-stay `unproved` and never dispatch on retry; a result-write failure leaves later
-targets unproved and unstopped. Batch bindings never age out or archive; at 4096
-batches or an unwritable audit, new work is refused rather than discarding replay
-evidence, pinning the audit prefix (an intentional storage tradeoff). Batch rows
-without their agents head read as incomplete and are never adopted.
-First-grant rotation refuses a profile containing batch bindings until a separate
-authenticated batch-history rebind lands; it must not reset those request IDs.
+An anchored, attributed audit intent binds the request ID to the ordered payload, exact live
+caller credential and grant generation before dispatch. Single-end caller eligibility, grant
+validity/subject and the kill-switch gate reservation and every replay; grantless batches take
+canonical IDs only, and an ID and its short alias count as one duplicate target. Restart/retry
+returns recorded results, including refusals; a changed payload/principal refuses. Interrupted
+results stay `unproved` and never dispatch on retry; a result-write failure leaves later targets
+unproved and unstopped. Batch bindings never age out or archive; at 4096 batches or an unwritable
+audit, new work is refused rather than discarding replay evidence, pinning the audit prefix (an
+intentional storage tradeoff). Batch rows (any `action` letter case) without their agents head
+read as incomplete and are never adopted. First-grant rotation refuses a profile containing batch
+bindings until a separate authenticated batch-history rebind lands; it must not reset those IDs.
 
 The records are internal, not wire DTOs. The unmerged
 [5582 contract](https://github.com/danswett/agent-bridge/issues/5582),
