@@ -301,29 +301,31 @@ jobs:
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
-          # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
+          # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
           JOBS: product ha-integration app app-installer light
         run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
+          $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
+          $compare = @(if ($ring -gt 1) { '--compare-ring1' })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            dotnet $tool plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -MainPush -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -Jobs $jobs
+            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
+            dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
+          if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
   runner-pool:
     name: runner pool
