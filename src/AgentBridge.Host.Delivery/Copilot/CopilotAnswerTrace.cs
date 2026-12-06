@@ -105,7 +105,7 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
     }
 
     // The structured record has its own closed schema; no legacy string or result reason is copied.
-    internal string Record(Guid key, string? pseudonym, DeliveryTimeline timeline, AnswerResult? result)
+    internal string Record(Guid key, string? pseudonym, DeliveryTimeline timeline, AnswerResult? result, string? hostVersion)
     {
         lock (gate)
         {
@@ -123,12 +123,16 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
                 at = timeline.ReceivedUtc.UtcDateTime.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fff'Z'", CultureInfo.InvariantCulture),
                 request = key.ToString("D"), session = pseudonym, kind = "answer", agent,
                 cliVersion = cli is { } version && VersionOnly().IsMatch(version) ? version : null,
-                hostVersion = typeof(CopilotAnswerTrace).Assembly.GetName().Version?.ToString(),
+                hostVersion = hostVersion is { } host && MachineHealth.IsVersion(host) ? host : null,
                 shape = new { type = questionType, fields = shapeFields, kinds, options = optionCounts },
                 reads = new { count = reads, reReads = rereads, steady },
                 stages = new { received = 0, slot = reached.Slot, typed = reached.Typed, confirmed = reached.Confirmed },
                 elapsed = timeline.Elapsed(), outcome, reason,
-                fieldsDone = outcome == "delivered" ? shapeFields : Math.Clamp(taken, 0, shapeFields),
+                // Only a Copilot form counts its fields as it goes; any other answer types every field
+                // in one final part, so a typed but unconfirmed one has done them all.
+                fieldsDone = outcome == "delivered" ? shapeFields
+                    : agent == "copilot" && questionType == "form" ? Math.Clamp(taken, 0, shapeFields)
+                    : reached.Typed is null ? 0 : shapeFields,
             });
         }
     }

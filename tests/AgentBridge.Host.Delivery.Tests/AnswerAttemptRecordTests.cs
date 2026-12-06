@@ -21,6 +21,7 @@ public sealed class AnswerAttemptRecordTests
     [InlineData("closed", AnswerOutcome.Stale)]
     [InlineData("unconfirmed", AnswerOutcome.Unconfirmed)]
     [InlineData("approval", AnswerOutcome.Refused)]
+    [InlineData("approval-screen", AnswerOutcome.Refused)]
     public async Task Each_new_answer_attempt_writes_one_content_free_allow_listed_record(string stop, AnswerOutcome outcome)
     {
         using var f = new Fixture();
@@ -38,7 +39,8 @@ public sealed class AnswerAttemptRecordTests
         });
         Fixture.Append(events, Copilot.Event("session.start", new { copilotVersion = "1.0.121" }, 0),
             Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", arguments, 3));
-        if (stop == "approval")
+        var approval = stop.StartsWith("approval", StringComparison.Ordinal);
+        if (approval)
         {
             Fixture.Append(events, Copilot.ToolDone("q1", 4), Copilot.ToolStart("c1", "powershell", new { command = Canary }, 5),
                 Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 6));
@@ -57,10 +59,11 @@ public sealed class AnswerAttemptRecordTests
             FormRecheck = TimeSpan.Zero,
             ConfirmTimeout = TimeSpan.FromMilliseconds(10),
             CopilotRemoteApproval = stop != "approval",
+            HostVersion = "0.1.7",
         }, logged.Add);
         if (stop == "closed") { Fixture.Append(events, Copilot.ToolDone("q1", 4)); await source.RefreshAsync(); }
         var answer = CopilotPlannerTests.Answer(new Dictionary<string, string> { [FieldName] = Canary }) with { Id = Id, Question = "q1" };
-        if (stop == "approval")
+        if (approval)
         {
             answer = answer with
             {
@@ -87,6 +90,8 @@ public sealed class AnswerAttemptRecordTests
         Assert.NotEqual(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + Id))),
             record.GetProperty("session").GetString());
         Assert.EndsWith("Z", record.GetProperty("at").GetString());
+        // The host's own version, never the delivery library's (1.0.0.0 in every build).
+        Assert.Equal("0.1.7", record.GetProperty("hostVersion").GetString());
         foreach (var text in new[] { Canary, Message, FieldName, "session-title-canary", "sender-canary", Id, f.Root })
         {
             Assert.DoesNotContain(text, line);
@@ -109,12 +114,40 @@ public sealed class AnswerAttemptRecordTests
             Assert.Equal(JsonValueKind.Null, record.GetProperty("reason").ValueKind);
             Assert.Equal(1, record.GetProperty("fieldsDone").GetInt32());
         }
-        if (stop == "approval")
+        if (approval)
         {
             Assert.Equal("approval", record.GetProperty("shape").GetProperty("type").GetString());
             Assert.Equal("answer.refused", record.GetProperty("reason").GetString());
             Assert.Empty(injector.Sends);
+            // An approval that reached the screen and found it not matching read it once.
+            Assert.Equal(stop == "approval-screen" ? 1 : 0, record.GetProperty("reads").GetProperty("count").GetInt32());
         }
+    }
+
+    // A Codex approval is never confirmed and a Claude answer can time out, both fully typed;
+    // only a Copilot form counts its fields as they go (Taken), which may stop partway.
+    [Theory]
+    [InlineData(AgentKind.Codex, QuestionKind.Approval, 1)]
+    [InlineData(AgentKind.Claude, QuestionKind.Form, 1)]
+    [InlineData(AgentKind.Copilot, QuestionKind.Approval, 1)]
+    [InlineData(AgentKind.Copilot, QuestionKind.Form, 0)]
+    public void A_fully_typed_unconfirmed_answer_counts_its_fields_done_unless_a_Copilot_form_counted_them(AgentKind agent, QuestionKind kind, int done)
+    {
+        var trace = new CopilotAnswerTrace(TimeProvider.System, "r", "s");
+        trace.Observe(new Session
+        {
+            Id = "s", Agent = agent, Status = SessionStatus.Waiting, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity(),
+            Question = new Question { Id = "q", Kind = kind, Message = "m", AskedAt = DateTimeOffset.UnixEpoch, Fields = [new Field { Name = "decision", Type = FieldType.Choice }] },
+        });
+        var timeline = new DeliveryTimeline(TimeProvider.System, "answer", Guid.NewGuid(), _ => { });
+        int FieldsDone()
+        {
+            using var doc = JsonDocument.Parse(trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Unconfirmed), null));
+            return doc.RootElement.GetProperty("fieldsDone").GetInt32();
+        }
+        Assert.Equal(0, FieldsDone());
+        timeline.Typed(false);
+        Assert.Equal(done, FieldsDone());
     }
 
     [Fact]
@@ -128,15 +161,16 @@ public sealed class AnswerAttemptRecordTests
         foreach (var check in Enum.GetValues<FormCheck>())
         {
             trace.Failed(check, 12);
-            var line = trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Refused, Canary));
+            var line = trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Refused, Canary), Canary);
             Assert.DoesNotContain(Canary, line);
             using var doc = JsonDocument.Parse(line);
             Assert.Equal("form.not-shown." + CopilotFormScreen.Name(check), doc.RootElement.GetProperty("reason").GetString());
             Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("session").ValueKind);
             Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("cliVersion").ValueKind);
+            Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("hostVersion").ValueKind);
             Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("stages").GetProperty("confirmed").ValueKind);
         }
-        using var delivered = JsonDocument.Parse(trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Delivered)));
+        using var delivered = JsonDocument.Parse(trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Delivered), null));
         Assert.Equal(JsonValueKind.Null, delivered.RootElement.GetProperty("reason").ValueKind);
     }
 

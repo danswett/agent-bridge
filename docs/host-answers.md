@@ -465,8 +465,10 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     approvals and refusals before typing. Cached resends join the original attempt rather
     than creating another record. Its closed schema holds UTC receipt time, request GUID,
     a domain-separated session HMAC using the existing local attempt key (null when unavailable),
-    agent, numeric CLI version, host assembly version, bounded field kinds/option counts,
-    read counts, reached timing stages, elapsed time, outcome, reason and fields completed.
+    agent, numeric CLI version, the host's version as hello reports it, bounded field kinds/option counts,
+    read counts (approval screen reads included), reached timing stages, elapsed time, outcome,
+    reason and fields completed: a Copilot form's own count, otherwise all of them once the
+    answer was fully typed.
     It copies no question, answer, option, title, path, sender or English refusal text.
     Form failures use `form.not-shown.<CopilotFormScreen.Name>`; other outcomes use fixed
     `answer.<outcome>` keys, and delivered attempts have no refusal reason. This adds no

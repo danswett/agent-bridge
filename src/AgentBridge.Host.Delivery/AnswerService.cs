@@ -115,6 +115,10 @@ public sealed class AnswerOptions
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
+    // The host's version as hello reports it, for each answer's delivery record; null when the
+    // caller has none. The delivery library's own assembly version is not the host's.
+    public string? HostVersion { get; init; }
+
     // As ReplyOptions.Writes: confirmation looks again as soon as the transcript is written to.
     public TranscriptWrites? Writes { get; init; }
 }
@@ -563,7 +567,7 @@ public sealed class AnswerService : ISessionAnswerer
             CopilotAnswerTrace.Current.Value = previous;
             var digest = SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + request.Id));
             var keyed = ledger.Keyed(digest);
-            log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result));
+            log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result, options.HostVersion));
         }
     }
 
@@ -1707,6 +1711,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
 
             ConsoleScreen screen;
+            CopilotAnswerTrace.Current.Value?.Read();
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { return Failed(AnswerOutcome.Refused, $"could not read the screen of {Short(session.Id)} for permission {Short(requestId)}", e); }
             if (screen.Rows is not { } rows) { return Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; answer at the machine")); }
