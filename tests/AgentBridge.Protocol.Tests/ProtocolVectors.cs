@@ -333,6 +333,7 @@ public static class ProtocolVectors
 
     static void Sessions(VectorFileBuilder f)
     {
+        f.Record<RosterFieldObservedAt>(HostToHost).Valid("all-fields", new(T0, T1, T0, T1));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
