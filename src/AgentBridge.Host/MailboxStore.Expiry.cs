@@ -11,33 +11,40 @@ internal sealed partial class MailboxStore
 {
     const int SummarySenders = 16;
     static readonly TimeSpan SweepPeriod = TimeSpan.FromMinutes(1);
-    readonly ConcurrentDictionary<string, HashSet<Guid>> inFlight = new(StringComparer.Ordinal);
+    // Session, then page token, then the ids that page holds. Guarded by the session lock.
+    readonly ConcurrentDictionary<string, Dictionary<string, HashSet<Guid>>> inFlight = new(StringComparer.Ordinal);
 
     // #5217: a served but uncommitted page, or a message mid-parts, is never expired, dropped or re-sent, so
     // its replay returns exactly that page. The read verb holds it while served and releases it after its
     // commit or once its reader is gone; a restart drops the holds, and recovered parts must hold again.
     // Only still-unread ids are held, under the lock expiry takes: the caller serves exactly the returned ids.
-    internal IReadOnlyList<Guid> Hold(string session, IEnumerable<Guid> ids)
+    // Holds are owned by page token: overlapping pages each keep their own, so one page's release never
+    // exposes a message another page still serves, and a replay of the same page holds nothing twice.
+    internal IReadOnlyList<Guid> Hold(string session, string page, IEnumerable<Guid> ids)
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
             var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet();
             var held = ids.Where(unread.Contains).Distinct().ToArray();
-            inFlight.GetOrAdd(session, _ => []).UnionWith(held);
+            var pages = inFlight.GetOrAdd(session, _ => new(StringComparer.Ordinal));
+            (pages.TryGetValue(page, out var own) ? own : pages[page] = []).UnionWith(held);
             return held;
         }
     }
 
-    internal void Release(string session, IEnumerable<Guid> ids)
+    internal void Release(string session, string page)
     {
-        lock (sessions.GetOrAdd(session, _ => new())) { if (inFlight.TryGetValue(session, out var held)) { held.ExceptWith(ids); } }
+        lock (sessions.GetOrAdd(session, _ => new())) { if (inFlight.TryGetValue(session, out var pages)) { pages.Remove(page); } }
     }
+
+    // Caller holds the session lock.
+    bool Held(string session, Guid id) => inFlight.TryGetValue(session, out var pages) && pages.Values.Any(p => p.Contains(id));
 
     // Caller holds the session lock. A read commit of a held message is its normal release path; a drop is
     // refused, and so is a second TTL batch within one journal millisecond (see TtlBatchedNow).
     void RefuseHeldDrops(string session, IReadOnlyList<MailboxChange> changes)
     {
-        if (inFlight.TryGetValue(session, out var held) && changes.Any(c => c.State != "read" && held.Contains(c.Id)))
+        if (changes.Any(c => c.State != "read" && Held(session, c.Id)))
         { throw new InvalidOperationException("A message on a served page is never dropped before its commit."); }
         if (changes.Any(c => c.Reason == "ttl") && TtlBatchedNow(session))
         { throw new InvalidOperationException("One TTL batch per journal millisecond."); }
@@ -60,9 +67,8 @@ internal sealed partial class MailboxStore
         {
             if (TtlBatchedNow(session)) { return 0; }
             var cutoff = time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
-            var held = inFlight.GetValueOrDefault(session) ?? [];
             var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && e.Class != "owner" &&
-                e.Accepted.RecordedAt <= cutoff && !held.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+                e.Accepted.RecordedAt <= cutoff && !Held(session, e.Id)).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if (due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);

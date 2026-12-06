@@ -84,7 +84,7 @@ public sealed class MailboxExpiryTests : IDisposable
         store.Accept(owner, "owner", "urgent"); store.Accept(notice, "system", "urgent"); store.Accept(read, "agent", "normal");
         store.Commit("s1", [new(read.Request, "read")]);
         // The long system notice is mid-parts on a served but uncommitted page (#5217).
-        store.Hold("s1", [notice.Request]);
+        store.Hold("s1", "p1", [notice.Request]);
         time.Advance(TimeSpan.FromHours(3));
         Assert.Equal(0, store.Sweep());
         Assert.Equal(["mailboxed/", "mailboxed/", "read/"], States(journal));
@@ -92,7 +92,7 @@ public sealed class MailboxExpiryTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "dropped", "purged")]));
         Assert.Equal(count, lines.Count);
         store.Commit("s1", [new(notice.Request, "read")]);
-        store.Release("s1", [notice.Request]);
+        store.Release("s1", "p1");
         Assert.Equal(0, store.Sweep());
         Assert.Equal(["mailboxed/", "read/", "read/"], States(journal));
         Assert.True(blobs.ContainsKey(notice.Request));
@@ -107,12 +107,12 @@ public sealed class MailboxExpiryTests : IDisposable
         using var journal = Journal(); var store = Store(journal);
         var a = Item();
         store.Accept(a, "agent", "normal");
-        store.Hold("s1", [a.Request]);
+        store.Hold("s1", "p1", [a.Request]);
         using var sweep = store.StartSweep();
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal("mailboxed/", Assert.Single(States(journal)));
         // A reader that died before commit releases its page; the next once-a-minute sweep expires it.
-        store.Release("s1", [a.Request]);
+        store.Release("s1", "p1");
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal("dropped/ttl", Assert.Single(States(journal)));
         var count = lines.Count;
@@ -122,18 +122,37 @@ public sealed class MailboxExpiryTests : IDisposable
     }
 
     [Fact]
+    public void Overlapping_pages_each_own_their_hold_so_one_release_never_exposes_the_other()
+    {
+        using var journal = Journal(); var store = Store(journal);
+        var a = Item();
+        store.Accept(a, "agent", "normal");
+        Assert.Equal([a.Request], store.Hold("s1", "p1", [a.Request]));
+        Assert.Equal([a.Request], store.Hold("s1", "p2", [a.Request]));
+        // A replay of the same page holds it once: its single release frees it.
+        Assert.Equal([a.Request], store.Hold("s1", "p2", [a.Request]));
+        time.Advance(TimeSpan.FromMinutes(61));
+        store.Release("s1", "p1");
+        Assert.Equal(0, store.Expire("s1"));
+        Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(a.Request, "dropped", "purged")]));
+        store.Release("s1", "p2");
+        Assert.Equal(1, store.Expire("s1"));
+        Assert.Equal("dropped/ttl", Assert.Single(States(journal)));
+    }
+
+    [Fact]
     public void Each_ttl_batch_takes_its_own_millisecond_so_a_summary_cursor_counts_every_expiry_once()
     {
         using var journal = Journal(); var store = Store(journal);
         var a = Item(); var b = Item("other");
         store.Accept(a, "agent", "normal"); store.Accept(b, "agent", "normal");
-        Assert.Equal([b.Request], store.Hold("s1", [b.Request]));
+        Assert.Equal([b.Request], store.Hold("s1", "p1", [b.Request]));
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal(1, store.Expire("s1"));
         var first = store.ExpiredSummary("s1");
         // Selection and hold are one step: an id that expired first is never held or served.
-        Assert.Empty(store.Hold("s1", [a.Request]));
-        store.Release("s1", [b.Request]);
+        Assert.Empty(store.Hold("s1", "p2", [a.Request]));
+        store.Release("s1", "p1");
         var count = lines.Count;
         Assert.Equal(0, store.Expire("s1"));
         Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(b.Request, "dropped", "ttl")]));
