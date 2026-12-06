@@ -1,0 +1,63 @@
+using AgentBridge.Protocol;
+using AgentBridge.Host.Delivery;
+
+namespace AgentBridge.Host;
+
+internal sealed partial class DeliveryLaneScheduler
+{
+    static readonly TimeSpan ObservationLifetime = TimeSpan.FromSeconds(10);
+    sealed class Deferral
+    {
+        public string? Reason;
+        public DateTimeOffset Since;
+        public long Started;
+        public long Observed;
+        public long? Updated;
+        public QueueDeferral? Snapshot;
+    }
+    readonly Dictionary<string, Deferral> deferrals = new(StringComparer.Ordinal);
+
+    // Called under sync; diagnostics consume the shared verdict, never infer composer contents.
+    void NoteReadiness(string session, (bool? Idle, bool? Empty) box, bool ready)
+    {
+        if (!deferrals.TryGetValue(session, out var state))
+        { if (ready) { return; } deferrals[session] = state = new(); }
+        if (ready) { state.Reason = null; state.Snapshot = state.Snapshot?.LaneError is null ? null : state.Snapshot with { DraftBlocked = false }; return; }
+        var reason = SubmitGuard.Cause(box.Idle, box.Empty);
+        var now = time.GetUtcNow();
+        var changed = state.Reason != reason || time.GetElapsedTime(state.Observed) > ObservationLifetime;
+        if (changed) { state.Reason = reason; state.Since = now; state.Started = time.GetTimestamp(); }
+        state.Observed = time.GetTimestamp();
+        var blocked = reason == "composerNotEmpty" && time.GetElapsedTime(state.Started) >= TimeSpan.FromMinutes(2);
+        var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1);
+        if (changed || refresh || state.Snapshot?.DraftBlocked != blocked)
+        {
+            state.Updated = time.GetTimestamp();
+            var lanes = sessions[session];
+            var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
+            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
+            { LaneError = state.Snapshot?.LaneError ?? (box.Empty != true ? "composer-unverified" : null) };
+        }
+    }
+
+    // Called under sync. A parked deferral was created at the interruption; its oldest item is the remaining queue's.
+    // Age is whole minutes so repeated reads stay equal and do not republish the session every refresh.
+    QueueDeferral Pending(string session, QueueDeferral deferral)
+    {
+        var pending = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Select(i => i.Header.At).ToArray() : [];
+        var oldest = pending.Length > 0 ? pending.Min() : deferral.OldestPendingAt;
+        return deferral with { PendingCount = pending.Length, OldestPendingAt = oldest, OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - oldest).TotalMinutes * 60) };
+    }
+
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        lock (sync)
+        {
+            if (parked.TryGetValue(session, out var entry)) { return Pending(session, entry.Deferral); }
+            var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
+            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
+                && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)
+                    ? snapshot with { PendingCount = count } : null;
+        }
+    }
+}

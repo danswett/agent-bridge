@@ -26,12 +26,12 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         Directory.Delete(app, recursive: true);
     }
 
-    HostManager Manager(FakeTimeProvider clock) =>
+    HostManager Manager(FakeTimeProvider clock, Action<string>? log = null) =>
         new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
             ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
             userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
-            Time = clock, PackageHosts = () => [],
+            Time = clock, PackageHosts = () => [], Log = log ?? (_ => { }),
             StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(2),
             Poll = TimeSpan.FromMilliseconds(50), Elevated = () => false,
         };
@@ -42,7 +42,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             TimeSpan.FromSeconds(5), null, TimeProvider.System, () =>
             {
                 if (advance()) { foreach (var clock in clocks) { clock.Advance(TimeSpan.FromSeconds(1)); } }
-                return Task.Delay(5);
+                return Task.Delay(Wait.Look);
             });
         await work;
     }
@@ -52,14 +52,14 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [InlineData("Connected User Experiences and Telemetry (DiagTrack, pid 4242)")]
     public async Task A_holder_that_never_releases_is_waited_for_two_minutes_without_recording_or_stopping_the_install(string holder)
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
         var applied = false;
         var probes = 0;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => applied = true,
             _ => { Interlocked.Increment(ref probes); return holder; });
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
 
         Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
         Assert.True(probes > 1);
@@ -72,32 +72,189 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task An_unreadable_holder_probe_is_never_treated_as_clear_or_as_permission_to_stop_the_host()
+    public async Task An_unreadable_holder_probe_is_retried_then_allows_the_install_without_claiming_clear()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
-        var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => begun = true,
-            _ => throw new UnauthorizedAccessException("private-path must stay out of recovery text"));
+        var applied = false;
+        var log = new List<string>();
+        var manager = Manager(clock, log.Add);
+        host.StopsWhenAsked();
+        host.Start();
+        var update = manager.StopAndApplyAsync(() => begun = true, () => applied = true,
+            _ => throw new UnauthorizedAccessException("fixture"));
+        await clock.FinishAsync(update);
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
-
-        Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
-        Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
-        Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
-        Assert.False(begun);
-        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.True(begun);
+        Assert.True(applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains(log, line => line.Contains("no file holder was confirmed; proceeding", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task A_failed_locked_image_listing_at_the_last_check_blocks_as_unchecked_not_as_a_raw_error()
+    public async Task A_failed_locked_image_listing_at_the_last_check_is_bounded_and_not_a_raw_error()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var budget = new InstallationFiles.Budget(clock) { LockedFiles = () => throw new IOException("private-path") };
+        var check = Manager(clock).CheckInstallationFilesAsync(_ => null, budget);
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => Manager(clock).CheckInstallationFilesAsync(_ => null, budget));
+        await clock.FinishAsync(check);
+        Assert.InRange(budget.Elapsed, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+    }
 
-        Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
+    [Theory]
+    [InlineData("deadline")]
+    [InlineData("timeout")]
+    [InlineData("io")]
+    [InlineData("access")]
+    [InlineData("native")]
+    [InlineData("invalid")]
+    [InlineData("footprint")]
+    public async Task Inconclusive_fresh_scans_invalidate_an_earlier_clear_before_the_host_stops(string failure)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var phase = 0;
+        var scans = 0;
+        var budget = new InstallationFiles.Budget(clock)
+        {
+            LockedFiles = () => phase == 1 && failure == "footprint" ? throw new IOException("fixture") : [],
+        };
+        string? Probe(CancellationToken _)
+        {
+            var scan = Interlocked.Increment(ref scans);
+            if (phase == 0) { return null; }
+            if (phase == 2) { return "fixture (pid 42) holding runtime.dll"; }
+            if (failure == "deadline")
+            {
+                clock.Advance(scan == 2 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                return null;
+            }
+            throw failure switch
+            {
+                "timeout" => new TimeoutException("fixture"),
+                "io" => new IOException("fixture"),
+                "access" => new UnauthorizedAccessException("fixture"),
+                "native" => new System.ComponentModel.Win32Exception("fixture"),
+                _ => new InvalidOperationException("fixture"),
+            };
+        }
+        var manager = Manager(clock);
+        Assert.Null(await budget.ProbeForInstallAsync(Probe, default));
+        phase = 1;
+        await clock.FinishAsync(manager.CheckInstallationFilesAsync(Probe, budget, fresh: true));
+        phase = 2;
+        var begun = false;
+        var applied = false;
+        host.StopsWhenAsked();
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => manager.StopAndApplyAsync(
+            () => begun = true, () => applied = true, Probe, waitForFiles: false, fileBudget: budget));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.False(begun);
+        Assert.False(applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Inconclusive_scans_are_retried_at_most_three_times_before_a_normal_stop_and_apply(bool alwaysUnknown)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var applied = false;
+        host.StopsWhenAsked();
+        host.Start();
+        var update = Manager(clock).StopAndApplyAsync(() => { }, () =>
+        {
+            Assert.Single(host.Sent(HostOps.Stop));
+            applied = true;
+        }, _ => Interlocked.Increment(ref scans) == 1 || alwaysUnknown ? InstallationFiles.Unknown : null);
+
+        await clock.FinishAsync(update);
+
+        Assert.True(applied);
+        Assert.Equal(alwaysUnknown ? 9 : 3, scans);
+        Assert.InRange(clock.GetUtcNow() - Make.T0, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(8));
+    }
+
+    [Fact]
+    public async Task A_confirmed_holder_is_not_forgotten_when_later_scans_are_inconclusive()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var update = Manager(clock).StopAndApplyAsync(
+            () => Assert.Fail("blocked install began"), () => Assert.Fail("blocked install applied"),
+            _ => Interlocked.Increment(ref scans) == 1 ? "fixture (pid 42) holding runtime.dll" : InstallationFiles.Unknown);
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_confirmed_holder_found_after_inconclusive_retries_still_refuses_including_after_stop(bool afterStop)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var scans = 0;
+        var stopped = false;
+        host.StopsWhenAsked(_ => stopped = true);
+        host.Start();
+        processes.OnStart = () => host.Start();
+        var update = Manager(clock).StopAndApplyAsync(() => { }, () => Assert.Fail("blocked install applied"),
+            _ => (afterStop ? stopped : Interlocked.Increment(ref scans) >= 3)
+                ? $"fixture (pid 42) holding runtime.dll; {InstallationFiles.Unknown} for 1 other" : InstallationFiles.Unknown);
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(afterStop ? 1 : 0, host.Sent(HostOps.Stop).Count());
+        Assert.Equal(afterStop ? 1 : 0, processes.Started.Count);
+    }
+
+    [Fact]
+    public async Task Fake_release_time_does_not_expire_a_probe_that_has_not_finished()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var exited = new ManualResetEventSlim();
+        var update = Manager(clock).StopAndApplyAsync(
+            () => Assert.Fail("blocked install began"), () => Assert.Fail("blocked install applied"), _ =>
+            {
+                entered.Set();
+                try
+                {
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)), "fixture probe was not released");
+                    return "acknowledged holder";
+                }
+                finally { exited.Set(); }
+            });
+        var finish = clock.FinishAsync(update);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not start");
+            Assert.False(finish.IsCompleted);
+            Assert.Equal(Make.T0, clock.GetUtcNow());
+            release.Set();
+            var failure = await Assert.ThrowsAsync<UpdateBlockedException>(() => finish);
+            Assert.Contains("acknowledged holder", failure.Message, StringComparison.Ordinal);
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(exited.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not exit");
+            try { await finish; }
+            catch (UpdateBlockedException) { }
+        }
     }
 
     [Theory]
@@ -113,19 +270,34 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var begun = false;
+        var scans = 0;
+        if (!quitting) { host.StopsWhenAsked(); host.Start(); }
         var update = manager.StopAndApplyAsync(() => begun = true, () => begun = true,
-            token => { entered.TrySetResult(token); release.Task.GetAwaiter().GetResult(); return null; }, waitForFiles: false, fileBudget: budget);
+            token =>
+            {
+                if (Interlocked.Increment(ref scans) == 1) { entered.TrySetResult(token); release.Task.GetAwaiter().GetResult(); }
+                return null;
+            }, waitForFiles: false, fileBudget: budget);
         try
         {
             var scan = await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             if (quitting) { manager.Quit(TimeSpan.FromSeconds(1), _ => { }); }
             else { clock.Advance(InstallationFiles.ReleaseWait); }
             if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
-            else { await Assert.ThrowsAsync<UpdateBlockedException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
+            else
+            {
+                // Only fast-forward the file scan, not the fake host's asynchronous pipe stop.
+                await FinishAsync(update, () => !begun, clock);
+                Assert.True(begun);
+                Assert.Single(host.Sent(HostOps.Stop));
+            }
             // The stuck scan itself is told to stop, so it makes no further Restart Manager query.
             Assert.True(scan.IsCancellationRequested);
-            Assert.False(begun);
-            Assert.Empty(host.Sent(HostOps.Stop));
+            if (quitting)
+            {
+                Assert.False(begun);
+                Assert.Empty(host.Sent(HostOps.Stop));
+            }
         }
         finally { release.TrySetResult(); }
     }

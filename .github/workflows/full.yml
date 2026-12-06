@@ -36,13 +36,16 @@ jobs:
       contents: read
     outputs:
       tested: ${{ steps.commit.outputs.tested }}
+      ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
+      ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
       ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
     steps:
       # The commit every other job checks out, and the only place a commit is decided. A workflow_run's is read from the CI run itself through the API (by its number), not taken from
       # the event's text, and only for a push to main; a run by hand tests the tip of the ref it was dispatched on (github.sha), because no input names a commit. Either is refused
-      # unless it is 40 lowercase hex: no job reads the event's commit or an input, they all read this output.
+      # unless a completed successful FAST push to main proves it. Its run number, not FULL's independent counter, supplies the app version.
       - name: The commit under test
         id: commit
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
         env:
           EVENT: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -52,16 +55,32 @@ jobs:
         run: |
           fail() { echo "::error title=full.yml::$1"; exit 1; }
           if [ "$EVENT" = workflow_run ]; then
-            [[ "$RUN_ID" =~ ^[0-9]+$ ]] || fail "the CI run has no number"
-            run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.head_sha, .head_branch, .event] | @tsv') || fail "couldn't read the CI run"
-            IFS=$'\t' read -r sha branch event <<< "$run"
-            [ "$branch" = main ] && [ "$event" = push ] || fail "the CI run is not a push to main"
+            [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "the CI run has no positive ID"
+            run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't read the CI run"
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            [[ "$REF_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the dispatched commit is not 40 lowercase hex characters"
+            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0] | select(. != null) | [.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't find a successful FAST run for the dispatched commit"
           else
-            sha=$REF_SHA
+            fail "unsupported FULL trigger"
           fi
+          IFS=$'\t' read -r sha branch event ci_id ci_number conclusion status workflow repository <<< "$run"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "the commit under test is not 40 lowercase hex characters"
-          echo "tested=$sha" >> "$GITHUB_OUTPUT"
-          echo "FULL lane for commit $sha" >> "$GITHUB_STEP_SUMMARY"
+          [ "$branch" = main ] && [ "$event" = push ] || fail "the FAST run is not a push to main"
+          [ "$conclusion" = success ] && [ "$status" = completed ] || fail "the FAST run has not completed successfully"
+          [ "$workflow" = .github/workflows/ci.yml ] && [ "$repository" = "$REPO" ] || fail "the FAST run is not this repository's CI workflow"
+          [[ "$ci_id" =~ ^[1-9][0-9]*$ ]] && [[ "$ci_number" =~ ^[1-9][0-9]*$ ]] || fail "the FAST run has no positive ID or version number"
+          if [ "$EVENT" = workflow_run ]; then
+            [ "$ci_id" = "$RUN_ID" ] || fail "the FAST run ID does not match the trigger"
+          else
+            [ "$sha" = "$REF_SHA" ] || fail "the FAST run does not match the dispatched commit"
+          fi
+          {
+            echo "tested=$sha"
+            echo "ci-run-id=$ci_id"
+            echo "ci-run-number=$ci_number"
+          } >> "$GITHUB_OUTPUT"
+          echo "FULL lane for commit $sha, FAST run $ci_id, app version 0.1.$ci_number" >> "$GITHUB_STEP_SUMMARY"
 
   spikes:
     needs: trigger

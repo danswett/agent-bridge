@@ -211,6 +211,7 @@ public sealed class ScriptCallerTests : IDisposable
     [InlineData("host.restart")]
     [InlineData("hello")]
     [InlineData("agent.hello")]
+    [InlineData("agent.receipt")]
     [InlineData("future.operation")]
     public async Task A_script_connection_never_falls_back_to_person_authority_even_after_expiry(string op)
     {
@@ -399,7 +400,7 @@ public sealed class ScriptCallerTests : IDisposable
             .SelectMany(File.ReadAllLines).Skip(1)
             .Select(line => JsonDocument.Parse(line).RootElement.Clone()).ToArray();
 
-    static IProtocolChannel Local(ProcessAncestry ancestry)
+    internal static IProtocolChannel Local(ProcessAncestry ancestry)
     {
         var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.NonPublic).Single(c => c.GetParameters().Length is 6 or 7);

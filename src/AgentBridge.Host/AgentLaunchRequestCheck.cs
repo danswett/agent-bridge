@@ -23,8 +23,9 @@ public static class AgentLaunchRequestCheck
                 case "agentScope": return "An agent launch cannot set agentScope.";
                 case "profile": if (!fleet) { return "An agent launch cannot set profile."; } break;
                 case "request": case "agent": case "workspace": case "fleetName":
-                case "model": case "effort": case "context":
-                case "permissions": case "role": case "prompt":
+                case "model": case "effort": case "context": case "mcpProfiles":
+                case "permissions": case "role": case "sessionRole": case "displayRole": case "prompt":
+                case "claim": case "endWhenIdle": case "queueDeadline": case "followingDeadline":
                     break;
                 default: return "The agent launch request contains an unsupported field.";
             }

@@ -128,8 +128,10 @@ public class FullWorkflowTests
         var script = Scalar(step, "run");
 
         Assert.Equal("${{ steps.commit.outputs.tested }}", Scalar(trigger["outputs"], "tested"));
+        Assert.Equal("${{ steps.commit.outputs.ci-run-id }}", Scalar(trigger["outputs"], "ci-run-id"));
+        Assert.Equal("${{ steps.commit.outputs.ci-run-number }}", Scalar(trigger["outputs"], "ci-run-number"));
         Assert.Equal("read", Scalar(trigger["permissions"], "actions"));
-        foreach (var part in new[] { "gh api \"repos/$REPO/actions/runs/$RUN_ID\"", "head_branch", "^[0-9]+$", "^[0-9a-f]{40}$", "tested=$sha\" >> \"$GITHUB_OUTPUT\"" })
+        foreach (var part in new[] { "gh api \"repos/$REPO/actions/runs/$RUN_ID\"", "head_branch", "^[1-9][0-9]*$", "^[0-9a-f]{40}$", "echo \"tested=$sha\"" })
             Assert.Contains(part, script, StringComparison.Ordinal);
         Assert.DoesNotContain("github.event.workflow_run.head_sha", text, StringComparison.Ordinal);
     }
@@ -170,6 +172,9 @@ public class FullWorkflowTests
     }
 
     static readonly string Tip = new('c', 40), RunSha = new('a', 40);
+
+    static string FastRun(string sha, string branch = "main", string evt = "push") =>
+        string.Join('\t', sha, branch, evt, "4242", "9876", "success", "completed", ".github/workflows/ci.yml", "danswett/agent-bridge");
 
     /// <summary>
     /// CodeQL followed the by-hand sha INPUT through the trigger job into every checkout and, seeing cache restores and npm ci in the same privileged job, raised cache-poisoning
@@ -275,12 +280,12 @@ public class FullWorkflowTests
     [Fact]
     public void The_trigger_takes_a_workflow_runs_commit_only_from_the_API_read_of_a_push_to_main_and_a_run_by_hand_the_tip_it_runs_on()
     {
-        var push = RunCommitStep("workflow_run", Tip, $"{RunSha}\tmain\tpush");
-        var elsewhere = RunCommitStep("workflow_run", Tip, $"{RunSha}\ttopic\tpush");
-        var pull = RunCommitStep("workflow_run", Tip, $"{RunSha}\tmain\tpull_request");
-        var garbage = RunCommitStep("workflow_run", Tip, "not-a-sha\tmain\tpush");
+        var push = RunCommitStep("workflow_run", Tip, FastRun(RunSha));
+        var elsewhere = RunCommitStep("workflow_run", Tip, FastRun(RunSha, branch: "topic"));
+        var pull = RunCommitStep("workflow_run", Tip, FastRun(RunSha, evt: "pull_request"));
+        var garbage = RunCommitStep("workflow_run", Tip, FastRun("not-a-sha"));
         var unreadable = RunCommitStep("workflow_run", Tip, ghFails: true);
-        var byHand = RunCommitStep("workflow_dispatch", Tip);
+        var byHand = RunCommitStep("workflow_dispatch", Tip, FastRun(Tip));
         var badTip = RunCommitStep("workflow_dispatch", "main");
 
         Assert.Equal(0, push.Code);
@@ -288,8 +293,51 @@ public class FullWorkflowTests
         Assert.All(new[] { elsewhere, pull, garbage, unreadable }, r => { Assert.NotEqual(0, r.Code); Assert.DoesNotContain("tested=", r.Output, StringComparison.Ordinal); });
         Assert.Equal(0, byHand.Code);
         Assert.Contains($"tested={Tip}", byHand.Output, StringComparison.Ordinal);
-        Assert.Equal("", byHand.Log); // a run by hand makes no API call at all: nothing to follow
+        Assert.Contains($"head_sha={Tip}&branch=main&event=push&status=success", byHand.Log, StringComparison.Ordinal);
+        foreach (var result in new[] { push, byHand })
+        {
+            Assert.Contains("ci-run-id=4242", result.Output, StringComparison.Ordinal);
+            Assert.Contains("ci-run-number=9876", result.Output, StringComparison.Ordinal);
+        }
         Assert.NotEqual(0, badTip.Code);
+    }
+
+    [Theory]
+    [InlineData(3, "0")]
+    [InlineData(3, "other")]
+    [InlineData(3, "4243")]
+    [InlineData(4, "0")]
+    [InlineData(4, "not-a-number")]
+    [InlineData(5, "failure")]
+    [InlineData(5, "cancelled")]
+    [InlineData(5, "skipped")]
+    [InlineData(6, "in_progress")]
+    [InlineData(7, ".github/workflows/full.yml")]
+    [InlineData(8, "fork/agent-bridge")]
+    public void The_trigger_refuses_FAST_metadata_that_cannot_bind_a_completed_successful_main_build(int field, string value)
+    {
+        var fields = FastRun(RunSha).Split('\t');
+        fields[field] = value;
+        var result = RunCommitStep("workflow_run", Tip, string.Join('\t', fields));
+
+        Assert.NotEqual(0, result.Code);
+        Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("ci-run-number=", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_dispatch_requires_successful_FAST_evidence_for_its_exact_commit_and_never_substitutes_a_branch_tip()
+    {
+        var missing = RunCommitStep("workflow_dispatch", Tip);
+        var otherCommit = RunCommitStep("workflow_dispatch", Tip, FastRun(RunSha));
+        var unreadable = RunCommitStep("workflow_dispatch", Tip, ghFails: true);
+
+        foreach (var result in new[] { missing, otherCommit, unreadable })
+        {
+            Assert.NotEqual(0, result.Code);
+            Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
+            Assert.DoesNotContain("ci-run-number=", result.Output, StringComparison.Ordinal);
+        }
     }
     /// <summary>
     /// full.yml runs from a workflow_run, in the default branch's context, and checks out a commit to test. A cache written there could be poisoned by that code

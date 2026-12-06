@@ -15,7 +15,8 @@ public sealed class HostSignCommandsTests : IDisposable
     string Profile => Path.Combine(root, "default");
     public void Dispose() => Directory.Delete(root, true);
     int Run(TextWriter output, TextWriter error, CallerKind kind = CallerKind.HostCli, bool credential = false) =>
-        HostSignCommands.Run(["host-sign", "init"], root, () => new(kind, "fixture"), credential, output, error);
+        HostSignCommands.Run(["host-sign", "init"], root, () => new(kind, "fixture"), credential, output, error,
+            folder => HostSignKey.LoadOrCreate(folder, KeyStorage.Dpapi));
 
     [WindowsFact("hostSign initialization uses protected Windows custody")]
     public void Explicit_creation_is_idempotent_without_rewriting_existing_custody()
@@ -92,6 +93,7 @@ public sealed class HostSignCommandsTests : IDisposable
         { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var arg in new[] { typeof(AgentBridge.Host.Tests.Program).Assembly.Location, "host-sign-command-child" }) { start.ArgumentList.Add(arg); }
         start.Environment["AGENT_BRIDGE_SESSION"] = "fixture";
+        HostProcessIsolation.Isolate(start, HostProcessIsolation.NewRoot("hostsign-agent-"));
         using var child = Process.Start(start)!;
         var output = child.StandardOutput.ReadToEndAsync(); var error = child.StandardError.ReadToEndAsync();
         try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)); }

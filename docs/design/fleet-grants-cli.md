@@ -42,6 +42,35 @@ They do not replace the person `stop <session> [--confirm <token>]` verb, which 
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
+For an Error or Not responding session, recovery requires both a person-issued
+grant and the host's exact-process launch record (fleet origin or explicit persisted
+agent origin). Credential depth alone is not origin evidence: a person resuming a session
+without a record keeps conservative depth one but cannot recover it as agent-started.
+Resumes preserve only proven origin; older non-fleet records without that evidence refuse.
+The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
+then terminates its safely bound members and waits at most 5 seconds. Exit also requires
+a successful rescan with no newly discovered descendants or possible orphans. Without
+launch-time containment, any other process with a new or unreadable creation time
+prevents proof, even if unrelated; normal Windows hosts commonly cannot prove `ended`.
+Unproven exit is audited
+`unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
+across reconciliation and host restarts, released only after proven tree exit in that
+operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Recovery also persists an exact-target hold for reservations not yet bound to a process;
+late registration or commit cannot let root-only reconciliation release their live quota.
+Without held-handle exit proof, losing the root from discovery during the graceful wait
+or final tree check remains unconfirmed and never authorizes termination after a failed fence.
+Grant, provenance,
+process identity, exclusions and question/trust protections are rechecked before
+termination. Healthy working sessions still require a person; this adds no confirm
+token and never recovers a person-started session. A held handle proving the root
+exited permits child cleanup after discovery removes it, but only after rechecking
+the original identity, grant, provenance, workspace, exclusions and safety fences.
+Once the recovery intent is durable, any later denial is unconfirmed and retains
+the holds, even if a final fence suppresses all typing. Holds may then persist
+without a process action; they are not rolled back because an earlier uncertain
+recovery may already depend on them.
+
 ## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
@@ -61,7 +90,16 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 ## Input shapes
 
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
-fields, enum values and versions exit 2.
+fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
+emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. Input must be UTF-8, with an optional BOM that is not prompt text.
+Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
 
 ```json
 {
@@ -89,8 +127,9 @@ fields, enum values and versions exit 2.
   the grant-policy intersection (as the Fleet/Grants evaluator computes it), else it
   refuses `scope`; it never resolves to `allowAll` unless
   [allowAllLaunch](#allowalllaunch) permits it.
-- `name` passes the existing fixed name gate (`FleetLaunchNames`), a format and
-  collision rule, not identity proof. Resume, restore and transfer are out of version 1.
+- `name` passes the generic name gate (`FleetLaunchNames`): 1-64 ASCII `A-Za-z0-9 _.+()-`,
+  no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check), and
+  no pending/live collision. This is not identity proof. Resume, restore and transfer are out of version 1.
 
 `fleet end`:
 
@@ -140,6 +179,11 @@ One JSON object on stdout for every exit, including refusals.
 - `uncertain` is true exactly when `outcome` is `accepted` or `unconfirmed`.
 - `remaining` comes from the receiver's durable counters, never the caller's. It is
   absent when the grant was not resolved.
+- A launch receipt missing `result.outcome`, or supplying incomplete usage counters
+  (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
+  Raw peer fields are checked before the sender normalizes a remote receipt.
+  Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
+  Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
 
 `grants list --json` returns `{ "version": 1, "grants": [ { "id", "generation",
@@ -172,13 +216,13 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `grant-revoked` | A tombstone exists |
 | `grant-exhausted` | Hourly, daily or live cap (including reservations) would be exceeded |
 | `scope` | Workspace, agent, model, launch profile, effort, context, permission, stop target or action outside the grant or narrowed by host policy |
-| `name-gate` | The fixed name gate refused: invalid or colliding name |
+| `name-gate` | The generic name gate refused: invalid or colliding name |
 | `duplicate-id` | Same request id with a different binding |
 | `duplicate-store-full` | The 4096-id store is full of unexpired bindings |
-| `target-offline` | The target node is unreachable; nothing was sent that could have acted |
+| `target-offline` | The target node is unreachable (`fleet launch` and a remote `fleet end`); nothing was sent that could have acted |
 | `kill-switch` | Account-wide kill switch, `launch.enabled` off or equivalent off state |
 | `diskLow` | Under 1 GiB free on the profile's disk; nothing was started (free space that cannot be read does not refuse). Written camelCase as agent-launch-scope.md names it; a CLI older than this change rejects an unknown reason as an invalid receipt |
-| `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key) |
+| `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key), for a launch or a remote `fleet end`; the sender refuses before anything is sent |
 | `person-required` | The existing stopper needs person confirmation; the agent never obtains `--confirm` |
 | `audit-unavailable` | Audit intent could not be written; no action taken |
 | `policy` | Another receiving-host launch safety gate refused |

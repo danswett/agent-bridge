@@ -8,19 +8,26 @@ namespace AgentBridge.Host;
 
 public static class SessionsFindCommands
 {
-    public const string Usage = "agent-bridge-host sessions find --session-id <ID> [--machine <device-ID>] [--json] [--profile <name>]";
-    sealed record Match(string Node, string Machine, string State);
+    public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact>) [--machine <device-ID>] [--json] [--profile <name>]";
+    internal sealed record Match(string Node, string Machine, string State);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
     {
         var rest = args.ToList();
-        var p = rest.IndexOf("--profile");
+        var p = -1;
+        for (var i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] is "--session-id" or "--name" or "--machine") { i++; continue; }
+            if (rest[i] != "--profile") { continue; }
+            if (p >= 0) { error.WriteLine("usage: " + Usage); return 2; }
+            p = i++;
+        }
         var profile = p < 0 ? "default" : rest.ElementAtOrDefault(p + 1);
-        if (profile is null || !Identity.IsValidProfile(profile) || p >= 0 && rest.LastIndexOf("--profile") != p)
+        if (profile is null || !Identity.IsValidProfile(profile))
         { error.WriteLine("usage: " + Usage); return 2; }
         if (p >= 0) { rest.RemoveRange(p, 2); }
-        if (Parse(rest) is null) { return InvalidSelector(rest, error); }
+        if (Parse(rest) is not { } parsed) { return InvalidSelector(rest, error); }
         try
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
@@ -30,7 +37,7 @@ public static class SessionsFindCommands
                     : await channel.CallAsync(op, data));
         }
         catch (Exception e) when (Failure(e))
-        { return Report("connect", e, args.Contains("--json"), output, error); }
+        { return Report("connect", e, parsed.Json, output, error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
@@ -38,7 +45,7 @@ public static class SessionsFindCommands
     {
         if (Parse(args) is not { } parsed)
         { return InvalidSelector(args, error); }
-        var (sessionId, machine, json) = parsed;
+        var (sessionId, name, machine, json) = parsed;
         var stage = "hello";
         try
         {
@@ -46,6 +53,32 @@ public static class SessionsFindCommands
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
             await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+            if (name is not null)
+            {
+                stage = FleetList.Op;
+                var snapshot = await FleetListCommands.ReadAsync(request);
+                if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
+                    && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
+                { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
+                var candidates = snapshot.Sessions.Where(s => FleetListCommands.Name(s) == name
+                    && (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
+                    && FleetSessionMatch.Active(Text(s, "state"))
+                    && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
+                var nameResult = candidates.Count switch { 0 => "notFound", 1 => "found", _ => "ambiguous" };
+                if (json)
+                {
+                    object nameReply = candidates.Count switch
+                    {
+                        0 => new { result = nameResult },
+                        1 => new { result = nameResult, session = candidates[0] },
+                        _ => new { result = nameResult, candidates }
+                    };
+                    output.WriteLine(JsonSerializer.Serialize(nameReply, ProtocolJson.Options));
+                }
+                else { foreach (var candidate in candidates) { FleetListCommands.WriteSession(candidate, output); } }
+                if (candidates.Count != 1) { error.WriteLine($"sessions find: {nameResult}: {JsonSerializer.Serialize(name)}"); }
+                return candidates.Count switch { 0 => 3, 1 => 0, _ => 4 };
+            }
             stage = FleetList.FindOp;
             var reply = await request(FleetList.FindOp, new { sessionId, machine });
             stage = "fleet.find response";
@@ -54,9 +87,9 @@ public static class SessionsFindCommands
             var matches = new List<Match>();
             switch (result)
             {
-                case "found": matches.Add(Read(reply.GetProperty("session"), sessionId, machine)); break;
+                case "found": matches.Add(Read(reply.GetProperty("session"), sessionId!, machine)); break;
                 case "ambiguous":
-                    foreach (var candidate in reply.GetProperty("candidates").EnumerateArray()) { matches.Add(Read(candidate, sessionId, machine)); }
+                    foreach (var candidate in reply.GetProperty("candidates").EnumerateArray()) { matches.Add(Read(candidate, sessionId!, machine)); }
                     if (matches.Count < 2) { throw new InvalidDataException("ambiguous requires at least two candidates"); }
                     break;
                 case "notFound" or "offline": throw new HostErrorException($"refused: sessionId {JsonSerializer.Serialize(sessionId)} is {result}");
@@ -74,32 +107,47 @@ public static class SessionsFindCommands
         catch (Exception e) when (Failure(e)) { return Report(stage, e, json, output, error); }
     }
 
-    static (string SessionId, string? Machine, bool Json)? Parse(IReadOnlyList<string> args)
+    static (string? SessionId, string? Name, string? Machine, bool Json)? Parse(IReadOnlyList<string> args)
     {
-        string? sessionId = null, machine = null;
+        string? sessionId = null, name = null, machine = null;
         var json = false;
         if (args.ElementAtOrDefault(0) != "sessions" || args.ElementAtOrDefault(1) != "find") { return null; }
         for (var i = 2; i < args.Count; i++)
         {
             if (args[i] == "--json" && !json) { json = true; }
             else if (args[i] == "--session-id" && sessionId is null && i + 1 < args.Count) { sessionId = args[++i]; }
+            else if (args[i] == "--name" && name is null && i + 1 < args.Count) { name = args[++i]; }
             else if (args[i] == "--machine" && machine is null && i + 1 < args.Count) { machine = args[++i]; }
             else { return null; }
         }
-        return !FleetSessionMatch.IsId(sessionId) || machine is not null && !Wire.IsDeviceId(machine)
-            ? null : (sessionId!, machine, json);
+        return (name is null ? !FleetSessionMatch.IsId(sessionId) : sessionId is not null || !FleetNames.IsValidName(name))
+            || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json);
     }
 
     static int InvalidSelector(IReadOnlyList<string> args, TextWriter error)
     {
         var selector = args.ToList().FindIndex(x => x is "--session-id" or "--name");
         var id = selector >= 0 ? args.ElementAtOrDefault(selector + 1) : null;
-        error.WriteLine($"refused: sessions find sessionId {JsonSerializer.Serialize(id ?? "<missing>")} requires an exclusive session ID and an exact device-ID pin; names never route");
+        error.WriteLine($"refused: sessions find selector {JsonSerializer.Serialize(id ?? "<missing>")} requires one exact session ID or native fleet name and an exact device-ID pin");
         error.WriteLine("usage: " + Usage);
         return 2;
     }
 
     static Match Read(JsonElement row, string sessionId, string? pin)
+    {
+        var match = ReadMatch(row, sessionId, pin);
+        return row.TryGetProperty("machineName", out var label) && label.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(label.GetString())
+            ? match with { Machine = label.GetString()! } : match;
+    }
+
+    internal static Match ReadRoutingMatch(JsonElement row, string sessionId, string? pin)
+    {
+        var match = ReadMatch(row, sessionId, pin);
+        if (!Wire.IsDeviceId(match.Machine)) { throw new InvalidDataException("candidate has an invalid device ID"); }
+        return match;
+    }
+
+    static Match ReadMatch(JsonElement row, string sessionId, string? pin)
     {
         var node = Text(row, "node");
         var machine = Text(row, "machine");
@@ -112,25 +160,23 @@ public static class SessionsFindCommands
         var fullId = row.TryGetProperty("sessionId", out var published) && published.ValueKind == JsonValueKind.String ? published.GetString() : null;
         if (!FleetSessionMatch.MatchesId(node, fullId, sessionId))
         { throw new HostErrorException($"refused: host candidate does not match sessionId {JsonSerializer.Serialize(sessionId)}"); }
-        if (row.TryGetProperty("machineName", out var label) && label.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(label.GetString()))
-        { machine = label.GetString()!; }
         if (pin is not null && pin != machineId)
         { throw new InvalidDataException("host ignored the exact machine pin"); }
         return new(node, machine, state);
     }
 
-    static string Text(JsonElement value, string field) =>
+    internal static string Text(JsonElement value, string field) =>
         value.GetProperty(field) is { ValueKind: JsonValueKind.String } text && !string.IsNullOrWhiteSpace(text.GetString())
             ? text.GetString()! : throw new InvalidDataException($"missing or invalid {field}");
 
-    static bool Failure(Exception e) => e is IOException or InvalidDataException or HostErrorException or TimeoutException or JsonException
+    internal static bool Failure(Exception e) => e is IOException or InvalidDataException or HostErrorException or TimeoutException or JsonException or FormatException
         or InvalidOperationException or KeyNotFoundException or HttpRequestException;
 
-    static int Report(string stage, Exception e, bool json, TextWriter output, TextWriter error)
+    internal static int Report(string stage, Exception e, bool json, TextWriter output, TextWriter error, string command = "sessions find")
     {
         var refused = e is LocalRefusedException || e is HostErrorException && e.Message.StartsWith("refused:", StringComparison.Ordinal);
         var reason = e.InnerException is { } inner ? $"{e.Message}: {inner.Message}" : e.Message;
-        error.WriteLine($"sessions find: {stage}: {reason}");
+        error.WriteLine($"{command}: {stage}: {reason}");
         if (json) { output.WriteLine(JsonSerializer.Serialize(new { result = refused ? "refused" : "error", stage, reason }, ProtocolJson.Options)); }
         return refused ? 5 : 6;
     }

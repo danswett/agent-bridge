@@ -9,6 +9,15 @@
 # Only pull requests into this branch are judged; main's ruleset protects only it.
 base: main
 
+# WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
+# Non-sensitive trial to Dec 8; Quality's decision changes only these values.
+size_cap:
+  sensitive: { soft: 400, hard: 460 }
+  non_sensitive: { soft: 800, hard: 920 }
+  # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
+  exceptions:
+    - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
+
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
 # doesn't post the same verdict again. Main's ruleset accepts merge-rule only from this App.
@@ -80,6 +89,9 @@ codex_waiver:
 # any named job below isn't completed successfully at its latest attempt in main's latest push
 # run, every pull request fails. Main's commit, not run finish time, determines the run.
 # Plan must succeed. Only then may a skipped job (or unexpanded skipped family) count as green.
+# A finished run without product evidence is passed over for an older one only when its plan and
+# named jobs hold nothing; otherwise it holds main red. While it is re-run it counts as still
+# going, so that hold is off (quality/README.md section 4, item 9).
 # Exact display names pin every selected matrix instance: missing or renamed holds.
 # Owner decision Nov 18 15:05 PT: infra-only failures never hold main red. They need network or
 # runner evidence in the job's annotations; after the one rerun they escalate as INFRA-PERSISTENT.
@@ -95,8 +107,10 @@ main_green:
   workflow: ci.yml
   exempt_labels: [fixes-main]
   exempt_paths: [tests/AgentBridge.*.Tests/**, pwa/test/**]
+  reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
     - product
+    - product-complete
     - ha-integration
     - light
     - app (win-x64)
@@ -124,6 +138,18 @@ main_green:
       - Post Run actions/checkout@*
       - Run actions/setup-node@*
       - .NET for the installer input quality harness
+    # The jobs split out of light (#4340): the same setup and teardown steps, never the checks themselves.
+    design-gen:
+      - Set up job
+      - Complete job
+      - Run actions/checkout@*
+      - Post Run actions/checkout@*
+      - Run actions/setup-node@*
+    playwright-apt:
+      - Set up job
+      - Complete job
+      - Run actions/checkout@*
+      - Post Run actions/checkout@*
 
 # The standing rule (owner decision 2026-11-08): Copilot and Codex reviews are optional extras and
 # never block a merge; the independent-review receipts are the gate. A pull request needs a success
