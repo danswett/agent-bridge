@@ -225,6 +225,27 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
+    public void A_blob_whose_owner_flag_disagrees_with_its_journal_class_is_held_before_authorization_and_logged_by_id()
+    {
+        var agent = Offer("agent", "raised words"); var owner = Offer("owner", "lowered words"); var good = Offer("agent", "good words");
+        blobs[agent.Request] = agent with { Sender = agent.Sender with { Owner = true } };
+        blobs[owner.Request] = owner with { Sender = owner.Sender with { Owner = false } };
+        var asked = new List<Guid>();
+        var fenced = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), i => { asked.Add(i.Request); return true; }, () => live, logs.Add);
+        var reply = fenced.Read("s1", InS1);
+        Assert.Contains("good words", reply.Text);
+        Assert.Equal([good.Request], asked);
+        foreach (var held in new[] { agent, owner })
+        {
+            Assert.DoesNotContain(held.Request.ToString("D"), reply.Text);
+            Assert.Contains(logs, l => l == $"inbox message held: session=s1 seq=m{journal.Mailbox("s1").Single(e => e.Id == held.Request).M} id={held.Request:D}");
+        }
+        Assert.Null(fenced.Commit("s1", InS1, reply.Page!).Refused);
+        Assert.Equal(["mailboxed", "mailboxed", "read"], States());
+        Assert.All(logs, l => Assert.DoesNotContain("words", l));
+    }
+
+    [Fact]
     public void A_message_failing_any_fence_is_held_logged_by_id_and_never_shown_nor_any_body_after_a_torn_purge()
     {
         var good = Offer("agent", "good words"); var tampered = Offer("agent", "tampered words");

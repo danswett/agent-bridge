@@ -207,7 +207,9 @@ A person's terminal outside any session has no mailbox to read; a person uses `i
 
 **Per-message fences.** Before returning each message the host checks, from the journal (never the
 index): the body MAC, the `mailboxed` record, that the reader's incarnation equals the bound target
-incarnation, the account and current delivery authority. Revoked or changed bindings take the
+incarnation, that the blob's owner flag matches the journal class under admission's own rule (only
+`owner` carries it), the account and current delivery authority; the owner flag is checked before
+authority. Revoked or changed bindings take the
 existing drop outcomes; anything unverifiable is held, logged by id, and not shown.
 
 **Output.** Plain text in three fixed sections, each with a host
