@@ -180,4 +180,21 @@ public sealed partial class FleetStopTests
         Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
         Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }
+
+    [Fact]
+    public async Task Idle_end_refuses_a_lane_error_arriving_at_the_injector_without_submitting_its_draft()
+    {
+        Own();
+        injector.BeforeSlot = () =>
+        {
+            source.Sessions[0] = source.Sessions[0] with
+            {
+                QueueDeferral = new("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" }
+            };
+            return Task.CompletedTask;
+        };
+        var receipt = await End(Provenance((_, _) => true));
+        Assert.Equal(("refused", "person-required", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+        Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
+    }
 }

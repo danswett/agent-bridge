@@ -336,7 +336,7 @@ public sealed class StopService : ISessionStopper
                     string? Proceed()
                     {
                         fenceRefusal = CheckAgent();
-                        if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
+                        if (fenceRefusal is null && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }

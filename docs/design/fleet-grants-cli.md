@@ -79,6 +79,8 @@ clearing that error fences further recovery immediately. Roster `errored` and
 Recovery never types `/exit` into a parked lane; it uses the safely bound tree path
 instead. A lane error arriving at the injector fence suppresses typing and leaves
 the operation unconfirmed with its recovery holds retained.
+The same injector fence also refuses an ordinary idle end if a lane error appears
+after its initial safety read; it does not submit that draft or escalate to recovery.
 
 ## Request ids
 
