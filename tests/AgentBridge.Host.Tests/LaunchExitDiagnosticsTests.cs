@@ -97,6 +97,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("!@#$%^&*", 4)]
     [InlineData("!@#$%^&*()[]{}:;<>?", 15, "API_KEY", 16)]
     [InlineData("orchard7", 4, "PWD")]
+    [InlineData("orchard7", 4, "SERVICE_ACCESS_KEY")]
     public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split, string suffix = "API_KEY", int columns = 0)
     {
         var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_{suffix}";
@@ -113,6 +114,47 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             Assert.Contains("normal failure", result);
         }
         finally { Environment.SetEnvironmentVariable(name, null); }
+    }
+
+    [Theory]
+    [InlineData("!@#$%^&*()[]{}  token", "token", 16)]
+    [InlineData("!@#$%^&*()[]{}  https://a:b@h.invalid", "h.invalid")]
+    [InlineData("!@#$%^&*()[]{}  -----BEGIN PRIVATE KEY----- YWJj -----END PRIVATE KEY-----", "YWJj")]
+    public void A_known_credential_is_redacted_whole_when_part_of_it_is_redacted_on_its_own(string value, string tail, int columns = 0)
+    {
+        var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_API_KEY";
+        try
+        {
+            Environment.SetEnvironmentVariable(name, value);
+            var output = $"{value}\n\nnormal failure";
+            var result = LaunchExitDiagnostics.Describe((5, columns > 0 ? Snapshot(output, columns) : output),
+                LaunchExitDiagnostics.PrivateOutput(new("fixture.exe", [], app)));
+            Assert.DoesNotContain("!@#$%^&*()[]{}", result); Assert.DoesNotContain(tail, result);
+            Assert.Contains("normal failure", result);
+        }
+        finally { Environment.SetEnvironmentVariable(name, null); }
+    }
+
+    [Fact]
+    public async Task Credential_values_in_configured_arguments_are_redacted_when_echoed_without_their_name()
+    {
+        var (result, _) = await Exit("!@#$%^&*\n(){}[]<>\n?\\%~\nusage: launcher -- [options]\nnormal failure",
+            extraArgs: ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--api-key", "(){}[]<>",
+                "-c", "mcp_servers.other.env.SECRET=\"?\\\\%~\"", "-c", "max_tokens=--"]);
+        var published = result.Reason + string.Join('\n', logged.Where(line => line.Contains("exited before its session registered")));
+        Assert.DoesNotContain("!@#$%^&*", published); Assert.DoesNotContain("(){}[]<>", published); Assert.DoesNotContain("?\\%~", published);
+        Assert.Contains("usage: launcher -- [options]", published); Assert.Contains("normal failure", published);
+    }
+
+    [Fact]
+    public void Toml_credential_values_are_redacted_as_the_console_shows_them()
+    {
+        var spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.x.env.API_KEY = \"!@#$%^&*\"", "-c", "mcp_servers.y.env.TOKEN='''(){}[]<>'''",
+            "-c", "mcp_servers.z.env.SECRET=\"\"\"=+|\\n~/?\"\"\"", "-c", "mcp_servers.t.env.API_KEY=\":;\\t,.\"",
+            "-c", "mcp_servers.u.env.SECRET=\"\"\"-_\\\n    `'\"\"\"", "--config=mcp_servers.v.env.TOKEN=\"\\\\\\\"\\\\\""], app);
+        var result = LaunchExitDiagnostics.Describe((5, Snapshot("!@#$%^&*\n(){}[]<>\n=+|\n~/?\n:;      ,.\n-_`'\n\\\"\\\n\nnormal failure", 32)), LaunchExitDiagnostics.PrivateOutput(spec));
+        foreach (var value in new[] { "!@#$%^&*", "(){}[]<>", "=+|", "~/?", ":;", ",.", "-_", "`'", "\\\"\\" }) { Assert.DoesNotContain(value, result); }
+        Assert.Contains("normal failure", result);
     }
 
     [Theory]
@@ -137,6 +179,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]
     [InlineData("prefixprivatewordsuffix", "privateword", 16, "privateword")]
     [InlineData("Bearer orchard7 rejected by server", "orchard7", 0, "Check bearer authentication")]
+    [InlineData("SERVICE_ACCESS_KEY=orchard7 rejected by server", "orchard7", 12)]
+    [InlineData("authentication failed for " + Jwt, "eyJzdWIiOiJmaXh0dXJlIn0")]
+    [InlineData("authentication failed for " + Jwt, "MFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqs", 16)]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
         output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";
@@ -226,12 +271,14 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             .Select(chars => new string(chars).PadRight(columns))));
         return ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
     }
-    async Task<(LaunchResult, Exiting)> Exit(string output, string prompt = "", string model = "")
+    // HS256 with 36/23/43-character segments: no run reaches the 48-character detector.
+    const string Jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.MFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqs";
+    async Task<(LaunchResult, Exiting)> Exit(string output, string prompt = "", string model = "", IReadOnlyList<string>? extraArgs = null)
     {
         starter.Registers = false;
         starter.ExitsAtOnce = true;
         var fake = new Exiting(starter, output);
-        var launcher = Launcher(Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } } }),
+        var launcher = Launcher(Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model], ExtraArgs = extraArgs ?? [] } } }),
             wait: TimeSpan.FromSeconds(4), starterOverride: fake);
         return (await launcher.LaunchAsync(new LaunchRequest
         {
