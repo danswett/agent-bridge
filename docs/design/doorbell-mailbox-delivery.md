@@ -309,7 +309,8 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
   and its durable `parts` record, written only by a page holding it, lets later pages hold it,
   also after a restart. Ring, read and the sweep all skip the reader's in-flight ids, and a
-  binding's pages survive a roster omission shorter than a 30-second grace; reads, refused ones too,
+  binding's pages survive a roster omission shorter than a 30-second grace (one back only after the
+  grace still loses them); reads, refused ones too,
   and expiry advance it, so an ended session's page ages out and its messages can expire. A journal left uncertain by a
   failed write holds nothing and reports no `queued` outcome until recovery.
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages

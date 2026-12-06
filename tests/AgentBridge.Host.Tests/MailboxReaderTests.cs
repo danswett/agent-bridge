@@ -343,6 +343,28 @@ public sealed class MailboxReaderTests : IDisposable
         // Seeing the binding again ends its absence, so a second brief omission starts a new grace.
         Gone(29); Assert.Same(page, reader.Replay("s1", InS1, page.Page!));
         Gone(30); Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+        // Returning past the grace, with no call between, still ends the old page: its absence is aged before it is cleared.
+        page = reader.Read("s1", InS1); live.Remove(s1); reader.Read("s2", s2); time.Advance(TimeSpan.FromSeconds(31)); live.Insert(0, s1);
+        Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+        Assert.Empty(reader.InFlight("s1"));
+    }
+
+    [Fact]
+    public void A_first_read_after_the_ttl_never_shows_the_stale_body_even_while_its_expiry_waits_and_its_sender_sees_expired()
+    {
+        var first = Offer("agent", "first words"); var stale = Offer("agent", "stale words", sender: "late"); Offer("owner", "owner words");
+        time.Advance(TimeSpan.FromMinutes(61));
+        // A TTL batch already closed in this journal millisecond defers the read's own expiry.
+        store.Commit("s1", [new(first.Request, "dropped", "ttl")]);
+        var page = reader.Read("s1", InS1);
+        Assert.Contains("owner words", page.Text); Assert.DoesNotContain("stale words", page.Text);
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        Assert.Equal(["dropped", "mailboxed", "read"], States());
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        var next = reader.Read("s1", InS1);
+        Assert.DoesNotContain("stale words", next.Text); Assert.Contains("expired from=late count=1", next.Text);
+        Assert.Equal(["dropped", "dropped", "read"], States());
+        Assert.Equal("expired", journal.MailboxOutcome(stale.Request, "s1", stale.Sender)?.Outcome);
     }
 
     [Fact]

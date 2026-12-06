@@ -74,6 +74,7 @@ internal sealed partial class MailboxStore
 
     // Owner words never expire; any other unread message is due TTL after host acceptance.
     static bool Overdue(MailboxEntry e, DateTimeOffset cutoff) => e.Class != "owner" && e.Accepted.RecordedAt <= cutoff;
+    internal bool Overdue(MailboxEntry e) => Overdue(e, Cutoff());
 
     DateTimeOffset Cutoff()
     {

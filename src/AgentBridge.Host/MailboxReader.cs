@@ -73,16 +73,19 @@ internal sealed class MailboxReader
             return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
     }
 
-    // A binding's pages outlive a brief omission from the roster: only one seen absent at every call for Grace is pruned.
+    // A binding's pages outlive a brief omission from the roster: one seen absent and not seen again within Grace is
+    // pruned. The absence is aged before a return clears it, so a binding back only after Grace still loses its pages.
     void Prune(IReadOnlyList<InboxSession> alive)
     {
         var now = time.GetUtcNow();
         var bindings = pages.Select(p => p.Bound).Concat(held.Select(h => h.Bound)).ToHashSet();
-        foreach (var b in missing.Keys.Where(b => alive.Contains(b) || !bindings.Contains(b)).ToArray()) { missing.Remove(b); }
-        foreach (var b in bindings.Where(b => !alive.Contains(b)))
+        foreach (var b in missing.Keys.Where(b => !bindings.Contains(b)).ToArray()) { missing.Remove(b); }
+        foreach (var b in bindings)
         {
-            if (missing.TryAdd(b, now) || now - missing[b] < Grace) { continue; }
-            pages.RemoveAll(p => p.Bound == b); held.RemoveWhere(h => h.Bound == b); missing.Remove(b);
+            if (missing.TryGetValue(b, out var since) && now - since >= Grace)
+            { pages.RemoveAll(p => p.Bound == b); held.RemoveWhere(h => h.Bound == b); missing.Remove(b); }
+            else if (alive.Contains(b)) { missing.Remove(b); }
+            else { missing.TryAdd(b, now); }
         }
     }
 
@@ -102,8 +105,13 @@ internal sealed class MailboxReader
             foreach (var (e, reason) in moved) { log($"inbox message dropped: session={bound.Id} seq=m{e.M} id={e.Id:D} reason={reason}"); }
             entries = journal.Mailbox(bound.Id);
         }
+        // Expire before serving: a page holds its messages, so an overdue one served here could never expire and would
+        // commit as read. When this millisecond already closed a TTL batch the expiry waits, so overdue messages are left
+        // unserved too; the next read or sweep expires them. Ones mid-parts or held by a page are never expired.
+        if (store.Expire(bound.Id) > 0) { entries = journal.Mailbox(bound.Id); }
         var open = entries.Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet(); held.RemoveWhere(h => h.Bound == bound && !open.Contains(h.Id));
-        var unread = entries.Where(e => e.State == "mailboxed" && e.M <= limit).ToArray();
+        var unread = entries.Where(e => e.State == "mailboxed" && e.M <= limit &&
+            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e))).ToArray();
         var ordered = unread.Where(e => e.Class == "owner").Concat(unread.Where(e => e.Class == "system"))
             .Concat(unread.Where(e => e.Class == "agent").GroupBy(e => e.Accepted.Mailbox!.SenderId).SelectMany(g => g));
         var token = "p" + RandomNumberGenerator.GetHexString(16, lowercase: true);
