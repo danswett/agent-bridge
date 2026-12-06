@@ -349,6 +349,31 @@ public class RelayMessageHandlersTests
         host.Approved = true; await handler.ReconcileAsync(); Assert.Empty(host.Deliveries);
     }
 
+    [Fact]
+    public async Task With_a_resolver_put_queues_only_the_resolved_target_and_unresolved_targets_queue_nothing()
+    {
+        var store = new Store(); var peer = new Peer(Sender);
+        var roster = new RelayMessageTargetResolverTests.FakeRoster(new("7", Host, "a"), new("7", Host, "b"),
+            new("7", Sender, "b"), new("8", Sender, "c"));
+        var handler = new RelayMessageHandlers(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance,
+            targets: RelayMessageTargetResolverTests.Resolver(roster));
+        Task Send(object? host, string session, object? account = null) => handler.HandleAsync(
+            JsonSerializer.SerializeToElement(new { t = "message-put", request = Guid.NewGuid(), host, session,
+                principal = "principal", capsule = "AQID", account }));
+        await Send(Sender, "a"); await Send(null, "b"); await Send(null, "c"); await Send(Host, "a", "8");
+        await Send(123, "a"); await Send(null, "a", 8);
+        roster.Fail = true; await Send(Host, "a");
+        Assert.Equal(new (string?, string?)[]
+        {
+            (Sender, "target-unknown"), (null, "target-ambiguous"), (null, "target-other-account"),
+            (Host, "target-other-account"), (null, "bad-request"), (null, "bad-request"), (Host, "unavailable")
+        }, peer.Replies.Select(reply => (reply.GetProperty("host").GetString(), reply.GetProperty("error").GetString())));
+        Assert.Empty(store.Inner.Names);
+        roster.Fail = false; await Send(null, "a");
+        Assert.Equal((Host, "queued"), (peer.Replies.Last().GetProperty("host").GetString(), State(peer)));
+        Assert.Equal("a", Assert.Single(await Queue(store).PendingAsync("7", Host)).Message.Session);
+    }
+
     sealed class Peer(string device) : IRelayMessagePeer
     {
         public string Account => "7";

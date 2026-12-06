@@ -68,6 +68,13 @@ message, retaining the exact key version and composition time. Key-resolution
 refusals surface as `key-unavailable`; a caller-supplied original composition is
 reused only for the unchanged binding/body, never resealed on retry. It adds no
 admission, durable sender retention or runtime caller.
+An inert `RelayMessageTargetResolver` may resolve a `message-put` target from the
+trusted roster's rows for the authenticated account: a named host must list the
+session, and a host-less put resolves only when exactly one host does. Unknown,
+ambiguous and other-account targets (including an optional `account` naming
+another account) fail as `target-unknown`, `target-ambiguous` and
+`target-other-account`; an unreadable roster is `unavailable`. None is rerouted.
+No production roster adapter or caller configures it yet.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
