@@ -20,8 +20,17 @@ script, account-roster write-behind cache or in-memory fallback owns acceptance.
 The first storage cut reuses `IRosterStore`'s conditional-write contract, not
 the roster's delayed writer or its container/lifecycle policy.
 
-A versioned mailbox holds one account/target-host pair, with session addresses
-inside it. Storage names hash the account and host with domain separation.
+A logical mailbox holds one account/target-host pair, with session addresses
+inside it. The v2 store co-locates an account's mailboxes in one conditional
+document: storage names hash the account under `messages/v2/`, and each entry
+binds its canonical target host. One CAS atomically checks account-wide capacity
+and accepts a message, so different target mailboxes cannot race past the ceiling.
+The existing 192 KiB document ceiling now applies to the whole account, including
+retained receipts; the 1024-entry ceiling remains per target mailbox.
+There is no automatic v1 migration. An operation addressing an existing
+`messages/v1/` mailbox refuses `migration-required`, never an unknown receipt.
+Before any runtime activation, use a fresh queue store or migrate the entire
+account's v1 custody; mixing old and new storage is not supported.
 Every operation derives the account and caller device from authenticated relay
 admission, never a payload's claimed identity. Only an approved host may submit;
 only the authenticated target host may acknowledge. Enforce-mode pending or
@@ -46,10 +55,19 @@ The capsule/profile and key-discovery cut must precede production admission.
 The inert `DurableMessageCapsule` encryption sub-slice is implemented separately
 from Noise: P-256 ephemeral agreement, HKDF-SHA256 and AES-256-GCM, with target
 incarnation additionally bound in AAD. It neither verifies the sender nor admits
-a message. Inert authenticated key records now use conditional shared storage and
+a message. The separate, inert `DurableMessageAdmission` profile checks sender
+proof/signature/hash, exact binding and caller-supplied current authority, returning
+only a message; it neither persists acceptance evidence nor calls the lite validator.
+Inert authenticated key records now use conditional shared storage and
 the current trusted roster's hostSign; record versions advance monotonically and
 stale sender versions fail visibly. ECDH replacement changes host identity and
-remains deferred, as do the durable admission profile and production wiring.
+remains deferred, as does production wiring. No production caller uses the capsule,
+profile or key store.
+An inert `RelayMessageComposer` now resolves that store before sealing a fresh
+message, retaining the exact key version and composition time. Key-resolution
+refusals surface as `key-unavailable`; a caller-supplied original composition is
+reused only for the unchanged binding/body, never resealed on retry. It adds no
+admission, durable sender retention or runtime caller.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
@@ -66,6 +84,10 @@ and lite operations retain their contracts.
 1. Sender submits `message-put` with request id, exact target host/session and
    capsule. After the conditional storage commit, `message-result` says
    `queued`. Retrying an identical request returns its existing receipt.
+   Success and refusal results include the validated, lowercase target `host`
+   and `request`, so equal UUIDs in different mailboxes remain distinguishable.
+   A missing or invalid target produces a null `host`, never an unchecked echo.
+   Results include `reason` only when the stored receipt has one, such as `expired`.
 2. A capable host subscribes after its durable lane adapter is attached.
    The replica holding that subscription reads the shared mailbox immediately
    and reconciles it periodically while the host stays connected, at a bounded
@@ -73,6 +95,7 @@ and lite operations retain their contracts.
    Shared storage alone does not wake another replica's process-local socket:
    accepting on A must not require the host on B to reconnect. Each reconciliation
    forwards the oldest queued entry of each target session as `message-deliver`.
+   After approval awaits, each offer rechecks expiry using the queue's clock and TTL.
    Subscription/reconnect restarts reconciliation; optional cross-replica
    notifications may accelerate it but never replace periodic storage reads.
    Missing acknowledgements trigger bounded-backoff retransmission, not failure.
@@ -104,7 +127,7 @@ capsule digest. Same id/same binding is idempotent; any difference is a visible
 bytes, mailbox and id. The same UUID may exist in different target-host mailboxes.
 Reads return copies, not mutable storage-owned buffers.
 
-ETag compare-and-swap is the linearization point for acceptance, ordering and
+Account-document ETag compare-and-swap is the linearization point for acceptance, ordering and
 acknowledgement across replicas. A conflict retries against the latest document;
 exhausted contention reports `unavailable`, never success. A restarted relay
 reconstructs from storage with no scan of another session's files.
@@ -130,7 +153,7 @@ receipt retention are explicit configuration and must be approved before
 activation. Capacity and expiry never evict a live entry silently. A new
 message beyond an admission bound fails visibly without disturbing accepted
 messages. Expired accepted entries become durable `failed:expired` receipts.
-The foundational queue has a hard document bound and retains receipts.
+The foundational queue has a hard account-document bound and permanent request bindings.
 Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
 queue operations; it has no timer, garbage collection or runtime caller.
 Expiry records a missing committed host acknowledgement, not proof of no host
@@ -139,9 +162,20 @@ Inert optional `RelayMessageBounds` now bounds queued capsule bytes/count per
 target-host mailbox and per sender host within it (across principals/sessions).
 All limits default unset; optional sender share (1-99%) caps that host's use of
 configured target bounds, rounded down, reserving room for other senders.
-Terminal receipts do not consume these quotas but still consume document space.
-Account ceilings and timed receipt retention, including distinct expired-retention
-lookup, remain separate work; no production policy is activated.
+Optional `AccountCount` and `AccountBytes`, also unset by default, bound queued
+capsules across every target mailbox of the account. A new over-ceiling message
+refuses `account-bound`, without evicting accepted entries; exact retries still
+return their receipt. Host acknowledgement or a committed TTL transition frees
+quota. Queue operations apply TTL account-wide before checking the ceiling.
+Terminal receipts do not consume admission quotas but still consume document space.
+Optional `receiptRetention`, unset by default, keeps terminal receipts forever
+unless configured. A configured duration runs from the committed host-ack or
+observed TTL transition, not acceptance; existing queue operations alone replace
+elapsed receipts with permanent binding/digest tombstones. Authorized lookup and
+same-id retries return distinct `expired-retention`, never unknown or proof of
+non-delivery. Never resend under a new id. No timer or GC thread is added.
+Tombstones still consume document/entry capacity: storage compaction, scalable
+account storage, production policy, durable admission and runtime wiring remain deferred.
 Its finite store cannot claim the complete never-full requirement.
 
 Receipt lookup addresses `(authenticated account, target host, request id)` and
@@ -170,6 +204,17 @@ relay control handlers and subscription/reconnect reconciliation worker;
 host adapter above the landed durable lane; sender/key discovery and receipt
 lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
 below 400 whole lines.
+The `RelayMessageQueue` and inert per-socket `RelayMessageHandlers` cores are
+implemented, including periodic shared-store reconciliation and bounded retry.
+Defaults-off `Relay:Messages:Enabled` now wires put-only socket ingress: an enforce-mode
+signed roster must currently approve both authenticated sender and target as hosts.
+`Relay:Messages:AccountUrl`, `Container` (default `messages`) and optional
+`ManagedIdentityClientId` configure a dedicated Azure store; enabling without a
+store fails startup, never falls back to memory. Only tests inject shared storage.
+Ingress checks capsule framing, commits before returning a receipt, and refuses
+subscribe/ack. It does not authenticate encrypted sender evidence or advertise
+`agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
+sender status, successor routing and worker lifecycle wiring remain deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

@@ -384,6 +384,11 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
 
 ### 3.6 How #45's MCP server fits
 
@@ -980,7 +985,9 @@ connector `act` profile, Q26):
 supersedes the idle-only/`notIdle`/no-queue rule below, §5.3's working-only exclusion,
 and AP1's idle-only exit criterion for authorized agent senders on that path (Q35).
 The other guards still apply to the chosen submit key, Enter or Ctrl+Q.
-Hosts without the capability, and the separate AP5-lite profile, retain the old rule.
+Hosts without the capability retain the old rule. The separate AP5-lite profile
+retains it except for the guarded Copilot background-only wait
+([agent-lite.md](../protocol/agent-lite.md#copilot-background-only-wait)).
 
 1. **Base v1: idle only.** It is delivered only while the target is `idle` with no turn running
    (`status: idle`, no `activity.background`, no question). That is re-checked immediately before
@@ -1092,6 +1099,14 @@ listing them (Q47):
   see) receives an agent's message **only** if the target's owner approves that exact message
   with presence (§5.7 G), or enabled own-account allow-all targets (§5.7 O). Otherwise it is
   refused. Forced-ask becomes an optimisation (no prompt needed), not the only safety boundary.
+
+**Current AP1 refusal slice:** an `ask` launch flag, even in an authenticated live-process
+record, does not prove (A). The lite target gate and its dispatch/recovery fence default to
+no forced-ask proof and refuse that route as `notReplyTarget` (gate reason
+`forcedAskUnproven`). No production isolation provider is implemented yet. Existing
+person-enabled allow-all target grants are unchanged; no grant is inferred or enabled.
+The narrower v1 [launch contract](agent-launch-scope.md#3-what-an-agent-launch-may-contain)
+still permits personal settings and is not an unattended-reply isolation attestation.
 
 **What isolation has to neutralise.** The table is the inventory that (A) is checked against, not
 a list the host reads one by one:
@@ -4149,7 +4164,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        except for the guarded Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an

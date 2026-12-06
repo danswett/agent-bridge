@@ -13,6 +13,7 @@ public static class LiteCodes
 {
     public const string NotReplyTarget = "notReplyTarget";
     public const string Busy = "busy";
+    public const string LaneStopped = "laneStopped";
     public const string ComposerNotEmpty = "composerNotEmpty";
     public const string NoSuchSession = "noSuchSession";
     // A node id could not be resolved because session discovery is held (docs/design/reply-deduplication.md): the
@@ -42,6 +43,8 @@ public interface IReplyTargetGate
 public interface ILiteLaunches
 {
     string? PermissionsOf(string session);
+    // Permission text is not proof: only a live, verified isolation implementation may opt in.
+    bool HasForcedAskProof(string session) => false;
 }
 
 // Registers the delivery routine's forced-ask and allowlisted allow-all gates;
@@ -57,16 +60,17 @@ public static class LiteComposition
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
-        var targetFence = TargetFence(launches, currentSettings, modeOn);
+        Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
+        var targetFence = TargetFence(launches, fenceSettings, modeOn);
         if (gate is not null)
         {
-            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System), folder, log,
-                recovery: RecoveryFence(source, targetFence, account));
+            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
+                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
@@ -84,12 +88,13 @@ public static class LiteComposition
 
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
     {
+        var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
             return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (admitted.Permissions == LaunchProtocol.Ask || all.Allows(id));
+                && (ask.Allows(id) || all.Allows(id));
         };
     }
 
@@ -116,14 +121,14 @@ public static class LiteComposition
     }
 }
 
-// The default gate: only a session this host launched in forced-ask mode.
+// The launch log alone cannot prove isolation, including after a restart.
 public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
 {
-    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) => Task.FromResult(launches.PermissionsOf(targetSession) switch
-    {
-        LaunchProtocol.Ask => GateDecision.Allow(),
-        _ => GateDecision.Refuse("the session was not launched here in forced-ask mode"),
-    });
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
+        Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("forcedAskUnproven"));
+
+    internal bool Allows(string targetSession) =>
+        launches.PermissionsOf(targetSession) == LaunchProtocol.Ask && launches.HasForcedAskProof(targetSession);
 }
 
 // Either the all-launched switch or the existing master-plus-list grant, for live launches here.

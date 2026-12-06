@@ -1,7 +1,7 @@
 # Pure fleet placement recommendation
 
-`FleetPlacement.Recommend` is an isolated, in-memory policy; it has no runtime
-caller, registry reads, launch wiring, reservation, grant or effect authority.
+`FleetPlacement.Recommend` is an isolated, in-memory policy with no grant or
+effect authority. `fleet launch --target auto` calls it through `FleetAutoLaunch`.
 Tracking: [placement](https://github.com/danswett/agent-bridge/issues/4911),
 part of [beta fleet exit](https://github.com/danswett/agent-bridge/issues/4859).
 
@@ -24,7 +24,35 @@ nonfinite required data excludes a candidate; null sessions never become zero.
 Other generic load limits are deliberately ignored, including `NullFails`;
 generic evaluators and final host admission are unchanged.
 
-A future effect adapter must recheck the selected ID's current eligibility,
-authority and load immediately before acting. An uncertain prior launch must
-never cause re-placement or another launch. This pure helper cannot establish
-those proofs and must not be used as permission to act.
+The host probes its account's present hosts and itself over authenticated host
+channels (`fleet.placement`), sharing only machine totals and eligibility, never
+prompts, paths or per-session data.
+An authenticated presence snapshot must remain current through recheck; absent,
+disconnected or changed rosters refuse `target-offline`, even for local selection.
+Existing sampler readings, discovery holds, new-launch capabilities and current
+policy supply the evidence. Unavailable launchers and pending trust or permission
+questions exclude a host before ranking. Probes include the requested profile
+and permissions; Agency profiles must intersect offered and inbound profiles,
+and `allowAll` requires inbound permission. Final grant admission is authoritative.
+Capability queries skip resumable-session discovery and honor the probe's
+30-second cancellation deadline, including for local observation. Local probes run off
+the caller so synchronous launcher or workspace lookups cannot hold up the deadline.
+Local discovery is single-flight across incoming probes and auto placement: a timed-out
+worker keeps its slot until it exits, and another probe refuses busy. Host shutdown
+cancels discovery and disposes the adapter by draining that worker. Synchronous OS
+lookups cannot be forcibly interrupted; disposal waits for them to return.
+Disabled load sharing
+means unknown load. The adapter rechecks the chosen exact ID before dispatch
+with a 15-second freshness window. Peer sample age uses its own clock plus the
+full round trip on the source clock. Missing evidence refuses closed.
+
+A separate placement request-store fence precedes observation, isolated from
+ordinary launch capacity. Live launch-subject checks and a six-per-minute
+per-caller observation budget precede allocation; refusal audits are throttled.
+Repeating an auto request,
+including after an uncertain launch or restart, refuses `duplicate-id` rather
+than re-placing it. The source's audit ledger records the selected target and
+placement reason before dispatch; the launch result returns `target` and
+`placementReason`. Refusal audits retain the actual refusal code separately from
+the selection explanation. Grant, cap, trust and dispatch checks remain unchanged. A
+refusal never triggers another candidate or HA fallback.
