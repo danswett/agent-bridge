@@ -1,9 +1,11 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Transport;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
@@ -33,14 +35,16 @@ public sealed class ReplyClaimLedger
     readonly P256KeyPair key;
     readonly Action<string> log;
     readonly Action<string, byte[]> write;
+    readonly Action<string> sync;
     readonly TimeProvider time;
     readonly int maxClaims;
+    byte[]? frameKey;
     bool failed;
 
     public ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time = null)
         : this(profileFolder, key, log, time, null) { }
     internal ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time,
-        Action<string, byte[]>? write, int maxClaims = 4096)
+        Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null)
     {
         if (maxClaims is < 1 or > 4096) { throw new ArgumentOutOfRangeException(nameof(maxClaims)); }
         profile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder)); folder = Path.Combine(profile, FolderName);
@@ -49,6 +53,7 @@ public sealed class ReplyClaimLedger
         binding = Hash(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? profile.ToUpperInvariant() : profile));
         this.key = key; this.log = log; this.time = time ?? TimeProvider.System; this.maxClaims = maxClaims;
         this.write = write ?? ((file, bytes) => DeviceMacFile.Write(file, bytes, log));
+        this.sync = sync ?? SyncDirectory;
     }
 
     public bool Initialize() => Run(() =>
@@ -77,6 +82,7 @@ public sealed class ReplyClaimLedger
                 if (OperatingSystem.IsWindows()) { AgentAuditLog.NarrowFileWindows(path); }
                 empty.Flush(true);
             }
+            sync(folder); sync(profile); // also on resume: a crashed run may have left the new entries unsynced
             if (Load(marker).Tip.Sequence != 0) { throw new InvalidDataException("nonempty genesis"); }
             marker = marker with { Phase = "active" }; Save(markerPath, marker);
         }
@@ -169,9 +175,9 @@ public sealed class ReplyClaimLedger
             var length = reader.ReadInt32();
             if (length is < 1 or > 8192) { throw new InvalidDataException("frame length"); }
             var bytes = new byte[length]; stream.ReadExactly(bytes);
-            var checksum = new byte[32]; stream.ReadExactly(checksum);
-            if (!CryptographicOperations.FixedTimeEquals(checksum, SHA256.HashData(bytes)))
-            { throw new InvalidDataException("frame checksum"); }
+            var tag = new byte[32]; stream.ReadExactly(tag);
+            if (!CryptographicOperations.FixedTimeEquals(tag, FrameTag(bytes)))
+            { throw new InvalidDataException("frame authentication"); }
             var row = JsonSerializer.Deserialize<Row>(bytes, Json) ?? throw new InvalidDataException("missing row");
             if (row.V != 1 || row.Sequence != tip.Sequence + 1 || row.Previous != tip.Hash
                 || string.IsNullOrWhiteSpace(row.Session) || row.Session.Length > 1024 || !Digest(row.Request)
@@ -202,7 +208,7 @@ public sealed class ReplyClaimLedger
             if (stream.Length > MaxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
             stream.Seek(0, SeekOrigin.End);
             using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-            writer.Write(bytes.Length); writer.Write(bytes); writer.Write(SHA256.HashData(bytes)); writer.Flush(); stream.Flush(true);
+            writer.Write(bytes.Length); writer.Write(bytes); writer.Write(FrameTag(bytes)); writer.Flush(); stream.Flush(true);
         }
         var tip = state.Tip with { Sequence = row.Sequence, Hash = Hash(bytes) };
         Save(markerPath, tip);
@@ -228,7 +234,21 @@ public sealed class ReplyClaimLedger
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(control, Json);
         write(file, [.. body, .. DeviceMacFile.Mac(body, key, Encoding.UTF8.GetBytes(Path.GetFileName(file)))]);
+        sync(Path.GetDirectoryName(file)!);
     }
+    // Replay adopts frames past the marker, so an unkeyed checksum would let a journal-only writer forge them.
+    byte[] FrameTag(byte[] bytes) =>
+        HMACSHA256.HashData(frameKey ??= DeviceMacFile.Mac(Encoding.UTF8.GetBytes(binding), key, "reply-claims-frame"u8), bytes);
+    // Unix makes a create or rename durable only once its directory is fsynced; Windows has no safe managed directory flush.
+    static void SyncDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+        var closeOnExec = OperatingSystem.IsLinux() ? 0x80000 : OperatingSystem.IsMacOS() ? 0x1000000 : 0;
+        using var handle = new SafeFileHandle((nint)OpenUnix(directory, closeOnExec), ownsHandle: true);
+        if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"claim directory sync failed ({Marshal.GetLastPInvokeError()})"); }
+    }
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
     bool Live(Row row) => row.State is not (ReplyClaimState.Released or ReplyClaimState.Expired)
         && time.GetUtcNow() - row.First < TimeSpan.FromHours(24);
     static void CheckPrivate(string file)

@@ -142,6 +142,39 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     }
 
     [Fact]
+    public void A_forged_frame_beyond_the_marker_cannot_release_a_delivered_claim()
+    {
+        Assert.True(Open().Initialize());
+        var claim = Open().Acquire("s", "r", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r", claim.Generation, delivered: true).State);
+        var path = Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName);
+        var journal = File.ReadAllBytes(path);
+        int at = 0, last = 0;
+        while (at < journal.Length) { last = at; at += 4 + BitConverter.ToInt32(journal, at) + 32; }
+        var tip = journal[(last + 4)..(at - 32)];
+        var row = System.Text.Json.Nodes.JsonNode.Parse(tip)!;
+        row["sequence"] = row["sequence"]!.GetValue<long>() + 1; row["state"] = (int)ReplyClaimState.Released;
+        row["previous"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(tip));
+        var forged = System.Text.Encoding.UTF8.GetBytes(row.ToJsonString());
+        using (var stream = new FileStream(path, FileMode.Append))
+        { stream.Write(BitConverter.GetBytes(forged.Length)); stream.Write(forged); stream.Write(System.Security.Cryptography.SHA256.HashData(forged)); }
+        Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r", Text, Attachments).State);
+    }
+
+    [Fact]
+    public void Control_replacements_and_journal_creation_sync_their_directories_before_admitting_claims()
+    {
+        List<string> synced = [];
+        var ledger = new ReplyClaimLedger(folder, key, logs.Add, time, null, sync: synced.Add);
+        Assert.True(ledger.Initialize());
+        Assert.Equal(new[] { folder, folder, Path.Combine(folder, ReplyClaimLedger.FolderName), folder, folder, folder }, synced);
+        synced.Clear(); Assert.Equal(ReplyClaimState.Acquired, ledger.Acquire("s", "r", Text, Attachments).State);
+        Assert.Equal(new[] { folder }, synced);
+        Assert.Equal(ReplyClaimState.Unavailable,
+            new ReplyClaimLedger(folder, key, logs.Add, time, null, sync: _ => throw new IOException("fixture")).Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Fact]
     public void Interrupted_genesis_with_nonempty_journal_holds_without_completing_migration()
     {
         var writes = 0;
