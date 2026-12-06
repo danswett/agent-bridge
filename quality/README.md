@@ -118,6 +118,17 @@ checkout line endings are adapted; LF block separators and the final newline sta
 
 ## 1. Where we are (2026-11-02)
 
+The `arm64-foreground` composite action calls the native quality CLI's
+`arm64-foreground` command through Bash using the hosted Arm64 image's installed
+.NET 10 SDK, even before callers' SDK setup. The
+[image inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-Arm64-Readme.md)
+lists both tools. The action performs no SDK installation and has no setup-action
+or PowerShell fallback; a missing suitable SDK fails the command. The command keeps
+the known account-popup match, dismissal sequence and delays, foreground logs,
+retained-popup failure and no-popup warning rule. `CiPlanTests` covers the five
+popup/probe outcomes with every desktop boundary replaced and enforces the single
+direct-command action chain; offline tests never send input or open a window.
+
 The base is strong. CI already tests what ships, not just the code:
 
 - **.NET:** 2,569 xUnit tests in 10 projects on Windows x64, Windows Arm64 and Linux. They

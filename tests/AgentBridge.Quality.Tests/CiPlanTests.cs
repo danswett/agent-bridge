@@ -518,9 +518,91 @@ public class CiPlanTests
         Assert.False(prep.Children.ContainsKey("continue-on-error"));
     }
 
-    [Fact, Trait("Category", "Process")]
-    public Task Popup_preparation_parses_and_obeys_the_popup_and_probe_failure_rule_offline() =>
-        PassesOffline(".github", "actions", "arm64-foreground", "test-dismiss.ps1");
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Popup_preparation_obeys_the_popup_and_probe_failure_rule_offline(bool popup, bool success)
+    {
+        var desktop = new PopupDesktop(popup, success);
+        using var output = new StringWriter();
+        var error = Record.Exception(() => Arm64Foreground.Run(desktop, output));
+        Assert.Equal(popup && !success, error is InvalidOperationException);
+        Assert.Equal(popup ? 1 : 0, desktop.Dismissed);
+        Assert.Equal(1, desktop.Probed);
+        Assert.Contains("foreground before:", output.ToString());
+        Assert.Contains("foreground after:", output.ToString());
+        if (error is not null)
+            Assert.Matches("foreground before:.*foreground after:", error.Message);
+        if (!popup)
+            Assert.Contains("No Microsoft account popup; no dismissal input sent.", output.ToString());
+        if (!popup && !success)
+            Assert.Contains("WARNING: Foreground probe failed without the popup; continuing under the #2027 ruling, with native checks unchanged.", output.ToString());
+    }
+
+    [Fact]
+    public void A_retained_popup_fails_before_the_probe()
+    {
+        var desktop = new PopupDesktop(true, true, retained: true);
+        using var output = new StringWriter();
+        var error = Assert.Throws<InvalidOperationException>(() => Arm64Foreground.Run(desktop, output));
+        Assert.Matches("popup still owns foreground.*foreground before:.*foreground after:", error.Message);
+        Assert.Equal(1, desktop.Dismissed);
+        Assert.Equal(0, desktop.Probed);
+    }
+
+    [Theory]
+    [InlineData("WWAHost", "Windows.UI.Core.CoreWindow", "Microsoft account", true)]
+    [InlineData("wwahost", "windows.ui.core.corewindow", "MICROSOFT ACCOUNT", true)]
+    [InlineData("explorer", "Windows.UI.Core.CoreWindow", "Microsoft account", false)]
+    [InlineData("WWAHost", "Other", "Microsoft account", false)]
+    [InlineData("WWAHost", "Windows.UI.Core.CoreWindow", "Other", false)]
+    public void Only_the_known_account_popup_matches(string process, string windowClass, string title, bool expected) =>
+        Assert.Equal(expected, new Arm64Foreground.Window(1, windowClass, title, process).IsAccountPopup);
+
+    [Fact]
+    public void Foreground_action_uses_only_the_hosted_SDK_and_a_direct_native_command()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var stream = new YamlDotNet.RepresentationModel.YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "actions", "arm64-foreground", "action.yml"))));
+        var action = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(stream.Documents[0].RootNode);
+        var runs = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(action["runs"]);
+        Assert.Equal("composite", runs["using"].ToString());
+        var steps = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(runs["steps"]);
+        // No nested setup action can conceal a Windows PowerShell installer.
+        var step = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(Assert.Single(steps.Children));
+        Assert.Equal(new[] { "run", "shell" }, step.Children.Keys.Select(key => key.ToString()).Order());
+        Assert.Equal("bash", step["shell"].ToString());
+        Assert.Equal("dotnet run --project \"$GITHUB_ACTION_PATH/../../../tools/AgentBridge.Quality\" -c Release -- arm64-foreground",
+            step["run"].ToString());
+        Assert.False(File.Exists(Path.Combine(root, ".github", "actions", "arm64-foreground", "dismiss.ps1")));
+        Assert.False(File.Exists(Path.Combine(root, ".github", "actions", "arm64-foreground", "test-dismiss.ps1")));
+    }
+
+    [Fact]
+    public void Foreground_command_rejects_options_before_touching_the_desktop()
+    {
+        using var output = new StringWriter();
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["arm64-foreground", "--invalid"], output));
+        Assert.Equal("arm64-foreground takes no options and requires Windows.", error.Message);
+        Assert.Equal("", output.ToString());
+    }
+
+    sealed class PopupDesktop(bool popup, bool success, bool retained = false) : Arm64Foreground.IDesktop
+    {
+        public int Dismissed { get; private set; }
+        public int Probed { get; private set; }
+        public Arm64Foreground.Window Foreground()
+        {
+            var cleared = Dismissed > 0 && !retained;
+            return new(cleared ? 2 : 1, "Windows.UI.Core.CoreWindow", "Microsoft account",
+                popup && !cleared ? "WWAHost" : "explorer");
+        }
+        public void ClosePopup(nint handle, TextWriter output) => Dismissed++;
+        public bool Probe(TextWriter output) { Probed++; output.WriteLine($"probe={success}"); return success; }
+    }
 
     // #2026, PR 3239: against fake desktop boundaries; the real high contrast setting is never touched.
     [Fact, Trait("Category", "Process")]
