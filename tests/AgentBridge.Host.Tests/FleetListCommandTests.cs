@@ -117,7 +117,7 @@ public sealed class FleetListCommandTests
         Assert.Equal(expected, code); Assert.Empty(output.ToString()); Assert.NotEmpty(error.ToString());
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter()
     {
         using var f = new Fixture();

@@ -79,6 +79,18 @@ public sealed class FleetHostBuildTests
         Assert.Equal("outdated", FleetHostBuild.Read(health, Minimum + "+git-hash", now).Status);
     }
 
+    [Theory]
+    [InlineData("0.1.0-preview", "0.1.0")]
+    [InlineData("0.1.0", "0.1.0-preview")]
+    [InlineData("0.1.0-preview", "0.1.0+commit")]
+    public void A_stable_build_outranks_a_prerelease_of_the_same_number_as_the_minimum(string host, string cli)
+    {
+        var minimum = FleetHostBuild.Minimum(host, cli);
+        Assert.DoesNotContain('-', minimum.Split('+')[0]);
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal("outdated", FleetHostBuild.Read(new MachineHealth(new(host.Contains('-') ? host : cli, now), null), minimum, now).Status);
+    }
+
     static FleetPlacementCandidate Candidate(string id, double queue = 0) => new(id,
         new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
         new(id, DateTimeOffset.UtcNow, true, true, false, true, true));

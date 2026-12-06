@@ -8,11 +8,14 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
     internal static string LocalVersion => typeof(SessionService).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
 
-    internal static string Minimum(string hostVersion)
+    internal static string Minimum(string hostVersion) => Minimum(hostVersion, LocalVersion);
+
+    internal static string Minimum(string hostVersion, string localVersion)
     {
-        if (Numeric(hostVersion) is not { } remote || Numeric(LocalVersion) is not { } local)
+        if (Numeric(hostVersion) is not { } remote || Numeric(localVersion) is not { } local)
         { throw new InvalidDataException("invalid minimum host build"); }
-        return local > remote ? LocalVersion : hostVersion;
+        // A numeric tie must not let a prerelease become the minimum: Read ranks it below the stable release.
+        return local > remote || local == remote && Prerelease(hostVersion) && !Prerelease(localVersion) ? localVersion : hostVersion;
     }
 
     internal static FleetHostBuild Read(MachineHealth? health, string minimum, DateTimeOffset now)
@@ -20,8 +23,7 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
         if (Numeric(minimum) is not { } required) { throw new InvalidDataException("invalid minimum host build"); }
         var observed = health?.Fresh(now)?.HostVersion?.Value;
         if (observed is null || Numeric(observed) is not { } version) { return new(null, minimum, "unknown"); }
-        var old = version < required || version == required
-            && observed.Split('+')[0].Contains('-') && !minimum.Split('+')[0].Contains('-');
+        var old = version < required || version == required && Prerelease(observed) && !Prerelease(minimum);
         return new(observed, minimum, old ? "outdated" : "compatible");
     }
 
@@ -30,6 +32,8 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
             && (order.At - now).Duration() <= MachineHealth.LiveWindow ? machine.Health : null, minimum, now);
 
     internal string Warning(string host) => $"{host} build {HostVersion ?? "unknown"}; minimum={MinimumHostVersion}; {Status}";
+
+    static bool Prerelease(string value) => value.Split('+')[0].Contains('-');
 
     static Version? Numeric(string value)
     {
