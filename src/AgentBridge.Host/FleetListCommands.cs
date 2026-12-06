@@ -42,7 +42,9 @@ public static class FleetListCommands
         var stage = Ops.Hello;
         try
         {
-            await request(Ops.Hello, null);
+            var hello = await request(Ops.Hello, null);
+            var minimum = FleetHostBuild.Minimum(hello.TryGetProperty("machine", out var host) && host.TryGetProperty("hostVersion", out var version)
+                ? version.GetString() ?? throw new InvalidDataException("missing minimum host build") : FleetHostBuild.LocalVersion);
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
             await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
@@ -53,11 +55,22 @@ public static class FleetListCommands
             {
                 var id = SessionsFindCommands.Text(machine, "machine");
                 var sessions = byMachine[id].ToList();
+                var build = FleetHostBuild.Read(machine.TryGetProperty("health", out var health) ? MachineHealth.Read(health) : null,
+                    minimum, DateTimeOffset.UtcNow);
                 if (args.Contains("--json"))
-                { output.WriteLine(JsonSerializer.Serialize(new { machine, sessions }, ProtocolJson.Options)); }
+                {
+                    output.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        machine,
+                        sessions,
+                        build.HostVersion,
+                        build.MinimumHostVersion,
+                        buildStatus = build.Status
+                    }, ProtocolJson.Options));
+                }
                 else
                 {
-                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}");
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}");
                     foreach (var row in sessions) { WriteSession(row, output); }
                 }
             }

@@ -56,3 +56,26 @@ placement reason before dispatch; the launch result returns `target` and
 `placementReason`. Refusal audits retain the actual refusal code separately from
 the selection explanation. Grant, cap, trust and dispatch checks remain unchanged. A
 refusal never triggers another candidate or HA fallback.
+
+## Host build compatibility
+
+For [old-host detection](https://github.com/danswett/agent-bridge/issues/5899),
+`fleet list` shows each host's existing `health.hostVersion`, the minimum build,
+and `compatible`, `outdated` or `unknown` in text and JSON. The connected source
+host's build or the CLI's own build, whichever is newer, is the conservative
+minimum for its verb set; automatic placement uses its own executing build.
+Release versions compare numerically, treating
+three-component versions as revision zero and ignoring build metadata; a
+prerelease is below the corresponding stable release. Development builds keep
+their development version and do not establish release-feature parity.
+
+Automatic placement reads the current account-scoped registry before probing
+and again before dispatch. A remote host with a fresh, verified build below the
+minimum is skipped before its placement verb is called; a selected host that
+becomes outdated is refused without replacement. The source host's executing
+build is known directly. Missing, stale or unverifiable build evidence is
+explicitly `unknown`, with a warning, not invented compatibility or authority.
+Warnings name the exact host ID, observed version (or `unknown`) and minimum in
+the host log and `placementReason`. Existing grants, trust, capacity, freshness
+and uncertainty gates still apply. No roster, probe or launch wire fields change;
+this does not update or restart any live host.

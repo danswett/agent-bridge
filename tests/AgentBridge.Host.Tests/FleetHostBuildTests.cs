@@ -1,0 +1,103 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Core.Load;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed class FleetHostBuildTests
+{
+    static readonly string Self = new('a', 32), Peer = new('b', 32);
+    const string Minimum = "0.1.10000.0";
+
+    [Theory]
+    [InlineData("0.1.9999.0", false, false)]
+    [InlineData("0.1.10000.0", false, true)]
+    [InlineData("0.1.10000", false, true)]
+    [InlineData("0.1.10001.0+commit", false, true)]
+    [InlineData("0.1.10000.0-preview", false, false)]
+    [InlineData(null, false, true)]
+    [InlineData("0.1.9999.0", true, true)]
+    [InlineData("0.1.10000.0", false, false)]
+    public async Task Placement_skips_old_builds_and_rechecks_the_selected_host_build(string? version, bool stale, bool peerSelected)
+    {
+        using var f = new Fixture();
+        var now = DateTimeOffset.UtcNow;
+        var credentials = new AgentCredentials(f.Root, Self);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        var roster = new Roster(version, stale, now, downgrade: version == Minimum && !peerSelected);
+        var sends = new List<string>();
+        var logs = new List<string>();
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) => Task.FromResult(Candidate(Self, 2)), (_, sent) =>
+            {
+                sends.Add(sent.Target!);
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed),
+                    null, false, null, null, "unconfirmed"));
+            }, log: logs.Add)
+        { BuildRoster = roster, MinimumHostVersion = Minimum };
+        var receipt = await adapter.RunAsync(caller, input);
+        if (roster.Downgrade)
+        {
+            Assert.Empty(sends); Assert.Equal("policy", receipt.Reason); Assert.Equal(Peer, receipt.Target);
+        }
+        else { Assert.Equal(peerSelected ? Peer : Self, Assert.Single(sends)); }
+        if (!peerSelected || version is null || stale)
+        {
+            var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(Minimum));
+            Assert.Contains(stale || version is null ? "unknown" : roster.Downgrade ? "0.1.9999.0" : version, warning);
+            Assert.Contains(Minimum, receipt.PlacementReason);
+        }
+        Assert.True(Assert.Single(LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!.All()).Finished);
+        Assert.Equal(roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);
+    }
+
+    static FleetPlacementCandidate Candidate(string id, double queue = 0) => new(id,
+        new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
+        new(id, DateTimeOffset.UtcNow, true, true, false, true, true));
+
+    sealed class Mode : ILiteMode
+    {
+        public bool On => true;
+        public long KillEpoch => 0;
+        public void TurnOff(string why) { }
+        public void RaiseEpoch(long epoch) { }
+    }
+    sealed class Link : IFleetLaunchLink
+    {
+        readonly PresenceSnapshot snapshot = new([new(Peer, "fake-host", "host", DateTimeOffset.UtcNow)], null);
+        public string Self => FleetHostBuildTests.Self;
+        public string Account => "fixture-account";
+        public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fake-host", "host", DateTimeOffset.UtcNow)];
+        public PresenceSnapshot AuthenticatedPresence => snapshot;
+        public int Reads { get; private set; }
+        public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
+        {
+            Reads++;
+            Assert.Equal(Peer, peerId); Assert.Equal(FleetAutoLaunch.Op, op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(Candidate(Peer), ProtocolJson.Options));
+        }
+    }
+    sealed class Roster(string? version, bool stale, DateTimeOffset now, bool downgrade) : IScopedFleetRoster
+    {
+        int reads;
+        public bool Downgrade => downgrade;
+        public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>([]);
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
+        {
+            var observed = downgrade && ++reads > 1 ? "0.1.9999.0" : version;
+            FleetMachine Machine(string id, string? build, bool old = false) => new(id, true, [], Name: "fake-host",
+                HasRegistryRecord: true, Order: ("1234567890abcdef", 1, now))
+            { Health = build is null ? null : new(new(build, old ? now.AddMinutes(-2) : now), null) };
+            return Task.FromResult(new FleetRosterSnapshot("fixture-account", [Machine(Self, Minimum), Machine(Peer, observed, stale)]));
+        }
+    }
+}

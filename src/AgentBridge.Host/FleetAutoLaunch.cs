@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Core.Load;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -17,6 +18,8 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     CancellationToken stopping = default) : IAsyncDisposable
 {
     public const string Op = "fleet.placement";
+    public IScopedFleetRoster? BuildRoster { get; init; }
+    internal string MinimumHostVersion { get; init; } = FleetHostBuild.LocalVersion;
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly AgentLimits probes = new(), attempts = new(readsPerOriginPerMinute: 6);
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
@@ -138,6 +141,28 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 input.LaunchProfile, input.Permissions);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, shutdown.Token);
+            async Task<Dictionary<string, FleetHostBuild>?> ReadBuilds()
+            {
+                if (BuildRoster is null) { return null; }
+                using var fresh = RegistryReads.Scope(true);
+                var snapshot = await BuildRoster.ReadScopedAsync(deadline.Token);
+                if (snapshot.FleetScope != account) { throw new InvalidOperationException("fleet build roster changed account"); }
+                return (Dictionary<string, FleetHostBuild>)snapshot.CompleteRead(() => snapshot.Machines
+                    .ToDictionary(m => m.Id, m => FleetHostBuild.Read(m, MinimumHostVersion, time.GetUtcNow()), StringComparer.Ordinal));
+            }
+            string? buildWarning = null;
+            var reported = new HashSet<string>(StringComparer.Ordinal);
+            bool Compatible(string id, Dictionary<string, FleetHostBuild>? builds)
+            {
+                // The source's executing build is known directly; remote versions never grant authority.
+                if (id == self || builds is null) { return true; }
+                var build = builds.GetValueOrDefault(id) ?? new(null, MinimumHostVersion, "unknown");
+                if (build.Status == "compatible") { return true; }
+                var warning = build.Warning(id);
+                buildWarning = warning;
+                if (reported.Add(warning)) { log?.Invoke("fleet placement: " + warning); }
+                return build.Status != "outdated";
+            }
             async Task<FleetPlacementCandidate> Observe(string id)
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -156,16 +181,20 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 && ReferenceEquals(roster, link.AuthenticatedPresence);
             var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();
+            var builds = await ReadBuilds();
             foreach (var id in hosts)
             {
+                if (!Compatible(id, builds)) { continue; }
                 var candidate = await Observe(id);
                 if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
                 candidates.Add(candidate);
             }
             var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
-            placement = choice.Reason;
+            placement = buildWarning ?? choice.Reason;
             target = choice.DeviceId;
             if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
+            if (!Compatible(target, await ReadBuilds()))
+            { placement = buildWarning; return Refuse("policy"); }
             var fresh = await Observe(target);
             if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target

@@ -117,6 +117,52 @@ public sealed class FleetListCommandTests
     }
 
     [Fact]
+    public async Task Listing_marks_old_current_and_unknown_host_builds_in_text_and_json()
+    {
+        foreach (var json in new[] { false, true })
+        {
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var now = DateTimeOffset.UtcNow;
+            object Row(string id, string? version) => new
+            {
+                machine = id,
+                machineName = "fake-host",
+                state = "online",
+                complete = true,
+                health = version is null ? null : new { hostVersion = new { value = version, observedAt = now } }
+            };
+            var code = await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
+                output, error, "fixture-token", (op, _) => Task.FromResult(op switch
+                {
+                    "hello" => Json(new { machine = new { hostVersion = "0.1.10000.0" } }),
+                    "fleet.list" => Page([], [Row(A, "0.1.9999.0"), Row(B, "0.1.10000.0"), Row(new string('c', 32), null)]),
+                    _ => Json(new { })
+                }));
+            Assert.Equal(0, code); Assert.Empty(error.ToString());
+            if (json)
+            {
+                var rows = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line)).ToArray();
+                try
+                {
+                    Assert.Equal("outdated", rows[0].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("0.1.9999.0", rows[0].RootElement.GetProperty("hostVersion").GetString());
+                    Assert.Equal("0.1.10000.0", rows[0].RootElement.GetProperty("minimumHostVersion").GetString());
+                    Assert.Equal("compatible", rows[1].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("unknown", rows[2].RootElement.GetProperty("buildStatus").GetString());
+                }
+                finally { foreach (var row in rows) { row.Dispose(); } }
+            }
+            else
+            {
+                Assert.Contains("0.1.9999.0\toutdated", output.ToString());
+                Assert.Contains("0.1.10000.0\tcompatible", output.ToString());
+                Assert.Contains("unknown\tunknown", output.ToString());
+                Assert.Contains("minimum=0.1.10000.0", output.ToString());
+            }
+        }
+    }
+
+    [Fact]
     public async Task Listing_reports_refusals_and_rejects_bad_flags_before_connecting()
     {
         using var output = new StringWriter(); using var error = new StringWriter();
