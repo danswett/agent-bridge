@@ -23,6 +23,7 @@ public static class AuditCommands
         {
             "archive" => AuditArchiveCommand.Run(args, profileRoot, output, error),
             "gate" => AuditGateCommand.Run(args, profileRoot, output, error),
+            "phone" => PhoneApprovalEvidenceCommand.Run(args, profileRoot, output, error),
             _ => Read(args, profileRoot, output, error, null),
         };
 
@@ -153,6 +154,7 @@ public static class AuditCommands
     {
         error.WriteLine("usage: agent-bridge-host audit [--profile <name>] [--action <action>] [--outcome <outcome>] [--since <ISO time with offset>]");
         error.WriteLine("       agent-bridge-host audit gate --since <ISO time with offset> [--profile <name>] [--messages <file>] [--json]");
+        error.WriteLine("       " + PhoneApprovalEvidenceCommand.Usage["usage: ".Length..]);
         return 2;
     }
 }
