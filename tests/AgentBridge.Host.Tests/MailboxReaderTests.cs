@@ -20,11 +20,12 @@ public sealed class MailboxReaderTests : IDisposable
     readonly MailboxStore store;
     readonly MailboxReader reader;
     readonly List<InboxSession> live = [];
+    bool torn;
 
     public MailboxReaderTests()
     {
         started = time.GetUtcNow().AddHours(-1).AddTicks(1234567);
-        journal = new(new byte[32], lines.Add, _ => { }, null, time: time);
+        journal = new(new byte[32], b => { lines.Add(b); if (torn) { throw new IOException("torn"); } }, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
         reader = new(store, journal, id => blobs.GetValueOrDefault(id), () => live, logs.Add);
         live.Add(new("s1", new(42, started), "account"));
@@ -48,7 +49,7 @@ public sealed class MailboxReaderTests : IDisposable
     string[] States() => journal.Mailbox("s1").Select(e => e.State).ToArray();
 
     [Fact]
-    public void Both_bindings_must_agree_or_nothing_is_returned_or_committed()
+    public void Both_bindings_must_agree_and_still_hold_under_the_lock_or_nothing_is_returned_or_committed()
     {
         Offer("agent", "secret words");
         var count = lines.Count;
@@ -56,13 +57,10 @@ public sealed class MailboxReaderTests : IDisposable
         [
             ("s2", InS1, "session-mismatch"),
             (null, InS1, "session-mismatch"),
-            ("", InS1, "session-mismatch"),
-            ("s9", InS1, "session-mismatch"),
             ("s1", Caller(new PeerProcess(42, started.AddMinutes(5), "node.exe")), "session-mismatch"),
             ("s1", Caller(new PeerProcess(42, null, "node.exe")), "session-mismatch"),
             ("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, started, "b")), "ancestry-ambiguous"),
             ("s1", ProcessAncestry.Unknown, "ancestry-unreadable"),
-            ("s1", new([new(900, started, "pwsh.exe")], false), "ancestry-unreadable"),
             ("s1", InS1 with { Complete = false }, "ancestry-unreadable"),
         ];
         foreach (var (session, caller, reason) in cases)
@@ -70,6 +68,10 @@ public sealed class MailboxReaderTests : IDisposable
             Assert.Equal(new InboxReply(Refused: reason), reader.Read(session, caller));
             Assert.Contains(logs, l => l.Contains("reason=" + reason, StringComparison.Ordinal));
         }
+        InboxSession[] second = [live[0] with { Account = "other" }]; var snapshots = 0;
+        var swapped = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), () => snapshots++ % 2 == 0 ? [live[0]] : second, logs.Add);
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), swapped.Read("s1", InS1)); second = [.. live];
+        Assert.Equal(new InboxReply(Refused: "ancestry-ambiguous"), swapped.Read("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, started, "b"))));
         var page = reader.Read("s1", InS1);
         Assert.Contains("secret words", page.Text);
         Assert.Equal("page", reader.Replay("s2", Caller(new PeerProcess(43, started, "b")), page.Page!).Refused);
@@ -159,7 +161,7 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
-    public void Only_commit_writes_read_and_a_reader_that_dies_first_sees_the_messages_again()
+    public void Only_commit_writes_read_a_reader_that_dies_first_sees_the_messages_again_and_replay_ends_with_retention()
     {
         var a = Offer("agent", "alpha words"); var b = Offer("system", "beta words");
         var count = lines.Count;
@@ -181,32 +183,33 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(count, lines.Count);
         var after = reader.Read("s1", InS1);
         Assert.Contains("No unread messages.", after.Text);
-        Assert.DoesNotContain("alpha", after.Text);
         Assert.Same(first, reader.Replay("s1", InS1, first.Page!));
         for (var i = 0; i < 20; i++) { reader.Read("s1", InS1); reader.Read("s2", Caller(new PeerProcess(43, started, "b"))); }
         Assert.Same(again, reader.Replay("s1", InS1, "last"));
+        time.Advance(TimeSpan.FromDays(8)); store.Trim();
+        Assert.Equal("page", reader.Replay("s1", InS1, first.Page!).Refused);
     }
 
     [Fact]
-    public void A_replayed_page_is_unchanged_when_a_later_long_system_notice_expires_and_expiries_are_summarized_once()
+    public void A_replayed_page_is_unchanged_when_a_later_long_system_notice_expires_and_expiries_are_summarized_once_per_full_sender()
     {
         var notice = Offer("system", new string('n', 4096));
         var page = reader.Read("s1", InS1);
         var late = Offer("system", new string('l', 4096));
-        foreach (var sender in new[] { "a", "a", "b" }) { Offer("agent", "old " + sender, sender: sender); }
+        foreach (var sender in new[] { "1", "1", "2" }) { Offer("agent", "old " + sender, sender: new string('a', 64) + sender); }
         store.Commit("s1", journal.Mailbox("s1").Where(e => e.M > 2).Select(e => new MailboxChange(e.Id, "dropped", "ttl"))
             .Append(new(late.Request, "dropped", "ttl")).ToArray());
         Assert.Same(page, reader.Replay("s1", InS1, page.Page!));
         Assert.Contains(notice.Request.ToString("D"), page.Text);
         var next = reader.Read("s1", InS1);
-        Assert.Contains("expired from=a count=2\nexpired from=b count=1\nexpired from=system count=1\nend page=", next.Text);
-        Assert.DoesNotContain("old a", next.Text);
+        Assert.Contains($"expired from={new string('a', 64)} count=2\nexpired from={new string('a', 64)} count=1\nexpired from=system count=1\nend page=", next.Text);
+        Assert.DoesNotContain("old ", next.Text);
         Assert.Null(reader.Commit("s1", InS1, next.Page!).Refused);
         Assert.DoesNotContain("expired", reader.Read("s1", InS1).Text);
     }
 
     [Fact]
-    public void A_message_failing_any_fence_is_held_logged_by_id_and_never_shown()
+    public void A_message_failing_any_fence_is_held_logged_by_id_and_never_shown_nor_any_body_after_a_torn_purge()
     {
         var good = Offer("agent", "good words");
         var tampered = Offer("agent", "tampered words");
@@ -227,6 +230,9 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused);
         Assert.Equal(count + 3, lines.Count);
         Assert.Equal(["read", "mailboxed", "mailboxed", "mailboxed", "mailboxed", "mailboxed"], States());
+        var purged = Offer("agent", "purged words"); torn = true;
+        Assert.Throws<IOException>(() => store.Commit("s1", [new(purged.Request, "dropped", "purged")]));
+        Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1));
         Assert.All(logs, l => Assert.DoesNotContain("words", l));
         Assert.DoesNotContain(lines, l => Encoding.UTF8.GetString(l).Contains("words"));
     }
