@@ -27,7 +27,7 @@ public sealed class GrantListRow
         var scope = Get(d, "scope");
         Details = $"Issuer: {Display(Text(issuer, "account"))} / {Display(Text(issuer, "device"))}\nSubjects: {string.Join(", ", subjects)}\nActions: {List(Get(d, "actions"))}\nScope: "
             + string.Join("; ", new[] { "machines", "workspaces", "agents", "models", "profiles", "efforts", "contexts", "permissions" }.Select(name => $"{name}: {List(Get(scope, name))}"))
-            + $"\nExpires: {Time(d, "expiresAt").ToLocalTime():g}\nLast caller: {Caller(snapshot.Counters.LastCaller)}; outcome: {Outcome(snapshot.Counters.LastOutcome)}";
+            + $"\nExpires: {Lifetime(d)}\nLast caller: {Caller(snapshot.Counters.LastCaller)}; outcome: {Outcome(snapshot.Counters.LastOutcome)}";
     }
     internal GrantSnapshot Snapshot;
     internal Guid Id;
@@ -50,6 +50,14 @@ public sealed class GrantListRow
     static string List(JsonElement e) => string.Join(", ", Items(e).Select(v => v.ValueKind == JsonValueKind.String ? Display(v.GetString()!) : "Unknown"));
     static int Count(JsonElement e, string name) => Get(e, name) is { ValueKind: JsonValueKind.Number } n && n.TryGetInt32(out var count) ? count : throw new InvalidDataException("invalid grant allocation");
     static DateTimeOffset Time(JsonElement d, string name) => Get(d, name) is { ValueKind: JsonValueKind.String } e && e.TryGetDateTimeOffset(out var time) ? time : throw new InvalidDataException("invalid grant time");
+    static string Lifetime(JsonElement d)
+    {
+        var untilRevoked = d.TryGetProperty("untilRevoked", out var flag) && flag.ValueKind switch
+        { JsonValueKind.True => true, JsonValueKind.False => false, _ => throw new InvalidDataException("invalid grant lifetime") };
+        if (!untilRevoked) { return $"{Time(d, "expiresAt").ToLocalTime():g}"; }
+        return Get(d, "expiresAt").ValueKind == JsonValueKind.Null ? "Until revoked (no expiry)"
+            : throw new InvalidDataException("conflicting grant lifetime");
+    }
     static string Display(string value) => value.Length is > 0 and <= 256 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '-' or '_' or '.' or '[' or ']') ? value : "Unknown";
     static string Caller(string? value) => value is { Length: > 0 and <= 256 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is ':' or '/' or '-' or '_' or '.') ? value : "Unknown";
     static string Outcome(string? value) => value is "delivered" or "started" or "stopped" or "refused" or "unconfirmed" or "reserved" or "pending" or "failed" or "exited" or "issued" or "revoked" or "committed" or "abandoned" or "notLaunched" ? value : "Unknown";

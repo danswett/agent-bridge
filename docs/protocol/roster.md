@@ -10,7 +10,7 @@ status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
 Everything here is relay text control messages, outside any channel, as for the blob store
 ([blobs.md](blobs.md)). Nothing about a session is in it.
 
-## Sealed account records (store core only)
+## Sealed account records
 
 `AccountRecordService` reuses `IRosterStore` at `records/<account>/<kind>/<id>`.
 The authenticated account id is 1-20 ASCII digits; kind is `order`, `marker`, `keywrap`,
@@ -20,8 +20,7 @@ big-endian version (int64), size (int32), and UTC Unix milliseconds (int64).
 Version 0 means absent; a successful ETag compare-and-set increments it. A lost race
 returns `conflict` and the current version; storage/corrupt metadata returns `unavailable`,
 never a partial body. Oversize returns `too-large`; invalid names return `bad-request`.
-Admission defaults to `needs-device-approval` for every read and write. No frames or routes
-expose this service yet; quota and rate limits follow in later slices. The sealed-body
+[`records.get` and `records.put`](devices.md#sealed-record-client-operations) require an active served person in the signed roster and relay mode `enforce`; quota and rate limits follow in later slices. The sealed-body
 schema remains separate: [roaming design, S2](../design/session-order-roaming.md#10-slices).
 Logs contain byte counts only, never record/account/device ids, body bytes or storage errors.
 
@@ -168,7 +167,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 16 KiB), `bad-record` or `stale` (a sequence not above the
+  `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
   one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
@@ -176,7 +175,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig`; a
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
   session is `id, node, name, state, since` (`state`: `working`, `waiting`, `idle`, `ending`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
@@ -192,9 +191,58 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   The same rule holds for the evidence members: a host sends `attention`, `openAsks` and `observedAt` (the stuck-prompt evidence the host
   derives from state it already holds) only when `ready` lists `"rosterEvidence"`. `attention.kind` is a closed set carrying no question text; `observedAt`
   is the publish time, refreshed by the existing 20 s republish and never the reason for a publish.
+  Optional `sessionRole` is `one-shot` or `lead` (any other value refuses the record): what the session was launched as
+  ([v1-launch.md](v1-launch.md)). The host sends it only from its own launch record of the process that runs now, and only
+  to a relay whose `ready` lists `"rosterSessionRole"`, so the relay deploys first. `fleet.list` and `fleet.find` pass it on
+  from a live row with `sessionRoleTrust`: `verified`, or `untrusted` for a machine whose record is not roster-verified.
+  **None is verified until #1776**, so today every role reads `untrusted`. Absent means unknown, and a reader must refuse unknown.
+  A session never sets its own. The launch record is writable by any process of the same user and an unverified row is
+  unsigned: untrusted information. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. A reader must use it only to refuse
+  ([design](../design/session-role.md)).
+  Optional `displayRole` is the separate, untrusted launcher claim `lead`, `builder`, `reviewer` or `helper`.
+  Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
+  `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
+  sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
+  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
+  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
+  The single observation must describe a person/launcher claim with `untrusted`
+  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  malformed tuples, wrong types, other enrichment groups and over-budget
+  metadata refuse the whole record. The enclosing `metadata` key must be
+  unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
+  plus the raw value's UTF-8 bytes, including value whitespace; surrounding
+  formatting whitespace is excluded, but still counts against the raw record cap.
+  Existing displayRole/sessionRole stay independent; negotiated readers follow
+  the extension's legacy/metadata role conflict rule. No metadata establishes
+  routing, holder, grant or action authority.
+  This ingress slice preserves metadata internally, but does not publish or
+  expose it to legacy consumers. Negotiated record/frame/session limits are unchanged.
+  The signed size test measures even 64 nameless rows with the shortest role
+  and a canonical role ID at 17,787 bytes (96-character signature reserve);
+  maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.
+  The negotiated 96 KiB cap does not itself enable metadata publication/projection.
+  Optional machine `health` is sent only when this connection's `ready` advertises
+  `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
+  only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;
+  update state is `current`, `pending` or `failed`, from the locally reporting updater,
+  never its diagnostic text. Unknown fields are absent. Both observations refresh on
+  the existing heartbeat without causing extra publishes; update state observes the
+  last local report only while that app channel is open. This timestamp is the host's
+  reading of held state, not the app report's time. The PWA's signed registry reader
+  accepts health without exposing it in its session projection. `fleet.list` includes health in its per-machine projection
+  (paged or unpaged) only from a matching machine record signed by its pinned, serving,
+  noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
+  older-than-60-second records and observations are omitted; an observation more than
+  60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
+  The publisher reserves signature room before signing once, retaining health inside
+  its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
-  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
+  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
+  `startedAt` is the publishing host's bound process start, UTC whole seconds only;
+  it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
@@ -208,21 +256,73 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   * `{ t, machine, removed: true }` when a person's device forgets the machine.
   A device that never subscribes is never sent one. Frames are sent in order, one at a time, with the same
   10-second send limit as every other control frame. A subscriber that stops reading is bounded: at most
-  32 queued frames or 256 KiB, after which the relay closes that socket with 1013 (try again later) and the
+  32 queued frames or 4 MiB (plus one in-flight frame), after which the relay closes that socket with 1013 (try again later) and the
   subscription ends; it resyncs with `registry-get` after reconnecting. A `registry-get` reply and
   `registry-changed` frames are not ordered against each other, so a reader applies the epoch, `seq` and
   `at` order rule to both.
 
-The host normally publishes immediately on each authenticated connection, then polls every two seconds
-with a 20-second heartbeat. Pending failed-put backoff is retained across reconnects before that
-first publication. Discovery holds publish nothing; `fleet.share=false` explicitly
+* **Revisioned registry stream (`ready.capabilities`: `registryStreamV1`).** Every successful
+  `registry-get` frame, including the final `known` frame, additionally carries `generation`
+  (16 lowercase hexadecimal characters) and `revision` (a nonnegative Int64). All frames in one
+  response describe one atomic snapshot and carry the same watermark. The relay captures records,
+  online/known metadata and watermark under the account's change gate, then releases it before any
+  socket write. Existing `part`/`of` fields and the terminal `known` array still delimit completeness.
+  Every `registry-changed` adds that generation and its next revision, including offline and removed
+  events. Refused puts and reads do not increment the revision; changes advance it even without
+  subscribers. Generations belong to in-memory account stream state and change when it is replaced.
+  They are unrelated to a publishing machine's record `epoch`/`seq`.
+  A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
+  bounds that bootstrap buffer at 256 changes or 2 MiB (sixteen maximum registry frames).
+  It discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  subsequent revisions may advance its published view. A gap, changed generation, incomplete
+  baseline or disconnect invalidates that view; resync before answering from it. Old connections'
+  callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
+  not local queries; local parallel read/cache wiring is a separate host change.
+  This is additive for old clients. A new revisioned reader requires the advertised capability,
+  rather than silently treating an older relay's unordered events as a complete stream.
+
+The host subscribes to source events before its first snapshot on each authenticated connection,
+then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
+changes within a fixed 75 ms window (failed saves do not wake publication),
+with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
+reconnects before that first publication; retries wake at their deadline even if the source is quiet.
+Discovery holds publish nothing; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
-24 KiB reply-frame budget. Other control messages and the put encoding are unchanged.
+128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.
 
+### Negotiated registry caps
+
+The relay's `ready` advertises `registry` as
+`{"maxRecordBytes":98304,"maxFrameBytes":131072}`, beside `blobs` and `feedback`.
+Only `registry-put` ingress and `registry`/`registry-changed` frames gain the
+128 KiB whole-frame budget; binary, handshake and other control limits do not change.
+The dependent host-budget slice (R2) requires both advertised caps before using a
+signed-record budget above 16 KiB, clamped to its own 96 KiB ceiling. Until that slice,
+hosts keep the 16 KiB budget. Absent or malformed advertising must mean exactly 16 KiB,
+read afresh on every connection. R2 adds `RegistryStreamProtocol.RecordBudget` as the shared
+enrichment-selection seam: full enrichment only at the negotiated budget and role-only
+to older relays, never trimming an enriched list to fit. The R1 representative full-enrichment
+vector needs 73,417 signed bytes for 64 rows at maximum signature width,
+so all 64 rows fit under 96 KiB.
+
+A reader advertises the largest registry frame it takes in its `hello`, as
+`registry: { maxFrameBytes }` (this client sends 131072). A reader that does not
+advertise keeps the legacy 65,561-byte frame, and the relay never sends it a larger
+or trimmed registry frame:
+
+* its `registry-get` is answered by one `{ t: "registry", id, error: "too-large-for-client-update-needed" }`
+  whenever any reply frame would exceed its frame, with no machine frames;
+* a `registry-changed` frame that would exceed it closes the subscribed socket once with 1012
+  and reason `too-large-for-client-update-needed`, invalidating deployed readers' cached views;
+* `ready.capabilities` omits `registryStreamV1` while any held record encoded with the reply's
+  JSON encoder could exceed its frame (less a 1 KiB envelope reserve), so an older client reports
+  the stream unsupported instead of failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
+  subscription, the socket closes once as above; otherwise an unoffered subscription is ignored
+  while records still exceed the frame. Explicit reads return update-needed without another close.
 ## Storage
 
 In memory by default, so a restart forgets every offline machine (online ones are recorded

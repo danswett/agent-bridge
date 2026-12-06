@@ -12,6 +12,10 @@ public static class HostConfigFile
 {
     public const int MaxName = 64;
 
+    // File sharing, unlike a session-local named mutex, also fences writers in other Windows sessions.
+    internal static FileStream Lock(string folder) =>
+        AgentAuditLog.Lock(Path.Combine(Path.GetFullPath(folder), HostSettings.FileName));
+
     // The name this machine is shown by, if one was chosen. Unreadable or absent is none.
     public static string? ReadName(string folder)
     {
@@ -46,6 +50,7 @@ public static class HostConfigFile
     {
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
         if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
+        using var held = Lock(folder);
         var path = Path.Combine(folder, HostSettings.FileName);
         JsonObject root;
         if (File.Exists(path))

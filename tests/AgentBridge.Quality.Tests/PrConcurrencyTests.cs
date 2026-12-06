@@ -5,23 +5,38 @@ namespace AgentBridge.Quality.Tests;
 
 public class PrConcurrencyTests
 {
+    [Fact]
+    public void Main_pushes_replace_only_the_pending_slot_and_reruns_keep_their_own_group()
+    {
+        var concurrency = Load("ci.yml");
+        var context = Context("push", "");
+        context["github.run_attempt"] = "1";
+        context["github.sha"] = "first";
+        var first = Group(concurrency, context);
+        context["github.sha"] = "second";
+        context["github.run_id"] = "new-run";
+        Assert.Equal(first, Group(concurrency, context));
+        Assert.False(Cancels(concurrency, context));
+        Assert.False(concurrency.Children.ContainsKey("queue"));
+        context["github.run_attempt"] = "2";
+        Assert.NotEqual(first, Group(concurrency, context));
+    }
+
     [Theory]
-    [InlineData("pull_request_target", "synchronize", "", true)]
+    [InlineData("pull_request_target", "synchronize", "", false)]
     [InlineData("pull_request_target", "synchronize", "off", false)]
-    [InlineData("pull_request_target", "labeled", "", true)]
-    [InlineData("pull_request_target", "converted_to_draft", "", true)]
+    [InlineData("pull_request_target", "labeled", "", false)]
+    [InlineData("pull_request_target", "converted_to_draft", "", false)]
     [InlineData("pull_request_target", "labeled", "off", false)]
-    [InlineData("status", "", "", true)]
+    [InlineData("status", "", "", false)]
     [InlineData("status", "", "off", false)]
-    [InlineData("workflow_run", "in_progress", "", true)]
+    [InlineData("workflow_run", "in_progress", "", false)]
     [InlineData("workflow_run", "completed", "", false)]
     [InlineData("push", "", "", false)]
     [InlineData("release", "", "", false)]
     [InlineData("schedule", "", "", false)]
     [InlineData("workflow_dispatch", "", "", false)]
-    // #4104 (the run backlog): every newer run about the same pull request or head cancels the older one, not only a
-    // new head; a sweep (no head: cron, dispatch, main's CI) never cancels, nor does anything with the kill switch on.
-    public void Only_a_newer_run_of_the_same_PR_or_head_cancels_its_admission_and_never_a_sweep(string name, string action, string kill, bool cancels)
+    public void Merge_rule_admission_never_cancels_a_potential_recovery_writer(string name, string action, string kill, bool cancels)
     {
         var context = Context(name, "42");
         context["github.event.sha"] = name == "status" ? "old-head" : null;
@@ -111,7 +126,7 @@ public class PrConcurrencyTests
             if (!yaml.Children.TryGetValue("concurrency", out var node)) { Assert.Equal("relay.yml", file); continue; }
             var concurrency = (YamlMappingNode)node;
             var canRun = triggers.Children.ContainsKey(name);
-            var expected = canRun && name.StartsWith("pull_request", StringComparison.Ordinal);
+            var expected = canRun && file != "merge-rule.yml" && name.StartsWith("pull_request", StringComparison.Ordinal);
             Assert.Equal(expected, canRun && Cancels(concurrency, context));
             if (!expected) { continue; }
             var first = Group(concurrency, context);
