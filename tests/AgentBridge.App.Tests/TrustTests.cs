@@ -513,17 +513,47 @@ public sealed class TrustTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task This_machines_question_offers_Trust_once_the_relay_connects_without_a_reload()
+    public async Task This_machines_question_is_answerable_without_relay_or_pairing()
     {
         localTrust = [Question() with { Workspace = "here" }];
         localHost.On(TrustProtocol.Answer, d => answer(d));
         var page = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 1, "the question");
-        // Through the pipe alone: never answerable from here.
-        Assert.False(page.TrustQuestions[0].CanAnswer);
+        var card = Assert.Single(page.TrustQuestions);
+        Assert.True(card.CanAnswer);
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => card.State == "started", "trusted locally");
+        var sent = Assert.Single(localHost.Sent(TrustProtocol.Answer));
+        Assert.Equal(("q-1", "trust"), (sent.GetProperty("question").GetString(), sent.GetProperty("choice").GetString()));
+        Assert.True(Guid.TryParse(sent.GetProperty("request").GetString(), out _));
+        Assert.False(sent.TryGetProperty("command", out _));
+        Assert.Empty(link.Trusted);
+    }
 
+    [Theory]
+    [InlineData(true, "started")]
+    [InlineData(false, "waiting")]
+    public async Task An_older_hosts_loopback_requires_a_signed_answer(bool signing, string outcome)
+    {
+        link.TrustSigning = signing;
+        localHost.Capabilities.Remove(TrustProtocol.Capability);
+        await localHost.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => !local.Can(TrustProtocol.Capability), "the older pipe capabilities");
+        localTrust = [Question() with { Workspace = "here" }];
+        link.Endpoints["host-id"] = remoteHost.Endpoint;
         link.Set(FleetState.Connected, ("host-id", "Test PC"));
-        await Wait.UntilAsync(() => page.TrustQuestions[0].CanAnswer, "Trust offered");
+        var page = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => page.TrustQuestions is [{ CanAnswer: true }], "the loopback question");
+        var card = Assert.Single(page.TrustQuestions);
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => card.State == outcome, "the answer outcome");
+        Assert.Empty(localHost.Sent(TrustProtocol.Answer));
+        if (signing)
+        {
+            Assert.True(Assert.Single(remoteHost.Sent(TrustProtocol.Answer)).TryGetProperty("command", out _));
+            Assert.Equal(("host-id", "q-1", "trust"), (link.Trusted[0].Machine, link.Trusted[0].Question, link.Trusted[0].Choice));
+        }
+        else { Assert.Empty(remoteHost.Sent(TrustProtocol.Answer)); Assert.Contains("connection", card.StatusText); }
     }
 
     [Fact]
@@ -651,7 +681,7 @@ public sealed class TrustTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task This_machines_question_is_answered_through_the_relay_as_its_host_lists_it_there()
+    public async Task This_machines_question_uses_the_local_app_route_even_when_the_relay_is_connected()
     {
         localTrust = [Question() with { Workspace = "here" }];
         localHost.On(TrustProtocol.Answer, d => answer(d));
@@ -662,9 +692,7 @@ public sealed class TrustTests : IAsyncLifetime
         ui.Post(page.TrustQuestions[0].Trust);
 
         await Wait.UntilAsync(() => page.TrustQuestions[0].State == "started", "started");
-        // Through the loopback: the relay's channel to this machine's own host, never the pipe.
-        Assert.Equal("host-id", Assert.Single(link.Trusted).Machine);
-        Assert.NotNull(fleet.CurrentLoopback);
+        Assert.Empty(link.Trusted);
         Assert.Equal("q-1", Assert.Single(localHost.Sent(TrustProtocol.Answer)).GetProperty("question").GetString());
     }
 }
