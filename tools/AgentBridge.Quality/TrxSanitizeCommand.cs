@@ -68,11 +68,15 @@ static class TrxSanitizeCommand
         var privatePatterns = privateNames.Where(n => !new[] { "runner", "runneradmin", "root", "system" }.Contains(n, StringComparer.OrdinalIgnoreCase))
             .Select(n => @"(?<![\p{L}\p{Nd}])" + Regex.Escape(n) + @"(?![\p{L}\p{Nd}])")
             .Append(@"(?<![\p{L}\p{Nd}])vm[0-9]+(?![\p{L}\p{Nd}])").ToArray();
+        string Private(string value)
+        {
+            Require(!privatePatterns.Any(p => Regex.IsMatch(value, p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)), "private");
+            return value;
+        }
         string Name(string value, string pattern)
         {
             Require(value.Length <= 600 && Regex.IsMatch(value, @"\A(?:" + pattern + @")\z"), "name");
-            Require(!privatePatterns.Any(p => Regex.IsMatch(value, p, RegexOptions.IgnoreCase)), "private");
-            return value;
+            return Private(value);
         }
         var target = new XmlDocument { XmlResolver = null };
         XmlElement Add(XmlNode parent, string name, params (string Name, string Value)[] attributes)
@@ -96,7 +100,8 @@ static class TrxSanitizeCommand
             var methodName = Name(method.GetAttribute("name"), Identifier);
             var library = Name(method.GetAttribute("codeBase").Split('\\', '/')[^1], @"[\p{L}\p{Nd}_.-]+\.dll");
             var id = new Guid(ids.Count + 1, 0, 0, new byte[8]).ToString();
-            var testName = className + "." + methodName;
+            // A denied compound such as Cinder.Check passes each part alone, so check the joined name too.
+            var testName = Private(className + "." + methodName);
             ids.Add(old, (id, testName));
             var definition = Add(definitions, "UnitTest", ("name", testName), ("storage", library.ToLowerInvariant()), ("id", id));
             Add(definition, "TestMethod", ("codeBase", library), ("className", className), ("name", methodName));
@@ -107,8 +112,11 @@ static class TrxSanitizeCommand
             var kept = Add(results, "UnitTestResult", ("testId", test.Id), ("testName", test.Name), ("outcome", Outcome(result)));
             if (result.HasAttribute("duration"))
             {
-                Require(TimeSpan.TryParse(result.GetAttribute("duration"), CultureInfo.InvariantCulture, out var duration), "duration");
-                kept.SetAttribute("duration", duration.ToString(@"hh\:mm\:ss\.fffffff", CultureInfo.InvariantCulture));
+                Require(TimeSpan.TryParse(result.GetAttribute("duration"), CultureInfo.InvariantCulture, out var duration)
+                    && duration >= TimeSpan.Zero, "duration");
+                // hh alone drops whole days (25 hours became 1), so keep them when present.
+                var format = duration.Days > 0 ? @"d\.hh\:mm\:ss\.fffffff" : @"hh\:mm\:ss\.fffffff";
+                kept.SetAttribute("duration", duration.ToString(format, CultureInfo.InvariantCulture));
             }
             foreach (var attribute in new[] { "startTime", "endTime" })
                 if (result.HasAttribute(attribute)) kept.SetAttribute(attribute, Time(result, attribute));

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Xml.Linq;
 using AgentBridge.Quality;
 
@@ -114,6 +115,7 @@ public sealed class TrxSanitizeCommandTests : IDisposable
     [InlineData("Tests.dll", "Tests.DLL", "name")]
     [InlineData("outcome=\"Passed\"", "outcome=\"secret\"", "outcome")]
     [InlineData("duration=\"00:00:01.25\"", "duration=\"secret\"", "duration")]
+    [InlineData("duration=\"00:00:01.25\"", "duration=\"-00:00:01\"", "duration")]
     [InlineData("2026-01-02T03:04:05+01:00", "secret", "time")]
     [InlineData("total=\"1\"", "total=\"-1\"", "counter")]
     [InlineData("total=\"1\"", "total=\"2147483648\"", "counter")]
@@ -141,6 +143,37 @@ public sealed class TrxSanitizeCommandTests : IDisposable
         var result = Run("--input", Input(Fixture.Replace("Tests.Outer+Inner`1", name, StringComparison.Ordinal)), "--out", Out, "--private-name", supplied);
         Assert.Equal(code, result.Code);
         if (code != 0) Assert.Equal($"trx-sanitize: file 1 code=private{Environment.NewLine}", result.Text);
+    }
+
+    [Theory]
+    [InlineData("Cinder")]
+    [InlineData("Tests.Cinder")]
+    public void A_private_name_spanning_the_class_and_method_join_is_refused(string className)
+    {
+        var fixture = Fixture.Replace("Tests.Outer+Inner`1", className, StringComparison.Ordinal);
+        var result = Run("--input", Input(fixture), "--out", Out, "--private-name", "Cinder.Check");
+        Assert.Equal((1, $"trx-sanitize: file 1 code=private{Environment.NewLine}"), result);
+        Assert.False(File.Exists(Out));
+    }
+
+    [Fact]
+    public void Private_names_match_case_insensitively_under_a_turkish_culture()
+    {
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
+        try
+        {
+            var fixture = Fixture.Replace("Tests.Outer+Inner`1", "CINDER", StringComparison.Ordinal).Replace("\"Check\"", "\"CHECK\"", StringComparison.Ordinal);
+            Assert.Equal(1, Run("--input", Input(fixture), "--out", Out, "--private-name", "Cinder.Check").Code);
+        }
+        finally { CultureInfo.CurrentCulture = culture; }
+    }
+
+    [Fact]
+    public void A_duration_of_a_day_or_more_keeps_its_days()
+    {
+        Assert.Equal(0, Run("--input", Input(Fixture.Replace("00:00:01.25", "1.01:00:00", StringComparison.Ordinal)), "--out", Out).Code);
+        Assert.Equal("1.01:00:00.0000000", (string?)XDocument.Load(Out).Descendants(Ns + "UnitTestResult").Single().Attribute("duration"));
     }
 
     [Fact]
