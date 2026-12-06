@@ -47,7 +47,10 @@ internal sealed partial class MailboxStore
     }
 
     // Caller holds the session lock.
-    bool Held(string session, Guid id) => inFlight.TryGetValue(session, out var pages) && pages.Values.Any(p => p.Contains(id));
+    internal bool Held(string session, Guid id) => inFlight.TryGetValue(session, out var pages) && pages.Values.Any(p => p.Contains(id));
+
+    // The reader's served, uncommitted ids for a session (MailboxReader.InFlight); it takes only the reader's gate.
+    internal Func<string, IReadOnlySet<Guid>>? Served { get; set; }
 
     // Caller holds the session lock. A read commit of a held message is its normal release path; a drop is
     // refused, and so is a second TTL batch within one journal millisecond (see TtlBatchedNow). Only a page
@@ -88,7 +91,7 @@ internal sealed partial class MailboxStore
         {
             var cutoff = Cutoff();
             var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, cutoff) && !e.Parts && !Held(session, e.Id))
-                .ExceptBy(served(), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+                .ExceptBy((Served?.Invoke(session) ?? new HashSet<Guid>()).ToArray().Concat(served()), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if ((deferred = due.Length > 0 && TtlBatchedNow(session)) || due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);
