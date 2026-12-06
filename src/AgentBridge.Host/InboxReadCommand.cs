@@ -1,7 +1,10 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
@@ -12,6 +15,8 @@ public static class InboxReadCommand
 {
     public const string Usage = "agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]";
     const string Empty = "No unread messages.\n\n";
+    // Far above any session id, page token or m<N>, and far below the 48 KiB pipe frame, so no value can overflow it.
+    const int MaxValue = 256;
 
     public static class Exit
     {
@@ -40,7 +45,7 @@ public static class InboxReadCommand
             return await ExecuteAsync(args, output, error,
                 async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
         }
-        catch (Exception e) when (SessionsFindCommands.Failure(e)) { return Unreachable(error); }
+        catch (Exception e) when (Failure(e)) { return Unreachable(error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
@@ -54,7 +59,7 @@ public static class InboxReadCommand
             reply = await request(InboxReadOps.Read, options.Page is { } replay ? new { session = options.Session, page = replay }
                 : options.Through is { } through ? new { session = options.Session, through } : new { session = options.Session });
         }
-        catch (Exception e) when (SessionsFindCommands.Failure(e)) { return Unreachable(error); }
+        catch (Exception e) when (Failure(e)) { return Unreachable(error); }
         if (Refusal(reply) is { } refused) { return Refuse(refused, error); }
         if (Text(reply, "text") is not { } text || Text(reply, "page") is not { } page) { return Unreachable(error); }
         try { output.Write(text); output.WriteLine(); output.Flush(); }
@@ -68,10 +73,38 @@ public static class InboxReadCommand
             var ack = await request(InboxReadOps.Commit, new { session = options.Session, page });
             if (Text(ack, "page") == page && Refusal(ack) is null) { return code; }
         }
-        catch (Exception e) when (SessionsFindCommands.Failure(e)) { }
+        catch (Exception e) when (Failure(e)) { }
         error.WriteLine("inbox read: the page was printed but its commit was not confirmed; a later read serves it again if it is still unread");
         return Exit.Uncommitted;
     }
+
+    internal static StreamWriter Redirected(nint handle) => Writer(Raw(handle));
+
+    static FileStream Raw(nint handle) =>
+        new(new SafeFileHandle(handle, ownsHandle: false), FileAccess.Write, bufferSize: 0);
+
+    // Console.Out never writes a preamble; neither may the raw writer.
+    static StreamWriter Writer(Stream stream) => new(stream, new UTF8Encoding(false));
+
+    // Console.Out treats a write to a closed pipe as success (EPIPE, ERROR_NO_DATA), so a page nobody received
+    // would be committed. A redirected pipe is written through its raw handle, which reports the failure.
+    // A file or terminal has no closed-reader case and keeps Console.Out.
+    public static TextWriter Stdout()
+    {
+        if (!Console.IsOutputRedirected) { return Console.Out; }
+        var handle = OperatingSystem.IsWindows() ? GetStdHandle(-11) : 1;
+        if (handle is 0 or -1) { return Console.Out; }
+        try
+        {
+            var stream = Raw(handle);
+            if (!stream.CanSeek) { return Writer(stream); }
+            stream.Dispose();
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { }
+        return Console.Out;
+    }
+
+    [DllImport("kernel32.dll")] static extern nint GetStdHandle(int which);
 
     static Options? Parse(IReadOnlyList<string> args)
     {
@@ -81,13 +114,16 @@ public static class InboxReadCommand
         {
             if (args[i] is not ("--session-id" or "--through" or "--page" or "--profile") || i + 1 >= args.Count
                 || args[i + 1].StartsWith("--", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(args[i + 1])
-                || !values.TryAdd(args[i], args[i + 1])) { return null; }
+                || args[i + 1].Length > MaxValue || !values.TryAdd(args[i], args[i + 1])) { return null; }
         }
         var profile = values.GetValueOrDefault("--profile", "default");
         if (!values.TryGetValue("--session-id", out var session) || !Identity.IsValidProfile(profile)
             || values.ContainsKey("--through") && values.ContainsKey("--page")) { return null; }
         return new(session, values.GetValueOrDefault("--through"), values.GetValueOrDefault("--page"), profile);
     }
+
+    // An oversized request throws MessageTooLargeException, which the shared list omits; it must not crash the CLI.
+    static bool Failure(Exception e) => SessionsFindCommands.Failure(e) || e is MessageTooLargeException;
 
     static string? Text(JsonElement reply, string name) =>
         reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

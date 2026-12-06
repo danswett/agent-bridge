@@ -1,6 +1,8 @@
+using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Transport;
 using Xunit;
 
 // #5919: the `agent-bridge-host inbox read` door over the inbox.read and inbox.commit pipe ops (docs/protocol/local-pipe.md).
@@ -54,6 +56,35 @@ public sealed class InboxReadCommandTests
         Assert.Equal(InboxReadCommand.Exit.PrintFailed, code);
         Assert.DoesNotContain("inbox.commit", events);
         Assert.DoesNotContain("SECRET-BODY", error.ToString());
+    }
+
+    // The runtime's console stream reports a write to a closed pipe as success (EPIPE, ERROR_NO_DATA), so a page
+    // nobody received would be committed. The redirected writer must surface it.
+    [Fact]
+    public async Task A_page_written_to_a_pipe_whose_reader_closed_is_a_print_failure_and_commits_nothing()
+    {
+        using var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
+        pipe.DisposeLocalCopyOfClientHandle();
+        using var output = InboxReadCommand.Redirected(pipe.SafePipeHandle.DangerousGetHandle()); using var error = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+        Assert.DoesNotContain("inbox.commit", events);
+    }
+
+    [Fact]
+    public async Task A_page_written_to_an_open_pipe_arrives_exactly_then_is_committed()
+    {
+        var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var reader = new AnonymousPipeClientStream(PipeDirection.In, pipe.ClientSafePipeHandle);
+        using var error = new StringWriter();
+        using (pipe)
+        {
+            using var output = InboxReadCommand.Redirected(pipe.SafePipeHandle.DangerousGetHandle());
+            var read = new StreamReader(reader, new UTF8Encoding(false), false).ReadToEndAsync();
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+            pipe.Dispose();
+            Assert.Equal(Page + Environment.NewLine, await read);
+        }
+        Assert.Contains("inbox.commit", events);
     }
 
     [Theory]
@@ -134,5 +165,26 @@ public sealed class InboxReadCommandTests
         Assert.Equal(2, await Run(Host(Served(Page)), output, error, options));
         Assert.Empty(events);
         Assert.StartsWith("usage: ", error.ToString());
+    }
+
+    // A 66,000-character value once passed parsing, overflowed the pipe frame and crashed the CLI.
+    [Theory, InlineData("--session-id"), InlineData("--through"), InlineData("--page")]
+    public async Task An_oversized_option_value_is_a_usage_error_and_reaches_no_host(string option)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        string[] options = option == "--session-id" ? [option, new string('s', 66_000)] : ["--session-id", Session, option, new string('m', 66_000)];
+        Assert.Equal(InboxReadCommand.Exit.Usage, await Run(Host(Served(Page)), output, error, options));
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public async Task A_request_too_large_for_the_pipe_is_unavailable_rather_than_a_crash()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Task<JsonElement> TooLarge(string op, object? data) => throw new MessageTooLargeException(66_000);
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run(TooLarge, output, error, "--session-id", Session));
+        var host = Host(Served(Page));
+        Func<string, object?, Task<JsonElement>> commitTooLarge = (op, data) => op == "inbox.commit" ? throw new MessageTooLargeException(66_000) : host(op, data);
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Run(commitTooLarge, output, error, "--session-id", Session));
     }
 }

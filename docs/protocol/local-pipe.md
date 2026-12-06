@@ -620,14 +620,14 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | messages printed and committed (or a replay printed) |
-| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option; nothing is sent |
+| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
 | 10 | no unread messages |
 | 11 | no unread messages, only expired counts |
 | 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |
 | 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
-| 31 | the page could not be printed and was not committed |
+| 31 | the page could not be printed (including to a pipe whose reader has closed) and was not committed |
 
 ### The MCP server (`mcp/`)
 
