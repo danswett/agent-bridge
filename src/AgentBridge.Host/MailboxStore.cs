@@ -108,6 +108,7 @@ internal sealed partial class MailboxStore
         }
     }
 
+    internal object SessionLock(string session) => sessions.GetOrAdd(session, _ => new());
     internal void Trim() { lock (store) { Trim(0); } }
 
     // Retained terminal blobs go after 7 days, or earlier, oldest first, while over the store cap.

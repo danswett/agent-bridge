@@ -6,7 +6,8 @@ namespace AgentBridge.Host;
 // Route metadata of a mailbox record (docs/design/doorbell-mailbox-delivery.md, section 2). Absent
 // (null) on every typed record, so historical MACs are unchanged. StartedAt is exact UTC ticks.
 public sealed record MailboxFields(string Route, long? M = null, string? Class = null, string? SenderId = null,
-    string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null);
+    string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null,
+    int? Tag = null, long? First = null, long? Position = null);
 
 // Parts: a durable `parts` record fixed this message's split (design section 3), so it is mid-parts until read.
 internal sealed record MailboxEntry(DeliveryJournalRecord Accepted, string State = "mailboxed", string? Reason = null,
@@ -94,7 +95,8 @@ public sealed partial class DeliveryJournal
     {
         var batch = r.Mailbox!.Batch;
         var authentic = Authentic(r);
-        if (authentic && r.State == "batch-begin" && batch is not null) { openBatches[batch] = []; }
+        if (authentic && r.Mailbox.Route == "doorbell" && RingApplies(r)) { ApplyRing(r); }
+        else if (authentic && r.State == "batch-begin" && batch is not null) { openBatches[batch] = []; }
         else if (authentic && batch is not null && r.State != "batch-commit" && openBatches.TryGetValue(batch, out var open))
         { open.Add(r); }
         else if (authentic && batch is null && Applies(r)) { Apply(r); }
