@@ -271,9 +271,12 @@ public sealed class StopService : ISessionStopper
             var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
             if ((rootExited && authorize is null) || authorize?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (probe.Active() is { } changed) { return Refused(changed); }
-            var current = source.GetForStop(session.Id) ?? (rootExited ? session : null);
+            var row = source.GetForStop(session.Id);
+            var current = row ?? (rootExited ? session : null);
+            // A saved session's lane error is a cached copy: once the row has left discovery,
+            // only Error or NotResponding attention can still back recovery of its tree.
             if (source.Held is not null || current is null
-                || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
+                || (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             var instance = source.ProcessOf(session.Id);
@@ -451,9 +454,10 @@ public sealed class StopService : ISessionStopper
         return session.Question is not null || notReady is not null || CopilotAsking(session);
     }
 
-    internal static bool Recoverable(Session session) => session.Status is SessionStatus.Idle or SessionStatus.Working or SessionStatus.Errored
+    // lane: whether the session's lane error was read live from its stop row.
+    internal static bool Recoverable(Session session, bool lane = true) => session.Status is SessionStatus.Idle or SessionStatus.Working or SessionStatus.Errored
         && (session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding
-            || session.Attention is null && session.Question is null && session.QueueDeferral?.LaneError is not null);
+            || lane && session.Attention is null && session.Question is null && session.QueueDeferral?.LaneError is not null);
 
     string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>
         Doing(session, unaged, recovery && Recoverable(session)) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);

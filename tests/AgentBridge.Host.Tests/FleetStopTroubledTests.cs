@@ -168,6 +168,32 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_lane_only_recovery_whose_root_leaves_discovery_as_its_lane_clears_never_ends_the_surviving_child(bool attention)
+    {
+        Own();
+        if (attention) { Hung(AttentionKind.Error); }
+        source.Sessions[0] = source.Sessions[0] with
+        {
+            QueueDeferral = new("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" }
+        };
+        // The root exits and its row, the only live lane evidence, leaves discovery while a child survives.
+        control.BeforeWait = () =>
+        {
+            control.Exited = true;
+            source.Sessions.Clear(); source.Binding = _ => null;
+            f.Processes.Exit(AgentKind.Copilot, 700);
+        };
+        control.TreeExited = false;
+        control.BeforeTree = () => control.TreeExited = true;
+        var receipt = await End(Provenance((_, _) => true));
+        Assert.Equal(attention ? ("ended", null) : ("unconfirmed", "still-running"), (receipt.Outcome, receipt.Reason));
+        Assert.Equal((0, attention ? 1 : 0), (injector.Calls, control.Trees));
+        Assert.Equal(attention ? 0 : 1, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+
+    [Theory]
     [InlineData("no-evidence", "person-required")]
     [InlineData("question", "person-required")]
     [InlineData("trust", "person-required")]
