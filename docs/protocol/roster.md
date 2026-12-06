@@ -209,9 +209,11 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   printable ASCII characters with no space. A nonstring, empty, longer or other value refuses the record; the
   relay checks only that shape, never the key's grammar. Hosts send it only when this connection's `ready`
   advertises `rosterClaimV1`, and omit a key that does not fit. It is a label that may refuse a duplicate
-  launch; it never grants, routes or ends anything. 64 rows with the longest claims, names and roles stay
-  within the 96 KiB record cap. This slice is relay ingress only; hosts start publishing it with claimed
-  admission (native launcher S9).
+  launch; it never grants, routes or ends anything. A representative fixture of 64 rows with the longest
+  claims, names and roles fits the 96 KiB record cap, but no fit is guaranteed: the cap counts the record's
+  serialized UTF-8 JSON as sent, escapes included (a default-encoded `<` is `\u003C`, six bytes), and
+  `SessionRegistry.Put` refuses a record over it as `too-large`. This slice is relay ingress only; hosts
+  start publishing it with claimed admission (native launcher S9).
   Session `metadata` now admits only R1's `o` and `displayRole` group from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
   `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.

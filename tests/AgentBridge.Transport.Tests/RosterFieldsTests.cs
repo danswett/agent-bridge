@@ -560,8 +560,7 @@ public sealed class RosterFieldsTests
         Assert.Equal("bad-record", RosterFields.Check(doc.RootElement, "machine", out _, out _, out _));
     }
 
-    [Fact]
-    public void Sixty_four_rows_with_the_longest_claims_names_and_roles_stay_within_the_record_cap()
+    static JsonElement LongestRows(char fill)
     {
         var record = Record("machine");
         record["truncated"] = true; record["total"] = 65; record["sig"] = new string('s', 256);
@@ -571,15 +570,31 @@ public sealed class RosterFieldsTests
         {
             sessions.Add(new JsonObject
             {
-                ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["name"] = new string('~', RosterFields.MaxNameLength),
+                ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["name"] = new string(fill, RosterFields.MaxNameLength),
                 ["state"] = "working", ["since"] = DateTimeOffset.UtcNow.ToString("o"), ["sessionId"] = Guid.NewGuid().ToString(),
-                ["sessionRole"] = "one-shot", ["displayRole"] = "reviewer", ["claim"] = new string('|', AgentBridge.Protocol.LaunchClaims.MaxLength),
+                ["sessionRole"] = "one-shot", ["displayRole"] = "reviewer", ["claim"] = new string(fill, AgentBridge.Protocol.LaunchClaims.MaxLength),
             });
         }
-        var json = JsonSerializer.SerializeToElement(record);
+        return JsonSerializer.SerializeToElement(record);
+    }
 
-        Assert.Null(RosterFields.Check(json, "machine", out _, out _, out _));
+    // A representative fixture, not a guarantee: '~' goes on the wire as one byte.
+    [Fact]
+    public void A_representative_sixty_four_row_record_with_the_longest_claims_names_and_roles_fits_the_record_cap()
+    {
+        var json = LongestRows('~');
+        Assert.Null(new SessionRegistry(TimeProvider.System).Put("acct", "machine", json));
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(json.GetRawText()) <= RosterFields.MaxRecordBytes);
+    }
+
+    // The cap counts the JSON as sent: the default encoder sends '<' as \u003C, six bytes, so the same shape no longer fits.
+    [Fact]
+    public void Escaped_characters_count_against_the_record_cap_so_the_longest_escaped_rows_are_too_large()
+    {
+        var json = LongestRows('<');
+        Assert.Contains("\\u003C", json.GetRawText(), StringComparison.Ordinal);
+        Assert.Null(RosterFields.Check(json, "machine", out _, out _, out _));
+        Assert.Equal("too-large", new SessionRegistry(TimeProvider.System).Put("acct", "machine", json));
     }
 
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
