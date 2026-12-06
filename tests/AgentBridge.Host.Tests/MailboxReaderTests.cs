@@ -126,18 +126,50 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Contains("No unread messages.", reader.Read("s1", InS1).Text);
     }
 
-    [Theory]
-    [InlineData(24300, null)]
-    [InlineData(30000, "pageBudget")]
-    public void A_message_is_served_while_its_whole_reply_fits_and_otherwise_refused_pageBudget_and_logged_by_seq(int quotes, string? refused)
+    [Fact]
+    public void A_message_is_served_whole_while_its_whole_reply_fits_and_a_read_writes_nothing()
     {
-        Offer("owner", new string('"', quotes));
+        Offer("owner", new string('"', 24300));
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
-        Assert.Equal(refused, reply.Refused);
+        Assert.Null(reply.Refused); Assert.DoesNotContain("|part=", reply.Text);
         Assert.True(Wire(reply) <= ProtocolJson.MaxMessageBytes, $"page is {Wire(reply)} bytes");
         Assert.Equal(count, lines.Count);
-        Assert.Equal(refused is not null, logs.Any(l => l.Contains("reason=pageBudget", StringComparison.Ordinal) && l.Contains("seq=m1", StringComparison.Ordinal)));
+    }
+
+    // Design section 3, Parts: split between scalar values, one part per page in order, read only when the last part commits.
+    [Theory]
+    [InlineData("\"", 30000)]
+    [InlineData("x\U0001F600", 9000)]
+    public void A_message_over_one_page_is_served_in_ordered_parts_and_read_only_when_its_last_part_commits(string unit, int repeat)
+    {
+        var body = string.Concat(Enumerable.Repeat(unit, repeat));
+        var big = Offer("owner", body); Offer("agent", "after words");
+        var parts = new List<string>();
+        for (var k = 1; ; k++)
+        {
+            var reply = reader.Read("s1", InS1); var again = reader.Read("s1", InS1);
+            Assert.True(Wire(reply) <= ProtocolJson.MaxMessageBytes, $"page is {Wire(reply)} bytes");
+            var m = Regex.Match(reply.Text!, $@"\|id={big.Request:D}\|[^\]]*\|part={k}/(\d+)\] ");
+            Assert.True(m.Success, reply.Text![..Math.Min(300, reply.Text!.Length)]);
+            Assert.Contains($"|part={k}/", again.Text!); Assert.DoesNotContain("after words", reply.Text);
+            var n = int.Parse(m.Groups[1].Value);
+            var slice = reply.Text![(m.Index + m.Length)..reply.Text.IndexOf("\n\nend page=", StringComparison.Ordinal)];
+            Assert.False(char.IsLowSurrogate(slice[0]) || char.IsHighSurrogate(slice[^1]));
+            parts.Add(slice);
+            Assert.Equal((true, "m1"), (reply.More, reply.Through)); // more parts, or "after words" after the last one
+            Assert.Null(reader.Commit("s1", InS1, again.Page!).Refused);
+            // Token reuse: the older page of the same part, or the same token again, commits nothing more.
+            var count = lines.Count;
+            Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused); Assert.Null(reader.Commit("s1", InS1, again.Page!).Refused);
+            Assert.Equal(count, lines.Count); Assert.Same(reply, reader.Replay("s1", InS1, reply.Page!));
+            var e = journal.Mailbox("s1")[0];
+            if (k == n) { Assert.Equal("read", e.State); break; }
+            Assert.Equal(("mailboxed", k, n), (e.State, e.ReadParts, e.Ends!.Length));
+        }
+        Assert.True(parts.Count >= 2);
+        Assert.Equal(body, string.Concat(parts));
+        Assert.Contains("after words", reader.Read("s1", InS1).Text);
     }
 
     [Fact]

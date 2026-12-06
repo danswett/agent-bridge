@@ -54,7 +54,7 @@ internal sealed partial class MailboxStore
     // holding a message may fix its parts, so a parts record never revives an overdue message.
     void RefuseHeldDrops(string session, IReadOnlyList<MailboxChange> changes)
     {
-        if (changes.Any(c => c.State is not ("read" or "parts") && Held(session, c.Id)))
+        if (changes.Any(c => c.State is not ("read" or "parts" or "read-part") && Held(session, c.Id)))
         { throw new InvalidOperationException("A message on a served page is never dropped before its commit."); }
         if (changes.Any(c => c.State == "parts" && !Held(session, c.Id)))
         { throw new InvalidOperationException("Only a page holding a message fixes its parts."); }
