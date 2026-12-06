@@ -46,10 +46,21 @@ public class ChannelTests
         void Track(ChannelHub hub, SecureChannel channel) =>
             channels.TryAdd(channel, new RelayClientChannel(hub, channel));
 
+        public SecureChannel? PeerEnd(Device opener, SecureChannel opened) =>
+            channels.Keys.FirstOrDefault(c => c.Id == opened.Id && c.PeerId == opener.Id);
+
         public async Task<SecureChannel> OpenAsync(Device device, string peerId, TimeSpan? timeout = null, EarlyRequest? early = null)
         {
             var channel = await device.Hub.OpenAsync(peerId, timeout, early);
             Track(device.Hub, channel);
+            // The opener is ready before its peer accepts (XX's last message, IK's reply), so a
+            // test tearing down at once would leave the peer's end to relay shutdown.
+            if (devices.Any(d => d.Id == peerId))
+            {
+                await Wait.UntilAsync(() => channel.Closed.IsCompleted
+                    || channels.Keys.Any(c => c.Id == channel.Id && c.PeerId == device.Id),
+                    "the peer to accept the channel");
+            }
             return channel;
         }
 
@@ -90,6 +101,30 @@ public class ChannelTests
         Assert.Equal(0, app.Hub.ChannelCount);
         Assert.True(host.Relay.Completion.IsCompletedSuccessfully);
         Assert.True(app.Relay.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A_test_lifetime_torn_down_as_soon_as_open_returns_still_closes_the_peers_end_itself()
+    {
+        var (relay, host, app) = await PairAsync();
+        await using var lifetime = relay;
+        var admissions = 0;
+        // The opener is ready once it has sent its last handshake message; holding up the host's
+        // admission of it makes the host accept the channel only after OpenAsync could return.
+        host.Hub.PeerAllowed = _ =>
+        {
+            if (Interlocked.Increment(ref admissions) == 1) { Thread.Sleep(500); }
+            return true;
+        };
+
+        var opened = await relay.OpenAsync(app, host.Id);
+        var atHost = relay.PeerEnd(app, opened);
+        Assert.NotNull(atHost);
+        await relay.DisposeAsync();
+
+        Assert.Contains(atHost.CloseReason!.Message, new[] { "closed", "peer closed the channel" });
+        Assert.Equal(0, host.Hub.ChannelCount);
+        Assert.True(host.Relay.Completion.IsCompletedSuccessfully);
     }
 
     [Fact]
