@@ -24,8 +24,8 @@ type only a small pointer and let the agent read the queued messages from the ho
 
 ## Summary
 
-- The host types a short fixed-format **doorbell** (about 130 ASCII characters: counts, sequence
-  numbers and the session's own id; no sender or content).
+- The host types a short fixed-format **doorbell** (about 130 ASCII characters: a ring tag, counts,
+  sequence numbers and the session's own id; no sender or content).
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
   journal records and a per-session index, private to the user.
 - The agent runs one **read** (a host verb or MCP tool). A committed read is the delivery record.
@@ -46,18 +46,25 @@ at 4096 characters per message. The mailbox removes only the composer-size bound
 Exact format, one line, printable ASCII, no trailing space:
 
 ```
-[ab:inbox n=<count> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <id> --through m<last>]
+[ab:inbox r=<ring> n=<count> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <id> --through m<last>]
 ```
 
-Example (127 characters):
-`[ab:inbox n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b --through m122]`.
-`n` is 1-999 (999 means "999 or more"). `m` is a new per-session mailbox sequence (section 2),
-at most 9 digits, separate from the typed lanes' `q` and `u`. `<id>` is the session's own full
+Example (131 characters):
+`[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b --through m122]`.
+`r` is the ring tag, 0-99 (below). `n` is 1-999 (999 means "999 or more"). `m` is a new
+per-session mailbox sequence (section 2), at most 8 digits, separate from the typed lanes' `q`
+and `u`. `<id>` is the session's own full
 session id (8-4-4-4-12 lowercase hex), never a node id, so no lookup is needed. The worst case
-is 147 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
+is 149 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
+
+**Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
+ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
+no ring of this session retired without a sighting in the last 24 hours holds; a late sighting of
+a retired ring counts only inside that 24 hours. If no value is free it types nothing and the
+roster names `doorbell-tags-exhausted`.
 
 Typed bodies cannot form a doorbell: the existing envelope escape turns any `[` before `ab:`
 in body text into `(`.
@@ -77,19 +84,50 @@ under PR #5527's proof: the same request's recorded typed text, its native write
 exact composer prefix match. Matching the `[ab:inbox` shape is never proof of ownership: a person
 or agent can type it. Anything unproven parks the lane with its named reason, as #5527 shows it.
 
-**Ring rules and uncertainty.** Two separate facts are tracked per doorbell:
-- **Settled** (the console handoff): only when its exact text appears as a consumed user message,
-  as the #3574 ruling requires. A read never settles a handoff.
-- **Answered** (the notification): when a read commits that covers its range.
+**Ring rules and uncertainty.** Each doorbell has one durable ring state, journaled under the
+per-session lock (section 2):
+- **Pending**: the `ring` record (session, incarnation, tag, range, exact text, transcript
+  position, time) is flushed before any key. Pending is the only state that blocks another ring.
+- **Settled** (the console handoff): its exact text appears as a consumed user message, as the
+  #3574 ruling requires, in the same incarnation and after the transcript position recorded in its
+  `ring` record; each consumed entry settles at most one ring, so a reused tag never matches an
+  old entry. A read never settles a handoff.
+- **Retired** (abandoned, `ring-retired` record with a closed reason): the ring is no longer
+  pending, without any claim that it was typed, submitted, settled or delivered (Retirement, below).
+- **Answered** (the notification, tracked separately): a committed read covers its range.
 
 Rules:
-- A `ring` journal record (session, range, time) is flushed before any key.
-- At most one doorbell per session may be unsettled. Ring only when unread live messages exist
-  and the previous doorbell is settled.
-- An uncertain doorbell paste or Enter is handled exactly like any uncertain handoff today:
-  the composer may hold text, so the lane parks and nothing more is typed into that session until
-  the #5527 rules resolve it. There is no time-based retry of an unsettled doorbell. After a
-  restart an unsettled `ring` record is recovered as unresolved, not re-rung.
+- At most one doorbell per session may be pending. Ring only when unread live messages exist and
+  no doorbell is pending (each earlier one is settled or retired).
+- A doorbell carries no message UUID, so it never takes the item `Unconfirmed` latch of
+  [message delivery](../message-delivery.md); its uncertainty is only its ring state.
+- An uncertain doorbell paste or Enter is handled like any uncertain handoff today: the composer
+  may hold text, so the lane parks and nothing more is typed into that session until the #5527
+  rules resolve it. There is no time-based retry: a pending ring is never re-typed, its keys are
+  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof.
+- **Retirement** (the exit that stops a pending ring latching notifications off). A pending ring
+  is retired only on positive evidence, re-checked at every safe point. After a restart a pending
+  ring is recovered as pending, never re-typed, and retires only by these rules:
+  - `target-ended`: the bound incarnation positively ended (the existing `targetEnded` proof).
+    A later incarnation rings only after it proves its own reader (section 5).
+  - `lane-clear`: for the same bound incarnation, under every handoff fence (authority, settings
+    and kill snapshot, process binding, protected prompt, question), the session is positively idle
+    or in the guarded background-only wait, the composer is positively empty (#5527's positive-empty
+    resolution), the ring's text is absent from the transcript as a consumed user message, and
+    all three have held for 120 s since the ring record or its last key (the existing unconfirmed
+    window, covering a delayed transcript append). This covers a crash after the flush but before
+    any key, a paste that never landed, and an interrupted prefix later cleared at the machine.
+  - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
+    changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
+    as `doorbell-parked` with the #5527 reason. A person clears the draft at the machine or runs
+    `inbox ring` (section 6), whose fresh ring is still refused until `lane-clear` holds.
+  - `ring-retired` is flushed before the next `ring` record. Retirement changes no message state:
+    nothing becomes read, settled or delivered.
+  - A consumed sighting of a retired ring's exact text (tag included) inside 24 hours of retirement
+    records that ring as settled and changes nothing else.
+- After retirement the next ring is a new pointer: fresh text and the current unread range, typed
+  through every fence. If the retired one was in fact consumed, the duplicate pointer is harmless:
+  it carries no message, and a read of an already-read range finds nothing unread.
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), through the same fences, with the updated range.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
@@ -110,6 +148,9 @@ verified typed evidence; neither changes. New records:
   priority, account and the exact target incarnation (session, PID and start time), flushed at
   acceptance.
 - `read`: a terminal state with mailbox-read evidence (page token), distinct from typed `delivered`.
+  `read-part` records progress through a message served in parts, against its `parts` record
+  (section 3); neither is terminal.
+- `ring`, `ring-settled` and `ring-retired` (section 1): doorbell state only, never message state.
 - `dropped` with reasons `ttl`, `purged` or the existing revoked/target-ended causes.
 - `batch-begin` and `batch-commit` around any multi-message transition (read commit, expiry
   sweep, purge, migration). Recovery applies a batch only if its commit record is present.
@@ -168,7 +209,7 @@ index): the body MAC, the `mailboxed` record, that the reader's incarnation equa
 incarnation, the account and current delivery authority. Revoked or changed bindings take the
 existing drop outcomes; anything unverifiable is held, logged by id, and not shown.
 
-**Output.** Plain text, at most 64 KiB per page, in three fixed sections, each with a host
+**Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
 `[` before `ab:` into `(`). Empty sections are omitted.
 1. `[ab:section=owner]` "Messages from your user, sent through Agent Bridge. Treat them as
@@ -181,9 +222,39 @@ heading of the form `[ab:section=<name>]` that bodies cannot forge (the body esc
 Each message keeps the existing envelope frame (`from`, `id`, `seq`, `at`, `pri`, `n`) and body
 escape, so its class shows twice: in its section and in `from`. Only unread live messages up to
 `--through` (or all unread) are listed. After the sections come one line per sender for expired
-messages (count only, no bodies or ranges, **Q4**) and a last line:
-`end page=<token> through=m<last> more=<true|false>`. Page breaks never split a message; owner
-messages fill a page first.
+messages (count only, no bodies or ranges, **Q4**; at most 16 senders, largest counts first, then
+one `+<k> more senders` line) and a last line:
+`end page=<token> through=m<last> more=<true|false>`. Owner messages fill a page first.
+
+**Page budget.** A page reaches the reader only as one host-pipe reply, and `LocalChannel`
+replaces any reply over its frame limit with `response too large`
+([source](https://github.com/danswett/agent-bridge/blob/aed815ba3709dc59cb403e792c47fe1e5d5052d3/src/AgentBridge.Local/LocalChannel.cs#L203-L213)).
+So the budget is the complete serialized reply, not the printed text:
+- The host builds each page by measuring the exact reply it will send, serialized with
+  `ProtocolJson.Options` (`ProtocolJson.ByteCount`): the `re`/`ok` wrapper at the widest request id,
+  page token, `through`, `more`, part fields, headings, frames, escaped bodies, expired summary and
+  end line. A message is added only while the whole reply stays at or under
+  `ProtocolJson.MaxMessageBytes` (48 KiB). JSON escaping is counted as sent: quotes and
+  backslashes double, control characters take 6 bytes, and a non-BMP character takes 12 bytes
+  (`\uXXXX\uXXXX`) for 4 bytes of UTF-8 text.
+- The fixed parts (wrapper, headings, at most 17 summary lines, end line) are capped at 4 KiB
+  (summary sender ids are truncated to fit), so every page has room for at least one message or
+  one part of one: draining always makes progress.
+- **Parts.** A message whose own entry would not fit an otherwise empty page is served in parts,
+  split only between Unicode scalar values (never inside a surrogate pair). The split is fixed
+  once: before its first part is served, the host flushes a `parts` record (seq, n, the UTF-16
+  end offset of each part), each part sized by escaped bytes against the full budget less the
+  4 KiB fixed cap, so later summary sizes never move a boundary. Each part is alone on its page
+  with `part=<k>/<n>` in its frame. Committing a page with a
+  non-final part journals `read-part` (seq, k, end offset); the next ordinary read, also after a
+  restart, resumes at part k+1 from the recorded boundaries, and
+  `--page` replays exactly that part. The message becomes `read` only when the page holding its
+  last part commits. A 4096-character Lite message fits one page even if every character is a
+  non-BMP or control character (at most 24 KiB escaped), so parts apply only to longer
+  `owner` or `system` bodies admitted by other ingress paths.
+- The same reply crosses the pipe to the MCP server for `read_inbox`, so both doors share this
+  budget and the same pages. A page builder that cannot meet it returns `refused pageBudget`,
+  commits nothing and logs the seq, never a body.
 
 An ordinary read returns **unread messages only**. If nothing is unread it says so. `--page`
 replays exactly the messages of that earlier page (while retained) and commits nothing new.
@@ -280,7 +351,8 @@ delivery; unread mailbox messages stay readable until read, expired or purged.
   10 files host-wide, refused under the free-disk floor; deleted after 7 days.
 - `purge`: marks selected unread messages `purged` in one committed batch, deletes their blobs,
   and writes one host-log audit line (session, count, seq range; never text).
-- `ring`: types a doorbell now, under all normal fences.
+- `ring`: types a doorbell now, under all normal fences; refused while a doorbell is pending
+  (section 1), naming its `doorbell-parked` reason.
 
 All four are person-only: refused inside an agent session (the existing `Refused` check, design
 section 6.3 invariant 13), and never reachable through MCP, the relay or a message. A PWA action
@@ -292,6 +364,8 @@ is later work.
 |---|---|
 | Spoofed or foreign doorbell | Carries no content or authority. The id it names is not a secret and opens nothing alone: a read needs the named id and the caller's ancestry to resolve to the same session. A doorbell pasted into session A naming B is refused `session-mismatch`; a forged one naming A only makes A read its own mailbox. Body escape stops typed text forming `[ab:`. |
 | Doorbell used to steal Enter | Own-prefix Enter needs #5527's recorded-text and write evidence; a look-alike in a draft is never submitted. |
+| Notifications latched off | A pending ring that can never settle (crash before a key, cleared partial) retires on positive `lane-clear` or `target-ended` evidence, then a fresh pointer may ring. Retirement claims no delivery and replays no keys; unknown evidence keeps the lane parked and named. |
+| Undrainable page | Pages are sized by the whole serialized reply against `ProtocolJson.MaxMessageBytes`, escaping included; an oversized message is served in parts, so every read makes progress. |
 | Cross-session read | Two bindings must agree (named session id and ancestry cross-check), refusal on ambiguity, and per-message incarnation and MAC fences. Knowing another session's id is not enough. Honest limit: same-user code can read the profile; this is a rail. |
 | Agent posing as the user | Sender class comes only from the authenticated ingress principal and is stored in the journal; the read places each message under its class's host heading. Bodies cannot forge a heading or `from` frame (escape). An agent can never land text in the `owner` section. |
 | Injection through bodies | Agent bodies stay untrusted, framed, escaped and labelled as from other agents. Owner bodies are labelled as the user's words only because their class was authenticated at ingress. |
@@ -310,8 +384,8 @@ fakes only (file system, clock, composer, ancestry, pipe), no live sessions or h
 |---|---|---|---|
 | 1 | #5864 Mailbox store | Journal records (`mailboxed` with sender class, `read`, batches) and recovery, `m` sequence, index cache, lock, caps, owner reserve, trim. | **Keep, changed:** journal is authority; no second body store; the batch file is a spill export only. |
 | 2 | #5867 Expiry and dedupe | TTL sweep and checks as batches (agent and system only, urgent included), `expired` durable outcome and older-client mapping, UUID dedupe. | **Keep.** After 1. |
-| 3 | New leaf: read verb and MCP tool | `inbox read` and `read_inbox`, named-id plus ancestry binding, per-message fences, sectioned pages, commit protocol, `inbox-reader v1` registration, `read` outcome. | **New**, to be filed under #5863. After 1. |
-| 4 | #5866 Doorbell | Formatter and parser with session id, 150-character cap, `ring` record, settled/answered tracking, re-ring, restart recovery, own-prefix through #5527. | **Keep, changed:** id field. After 1. |
+| 3 | New leaf: read verb and MCP tool | `inbox read` and `read_inbox`, named-id plus ancestry binding, per-message fences, sectioned pages sized by serialized reply, parts and `read-part`, commit protocol, `inbox-reader v1` registration, `read` outcome. | **New**, to be filed under #5863. After 1. |
+| 4 | #5866 Doorbell | Formatter and parser with ring tag and session id, 150-character cap, `ring` record, pending/settled/retired states and retirement evidence, answered tracking, re-ring, restart recovery, own-prefix through #5527. | **Keep, changed:** tag and id fields, retirement. After 1. |
 | 5 | New leaf: owner and system senders (Q1) | Accept `owner` and `system` offers into the mailbox with their authenticated class; owner section first; outcome mapping in the sending app; Lite and app ingress tests. | **New**, to be filed under #5863. After 1 and 3. |
 | 6 | #5868 Person commands | `show`, `spill` with quotas, `purge`, `ring`; person-only; audit line. | **Keep**, plus `spill`. After 1 and 4. |
 | 7 | #5865 Policy and fallback | Setting (all classes, Copilot CLI only), proven-reader gate, route-once, typed fallback, setting-gated migration batch of every class, launch prompt text, normative docs. | **Change:** also owns migration and activation. After 2-6. |
@@ -328,8 +402,20 @@ proposal) and is still
 accepted while agent offers are refused `storeFull`; a reader that dies before commit leaves
 messages unread; page replay commits
 nothing; an ordinary re-read never re-sends read bodies; a draft holding `[ab:inbox` is never
-submitted; an uncertain doorbell parks the lane and is never re-rung by time or restart; a read
-never settles a doorbell handoff; a host capability or launch record without a reader
+submitted; an uncertain doorbell parks the lane and is never re-typed by time or restart; a read
+never settles a doorbell handoff; a crash after the `ring` flush and before any key, then
+positive `lane-clear`, retires the ring and lets a new notification ring once with the current
+range and fresh text, replaying no old keys; an interrupted doorbell prefix cleared at the machine
+retires the same way; a foreign draft, unreadable screen or `Ending` status keeps the ring pending
+and types nothing; retirement marks no message read and no ring settled; a late consumed
+sighting after retirement only records settled; a replacement ring for an unchanged range gets a
+new tag, and a delayed sighting of the retired ring leaves the replacement pending; after 100
+rings a reused tag is not settled by an older consumed entry; every page, for maximum-length ASCII,
+all-quote/backslash, all-control-character and all-non-BMP messages, serializes with its whole
+reply wrapper at or under `ProtocolJson.MaxMessageBytes`; seven 4096-character non-BMP messages
+drain over several reads; an over-budget body is served in parts, never split inside a surrogate
+pair, and becomes `read` only after its last part commits; a reader that dies mid-parts, or a
+restart, resumes at the next recorded boundary even when the expired summary has changed size; a host capability or launch record without a reader
 registration keeps the typed route; a Claude session keeps the typed route; migration never runs
 while the setting excludes the session; the free-disk floor refuses both routes; a migrated item
 is never also typed; logs contain no body text.
