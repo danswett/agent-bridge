@@ -7,6 +7,12 @@ the 21:40 amendment permits bounded lead succession, and the
 scopes it to stable seats within a role class. This document enables nothing.
 Runtime and UI wiring must land before the feature is described as available.
 
+The [dated owner record](../owner-decisions.md#dec-1-2026) retains the original
+decision and both successor-seat amendments. The
+[legacy grant retirement boundary](fleet-grants.md#retirement-when-role-permission-is-live)
+keeps per-process enforcement until replacement admission is live and tested;
+shared grants needed by other callers are not retired as a side effect.
+
 ## Machine-policy admission foundation (December 4 amendment)
 
 For the config-first cut, the receiving machine's default-off
@@ -183,10 +189,12 @@ ordinary base-branch dependency explicitly. No builder arms or merges a PR.
 8. Cutover documentation: dated owner decision, superseded per-process grant
    guidance, protocol/UI/accounting limits and deployment ordering.
 
-A foundation landing does not retire enforcement. Per-process documentation is
-historical only once the replacement admission is wired and tested; until then
-the current host may still refuse a no-grant request. Never remove the old guard
-before the replacement gate is reachable from every affected ingress.
+A foundation landing does not retire enforcement. The per-process contract
+remains an implementation/compatibility reference until replacement admission
+is wired and tested; the current host may still refuse a no-grant request.
+Retirement applies only to the migrated native role path. Never remove an old
+guard before the replacement gate is reachable from every affected ingress,
+or remove a shared grant path that another caller still needs.
 
 ## Placement and verification
 

@@ -35,11 +35,24 @@ public sealed partial class FleetListTests
     static async Task Refused(FleetList op, Chan chan, string body) =>
         Assert.StartsWith("refused: fleet.list page", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(body)))).Message);
 
-    [Fact]
-    public async Task Every_page_fits_one_message_and_the_pages_together_equal_the_unchanged_unpaged_reply()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Every_page_fits_one_message_and_the_pages_together_equal_the_unchanged_unpaged_reply(bool stamped)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
+        if (stamped)
+        {
+            var stamp = "2026-11-07T12:00:00.0000000Z";
+            var hash = new string('a', 64);
+            var evidence = SessionEvidence.Read(JsonSerializer.SerializeToElement(new
+            {
+                stale = false, attention = new { kind = "permission" }, openAsks = int.MaxValue, unsentLength = int.MaxValue, unsentHash = hash,
+                observedAt = stamp, lastReplyAt = stamp, startedAt = "2026-11-07T12:00:00Z", provenance = new { source = "host-observed", sendMarker = false, unsentHash = hash }, senderVerified = false,
+                owner = new { state = "known", principal = new string('"', 128) }, pr = new { state = "known", number = int.MaxValue }, finished = new { state = "known", value = false },
+            }));
+            roster.Machines = roster.Machines.Select(m => m with { Name = new string('"', 64), Sessions = m.Sessions.Select(s => s with
+            { Name = new string('"', 64), Evidence = evidence, SessionRole = "one-shot", DisplayRole = "reviewer", FieldObservedAt = new(Started, Started, Started, Started) }).ToList() }).ToList();
+        }
         var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
         var whole = await List(op, chan, """{"include":"content"}""");
         Assert.True(MessageBytes(whole) > SecureChannel.MaxMessageBytes);
@@ -61,9 +74,9 @@ public sealed partial class FleetListTests
         });
         Assert.Equal(whole.GetProperty("sessions").EnumerateArray().Select(s => s.GetRawText()),
             pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray()).Select(s => s.GetRawText()));
-        // A machine is never split between pages.
+        // Fitting machines stay whole; maximum stamped machines must split.
         var owners = pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray().Select(s => s.GetProperty("machine").GetString()).Distinct()).ToList();
-        Assert.Equal(4, owners.Count);
+        if (stamped) { Assert.True(owners.Count > 4); } else { Assert.Equal(4, owners.Count); }
         Assert.Equal(4, owners.Distinct().Count());
     }
 
