@@ -313,6 +313,7 @@ public sealed partial class LaunchReplyActivityTests
         // This machine lets the device "phone" answer folder-trust questions.
         public bool Remote;
         public DateTimeOffset Now => f.Time.GetUtcNow();
+        static readonly TimeSpan RegistrationWait = TimeSpan.FromSeconds(5);
         // Copilot's trust dialog read in full, so every look at it is the same question.
         public string[] WholeTrust => ["Confirm folder trust", "", workspace, "", "Copilot can read files in this folder and, with your permission, edit them or run code and shell commands. It will", "remember your permissions for the rest of this session.", "", "Do you trust the files in this folder?", "", "❯ 1. Yes", "  2. Yes, and remember this folder for future sessions", "  3. No (Esc)", ""];
         public readonly System.Collections.Concurrent.ConcurrentQueue<string> Logged = new();
@@ -355,7 +356,7 @@ public sealed partial class LaunchReplyActivityTests
                 CodexHome = f.CodexHome,
                 PlatformSupported = true,
                 IsSystemDirectory = _ => false,
-                RegistrationWait = TimeSpan.FromSeconds(5),
+                RegistrationWait = RegistrationWait,
                 ReadyWait = readyWait ?? TimeSpan.Zero,
                 ScreenAfter = screenAfter ?? TimeSpan.Zero,
                 // Once at the start, and once more when a test runs the following out.
@@ -399,8 +400,12 @@ public sealed partial class LaunchReplyActivityTests
             await Task.WhenAny(result, followingStarted.Task).WaitAsync(HangGuard);
             Assert.True(followingStarted.Task.IsCompleted, "the launch returned without starting its follower");
             await followingStarted.Task;
+            var deadline = Now + RegistrationWait;
             while (!decided.IsCompleted)
             {
+                // At the deadline the follower may publish its next poll before LaunchAsync's
+                // continuation decides, so the decision is awaited rather than time advanced.
+                if (Now >= deadline) { await decided.WaitAsync(HangGuard); break; }
                 var reached = await ReachPollAsync(decided);
                 if (decided.IsCompleted) { break; }
                 Assert.True(reached, "the follower ended before deciding the launch");
