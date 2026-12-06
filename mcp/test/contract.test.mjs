@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
-import { readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -68,14 +68,22 @@ const frame = (value) => { const body = Buffer.from(JSON.stringify(value)); cons
 /** A fake host on the local pipe; `seen` holds every op after the hello pair. */
 async function fakeHost(spec) {
   const id = `slipgates-contract-${process.pid}-${Math.random().toString(36).slice(2)}`;
-  const listen = process.platform === 'win32' ? `\\\\.\\pipe\\${id}` : path.join(os.tmpdir(), `${id}.sock`);
+  const folder = process.platform === 'win32' ? null : mkdtempSync(path.join(os.tmpdir(), 'mcp-'));
+  const listen = folder ? path.join(folder, 'host.sock') : `\\\\.\\pipe\\${id}`;
   const seen = [];
+  const sockets = new Set();
   const answer = new Map([
-    ['hello', { capabilities: spec.caps ?? [] }],
+    ['hello', {
+      protocol: 1,
+      machine: { id: '00000000000000000000000000000001', name: 'test', os: process.platform, hostVersion: '0.0.0' },
+      capabilities: spec.caps ?? [],
+    }],
     ['agent.hello', spec.helloError ? { $error: 'refused' } : { principal: spec.principal ?? 'agent:test/1' }],
     ...Object.entries(spec.replies ?? {}),
   ]);
   const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
     socket.on('error', () => {});
     let buf = Buffer.alloc(0);
     socket.on('data', (chunk) => {
@@ -94,9 +102,63 @@ async function fakeHost(spec) {
       }
     });
   });
-  await new Promise((resolve) => server.listen(listen, resolve));
-  return { env: listen, seen, close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }) };
+  const close = async () => {
+    for (const socket of sockets) socket.destroy();
+    if (server.listening) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    if (folder) {
+      if (existsSync(listen)) unlinkSync(listen);
+      rmdirSync(folder);
+    }
+  };
+  try {
+    if (folder) chmodSync(folder, 0o700);
+    server.listen(listen);
+    await once(server, 'listening');
+    if (folder) chmodSync(listen, 0o600);
+    return { env: listen, seen, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
+
+test('the fake host sends a complete protocol-v1 hello and preserves capabilities', async () => {
+  const host = await fakeHost({ caps: ['sessions.read'] });
+  const socket = net.connect(host.env);
+  try {
+    await once(socket, 'connect');
+    socket.write(frame({ id: 'hello', op: 'hello', data: { protocol: 1 } }));
+    let bytes = Buffer.alloc(0);
+    for await (const chunk of socket) {
+      bytes = Buffer.concat([bytes, chunk]);
+      if (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32LE(0)) break;
+    }
+    assert.deepEqual(JSON.parse(bytes.subarray(4).toString('utf8')), {
+      re: 'hello', ok: true, result: {
+        protocol: 1,
+        machine: { id: '00000000000000000000000000000001', name: 'test', os: process.platform, hostVersion: '0.0.0' },
+        capabilities: ['sessions.read'],
+      },
+    });
+  } finally {
+    socket.destroy();
+    await host.close();
+  }
+});
+
+test('the fake Unix socket and its parent stay private and are removed on close', { skip: process.platform === 'win32' }, async () => {
+  const host = await fakeHost({});
+  const folder = path.dirname(host.env);
+  try {
+    assert.notEqual(folder, os.tmpdir());
+    assert.equal(statSync(folder).mode & 0o777, 0o700);
+    assert.equal(statSync(host.env).mode & 0o777, 0o600);
+  } finally {
+    await host.close();
+  }
+  assert.equal(existsSync(host.env), false);
+  assert.equal(existsSync(folder), false);
+});
 
 test('the fake host exposes the complete endpoint that the server listens on', async () => {
   const host = await fakeHost({});
