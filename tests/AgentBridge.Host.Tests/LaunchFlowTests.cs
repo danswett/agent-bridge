@@ -113,14 +113,16 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
-        string? statusFolder = null, TimeSpan? rememberFor = null)
+        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starter,         locator, new AgencyCatalog(agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
         {
             MachineName = machineName,
-            Time = clock,
+            CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
+            Time = time ?? clock,
             CopilotHome = homes?.Copilot ?? f.CopilotHome,
             ClaudeHome = homes?.Claude ?? f.ClaudeHome,
             ClaudeConfigDirExplicit = homes?.ClaudeConfigDirExplicit,
@@ -137,7 +139,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             TrustFollowFor = follow ?? TimeSpan.FromMinutes(30),
             ExitGrace = TimeSpan.FromMilliseconds(100),
             // The fixture's folders are under temp, which is a system folder to a real launch.
-            IsSystemDirectory = _ => false,
+            IsSystemDirectory = systemDirectory ?? (_ => false),
             WorktreeUsage = usage,
             LocalNow = now ?? (() => DateTime.Now),
             Transfers = fetcher ?? transfers,
@@ -148,7 +150,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             Journal = journal,
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
-        }, log: logged.Enqueue, attachments: attachments, credentials: credentials, account: account);
+            FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+        }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
     private protected void Serve(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, TimeSpan? readyWait = null) =>
@@ -187,6 +190,26 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 [Trait("Category", "Network")]
 public sealed partial class LaunchFlowTests : LaunchFlowFixture
 {
+    [Fact]
+    public async Task A_stalled_console_handshake_does_not_hold_discovery_or_existing_session_state()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        starter.BeforeStart = () =>
+        {
+            Assert.True(Task.Run(() =>
+            {
+                Assert.Empty(launcher.LaunchedProcesses());
+                Assert.Empty(launcher.PendingCopilotLaunches());
+                Assert.Empty(launcher.PendingCodexLaunches());
+                Assert.Null(launcher.HeldForReply("existing"));
+            }).Wait(Patience));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Single(starter.Specs);
+    }
+
     [Theory]
     [InlineData("copilot")]
     [InlineData("agency")]
@@ -219,7 +242,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class RecordedCredentials : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
-        public string? Prepare(string session, string launchId) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
+        public string? Prepare(string session, string launchId, int depth) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add($"abandon {launchId}");
     }
@@ -590,6 +613,20 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal("started", o.Outcome_);
         var (id, launched) = Assert.Single(told);
         Assert.Equal((o.Session, "copilot", "API", "ask"), (id, launched.Agent, launched.Workspace, launched.Permissions));
+    }
+
+    // Session watch S1b (#4262): the owner is the AUTHENTICATED principal of the launch call, told once per session, never a request field.
+    [Fact]
+    public async Task A_started_session_is_told_to_the_owner_record_with_the_principal_that_launched_it()
+    {
+        var launcher = Launcher(Config());
+        var owned = new List<(string Session, string Principal)>();
+        launcher.SessionOwned += (session, principal) => { lock (owned) { owned.Add((session, principal)); } };
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal((result.Session, "phone"), Assert.Single(owned));
     }
 
     // #780 Host B: a restore is a resume through the same path as one from Launch, with nothing typed
@@ -1593,6 +1630,41 @@ public abstract partial class LaunchFlowFixture
         Assert.True(r.Ok, $"git {string.Join(' ', args)}: {r.Said}");
     }
 
+    // The launch service's log, as the host's log would have it, and a wait for one of its lines (#4229). The wait is driven by the line being logged,
+    // not polled on the wall clock: the host logs it from the launch's follow, which a loaded machine can be slow to get round to, and a 10 s poll could
+    // run out before it did. The backstop only ends a wait that can never be answered, and the failure says what the host did log.
+    readonly List<(string Fragment, TaskCompletionSource Done)> logWaits = [];
+    static readonly TimeSpan LogBackstop = TimeSpan.FromSeconds(60);
+
+    private protected void Log(string line)
+    {
+        logged.Enqueue(line);
+        lock (logWaits)
+        {
+            foreach (var wait in logWaits.Where(w => line.Contains(w.Fragment, StringComparison.Ordinal)).ToList())
+            {
+                wait.Done.TrySetResult();
+                logWaits.Remove(wait);
+            }
+        }
+    }
+
+    private protected async Task WaitForLogAsync(string fragment, TimeSpan? backstop = null)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (logWaits)
+        {
+            // Checked and registered together with Log's look at the waiters, so a line logged in between is never missed.
+            if (logged.Any(l => l.Contains(fragment, StringComparison.Ordinal))) { return; }
+            logWaits.Add((fragment, done));
+        }
+        try { await done.Task.WaitAsync(backstop ?? LogBackstop); }
+        catch (TimeoutException)
+        {
+            lock (logWaits) { logWaits.RemoveAll(w => w.Done == done); }
+            Assert.Fail($"the host never logged \"{fragment}\"; it logged: {string.Join(" | ", logged)}");
+        }
+    }
     private protected static async Task WaitAsync(Func<Task<bool>> done)
     {
         var until = DateTime.UtcNow + Patience;
@@ -1639,10 +1711,11 @@ public abstract partial class LaunchFlowFixture
         public readonly List<KeyPlan> Plans = [];
         public int Reads;
         public readonly List<(int Process, DateTimeOffset Created, int Columns)> Sizes = [];
+        public Func<Task<ConsoleWidth>>? Size;
         public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default)
         {
             lock (Sizes) { Sizes.Add((processId, createdAt, columns)); }
-            return Task.FromResult(new ConsoleWidth(columns, null, false));
+            return Size?.Invoke() ?? Task.FromResult(new ConsoleWidth(columns, null, false));
         }
         // What the agent does with keys that reached it (a folder-trust answer).
         public Action<KeyPlan>? OnTyped;
@@ -1693,8 +1766,9 @@ public abstract partial class LaunchFlowFixture
     {
         public readonly Dictionary<string, string> Installed = [];
         public string? PathEnvironment;
+        public Action? Finding;
 
-        public string? Find(Launcher launcher, AgentConfig config) => Installed.GetValueOrDefault(launcher.Id);
+        public string? Find(Launcher launcher, AgentConfig config) { Finding?.Invoke(); return Installed.GetValueOrDefault(launcher.Id); }
         public string? ChildPath() => PathEnvironment;
     }
 
@@ -1724,6 +1798,8 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<StartSpec>? Connecting;
+        public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1734,7 +1810,15 @@ public abstract partial class LaunchFlowFixture
 
         public string? Unavailable() => Unavailable_;
 
-        public string? CommandLine(StartSpec spec, out string? problem) => WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem)?.CommandLine;
+        public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem)?.Console.CommandLine;
+
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        {
+            Connecting?.Invoke(spec);
+            creation?.Wait();
+            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            finally { creation?.Release(); }
+        }
 
         public Started Start(StartSpec spec)
         {
@@ -1743,7 +1827,9 @@ public abstract partial class LaunchFlowFixture
             int pid;
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
-            return new Started(pid, DateTimeOffset.UtcNow);
+            var started = new Started(pid, DateTimeOffset.UtcNow);
+            AfterStart?.Invoke(started);
+            return started;
         }
 
         public bool Running(Started started)
@@ -1793,7 +1879,7 @@ public abstract partial class LaunchFlowFixture
             f.Processes.Run(AgentKind.Codex, pid, "codex", DateTimeOffset.UtcNow);
         }
 
-        void Register(StartSpec spec, int pid)
+        public void Register(StartSpec spec, int pid)
         {
             if (spec.Executable.EndsWith("codex.cmd", StringComparison.Ordinal))
             {

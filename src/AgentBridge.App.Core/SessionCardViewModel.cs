@@ -17,6 +17,7 @@ public sealed class CardContext
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
     public HostConnection? Host { get; init; }
+    internal EnrollmentOrigin EnrollmentOrigin { get; set; }
     public IImageShrinker? Shrinker { get; init; }
     // Another machine's: the relay's blob store, and that machine's relay device id, for files over
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
@@ -32,6 +33,8 @@ public sealed class CardContext
     // Set by the card's Machine (#269): whether its rows are its host's word now, to be acted on;
     // and what a row says while the machine is away, null while it is not.
     public Func<bool> Current { get; internal set; } = () => true;
+    // Show window needs a confirmed, complete snapshot even for this machine's own rows.
+    public Func<bool> SnapshotCurrent { get; internal set; } = () => false;
     // Signs an escaped approval's confirmation (session, question, shown, request) for this card's
     // machine, through the relay (#803); null for this machine's own, reached through its pipe.
     public Func<string, string, string, string, DateTimeOffset, SignedCommand?>? SignEscaped { get; init; }
@@ -60,6 +63,8 @@ public sealed partial class SessionCardViewModel : Observable
     QuestionViewModel? question;
     ReplyViewModel? reply;
     EndSessionViewModel? end;
+    SessionWindowViewModel? window;
+    FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
     string? receiptKey;
@@ -80,6 +85,9 @@ public sealed partial class SessionCardViewModel : Observable
     {
         this.session = session;
         this.ctx = ctx;
+        Queue = new SessionQueueViewModel(FetchQueueAsync, () => ctx.Current() && ctx.Host?.State == LinkState.Connected,
+            () => ctx.Host?.ConnectionNumber ?? 0, ctx.Ui ?? ctx.Deliveries.Ui);
+        Queue.PropertyChanged += OnQueueChanged;
         folded = ctx.Folds.IsFolded(session.Id);
         Delegates = new DelegatesViewModel(session, ctx, () => reply);
         ctx.Deliveries.Changed += OnDelivery;
@@ -87,6 +95,17 @@ public sealed partial class SessionCardViewModel : Observable
     }
 
     public Session Session => session;
+    public SessionQueueViewModel Queue { get; }
+    async Task<SessionQueue?> FetchQueueAsync()
+    {
+        if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
+        var result = await host.CallAsync(Ops.SessionGet, new { id = session.Id, include = "queue" }, TimeSpan.FromSeconds(15));
+        if (result.ValueKind != System.Text.Json.JsonValueKind.Object) { throw new System.Text.Json.JsonException("the machine returned a malformed session"); }
+        if (result.TryGetProperty("missing", out var missing) && missing.ValueKind == System.Text.Json.JsonValueKind.True)
+        { throw new IOException("the session ended"); }
+        return Received.Read<Session>(result).Queue;
+    }
+    void OnQueueChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => Raise(nameof(RowLabel));
     public bool ReplyReturnSends(bool ctrl, bool shift, bool composing) => !composing && (ctrl || (ctx.ReturnSends() && !shift));
     public string ReplySendTooltip => ctx.ReturnSends() ? "Send (Enter)" : "Send (Ctrl+Enter)";
     SessionHistory? stored;
@@ -297,6 +316,8 @@ public sealed partial class SessionCardViewModel : Observable
     public QuestionViewModel? Question { get => question; private set => Set(ref question, value); }
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
+    public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
@@ -324,7 +345,8 @@ public sealed partial class SessionCardViewModel : Observable
     public bool HistoryOpen { get; set; }
 
     // Someone is typing in this card (its reply or answer box has focus): the list holds still.
-    public bool Editing { get; set; }
+    public bool Editing { get => editing; set => Set(ref editing, value); }
+    bool editing;
 
     // Its place in the person's order (#164), set by MainViewModel: "Pinned" or "Sessions" over the
     // first card of each group once anything is pinned; whether it is pinned; and whether its
@@ -336,6 +358,15 @@ public sealed partial class SessionCardViewModel : Observable
     bool wantsRowFocus;
     public string? GroupHeader { get => groupHeader; internal set { if (Set(ref groupHeader, value)) { Raise(nameof(HasGroupHeader)); } } }
     public bool HasGroupHeader => groupHeader is not null;
+    // The headers of the groups that begin here (G5a): a group's header sits over its first listed row, and a group with no row
+    // to sit on (empty, or folded away) hands its header to the next row.
+    IReadOnlyList<GroupHeader> groupHeaders = [];
+    public IReadOnlyList<GroupHeader> GroupHeaders
+    {
+        get => groupHeaders;
+        internal set { if (!groupHeaders.SequenceEqual(value)) { groupHeaders = value; Raise(nameof(GroupHeaders)); Raise(nameof(HasGroupHeaders)); } }
+    }
+    public bool HasGroupHeaders => groupHeaders.Count > 0;
     public bool Pinned { get => pinned; internal set => Set(ref pinned, value); }
     public bool Unread
     {
@@ -361,6 +392,7 @@ public sealed partial class SessionCardViewModel : Observable
         var first = !synced;
         synced = true;
         session = next;
+        Queue.RefreshAvailability();
         Stored?.Observe(next);
         RefreshPrompt();
         Sync();
@@ -411,9 +443,12 @@ public sealed partial class SessionCardViewModel : Observable
     // row says, and whether its question, reply and End session can be used.
     internal void CurrentChanged()
     {
+        Queue.RefreshAvailability();
         question?.Refresh();
         reply?.Refresh();
         end?.Refresh();
+        window?.Refresh();
+        fleetName?.Refresh();
         RaiseAll();
     }
 
@@ -500,6 +535,26 @@ public sealed partial class SessionCardViewModel : Observable
         if (stops && end is null) { End = new EndSessionViewModel(session, ctx.Deliveries, name, ctx.Current); }
         else if (!stops && end is not null) { end.Dispose(); End = null; }
         end?.Update(session);
+        var windows = caps.Contains(SessionWindowViewModel.Capability);
+        if (windows && window is null)
+        {
+            Window = new(() => ctx.Host is { } host ? host.CallAsync(SessionWindowViewModel.Op, new { id = session.Id }, TimeSpan.FromSeconds(15))
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, () => Title, ctx.MachineName);
+        }
+        else if (!windows && window is not null) { window.Dispose(); Window = null; }
+        window?.Refresh();
+        var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
+        if (enrollment && fleetName is null && ctx.Host is { } localHost)
+        {
+            FleetName = new(name => localHost.RenameSessionAsync(session.Id, name), () =>
+                ctx.Current() && ctx.SnapshotCurrent() && localHost.State == LinkState.Connected
+                && LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App,
+                    ReadOnlyWhy is { Length: > 0 } || localHost.Hello?.Machine.ReadOnly is { Length: > 0 }
+                    || localHost.Status?.ReadOnly is { Length: > 0 } || localHost.Status?.AgentHaBridge is { Length: > 0 }));
+        }
+        else if (!enrollment && fleetName is not null) { fleetName.Dispose(); FleetName = null; }
+        fleetName?.Refresh();
     }
 
     void UpdateReceipt()
@@ -583,6 +638,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void RefreshTimes()
     {
+        Queue.RefreshAvailability();
         var now = ctx.Time.GetUtcNow();
         // Idle needs no clock; delegating does, since it is waiting on something.
         SinceText = View == "idle" ? "" : $"for {Words.Duration(session.StatusSince, now)}";
@@ -637,11 +693,15 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void Detach()
     {
+        Queue.PropertyChanged -= OnQueueChanged;
+        Queue.Dispose();
         if (stored is not null) { stored.Changed -= OnStoredChanged; }
         ctx.Deliveries.Changed -= OnDelivery;
         question?.Detach();
         reply?.Detach();
         end?.Dispose();
+        window?.Dispose();
+        fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();
     }
