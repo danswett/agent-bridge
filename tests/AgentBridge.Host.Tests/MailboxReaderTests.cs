@@ -12,15 +12,10 @@ public sealed class MailboxReaderTests : IDisposable
 {
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-inbox-" + Guid.NewGuid().ToString("N"));
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 5, 20, 0, 0, TimeSpan.Zero));
-    readonly List<byte[]> lines = [];
-    readonly List<string> logs = [];
+    readonly List<byte[]> lines = []; readonly List<string> logs = [];
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
-    readonly DateTimeOffset started;
-    readonly DeliveryJournal journal;
-    readonly MailboxStore store;
-    readonly MailboxReader reader;
-    readonly List<InboxSession> live = []; readonly HashSet<string> revoked = [];
-    bool torn;
+    readonly DateTimeOffset started; readonly DeliveryJournal journal; readonly MailboxStore store; readonly MailboxReader reader;
+    readonly List<InboxSession> live = []; readonly HashSet<string> revoked = []; bool torn;
 
     public MailboxReaderTests()
     {
@@ -93,8 +88,7 @@ public sealed class MailboxReaderTests : IDisposable
         Offer("system", "host notice");
         Offer("agent", "second from b", sender: "b");
         Offer("owner", "do the owner thing");
-        var reply = reader.Read("s1", InS1);
-        var text = reply.Text!;
+        var reply = reader.Read("s1", InS1); var text = reply.Text!;
         Assert.Single(Regex.Matches(text, @"\[ab:section=owner\]"));
         Assert.True(text.IndexOf("[ab:section=owner]") < text.IndexOf("[ab:section=system]"));
         Assert.True(text.IndexOf("[ab:section=system]") < text.IndexOf("[ab:section=agent]"));
@@ -210,6 +204,14 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.DoesNotContain("expired", reader.Read("s1", InS1).Text);
     }
 
+    [Theory, InlineData("purged"), InlineData("ttl")]
+    public void A_replay_is_refused_with_no_body_once_a_member_of_its_page_is_dropped(string reason)
+    {
+        Offer("agent", "kept words"); var member = Offer("agent", "member words"); var page = reader.Read("s1", InS1);
+        Assert.Same(page, reader.Replay("s1", InS1, page.Page!)); store.Commit("s1", [new(member.Request, "dropped", reason)]);
+        Assert.Equal((new InboxReply(Refused: "page"), new InboxReply(Refused: "page")), (reader.Replay("s1", InS1, page.Page!), reader.Replay("s1", InS1, "last")));
+    }
+
     [Fact]
     public void Expiries_are_summarized_and_acknowledged_only_by_the_account_and_incarnation_they_were_sent_to()
     {
@@ -225,8 +227,7 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void A_message_failing_any_fence_is_held_logged_by_id_and_never_shown_nor_any_body_after_a_torn_purge()
     {
-        var good = Offer("agent", "good words");
-        var tampered = Offer("agent", "tampered words");
+        var good = Offer("agent", "good words"); var tampered = Offer("agent", "tampered words");
         blobs[tampered.Request] = tampered with { Body = "changed words" };
         var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
         var account = Offer("agent", "account words", account: "other");
