@@ -244,6 +244,7 @@ public sealed class ScriptCredentialCommandsTests : IDisposable
         foreach (var arg in new[] { typeof(AgentCredentials).Assembly.Location, "scripts", verb, "pump-wake", "--profile", ".." })
         { start.ArgumentList.Add(arg); }
         start.Environment["AGENT_BRIDGE_SESSION"] = "fixture-agent-session";
+        HostProcessIsolation.Isolate(start, HostProcessIsolation.NewRoot("scripts-agent-"));
         using var process = System.Diagnostics.Process.Start(start)!;
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
@@ -612,6 +613,18 @@ public sealed class ScriptCredentialCommandsTests : IDisposable
                 Handler(CallerKind.App)(channel, op, JsonSerializer.SerializeToElement(new { op = "scripts.add", name = "pump-wake", confirm = "x" })));
         }
         Assert.Equal(1, credentials.Count);
+    }
+
+    [Fact]
+    public async Task The_list_says_when_a_script_last_authenticated_since_this_host_started()
+    {
+        var script = credentials.MintScript("pump-wake");
+        var before = JsonSerializer.SerializeToElement(await Handler(CallerKind.App)(channel, "scripts.list", JsonSerializer.SerializeToElement(new { })), ProtocolJson.Options);
+        // Null is left out of the wire form, so "never" is a missing field.
+        Assert.False(Assert.Single(before.GetProperty("scripts").EnumerateArray()).TryGetProperty("lastUse", out var never) && never.ValueKind != JsonValueKind.Null);
+        credentials.Accept(channel, script.Credential);
+        var after = JsonSerializer.SerializeToElement(await Handler(CallerKind.App)(new Channel(), "scripts.list", JsonSerializer.SerializeToElement(new { })), ProtocolJson.Options);
+        Assert.NotEqual(JsonValueKind.Null, Assert.Single(after.GetProperty("scripts").EnumerateArray()).GetProperty("lastUse").ValueKind);
     }
 
     [Fact]

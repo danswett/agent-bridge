@@ -7,8 +7,20 @@ public sealed record GateAuditMetadata(int V, Guid Operation, Guid Run, long Seq
     string ActorKind, Guid Incarnation, string ReasonCode, Guid? Question = null, string? LaunchBinding = null, string? GrantBinding = null,
     ProcessInstance? LaunchProcess = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ClientKind = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ClientPlatform = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ClientPlatform = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Generation = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PayloadDigest = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GrantCaps? Caps = null,
+    // CLIENT-REPORTED, evidence only (owner decision on #4044): the session id the answering card showed. Written as received once it has this plain
+    // shape, on person-client answer rows; read by no gate, grant, policy or projection (pinned by ClientReportedCardTargetPinTests).
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ClientReportedCardTarget = null,
+    // The coordinator role a PERSON's launch gave the session (#4318 slice 3), on that launch's rows only; also in the launch record, which is what
+    // fleet.resume reads. Omitted when absent, so a row written without it keeps its exact bytes and chain hash.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CoordinatorRole = null,
+    // The agent launch scope a person's launch gave the session (the May start agents tick, #2777), on that launch's rows only; omitted when absent.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AgentScope = null)
 {
+    internal static bool CardTargetShape(string value) => value.Length is >= 1 and <= Protocol.Limits.CardTarget && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
     // The client the host's verified roster says the principal device is (ha-audit-client-field.md): both or neither, from closed sets,
     // only on a relay person-client answer or stop. Omitted when absent, so a row written without it keeps its exact bytes and chain hash.
     static readonly HashSet<string> ClientKinds = new(["app", "pwa", "phone"], StringComparer.Ordinal);
@@ -25,6 +37,15 @@ public sealed record GateAuditMetadata(int V, Guid Operation, Guid Run, long Seq
         && (GrantBinding is null ? action is not ("grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update")
             : action is ("grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update") && GrantBinding.Length == 64 && GrantBinding.All(char.IsAsciiHexDigit))
         && ClientValid(action)
+        // Stop rows may also record the grant generation, the request payload digest and the caps in force, all
+        // three or none. Rows written before they existed carry none and stay valid; a reader that does not know
+        // the fields ignores them (the line hash covers the raw line, not the parsed row).
+        && (Generation is null && PayloadDigest is null && Caps is null
+            || action == "session.stop" && Phase is "intent" or "terminal" && Generation is > 0
+            && PayloadDigest is { Length: 64 } digest && digest.All(char.IsAsciiHexDigit) && GrantValidator.Positive(Caps))
+        && (AgentScope is null || action == "session.launch" && ActorKind == "person-client" && Phase != "control" && AgentScope == Protocol.AgentProtocol.ScopeReadReplyLaunch)
+        && (CoordinatorRole is null || action == "session.launch" && ActorKind == "person-client" && Phase != "control" && Protocol.LaunchProtocol.IsRole(CoordinatorRole))
+        && (ClientReportedCardTarget is null || action == "session.answer" && ActorKind == "person-client" && Phase != "control" && CardTargetShape(ClientReportedCardTarget))
         && ReasonCode is "none" or "refused" or "failed" or "unconfirmed" or "busy" or "cancelled" or "forced"
         && (Phase == "control" ? target == "profile" && (action is "gate.start" or "gate.pause" or "gate.reset" or "gate.seal")
             && (outcome is "prepared" or "paused" or "reset" or "sealed" or "invalidated")
@@ -150,6 +171,12 @@ internal static class GateAuditProjection
                 if (!identities.Add((first.Action, terminals[0].Target, launch ? Guid.Empty : gate.Incarnation, gate.Question))) { invalidated = true; continue; }
                 totals[key]++;
             }
+        }
+        // Each audit_write_failed row is HA actions performed with no audit row (the write failed): an unaudited HA dispatch, so a FAIL.
+        if (since is { } window)
+        {
+            haDispatches += rows.Where(r => r.Action == "audit_write_failed" && r.At >= window)
+                .Sum(r => int.TryParse(r.Target, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 1);
         }
         return new(totals.Select(p => new GateAuditTotal(p.Key.Action, p.Key.Path, p.Key.ActorKind, p.Value)).ToArray(),
             reasons.Order(StringComparer.Ordinal).ToArray(), invalidated, haDispatches);
