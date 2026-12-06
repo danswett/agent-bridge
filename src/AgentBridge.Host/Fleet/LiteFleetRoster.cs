@@ -55,7 +55,17 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             if (snapshot.FleetScope != captured.Account) { throw Mismatch(captured.Account, snapshot.FleetScope, "its fleet registry answered for"); }
             return snapshot with
             {
-                Completion = build => snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } }),
+                // The registry snapshot's own completion guard refuses a sign-in change without naming accounts, so this host's account check
+                // runs first, under the same gate held through that guard, and the person gets notSameAccount with both accounts and the fix.
+                Completion = build =>
+                {
+                    lock (accountGate)
+                    {
+                        CheckOn();
+                        CheckAccount(captured, final: true);
+                        return snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } });
+                    }
+                },
                 Machines = machines,
             };
         }
@@ -72,6 +82,9 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         if (!current || final && !captured.Current())
         {
             if (mayRetry) { throw new ConnectionReplaced(captured.Account); }
+            // A retry's connection replaced again by another account is an account difference, not a reconnect: name it.
+            if (connection() is { } replacement && replacement.Account != captured.Account)
+            { throw Mismatch(identity, replacement.Account, "its relay reconnected for"); }
             throw new InvalidOperationException($"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
                 + " changed again during lookup; nothing was sent. Retry once the host stays connected");
         }

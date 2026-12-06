@@ -73,6 +73,38 @@ public sealed partial class FleetFindTests
     }
 
     [Theory, InlineData(true), InlineData(false)]
+    public async Task A_retry_whose_connection_moved_to_another_account_while_signed_in_to_the_first_refuses_naming_both(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
+        {
+            Reading = () => { if (++reads == 2) { link.Account = AccountB; } link.Connection = new(); },
+        };
+        var message = await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), link, () => AccountA)), find);
+        NamesBothRedacted(message);
+        Assert.DoesNotContain(LiteFleetRoster.NotConnected, message);
+        Assert.Equal(2, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_sign_in_change_after_the_read_refuses_naming_both_before_the_registry_completion_guard(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var who = AccountA;
+        var gate = new object();
+        // Like the production registry snapshot: its own completion guard refuses a changed account before building, with no accounts named.
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
+        {
+            Completion = build => { lock (gate) { return who == AccountA ? build() : throw new InvalidOperationException("refused: the host account changed during lookup"); } },
+        };
+        var own = LiteRoster(frames, new LiteKill(root), new LiteLink { Account = AccountA }, () => who, gate);
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: new AfterReadRoster(own, () => who = AccountB));
+        NamesBothRedacted(await Refusal(op, find));
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
     public async Task A_host_signed_in_to_another_account_than_its_connection_refuses_naming_both_and_the_sign_in_fix(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }

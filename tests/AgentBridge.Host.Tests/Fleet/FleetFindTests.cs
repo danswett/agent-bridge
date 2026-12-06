@@ -89,12 +89,13 @@ public sealed partial class FleetFindTests : IDisposable
     {
         public Action? Reading;
         public Func<Task>? BeforeRead;
+        public Func<Func<object>, object>? Completion;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult(reader.Read([frame]));
         public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
             if (BeforeRead is not null) { await BeforeRead(); }
             Reading?.Invoke();
-            return new FleetRosterSnapshot(account, reader.Read([frame]));
+            return new FleetRosterSnapshot(account, reader.Read([frame])) { Completion = Completion };
         }
     }
 
