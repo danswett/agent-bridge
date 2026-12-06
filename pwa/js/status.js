@@ -8,6 +8,7 @@
 // and its active colour and its words turn to the agent role.
 import { aloud, delegateTitle } from './attribution.js';
 import { ERROR_WORDS, clockTime, confirming, needsSignIn } from './auth-state.js';
+import { durationSeconds } from './ui/time.js';
 
 const AGENT_WORDS = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex' };
 
@@ -32,13 +33,23 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 //   idle, DEV-VM2" would read as facts of its own to a screen reader (#303's security review).
 // The rules for an agent that needs sign-in, failed or stopped answering (#800).
 export const ATTENTION_RULES = new Set([10, 11, 12]);
-const laneParkingFact = (s) => `${s.queueDeferral.pendingCount ?? 0} queued: lane-parked (${s.queueDeferral.laneError}); clear the input box at the machine`;
+export function queueSummary(s) {
+  const q = s.queueDeferral;
+  if (!Number.isSafeInteger(q?.pendingCount) || q.pendingCount <= 0) { return null; }
+  const age = Number.isFinite(q.oldestAgeSeconds) && q.oldestAgeSeconds >= 0
+    ? `, oldest ${durationSeconds(Math.floor(q.oldestAgeSeconds))}` : '';
+  return `${q.pendingCount} queued${age}`;
+}
+
+const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked (${s.queueDeferral.laneError}); clear the input box at the machine`;
 
 export function sessionStatus(s) {
   const { facts, ...picked } = pick(s);
   const kept = facts.filter(Boolean);
   if (s.queueDeferral?.laneError && (s.status !== 'errored' || s.question))
     kept.push(laneParkingFact(s));
+  const queue = queueSummary(s);
+  if (queue && !s.queueDeferral?.laneError) { kept.push(queue); }
   if (s.queueDeferral?.reason === 'composerNotEmpty' && s.queueDeferral.draftBlocked === true) {
     kept.push('Queue blocked by a draft in the input box');
   }

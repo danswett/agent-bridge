@@ -1,12 +1,12 @@
 // One session, twice: its row in the sessions list, and its view in the session pane
 // (docs/design/ui.md §1 principle 4, §6.1, §6.2, §6.4, §6.5; #179). Nothing expands in place:
-// the row is two lines, and choosing it shows the view beside the list on a desktop, or pushes
-// it on a phone.
+// the row has two lines plus a queued-work line when needed, and choosing it shows the view
+// beside the list on a desktop, or pushes it on a phone.
 //
-// The row: the status glyph (aligned to line 1), the title, and at most two facts: the status
-// words (or "Driven by an agent"), then the machine with several shown, or else the repository.
-// The age trails it, or the new-activity dot does. The model, SHA, counts and pid are never on
-// the row: they are in Details.
+// The row: the status glyph (aligned to line 1), the title, and the status words (or "Driven
+// by an agent"), lane badge and queued count/oldest age when reported, then the machine with
+// several shown, or else the repository. The activity age trails it, or the new-activity dot
+// does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
 // Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
@@ -29,7 +29,7 @@ import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
-import { ATTENTION_RULES, rowAt, sessionStatus, statusLabel } from '../status.js';
+import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
 import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderResolved } from './question-view.js';
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
@@ -572,13 +572,14 @@ export class SessionCard {
     e.rowTitle = h('span', { class: 'row-title' });
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
+    e.rowQueue = h('span', { class: 'row-facts row-queue', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
     // ("…AppWaiting on you"), which no name can contain (axe label-content-name-mismatch, #365).
     e.open = h('button', { type: 'button', class: 'row-main', id: this.ids.row, onclick: () => this.onSelect(this) },
       h('span', { class: 'row-glyph' }, e.rowGlyph), ' ',
-      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts), ' ',
+      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowQueue), ' ',
       e.rowAge);
     this.element = h('div', { class: 'session' }, e.open);
   }
@@ -907,11 +908,18 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    if (this.#changed('row', [rw.text, rw.tone, rw.driven, rw.rule, s.driverPrincipal, where, s.repository, this.labelled ? this.machineName : null])) {
+    const queue = stale ? null : queueSummary(s);
+    const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
+    const badgeFirst = !stale && s.status === 'errored';
+    const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
+    if (this.#changed('row', [rw.text, rw.tone, rw.driven, rw.rule, laneBadge, queue, s.driverPrincipal, where, s.repository, this.labelled ? this.machineName : null])) {
       const status = drivenDrawn
         ? h('span', { class: 'row-status driver', dataset: { tone: 'agent' }, title: s.driverPrincipal ?? null }, 'Driven by an agent')
-        : h('span', { class: 'row-status', dataset: { tone: rw.tone } }, rw.facts[0]);
-      setFacts(e.rowFacts, [status, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+        : h('span', { class: `row-status${badgeFirst ? ' badge req' : ''}`, dataset: { tone: rw.tone } }, firstFact);
+      const badge = laneBadge && !badgeFirst ? h('span', { class: 'badge req' }, laneBadge) : null;
+      setFacts(e.rowFacts, [status, badge, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+      e.rowQueue.textContent = queue ?? '';
+      e.rowQueue.hidden = !queue;
     }
     // The row's name (ui.md §9.1 A1, #365) starts with the words it draws, in the order drawn:
     // its title, its second line's facts, then its age (#nameRow). What else §9.2's name holds
@@ -922,9 +930,9 @@ export class SessionCard {
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
     this.#rowName = {
-      drawn: [title, drivenDrawn ? 'Driven by an agent' : aloud(rw.facts[0]), this.labelled && this.machineName ? this.machineName : where],
+      drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
       unsaid: [
-        drivenDrawn ? rw.spoken : rw.facts.slice(1).map(aloud).join(' \u00b7 '),
+        drivenDrawn || badgeFirst ? rw.spoken : rw.facts.slice(1).filter((f) => f !== queue).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
         this.labelled ? null : this.machineName,
       ],
