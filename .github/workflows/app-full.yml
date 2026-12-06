@@ -1,6 +1,6 @@
 name: FULL app preparation
 
-# A3a: additive definition, deliberately not called until the remaining split is integrated.
+# A3a/A3b: additive definition, deliberately uncalled until the remaining split is integrated.
 on:
   workflow_call:
     inputs:
@@ -91,12 +91,26 @@ jobs:
         run: |
           ./build/release-notes.ps1 -Repository $env:REPOSITORY -Commit $env:TESTED -Out out/app/notes.md
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime win-x64 -Out out/app -Release -DeltaFrom "https://github.com/$env:REPOSITORY" -ReleaseNotes out/app/notes.md
+      # Snapshot before executing the app, which may write diagnostics beside itself.
       - name: Published bytes for later signing integration
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: full-app-publish-win-x64-${{ env.APP_VERSION }}
           path: out/app/publish
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Bind installer input to the tested bytes and this FULL run
+        shell: pwsh
+        env:
+          TESTED: ${{ needs.verify.outputs.tested }}
+        run: |
+          . ./build/app-installer-input.ps1
+          Write-AppInstallerInput -Publish out/app/publish -Releases out/app/releases -Out "$env:RUNNER_TEMP/installer-input" -Version $env:APP_VERSION -Runtime win-x64 -Commit $env:TESTED -RunId $env:GITHUB_RUN_ID
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-installer-input-win-x64-${{ env.APP_VERSION }}
+          path: ${{ runner.temp }}/installer-input
           if-no-files-found: error
           retention-days: 1
       - name: Published x64 self-test, strictly required
@@ -123,3 +137,183 @@ jobs:
       - name: Stop this job's build servers
         if: always()
         run: dotnet build-server shutdown
+
+  app-installer:
+    name: FULL app installer (win-x64)
+    needs: [verify, app]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      APP_VERSION: ${{ needs.verify.outputs.version }}
+      TESTED: ${{ needs.verify.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.tested }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: full-app-win-x64-${{ env.APP_VERSION }}
+          path: out/app/releases
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: full-installer-input-win-x64-${{ env.APP_VERSION }}
+          path: ${{ runner.temp }}/installer-input
+      - name: Refuse missing, foreign or altered installer input before running it
+        shell: pwsh
+        run: |
+          . ./build/app-installer-input.ps1
+          Assert-AppInstallerInput -InputPath "$env:RUNNER_TEMP/installer-input" -Releases out/app/releases -Version $env:APP_VERSION -Runtime win-x64 -Commit $env:TESTED -RunId $env:GITHUB_RUN_ID | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/selftest" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/installer-input/installer-input.json" "$env:RUNNER_TEMP/selftest/installer-input.json"
+      - name: Install per user and verify channel, architecture, distribution and startup
+        shell: pwsh
+        run: |
+          . ./build/app-channels.ps1
+          $target = Get-AppChannel win-x64
+          $setup = Join-Path out/app/releases (Get-AppAssetName $target.Channel 'Installer' $env:APP_VERSION)
+          $logs = "$env:RUNNER_TEMP/selftest/installed"
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $p = Start-Process $setup -ArgumentList '--silent', '--log', "$logs/setup.log" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id; throw 'Setup did not finish' }
+          if ($p.ExitCode) { Get-Content "$logs/setup.log" -ErrorAction SilentlyContinue; throw "Setup exited with $($p.ExitCode)" }
+          $root = "$env:LOCALAPPDATA/AgentBridgeApp"
+          $manifest = Get-Content "$root/current/sq.version" -Raw
+          if ($manifest -notmatch "<channel>$([regex]::Escape($target.Channel))</channel>") { throw 'Installed into another channel' }
+          $expected = [ordered]@{ 'current/AgentBridge.exe' = 'x64'; 'current/agent-bridge-host.exe' = 'x64'; 'current/agent-bridge-injector.exe' = 'x64'; 'current/agent-bridge-host-hook.exe' = 'x64'; 'Update.exe' = 'x86' }
+          foreach ($file in $expected.Keys) {
+            $machine = Get-PeMachine ([IO.File]::ReadAllBytes((Join-Path $root $file)))
+            if ($machine -ne $expected[$file]) { throw "$file is $machine, not $($expected[$file])" }
+          }
+          . ./build/app-notices.ps1
+          Write-AppDistributionEvidence -Publish "$env:RUNNER_TEMP/installer-input/publish" -Releases out/app/releases -Version $env:APP_VERSION -Runtime win-x64 -Installed "$root/current" -Out "$logs/distribution-evidence.json"
+          ./build/app-self-test.ps1 -Exe "$root/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
+          exit $LASTEXITCODE
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: ${{ !cancelled() }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the native installed-process evidence judge
+        if: ${{ !cancelled() }}
+        run: dotnet build tools/AgentBridge.Quality -c Release
+      - name: Check installed process exit cause
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-cause --evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
+      - name: Stage named installed self-test text, never dumps or archives
+        if: always()
+        id: installed-selftest-text
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'selftest'
+          $out = Join-Path $env:RUNNER_TEMP 'public-installed-selftest'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          $utf8 = [Text.UTF8Encoding]::new($false, $true)
+          function Read-DiagnosticText([string]$path) {
+            $file = Get-Item -LiteralPath $path
+            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
+            }
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
+            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
+            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
+              throw 'Binary diagnostic input refused'
+            }
+            return $text
+          }
+          foreach ($name in 'installer-input.json', 'installed/result.json', 'installed/app-exit-cause.json', 'installed/app.stderr.log', 'installed/app.log', 'installed/setup.log', 'installed/distribution-evidence.json', 'installed/app-crash-analysis.txt') {
+            $path = Join-Path $source $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $text = Read-DiagnosticText $path
+            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
+            $destination = Join-Path $out $name
+            New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
+            [IO.File]::WriteAllText($destination, $text, $utf8)
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
+        with:
+          name: full-app-installer-self-test-win-x64
+          path: ${{ runner.temp }}/public-installed-selftest
+          retention-days: 7
+
+  sign:
+    name: FULL app signing preparation (win-x64)
+    needs: [verify, app]
+    if: github.repository == 'danswett/agent-bridge' && github.ref == 'refs/heads/main' && vars.APP_SIGNING == 'true'
+    environment: signing
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      APP_VERSION: ${{ needs.verify.outputs.version }}
+      TESTED: ${{ needs.verify.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.tested }}
+          persist-credentials: false
+      - name: Isolate signing tools and build state
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Install job-local vpk
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'vpk'
+          dotnet tool install vpk --version 1.2.161 --tool-path $tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools | Add-Content $env:GITHUB_PATH
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: full-app-publish-win-x64-${{ env.APP_VERSION }}
+          path: out/app/publish
+      - name: Validate signing identity and regenerate tested commit's release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_ENDPOINT: ${{ vars.APP_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.APP_SIGNING_ACCOUNT }}
+          SIGNING_PROFILE: ${{ vars.APP_SIGNING_PROFILE }}
+          SIGNING_EKU: ${{ vars.APP_SIGNING_IDENTITY_EKU }}
+        run: |
+          . ./build/app-signing.ps1
+          Assert-AppSignerEku $env:SIGNING_EKU
+          New-AppSigningMetadata -Path "$env:RUNNER_TEMP/artifact-signing/metadata.json" -Endpoint $env:SIGNING_ENDPOINT -Account $env:SIGNING_ACCOUNT -CertificateProfile $env:SIGNING_PROFILE
+          ./build/release-notes.ps1 -Repository "${{ github.repository }}" -Commit $env:TESTED -Out out/app/notes.md
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.APP_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Pack and require timestamped publisher signatures, never rebuild or run the app
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_EKU: ${{ vars.APP_SIGNING_IDENTITY_EKU }}
+        run: ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime win-x64 -Out out/app -Release -PackOnly -DeltaFrom "https://github.com/${{ github.repository }}" -ReleaseNotes out/app/notes.md -AzureTrustedSignFile "$env:RUNNER_TEMP/artifact-signing/metadata.json" -RequireSignature -SignerEku $env:SIGNING_EKU
+      - name: End Azure signing session
+        if: always()
+        shell: pwsh
+        run: |
+          az logout
+          $logout = $LASTEXITCODE
+          az account clear
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          exit $logout
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-app-signed-win-x64-${{ env.APP_VERSION }}
+          path: out/app/releases
+          if-no-files-found: error
+          retention-days: 30
