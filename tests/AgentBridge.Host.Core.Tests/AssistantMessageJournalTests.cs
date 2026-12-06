@@ -185,17 +185,18 @@ public class AssistantMessageJournalTests
         Assert.DoesNotContain(journal.Read(id), r => r.TextHash == Hash("Child answer"));
     }
 
-    [Fact]
-    public void A_missing_turn_boundary_or_timestamp_is_not_proof()
+    [Theory, InlineData("unowned"), InlineData("undated"), InlineData("unhashable")]
+    public void A_missing_turn_boundary_timestamp_or_text_is_a_gap_that_keeps_the_known_turn_index(string unproven)
     {
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "events.jsonl");
         var logs = new List<string>();
-        Fixture.Append(path, Copilot.Assistant("Unowned answer", 1), Copilot.TurnStart(2),
-            "{\"type\":\"assistant.message\",\"data\":{\"content\":\"Undated answer\"}}");
+        var line = unproven switch { "unowned" => Copilot.Assistant("Unowned answer", 1), "undated" => "{\"type\":\"assistant.message\",\"data\":{\"content\":\"Undated answer\"}}", _ => Copilot.Event("assistant.message", new { content = 42 }, 3) };
+        string[] lines = unproven == "unowned" ? [line, Copilot.TurnStart(2)] : [Copilot.TurnStart(2), line];
+        Fixture.Append(path, [.. lines, Copilot.Assistant("Later", 4)]);
         using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), logs.Add);
         Read(path, f.Options(), journal, logs);
-        Assert.Empty(journal.Read("session"));
+        Assert.Equal([(0, Hash("Later"))], journal.Read("session").Select(r => (r.TurnIndex, r.TextHash)));
         Assert.Contains("assistant receipt journal: transcript-gap", logs);
     }
 

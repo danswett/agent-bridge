@@ -19,7 +19,7 @@ internal sealed class AssistantMessageJournal : IDisposable
     readonly Dictionary<string, Ledger> _sessions = new(StringComparer.Ordinal);
     readonly Action<string> _log;
     readonly Action<byte[]> _append;
-    readonly FileStream? _file;
+    readonly FileStream? _file, _lease;
     bool _failed;
 
     public AssistantMessageJournal(string path, Action<string> log)
@@ -28,6 +28,8 @@ internal sealed class AssistantMessageJournal : IDisposable
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            // Unix maps every shared FileShare to a shared flock, so only this exclusive lease keeps a second writer out.
+            _lease = new(path + ".lock", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
             _file = new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
             _file.Position = Math.Max(0, _file.Length - 1);
             if (_file.Length > 0 && _file.ReadByte() != '\n')
@@ -54,7 +56,7 @@ internal sealed class AssistantMessageJournal : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or DecoderFallbackException)
         {
-            _file?.Dispose();
+            try { _file?.Dispose(); } finally { _lease?.Dispose(); }
             log("assistant receipt journal: load-failed");
             throw;
         }
@@ -139,5 +141,5 @@ internal sealed class AssistantMessageJournal : IDisposable
         return new("Assistant receipt evidence is incomplete or inconsistent.");
     }
 
-    public void Dispose() => _file?.Dispose();
+    public void Dispose() { try { _file?.Dispose(); } finally { _lease?.Dispose(); } }
 }

@@ -12,12 +12,7 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
     bool _indexKnown;
     bool _failed;
 
-    public void Reset()
-    {
-        _observed.Clear();
-        (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true);
-        parser.Reset();
-    }
+    public void Reset() { _observed.Clear(); (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true); parser.Reset(); }
 
     public void Record(TranscriptRecord record) { _record = record; parser.Record(record); }
     public void Parse(ReadOnlyMemory<byte> line) { Observe(line); parser.Parse(line); }
@@ -48,10 +43,10 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
             if (kind == "assistant.turn_start") { _turnIndex++; return; }
             boundaryKnown = true;
             if (kind != "assistant.message") { return; }
-            if (!e.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
-                || !data.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String) { return; }
+            // A main-agent message whose text cannot be hashed is a gap too, but its turn is still known.
             if (!_indexKnown || _record is not { Start: >= 0 } record || _turnIndex < 0 || !e.TryGetProperty("timestamp", out var timestamp) || timestamp.ValueKind != JsonValueKind.String
-                || !timestamp.TryGetDateTimeOffset(out var at)) { Gap(indexLost: false); return; }
+                || !timestamp.TryGetDateTimeOffset(out var at) || !e.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+                || !data.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String) { Gap(indexLost: false); return; }
             journal.Record(session, _turnIndex, record.Start, content.GetString()!, at, deferFlush: true);
             _observed.Add(record.Start);
         }
