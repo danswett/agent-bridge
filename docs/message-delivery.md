@@ -121,8 +121,8 @@ Before reservation, the visible composer further bounds the batch using conserva
 sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
 A head larger than a readable visible composer is refused once, before reservation or typing, as
 `tooLargeToVerify` (#5875), and later items drain; an unreadable (zero) budget keeps it pending.
-When a target's composer last read too small for a new Lite offer, the composer is read again at send time; only that
-fresh readable read refuses the offer with that code (a widened window is delivered, an unreadable read leaves it pending).
+Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
+sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
 Nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
 footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working

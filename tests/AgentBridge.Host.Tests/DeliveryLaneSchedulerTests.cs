@@ -444,16 +444,13 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
     }
 
-    // #5876 review: a refusal at the first dispatch tick never reached a sender already told "pending". Only a fresh read refuses at Offer.
+    // #5876 review: a refusal at the first dispatch tick never reached a sender already told "pending". The sender's fresh read refuses at Offer.
     [Fact]
-    public async Task An_oversize_offer_is_refused_at_send_time_only_by_a_fresh_composer_budget()
+    public void An_oversize_offer_is_refused_at_send_time_only_by_a_readable_composer_budget()
     {
-        using var f = new Fake(dispatch: true) { ComposerBudget = 512 };
+        using var f = new Fake(dispatch: true);
         var sender = new DeliverySender("agent");
         var big = new string('x', 4096);
-        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "short", () => true);
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(512, f.Scheduler.ComposerBudget("target"));
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true).State);
         var refusedId = Guid.NewGuid();
         var refused = f.Scheduler.Offer(refusedId, "target", sender, big, () => true, composerBudget: 512);
@@ -461,10 +458,6 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal("tooLargeToVerify", f.Scheduler.Offer(refusedId, "target", sender, big, () => true).Code);
         Assert.DoesNotContain(f.Records, r => r.Header.Id == refusedId.ToString() && r.State == "enqueued");
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true, composerBudget: 8192).State);
-        Assert.Equal(8192, f.Scheduler.ComposerBudget("target"));
-        f.ComposerBudget = 0;
-        Assert.Equal(LaneResult.Waiting, await f.Next());
-        Assert.Null(f.Scheduler.ComposerBudget("target"));
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true, composerBudget: 0).State);
     }
 

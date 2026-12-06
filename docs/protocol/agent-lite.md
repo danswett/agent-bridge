@@ -298,8 +298,8 @@ this slice does not copy or enable that PR's target-lifecycle wiring.
 Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
 `laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
 other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
-the target's visible composer: at send time when the target's last readable composer was too small and a fresh read at
-send time confirms it, otherwise once at the first delivery attempt (a same-UUID replay then reads it). It is never retried, and later requests drain.
+the target's visible composer: at send time from a fresh read of that composer, or, when that read was unreadable or the window
+shrank after it, once at the first delivery attempt (a same-UUID replay then reads it). It is never retried, and later requests drain.
 Invalid identities/UUID collisions never overwrite the admitted request.
 An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
 same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.

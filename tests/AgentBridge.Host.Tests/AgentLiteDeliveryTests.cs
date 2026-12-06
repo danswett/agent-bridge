@@ -32,6 +32,8 @@ public sealed class AgentLiteDeliveryTests
     }
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Req = "22222222-2222-2222-2222-222222222222";
     static readonly string[] EmptyBox = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"];
+    // What a screen read sees for EmptyBox: the same empty composer, roomy enough for any ReplyText-sized send (#5876 reads it at send time).
+    static readonly string[] RoomyEmptyBox = [EmptyBox[0], .. ComposerOf(204, 89)];
 
     // Synthetic isolation keeps delivery-mechanism tests separate from production launch-record admission.
     sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector, ILiteLaunches
@@ -152,7 +154,7 @@ public sealed class AgentLiteDeliveryTests
         {
             OnReadScreen?.Invoke();
             if (Interlocked.Increment(ref reads) == 2) { ReplyScreenRead.TrySetResult(); }
-            return Task.FromResult(new ConsoleScreen(ComposerScreen ?? Rows, null));
+            return Task.FromResult(new ConsoleScreen(ComposerScreen ?? (Rows == EmptyBox ? RoomyEmptyBox : Rows), null));
         }
     }
     static VerifiedEnvelope Envelope(string text, string request = Req, string target = Target, string sender = "SENDER", string session = "sess-9")
@@ -320,7 +322,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(lane.HasPending(Target));
     }
 
-    static string[] BackgroundScreen(string footer) => [new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
+    // Rows above keep the viewport realistic: a lane send reads the composer budget from the screen's height (#5876).
+    static string[] BackgroundScreen(string footer) => [.. Enumerable.Repeat("", 40), new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
 
     [Theory]
     [InlineData(1, 0, "Waiting for background agents")]
@@ -1303,32 +1306,55 @@ public sealed class AgentLiteDeliveryTests
         public void Dispose() => Journal.Dispose();
     }
 
-    // #5876 review: the sender kept its first "pending" after the lane refused the head. A send the last read says cannot fit reads the
-    // composer again and is refused at once with the code; a widened window is read and delivered, never refused from the old size.
+    static string[] ComposerOf(int width, int height) => [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
+        "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]];
+
+    // #5876 review: the sender kept its first "pending" after the lane refused the head, and a cached size missed a target never read
+    // before. The first oversize send to a cold target reads the composer and is refused at once with the code; nothing is queued or typed.
     [Fact]
-    public async Task An_oversize_lane_message_carries_tooLargeToVerify_on_the_LiteDeliver_wire()
+    public async Task The_first_oversize_send_to_a_cold_target_is_refused_tooLargeToVerify_at_send_time()
     {
-        const string late = "33333333-3333-3333-3333-333333333333", wide = "44444444-4444-4444-4444-444444444444";
-        static string[] Screen(int width, int height) => [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
-            "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]];
-        var f = new Fixture { ComposerBudget = 600, ComposerScreen = Screen(64, 13) }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { ComposerBudget = 600, ComposerScreen = ComposerOf(64, 13) }; f.Launch(LaunchProtocol.Ask);
         var reads = 0; f.OnReadScreen = () => reads++;
         using var r = new LaneRig(f);
         var big = new string('x', 2000);
-        Assert.Equal(LiteKind.Pending, (await r.Send(big)).Outcome);
-        Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
-        var replayed = await ((ILiteReplayQuery)r.Deliver).QueryAsync(Envelope(big), big, default);
-        Assert.Equal((LiteKind.Refused, "tooLargeToVerify"), (replayed.Outcome, replayed.Code));
-        Assert.Equal(600, r.Lane.ComposerBudget(Target));
-        var refused = await r.Send(big, late);
-        Assert.Equal(1, reads);
+        var refused = await r.Send(big);
         Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
-        Assert.DoesNotContain(r.Records, record => record.Header.Id == late && record.State == "enqueued");
-        (f.ComposerBudget, f.ComposerScreen) = (4000, Screen(204, 23));
+        Assert.Equal(1, reads);
+        Assert.DoesNotContain(r.Records, record => record.Header.Id == Req && record.State == "enqueued");
+        Assert.Equal("tooLargeToVerify", (await r.Send(big)).Code);
+        Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+    }
+
+    // A window that shrank since the last delivery is read afresh and refuses at send time; one widened again delivers, never refused from an old size.
+    [Fact]
+    public async Task A_shrunk_window_refuses_an_oversize_send_at_send_time_and_a_widened_one_delivers_it()
+    {
+        const string shrunk = "33333333-3333-3333-3333-333333333333", wide = "44444444-4444-4444-4444-444444444444";
+        var f = new Fixture { ComposerBudget = 4000, ComposerScreen = ComposerOf(204, 23) }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        var big = new string('x', 2000);
+        Assert.Equal(LiteKind.Pending, (await r.Send("hi")).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        (f.ComposerBudget, f.ComposerScreen) = (600, ComposerOf(64, 13));
+        var refused = await r.Send(big, shrunk);
+        Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
+        Assert.DoesNotContain(r.Records, record => record.Header.Id == shrunk && record.State == "enqueued");
+        (f.ComposerBudget, f.ComposerScreen) = (4000, ComposerOf(204, 23));
         Assert.Equal(LiteKind.Pending, (await r.Send(big, wide)).Outcome);
         Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
-        Assert.EndsWith("] " + big, Assert.Single(f.Typed).Text);
-        Assert.Equal(2, reads);
+        Assert.EndsWith("] " + big, f.Typed[^1].Text);
+    }
+
+    // An unreadable composer is not proof the text is too large: the send stays pending, as a zero budget waits in the lane.
+    [Fact]
+    public async Task An_unreadable_composer_never_refuses_a_send_at_send_time()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        f.OnReadScreen = () => throw new IOException("unreadable");
+        using var r = new LaneRig(f);
+        Assert.Equal(LiteKind.Pending, (await r.Send(new string('x', 2000))).Outcome);
     }
 
     [Fact]

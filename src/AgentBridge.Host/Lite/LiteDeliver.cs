@@ -173,9 +173,9 @@ public sealed class LiteDeliver(
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
-            // #5876: the first answer is all this sender hears. Where the composer last read too small for this message, read it again now:
-            // only that fresh read refuses (tooLargeToVerify) at Offer, so a widened window never does. Offer rechecks every fence after this await.
-            int? budget = lane.ComposerBudget(id) is { } known && FramedBytes(body.Principal, body.Request, laneBody) > known ? await ComposerBudgetAsync(pid, ct) : null;
+            // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (0) never does. Offer rechecks every fence after this await.
+            var budget = await ComposerBudgetAsync(pid, ct);
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
