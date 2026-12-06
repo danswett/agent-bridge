@@ -1218,6 +1218,8 @@ connector's Install button on a machine the dashboard drives.
   `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
   Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
   and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Package versions require nonempty dot-separated prerelease/build identifiers, preserved
+  as supplied.
   Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
   (exit 2) for invalid input. The command self-registers before global catalog option parsing;
   no app project, assembly, catalog, PowerShell, rename or network is needed. Existing

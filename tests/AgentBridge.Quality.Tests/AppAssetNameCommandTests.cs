@@ -31,6 +31,31 @@ public sealed class AppAssetNameCommandTests
         => Query(["name", "--channel", "win", "--type", type, option, value], 0, expected);
 
     [Theory]
+    [InlineData("0.1.600-beta..2")]
+    [InlineData("0.1.600-beta.")]
+    [InlineData("0.1.600-.beta")]
+    [InlineData("0.1.600+build..7")]
+    [InlineData("0.1.600+build.")]
+    [InlineData("0.1.600+.build")]
+    [InlineData("0.1.600-beta.2+build.")]
+    [InlineData("0.1.600-beta..2+build.7")]
+    public void Empty_prerelease_or_build_identifiers_return_the_safe_version_error(string version)
+    {
+        Query(["name", "--channel", "win", "--type", "Full", "--version", version],
+            2, "app-asset-name: error: invalid package version.");
+        Query(["name", "--channel", "win-arm64", "--type", "Delta", "--version", version],
+            2, "app-asset-name: error: invalid package version.");
+    }
+
+    [Theory]
+    [InlineData("win", "Full", "0.1.600-beta.2", "AgentBridgeApp-0.1.600-beta.2-full.nupkg")]
+    [InlineData("win-arm64", "Delta", "0.1.600+build.7", "AgentBridgeApp-0.1.600+build.7-win-arm64-delta.nupkg")]
+    [InlineData("win", "Delta", "0.1.600-beta-rc.2+build-id.7", "AgentBridgeApp-0.1.600-beta-rc.2+build-id.7-delta.nupkg")]
+    [InlineData("win-arm64", "Full", "0.1.600--+--", "AgentBridgeApp-0.1.600--+---win-arm64-full.nupkg")]
+    public void Nonempty_prerelease_and_build_identifiers_are_preserved_in_package_names(string channel, string type, string version, string expected)
+        => Query(["name", "--channel", channel, "--type", type, "--version", version], 0, expected);
+
+    [Theory]
     [InlineData("win", "AgentBridgeApp-0.1.600-full.nupkg", 0, "0.1.600")]
     [InlineData("win-arm64", "AgentBridgeApp-0.1.600-win-arm64-full.nupkg", 0, "0.1.600")]
     [InlineData("win", "AGENTBRIDGEAPP-0.1.600-FULL.NUPKG", 0, "0.1.600")]

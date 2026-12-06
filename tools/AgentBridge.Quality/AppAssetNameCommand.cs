@@ -82,7 +82,7 @@ internal static class AppAssetNameCommand
                 case "full":
                 case "delta":
                     var value = Need("--version");
-                    if (!Regex.IsMatch(value, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z",
+                    if (!Regex.IsMatch(value, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z",
                             RegexOptions.CultureInvariant))
                         throw new ArgumentException("invalid package version.");
                     asset = $"AgentBridgeApp-{value}{(selected == "win" ? "" : "-win-arm64")}-{type.ToLowerInvariant()}.nupkg";
