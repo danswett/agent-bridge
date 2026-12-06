@@ -107,10 +107,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
-        public bool InterruptPaste;
-        public bool InterruptSubmit;
-        public bool SubmitUnknown;
-        public bool FingerprintWrong;
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
@@ -151,11 +148,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                     return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
                 Text += send.Text;
                 if (InterruptPaste && send.Text.Length > 0)
-                {
-                    InterruptPaste = false; Text = send.Text[..12];
-                    return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")
-                    { TextWritten = 12, TextFingerprint = FingerprintWrong ? new string('0', 64) : InjectionResult.Fingerprint(Text), SubmitWritten = SubmitUnknown ? null : false });
-                }
+                {   InterruptPaste = false; Text = send.Text[..12]; return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")
+                    { TextWritten = 12, TextFingerprint = FingerprintWrong ? new string('0', 64) : InjectionResult.Fingerprint(Text), SubmitWritten = SubmitUnknown ? null : false }); }
                 if (send.Text.Length > 0)
                 {
                     evidence.Read("writing 0"); evidence.Read("wrote 0");
@@ -169,11 +163,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                 if (send.Submit != SubmitKey.None)
                 {
                     if (InterruptSubmit)
-                    {
-                        InterruptSubmit = false; evidence.Read("writing 0 enter");
-                        if (!SubmitUnknown) evidence.Read("fail partial 0");
-                        return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted")));
-                    }
+                    {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
+                        return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
                     Submits++;
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
