@@ -71,10 +71,25 @@ public class CiRunnerPoolTests
     {
         var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
         var pages = new[] {
-            new { runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
-            new { runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
+            new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
+            new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
         };
         Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)));
+    }
+
+    // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
+    // page, and a read that stopped early must not pass as the whole inventory.
+    [Theory]
+    [InlineData(2, false, "[1,2,3]")]
+    [InlineData(1, false, "[]")]
+    [InlineData(1, true, "[]")]
+    public void Eligible_runners_are_counted_across_every_page_and_a_missing_or_failed_page_stays_hosted(int pagesRead, bool fail, string expected)
+    {
+        var runners = Enumerable.Range(0, 101).Select(i => i is 0 or 50 or 100
+            ? Runner("ab-ci-main")
+            : Runner("ab-ci-main", status: i % 2 == 0 ? "offline" : "online", busy: i % 2 == 1)).ToArray();
+        var pages = runners.Chunk(100).Take(pagesRead).Select(page => new { total_count = 101, runners = page });
+        Assert.Equal(expected, RunPool("push", JsonSerializer.Serialize(pages), fail));
     }
 
     [Theory]
@@ -88,7 +103,7 @@ public class CiRunnerPoolTests
     public void A_runner_labelled_for_both_pools_disables_self_hosting_even_with_other_idle_capacity()
     {
         var labels = new[] { "self-hosted", "windows", "x64", "ab-ci", "ab-ci-main", "ab-ci-pr" }.Select(name => new { name });
-        var pages = JsonSerializer.Serialize(new[] { new { runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 2, runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
         Assert.Equal("[]", RunPool("pull_request", pages));
     }
 
@@ -106,7 +121,8 @@ public class CiRunnerPoolTests
             start.Environment["POOL_FAIL"] = fail ? "1" : "0";
             start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference = 'Stop'; function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; $env:POOL_PAGES }; & ([scriptblock]::Create($env:POOL_SCRIPT))" })
+                // Like gh, all pages come back as one JSON array only with --paginate --slurp.
+                "$ErrorActionPreference = 'Stop'; function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; if ('--paginate' -in $args -and '--slurp' -in $args) { $env:POOL_PAGES } }; & ([scriptblock]::Create($env:POOL_SCRIPT))" })
                 start.ArgumentList.Add(arg);
             using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
             var output = process.StandardOutput.ReadToEndAsync();

@@ -32,6 +32,11 @@ than that snapshot permits; the rest use `windows-latest`. A missing secret (Dep
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
+GitHub lists at most 100 runners per page, so the check reads every page
+([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
+when every page reports the same `total_count` and the runners read add up to it. A failed,
+malformed or missing page selects hosted instead of a partial count.
+
 This is admission from a snapshot, not an atomic runner lease: another run or a runner going offline
 after the check can still cause a queue. GitHub cannot change a queued job's `runs-on`; reruns keep it
 too. A new push/reopen checks again. After three days, the CI owner measures main queue p95
