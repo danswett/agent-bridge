@@ -1,0 +1,184 @@
+# Standing fleet launch permission by role
+
+Status: implementation plan for [5054](https://github.com/danswett/agent-bridge/issues/5054),
+December 1, 2026, Pacific. The 21:35 owner decision replaces per-process grants;
+the 21:40 amendment permits bounded lead succession, and the
+[21:45 correction](https://github.com/danswett/agent-bridge/issues/5054#issuecomment-7336111834)
+scopes it to stable seats within a role class. This document enables nothing.
+Runtime and UI wiring must land before the feature is described as available.
+
+## Machine-policy admission foundation (December 4 amendment)
+
+For the config-first cut, the receiving machine's default-off
+`agents.fleetRoleLaunch` supplies permission, lead classes and caps; account policy
+and seats are not prerequisites. `CheckMachine` uses authenticated recorded lead
+provenance and verified same-account fleet membership, permits builders/reviewers
+only, and audits the caller principal before admission. The existing account/seat
+decision is unchanged; successor launch is not enabled.
+
+This admission foundation activates no ingress and supplies no accounting store.
+Durable caps, replay fencing and audit-rotation compatibility must land separately
+before local and same-account remote launch/end activation through the existing
+own-peer envelope and receiving-machine checks. No live machine is enabled here.
+
+### First-grant accounting rebind prerequisite
+
+The first person-confirmed grant may coexist with role accounting. Accounting
+digests use the existing anchored, nonretaining launch-history stream. During
+first-grant rotation, the device-MACed rotation seal authenticates the retired
+launch bytes; completion copies their latest accounting digest and caller
+attribution into the new chain before removing the pending journal. Recovery
+requires matching retired bytes until completion, repairs a torn rebind or
+missing head, and never changes the accounting file. After completion, reopening
+needs the current digest, not the retired file. No new trust, key or ACL is added.
+
+This prerequisite supplies no accounting store or ingress. Role permission stays
+default-off; local, CLI and same-account remote activation remain gated on this
+rebind plus durable accounting, replay fencing and the existing dispatch gates.
+
+## Contract
+
+The person selects "Leads may launch and end builders and reviewers on fleet VMs".
+It is off by default. The person selects the lead-role set, concurrent sessions
+per receiving machine and launches per hour per caller. Caps are positive bounded
+integers, never unlimited. Only the person enables/disables it, changes role classes or
+raises caps. Existing host workspace, isolation, extra-argument, permissions,
+read-only, disk and exclusion checks continue to narrow it.
+
+Authority comes from the caller's recorded `coordinatorRole` class
+([4433](https://github.com/danswett/agent-bridge/pull/4433)), never its display name,
+prompt, requested role, script credential or a role supplied by the caller.
+Each class (Chief, Engineering lead, Quality lead, SRE) can have multiple stable
+seats, such as `quality-2` or `eng-lane-ci`, with one live holder per seat.
+The successor-stable role ID identifies a seat, not the class. Admission verifies
+the caller is that seat's current holder against the authoritative roster; a
+caller-selected seat is not authority.
+The source host authenticates the live session/process credential and records the
+principal and chain. For remote actions it attests those facts under its device
+identity. The receiver verifies same-account fleet-device membership, signed
+audience/action/request/payload binding, freshness and replay protection before
+using the attestation. A source must not sign a caller-selected role.
+
+Every receiving host rechecks the standing policy at admission and dispatch.
+An unknown policy, account, membership, process binding, role, cap state or audit
+is a refusal. Legacy agent and script paths must not bypass these checks.
+Workers get builder/reviewer roles, not lead authority or permission to answer
+questions, trust folders or change permissions. A successor inherits its recorded
+lead class, stable seat, lanes, open-PR custody and launch permission, not the
+predecessor's process credential. Every admitted lead seat holder has launch
+permission, subject to the per-caller and per-machine caps.
+
+## Durable accounting and audit
+
+Reuse `GateLaunchAudit`, durable request bindings, the existing launch pipeline,
+process-generation checks and stop safety checks. Under one receiver admission
+lock, reserve before dispatch; pending/uncertain reservations occupy live capacity.
+Only proven no-start or exact-process exit releases it. Hourly spend survives
+restart and is not refunded by ending a session. Clock rollback refuses admission.
+A duplicate request returns its recorded outcome, never another launch; a changed
+payload or principal refuses. Audit intent precedes every side effect; audit
+failure refuses or returns unconfirmed after a possible effect.
+
+Every launch/end audit includes the authenticated caller principal and chain.
+Successors additionally record predecessor, role class and stable seat lineage, for app/roster
+projection with [5040](https://github.com/danswett/agent-bridge/issues/5040).
+Refusals contain bounded reason codes, no prompt or credential.
+
+## Receiver authorization core
+
+`FleetRoleAuthorization.Check` evaluates grant-free `session.launch` and
+`fleet.end` authorization and writes an attributed authorization decision through
+`AgentAuditLog`. It intersects local/account role sets and caps, verifies the
+caller's exact recorded seat/subject binding and both devices' account membership,
+and refuses missing authority or an unwritable audit. End targets must be recorded
+builders/reviewers, not caller-asserted worker names; launch caps do not prevent
+ending workers. Fenced ended/unreachable predecessors permit a successor for an
+existing seat: any lead may replace Chief, Chief may replace other lead classes.
+The account authority supplies the exact Chief class identifier; no case-folded
+display-name inference is used.
+
+This is a decision core, NOT runtime admission. Its internal evidence records are
+never wire DTOs. The future trusted adapter must obtain `RecordedCoordinatorRole`
+from authenticated launch provenance, verify the live process/credential, read
+fresh person-authorized account policy/membership and reserve durable caller,
+machine and seat capacity atomically around the check. It must recheck at dispatch,
+bind replay outcomes and retain uncertain reservations. The snapshot alone proves
+none of those properties. A successful authorization audit is not a launch intent,
+reservation or proof of a launch/end. Existing runtime grant gates remain unchanged.
+Outgoing-holder handover, actual successor inheritance and app/roster projections
+remain separate work; no fleet-wide kill or launch availability is claimed.
+`CaptureLocal` binds the recorded lead role to the credential's exact process.
+It intentionally does not copy the legacy grant's depth-zero restriction:
+agent-launched lead successors must inherit role authority at nonzero depth.
+A worker's depth or requested role alone never establishes coordinator authority.
+Today's `RoleFor` still strips coordinator roles from agent launches, so actual
+depth-one successor inheritance remains unavailable until its separate slice.
+
+## Fleet-wide state and succession
+
+One switch in the app or phone revokes launch, end and successor authority.
+A receiver-local config flag or asynchronous best-effort fanout is insufficient
+proof of fleet-wide revocation. The runtime cutover requires an authenticated
+account-scoped policy/version read at dispatch; an offline or stale read refuses.
+Policy writes must require person authority, not merely a same-account host key.
+Do not silently enable a fallback when policy storage is unavailable.
+
+Successor requests name the predecessor's exact session and stable seat ID,
+matching its recorded class and seat. Chief-seat successors may be launched by
+any admitted lead. Other seat successors may be launched by an admitted Chief
+holder or that seat's outgoing holder itself. The predecessor must be ended,
+unreachable with authoritative fencing, or handing over. Silence is not proof of
+death. An account-wide compare-and-swap reservation/fence keyed by stable seat
+allows at most one pending successor and one active holder per seat; the outgoing
+holder loses that seat's acting authority before its successor becomes active.
+Other seats in the same class remain active and are never fenced by this transition.
+A crash or uncertain registration retains that seat's reservation until reconciled,
+never an automatic retry or a second successor.
+
+The person sets per-class lead-to-worker ratios and total-seat caps. Within those
+bounds, the Chief (or later placement controller) opens a seat when the ratio is
+exceeded and closes an idle seat when below it, without person intervention.
+Creating a new role class or raising ratios/caps remains person-only; succession
+reuses an existing seat, never creates one or bypasses its reservation.
+
+## Small ordinary PRs
+
+Each PR is fewer than 400 WHOLE added plus removed lines, including tests/docs.
+Use ordinary PRs, never native stack registration. Prefer independent foundations
+from fresh main; dependent runtime slices wait for their prerequisites or name an
+ordinary base-branch dependency explicitly. No builder arms or merges a PR.
+
+1. Policy foundation: strict default-off setting, bounded caps and lead-role
+   selections; parser tests. No authority or UI availability claimed.
+2. Account policy and kill: person-authenticated persisted/versioned account state,
+   app/phone setting and dispatch-time reads; storage/authorization tests.
+3. Receiver accounting: durable reservations, hourly/live caps, restart/replay and
+   audit failure tests, using existing launch/stop machinery.
+4. Local host admission: recorded role plus live credential; builder/reviewer
+   launches and safe fleet ends; negative authorization tests.
+5. Remote admission: source-host role attestation, receiver membership/binding,
+   replay and dispatch rechecks; fake-channel tests only.
+6. Lead succession: account-wide seat-fenced transition, inherited custody and
+   predecessor lineage; competing successors, stale holders, uncertain outcomes
+   and two seats of one class not fencing each other tested without agents.
+7. CLI and `slipgates-fleet` Host transport: versioned no-grant launch/end contract,
+   strict receipts, no HA fallback, no retry after uncertainty; mocked CLI tests.
+8. Cutover documentation: dated owner decision, superseded per-process grant
+   guidance, protocol/UI/accounting limits and deployment ordering.
+
+A foundation landing does not retire enforcement. Per-process documentation is
+historical only once the replacement admission is wired and tested; until then
+the current host may still refuse a no-grant request. Never remove the old guard
+before the replacement gate is reachable from every affected ingress.
+
+## Placement and verification
+
+Receiver admission runs on every receiving host, not a designated VM. A departing
+receiver launches/ends nothing; durable reservations are not transferred or reset.
+Account policy and successor fencing belong in authenticated relay-backed account
+records, not a repository, worktree, agent environment or machine-specific file.
+Unknown/unavailable records fail closed. No process credential is inherited.
+
+Use focused unit tests and fake clocks, launchers, process observations and channels.
+No live launches, test agent sessions, load tests, host configuration, deployment,
+credential repair or kill-switch changes are part of this assignment.

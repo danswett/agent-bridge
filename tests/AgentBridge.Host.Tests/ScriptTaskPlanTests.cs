@@ -40,6 +40,26 @@ public sealed class ScriptTaskPlanTests
         Assert.Contains($"<UserId>{Sid}</UserId>", plan.TaskXml);
     }
 
+    [Theory]
+    [InlineData(@"C:\Tools\run.exe")]
+    [InlineData(@"C:\Tools\script-run.exe.bak")]
+    public void A_launcher_with_a_different_executable_name_makes_no_plan(string launcher)
+    {
+        Assert.False(ScriptTaskPlan.TryCreate("dispatcher", Sid, launcher, Pwsh, Script, [], 5, out var plan, out var reason));
+        Assert.Null(plan);
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+    }
+
+    [Fact]
+    public void An_Entra_user_gets_a_logged_on_only_plan_with_the_same_user_and_pinned_files()
+    {
+        const string entraSid = "S-1-12-1-1234567890-2345678901-3456789012-4000000000";
+        var plan = Make(sid: entraSid);
+        Assert.Contains($"<UserId>{entraSid}</UserId>", plan.TaskXml);
+        Assert.True(ScriptTaskXml.LoggedOnOnly(plan.TaskXml));
+        Assert.Equal(plan.Files, ScriptTaskXml.ActionFiles(plan.TaskXml));
+    }
+
     [Fact]
     public void The_launcher_parses_the_planned_arguments_to_the_same_program_and_script_the_plan_pins()
     {

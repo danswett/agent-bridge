@@ -56,7 +56,7 @@ public static class HostOps
     public const string UpdateReport = "host.update.report";
     // The app is about to stop the host, or replace it with an update (#238): the host starts no
     // usage probe whose process would go with it for the next while, and says whether one is still
-    // running or in its grace. The app waits until none is before it stops the host. For the app
+    // running or in its grace. Ordinary Stop waits until none is before stopping the host. For the app
     // alone, like every management op. An older host answers "unknown op": it runs no such probe.
     public const string ProbeHold = "host.probes.hold";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
@@ -76,6 +76,8 @@ public static class HostOps
     public const string EnrollCode = "host.enroll.code";
     public const string EnrollFinish = "host.enroll.finish";
 }
+
+public sealed record HostStopRequest(bool AbandonUsageProbes = false);
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying.
 public sealed record UpdateDepartRequest(string Request);

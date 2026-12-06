@@ -77,7 +77,8 @@ public sealed class StandaloneHooksTests : IDisposable
             }
         }
         foreach (var link in links) { Directory.Delete(link); }
-        Directory.Delete(root, recursive: true);
+        // The exited hook's image can stay locked for a moment after the process is gone (#2558).
+        TempFolder.TryDelete(root, TimeSpan.FromSeconds(30));
     }
     static void Write(string path, string content)
     {
@@ -1743,6 +1744,105 @@ public sealed class StandaloneHooksTests : IDisposable
         Write(hook, "migrated hook");
         Write(MigratedPointer, "migrated pointer");
         new MigrationRecord { InstallationId = "legacy", BridgeHome = Legacy, State = "migrated", Hook = new(hook, MigratedPointer, true, true) }.Save(Profile);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Settings_Codex_setup_on_a_migrated_runtime_does_not_require_restart(bool repair)
+    {
+        Migrate();
+        if (repair) { await Setup.InstallAsync("codex", false, TextWriter.Null); }
+        var setup = Setup;
+        // Readiness checks must not replace the install's committed mode.
+        codex.OnList = () => Assert.Throws<InvalidOperationException>(() => setup.CheckInstall("claude"));
+        var service = new AgentSetupService(setup, () => null);
+        var notifications = new List<bool>();
+        service.Changed += () => notifications.Add(service.RestartRequired);
+
+        var result = await service.ApplyAsync(new AgentSetupRequest("codex", "install"));
+
+        Assert.True(result.Completed);
+        Assert.Contains("host keeps running", result.Detail);
+        Assert.False(result.RestartRequired);
+        Assert.False(service.RestartRequired);
+        Assert.Equal(new[] { false }, notifications);
+        Assert.True((bool?)Read(Owner("codex"))["setupCompleted"]);
+    }
+
+    [Fact]
+    public async Task Settings_migrated_Codex_removal_requires_restart_and_a_later_add_keeps_it_pending()
+    {
+        Migrate();
+        await Setup.InstallAsync("codex", false, TextWriter.Null);
+        var service = new AgentSetupService(Setup, () => null);
+
+        var removed = await service.ApplyAsync(new AgentSetupRequest("codex", "remove"));
+
+        Assert.True(removed.Completed);
+        Assert.True(removed.RestartRequired);
+        Assert.False(File.Exists(Owner("codex")));
+        var installed = await service.ApplyAsync(new AgentSetupRequest("codex", "install"));
+        Assert.True(installed.Completed);
+        Assert.True(installed.RestartRequired);
+        Assert.True(service.RestartRequired);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Settings_migrated_Codex_partial_failure_keeps_restart_pending_even_after_repair(bool throws)
+    {
+        Migrate();
+        var service = new AgentSetupService(Setup, () => null);
+        var notifications = new List<bool>();
+        service.Changed += () => notifications.Add(service.RestartRequired);
+        codex.FailPlugin = !throws;
+        DurableFile.BeforeCommit.Value = target =>
+        {
+            if (throws && target == Owner("codex") && File.Exists(target))
+            {
+                throw new OperationCanceledException("fixture interruption after registration");
+            }
+        };
+        try
+        {
+            if (throws)
+            {
+                await Assert.ThrowsAsync<OperationCanceledException>(() => service.ApplyAsync(new AgentSetupRequest("codex", "install")));
+            }
+            else
+            {
+                var failed = await service.ApplyAsync(new AgentSetupRequest("codex", "install"));
+                Assert.False(failed.Completed);
+                Assert.True(failed.RestartRequired);
+                Assert.Contains("incomplete", failed.Detail);
+            }
+        }
+        finally { DurableFile.BeforeCommit.Value = null; }
+
+        Assert.True(service.RestartRequired);
+        Assert.Equal(new[] { true }, notifications);
+        Assert.True(File.Exists(Owner("codex")));
+        Assert.Null(Read(Owner("codex"))["setupCompleted"]);
+        codex.FailPlugin = false;
+        var repaired = await service.ApplyAsync(new AgentSetupRequest("codex", "install"));
+        Assert.True(repaired.Completed);
+        Assert.True(repaired.RestartRequired);
+        Assert.True(service.RestartRequired);
+        Assert.Equal(new[] { true, true }, notifications);
+    }
+
+    [Fact]
+    public async Task Settings_fresh_Codex_setup_still_requires_restart()
+    {
+        var service = new AgentSetupService(Setup, () => null);
+
+        var result = await service.ApplyAsync(new AgentSetupRequest("codex", "install"));
+
+        Assert.True(result.Completed);
+        Assert.True(result.RestartRequired);
+        Assert.True(service.RestartRequired);
     }
 
     [Fact]

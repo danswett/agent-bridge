@@ -63,11 +63,13 @@ public static class DeliveryEnvelope
         var entries = new List<DeliveryEntry>();
         var console = new StringBuilder();
         var position = 0;
-        foreach (Match boundary in Boundary.Matches(turn))
+        var boundaries = new SortedSet<int>(Boundary.Matches(turn).Select(match => match.Index));
+        while (boundaries.Count > 0)
         {
-            if (boundary.Index < position) { continue; }
-            console.Append(turn.AsSpan(position, boundary.Index - position));
-            position = boundary.Index;
+            var boundary = boundaries.Min; boundaries.Remove(boundary);
+            if (boundary < position) { continue; }
+            console.Append(turn.AsSpan(position, boundary - position));
+            position = boundary;
             if (!TryHeader(turn, position, out var h, out var bodyStart)) { continue; }
             var nextBlank = turn.IndexOf("\n\n", bodyStart, StringComparison.Ordinal);
             var available = (nextBlank < 0 ? turn.Length : nextBlank) - bodyStart;
@@ -78,6 +80,11 @@ public static class DeliveryEnvelope
             {
                 if (console.Length > 0) { entries.Add(new(console.ToString())); console.Clear(); }
                 entries.Add(new(body, h));
+                // Terminal-safe batches replace line breaks with spaces. Only a verified
+                // exact-length predecessor may introduce another inline header.
+                var next = end;
+                while (next < turn.Length && turn[next] == ' ') { next++; }
+                if (next > end && turn.AsSpan(next).StartsWith("[ab:", StringComparison.Ordinal)) { boundaries.Add(next); }
             }
             else if (mismatch)
             {

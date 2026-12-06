@@ -73,8 +73,8 @@ if ((& $candidate -Runs @($new, $old)).sha -ne $live) { throw 'newest eligible S
 $new = Run 3 $live; $new.jobs[1].conclusion = 'skipped'
 if ((& $candidate -Runs @($old, $new)).sha) { throw 'older evidence replaced the latest run for a SHA' }
 # The two lanes (S2, #4104): the PWA jobs are in the FAST run today and move to the FULL run (full.yml, found by the commit's head_sha). A commit
-# deploys when plan, product (ubuntu-latest) and every PWA job passed, each in whichever lane holds it. Pages never deploys on a FAST run that lacks them.
-$fastNames = @('plan', 'product (ubuntu-latest)')
+# deploys when plan, all four Linux product shards and every PWA job passed, each in whichever lane holds it. Incomplete evidence never deploys.
+$fastNames = @('plan', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 2/4)', 'product (ubuntu-latest, 3/4)', 'product (ubuntu-latest, 4/4)')
 $pwaNames = @(Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -cnotin $fastNames })
 function LaneJobs([string]$sha, [string[]]$names) { @($names | ForEach-Object { @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' } }) }
 function LaneRun([int]$number, [string]$sha, [string[]]$names) { @{ run_number = $number; head_sha = $sha; event = 'push'; head_branch = 'main'; jobs = (LaneJobs $sha $names) } }
@@ -90,6 +90,21 @@ function Candidate($runs, [hashtable]$fullBySha) {
 }
 function FullRun([string]$sha, [string[]]$names, [string]$conclusion = 'success') { [pscustomobject]@{ Id = 77; Conclusion = $conclusion; jobs = (LaneJobs $sha $names) } }
 
+foreach ($shard in $fastNames | Where-Object { $_ -like 'product*' }) {
+    foreach ($fault in @('success', 'missing', 'failure', 'cancelled', 'skipped', 'in_progress')) {
+        $run = LaneRun 2 $head ($fastNames + $pwaNames)
+        if ($fault -eq 'missing') { $run.jobs = @($run.jobs | Where-Object name -ne $shard) }
+        elseif ($fault -eq 'in_progress') { ($run.jobs | Where-Object name -eq $shard).status = $fault }
+        else { ($run.jobs | Where-Object name -eq $shard).conclusion = $fault }
+        if ([bool](& $candidate -Runs @($run)).sha -ne ($fault -eq 'success')) { throw "Linux product shard fixture failed: $shard $fault" }
+    }
+}
+$historical = LaneRun 2 $head (@('plan', 'product (ubuntu-latest)') + $pwaNames)
+if ((& $candidate -Runs @($historical)).sha -ne $head) { throw 'historical unsharded product evidence was refused' }
+foreach ($extra in @('product (ubuntu-latest)', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 5/5)')) {
+    $run = LaneRun 2 $head ($fastNames + $pwaNames + $extra)
+    if ((& $candidate -Runs @($run)).sha) { throw "mixed, duplicate or extra product evidence deployed: $extra" }
+}
 $moved = LaneRun 2 $head $fastNames
 $got = Candidate @($moved) @{ $head = (FullRun $head $pwaNames) }
 if ($got.sha -ne $head -or @($got.jobs).Count -ne $fastNames.Count + $pwaNames.Count -or ($script:fullCalls -join ',') -ne $head) { throw 'a FAST run with the PWA jobs in the same commit''s FULL run was refused' }
@@ -135,7 +150,8 @@ function WorkflowGate(
     $runs, [string]$relation = 'identical', [string]$sha = $head, [switch]$Unreadable,
     [int]$TotalCount = 0, [switch]$AncestryError, [string]$Trigger = 'schedule',
     [switch]$NoCandidate, [string]$MainStatus = 'ahead', [switch]$MainError, [string]$AppAtRoot = 'true',
-    [switch]$FullLane, [switch]$NoFullRun, [string]$FullEvent = 'workflow_run', [string]$FullBranch = 'main'
+    [switch]$FullLane, [switch]$NoFullRun, [string]$FullEvent = 'workflow_run', [string]$FullBranch = 'main',
+    [switch]$MalformedHistory, [switch]$RollbackToolError
 ) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) "pages-gate-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $dir | Out-Null
@@ -145,10 +161,10 @@ function WorkflowGate(
     # The two lanes: the push run holds only plan and product; the PWA jobs are in the same commit's FULL run, found by head_sha (none with -NoFullRun).
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
-        $fastJobs = @($jobs | Where-Object { $_.name -in @('plan', 'product (ubuntu-latest)') })
+        $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
         $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
         $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
-            'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin @('plan', 'product (ubuntu-latest)') }) } }
+            'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }
     $historyPath = 'actions/workflows/pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100'
@@ -161,6 +177,7 @@ function WorkflowGate(
         "compare/$live...$sha" = @{ status = 'ahead'; files = @(@{ filename = 'pwa/index.html' }) }
         'pages' = @{ html_url = 'https://pages.invalid/' }
     }
+    if ($MalformedHistory) { $replies[$historyPath].total_count = '0' }
     foreach ($key in $fullReplies.Keys) { $replies[$key] = $fullReplies[$key] }
     $calls = [System.Collections.Generic.List[string]]::new()
     function gh {
@@ -172,13 +189,18 @@ function WorkflowGate(
         $replies[$path] | ConvertTo-Json -Depth 10 -Compress
     }
     function Invoke-RestMethod($Uri, $Headers) { if ($Uri -ne $configUri) { throw "unexpected site request: $Uri" }; 'APP_VERSION = "' + $siteVersion + '"' }
+    $snapshotPath = Join-Path $dir 'rollback history.json'
+    function New-TemporaryFile { New-Item -ItemType File -Path $snapshotPath }
+    if ($RollbackToolError) { function dotnet { $global:LASTEXITCODE = 3 } }
     Push-Location $root
     try {
         $env:GITHUB_EVENT_NAME = $Trigger; $env:GITHUB_REPOSITORY = 'example/repo'; $env:GITHUB_RUN_ID = '1'; $env:APP_AT_ROOT = $AppAtRoot
         $env:GITHUB_OUTPUT = Join-Path $dir 'output'; $env:GITHUB_STEP_SUMMARY = Join-Path $dir 'summary'
         New-Item -ItemType File -Path @($env:GITHUB_OUTPUT, $env:GITHUB_STEP_SUMMARY) | Out-Null
         $step = Join-Path $dir 'gate.ps1'; Set-Content -LiteralPath $step -Value ($block.Groups[1].Value -replace '(?m)^          ', '')
-        & $step
+        try { & $step } finally {
+            if (Test-Path -LiteralPath $snapshotPath) { throw 'the rollback snapshot was not removed' }
+        }
         $output = @(Get-Content $env:GITHUB_OUTPUT); $decision = @($output | Where-Object { $_ -match '^deploy=(true|false)$' })
         if ($decision.Count -ne 1 -or @($calls | Where-Object { -not $replies.ContainsKey($_) }).Count) { throw 'the gate must emit exactly one decision using only mocked APIs' }
         $summary = @(Get-Content $env:GITHUB_STEP_SUMMARY)
@@ -219,6 +241,10 @@ if ((WorkflowGate @($manual, $resume)) -ne 'skip') { throw 'pending resume clear
 $manual.status = 'queued'; $manual.conclusion = $null
 if ((WorkflowGate $manual) -ne 'skip') { throw 'pending rollback did not hold the fence' }
 if ((WorkflowGate @() -Unreadable) -ne 'skip') { throw 'unreadable history cleared the rollback fence' }
+if ((WorkflowGate @() -MalformedHistory) -ne 'skip') { throw 'malformed history cleared the rollback fence' }
+$refused = $false
+try { WorkflowGate @() -RollbackToolError | Out-Null } catch { $refused = $_.Exception.Message -eq 'pages-rollback-evaluation-failed' }
+if (-not $refused) { throw 'an unexpected native rollback exit did not fail the gate' }
 if ((WorkflowGate $manual -AncestryError) -ne 'skip') { throw 'failed ancestry lookup cleared the rollback fence' }
 if ((WorkflowGate @($resume) -TotalCount 101) -ne 'skip') { throw 'truncated history cleared the rollback fence' }
 if ((WorkflowGate @()) -ne 'deploy') { throw 'a history with no rollback in it held the deploy (no rollback was ever made, #4369)' }
@@ -240,40 +266,6 @@ if ((WorkflowGate @() -NoFullRun) -ne 'skip') { throw 'Pages deployed on the FAS
 if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch) -ne 'deploy') { throw 'a by-hand FULL run on main at the commit did not deploy' }
 if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch -FullBranch topic) -ne 'skip') { throw 'a by-hand FULL run on a BRANCH deployed a branch''s PWA' }
 if ((WorkflowGate @() -Trigger workflow_dispatch -NoCandidate) -ne 'deploy') { throw 'manual dispatch must remain available without automatic CI evidence' }
-# The rollback fence itself (#4369): held only while a rollback has no later successful resume; an unreadable or truncated history holds, and says so loudly.
-$rollbackScript = Join-Path $PSScriptRoot 'pages-rollback.ps1'
-function Fence($runs, [int]$total = -1, [switch]$Unreadable) {
-    if ($Unreadable) { return (& $rollbackScript -Unreadable) }
-    & $rollbackScript -Runs @($runs) -TotalCount $(if ($total -ge 0) { $total } else { @($runs).Count })
-}
-function ExpectFence($name, $state, $held, $reason, $loud) {
-    if ($state.held -ne $held -or $state.reason -ne $reason -or $state.loud -ne $loud) { Write-Host "FAIL: $name -> held $($state.held), $($state.reason), loud $($state.loud)"; $script:failures++ }
-}
-$old = @{ head_sha = $head; display_title = 'Pages'; status = 'completed'; conclusion = 'success'; event = 'workflow_dispatch'; head_branch = 'main'; created_at = '2026-11-07T10:50:00Z' }
-$rollbackRun = @{ head_sha = $head; display_title = 'Pages rollback'; status = 'completed'; conclusion = 'success'; event = 'workflow_dispatch'; head_branch = 'main'; created_at = '2026-11-11T18:00:00Z' }
-$resumeRun = $rollbackRun.Clone(); $resumeRun.display_title = 'Pages resume'; $resumeRun.created_at = '2026-11-11T19:00:00Z'
-ExpectFence 'empty history' (Fence @()) $false 'no-rollback' $false
-ExpectFence 'only manual runs from before the rollback run names' (Fence @($old, $old)) $false 'no-rollback' $false
-ExpectFence 'a rollback without a resume' (Fence @($rollbackRun)) $true 'rollback-active' $false
-ExpectFence 'a rollback then a resume' (Fence @($rollbackRun, $resumeRun)) $false 'rollback-resumed' $false
-ExpectFence 'a resume then a newer rollback' (Fence @($resumeRun, ($rollbackRun.Clone() | ForEach-Object { $_.created_at = '2026-11-12T00:00:00Z'; $_ }))) $true 'rollback-active' $false
-ExpectFence 'unreadable history' (Fence @() -Unreadable) $true 'rollback-history-unavailable' $true
-ExpectFence 'truncated history with no rollback in what was read' (Fence @($old) 101) $true 'rollback-history-truncated' $true
-if ((Fence @($rollbackRun) 101).reason -ne 'rollback-active') { Write-Host 'FAIL: a rollback in a truncated history is still an active rollback'; $failures++ }
-$missingTotal = & $rollbackScript -Runs @()
-if (-not ($missingTotal.held -eq $true -and $missingTotal.loud -eq $true -and $missingTotal.reason -ceq 'rollback-history-unavailable')) { Write-Host "FAIL: a missing TotalCount must hold loudly -> held $($missingTotal.held), $($missingTotal.reason), loud $($missingTotal.loud)"; $failures++ }
-
-# An explicit TotalCount that is no count of runs holds loudly too (#4425): it used to coerce to 0 and open the fence.
-foreach ($bad in @($null, '', -1, 'abc', 1.5)) {
-    $state = try { & $rollbackScript -Runs @() -TotalCount $bad 3>$null } catch { @{ held = 'threw'; reason = $_.Exception.Message; loud = $null } }
-    ExpectFence "TotalCount $(if ($null -eq $bad) { 'null' } else { "'$bad'" })" $state $true 'rollback-history-unavailable' $true
-}
-ExpectFence 'a TotalCount read from JSON (a long)' (& $rollbackScript -Runs @() -TotalCount ([long]0) 3>$null) $false 'no-rollback' $false
-# No rollback is no warning on every 5-minute gate run, nor a line in the gate's summary (#4425): the gate prints the reason once.
-$summaryFile = New-TemporaryFile; $savedSummary = $env:GITHUB_STEP_SUMMARY; $env:GITHUB_STEP_SUMMARY = $summaryFile.FullName
-try { $streams = @(& $rollbackScript -Runs @() -TotalCount 0 3>&1) } finally { $env:GITHUB_STEP_SUMMARY = $savedSummary }
-$warned = @($streams | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }); $noted = @(Get-Content $summaryFile.FullName); Remove-Item $summaryFile.FullName
-if ($warned.Count -or $noted.Count) { Write-Host "FAIL: no rollback must print nothing itself -> warnings $($warned.Count), summary '$($noted -join ' | ')'"; $failures++ }
 Write-Host $(if ($failures) { "pages gate: $failures failed" } else { 'pages gate: ok' })
 # Last, always (PagesGateScriptTests pins it): #4370's first head lost this tail, and the file then passed whatever it found.
 if ($failures) { exit 1 }

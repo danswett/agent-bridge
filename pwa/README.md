@@ -30,6 +30,11 @@ once, and shows each machine's updates with Check, Install and Check all, per
 [v1-update.md](../docs/protocol/v1-update.md).
 Larger files come next.
 
+On hosts offering `sessions.window.show`, a session's Details includes **Show window**.
+It shows that console on its host machine, not in the browser; stale sessions cannot
+be acted on. The status reports connection failures, refusals and windows that became
+visible but could not take foreground focus. No terminal output is streamed.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
@@ -168,6 +173,7 @@ a session panel in full (agent, the whole folder path, the repository root it ap
 agent's own warning); with `launch.trust` and where the machine allows it (`answerable`), Trust
 and Quit answer it with `launch.trust.answer` and a command this device signs for that choice.
 Otherwise it says to answer at the machine, and how to allow it there (or approve this device).
+A launch left waiting (`wasAskingAt`) says only that, with the machine and when it was asking, and offers no answer.
 A machine that does not take launches now (read-only, agent-ha-bridge) still shows a waiting
 question, read-only. It is asked for one again when it reconnects, and on updates at most every
 30 seconds. With every machine shown it is offered only when no machine takes launches, and then
@@ -479,6 +485,10 @@ not sent, the files stay, and Send starts over); a blob already sealed for a rep
 not go is reused, so only what is missing is sent again. A relay refusal (over the daily
 allowance, too many at once, too large) says so in words and keeps the file in the box.
 Small files keep to the channel even then: nothing is stored, and nothing extra can fail.
+The host's 100 MiB limit also caps an advertised larger limit. If the relay's limit falls
+after a file was picked, Send reports the new limit before requesting a new upload.
+A retry with a reusable blob still asks the machine to acknowledge the attachment,
+even if the relay's limit has since fallen.
 
 Without the blob store, each file is at most 256 KiB. An image over that, as most phone
 photos and screenshots are, is redrawn as a JPEG at most 2048 px on a side, then smaller,
