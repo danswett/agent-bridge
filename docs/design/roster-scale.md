@@ -139,3 +139,26 @@ Discovery-index regressions compare all four roles and every supported state wit
 a linear oracle over 1,500 sessions on ten machines, including incomplete/offline
 neighbors and both name gates. Twenty bounded authenticated/audited discovery
 samples assert p95 <300 ms; they exclude transport and live hosts.
+
+### Relay-local read miss accounting (first slice of 5563)
+
+The relay-local `RelayFleetRoster` now counts whole-view and exact-ID reads,
+including captured messaging-connection reads, in one process-memory counter per
+reader. Each miss writes one `roster read miss read=<count> cause=<fixed-code>`
+host-log line; it contains no account, machine, session, message or exception text.
+Causes distinguish disconnection, unavailable/invalid publication, account or
+connection change, pending publication, membership change, cancellation, timeout
+and read failure. A late completion-fence refusal charges the
+original read at most once. Existing returned rows and refusal behavior stay intact.
+An invalid-record cause applies only to the connection and registry snapshot that
+failed; a reset or new connection reads as unavailable. Pin refusals charge the original read,
+but consumer result-building failures do not.
+
+`RosterSloMeasurements` uses the same counter and five-nines budget arithmetic.
+Zero observations are unknown, not a passing SLO; at 100,000 reads one miss
+exhausts the budget. These counters reset with the reader/process, not a durable
+fleet-wide production window. The remainder of
+[5563](https://github.com/danswett/agent-bridge/issues/5563) is truncated/expired
+publication accounting, consumer-level
+incorrect/timeout accounting outside this relay-local boundary and a production
+availability-window/export check; this slice claims none of them.
