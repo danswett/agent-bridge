@@ -82,20 +82,21 @@ public sealed class AgentLiteDeliveryTests
             ProcessKnown = processKnown; Launches = new(ProcessOf, folder, key);
             Changed += (_, _) => Launches.Prune();
         }
-        public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null, LaneNoticeSink? notices = null) => new([
+        public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null, LaneNoticeSink? notices = null, FleetTargetGate? fleet = null) => new([
             new ForcedAskGate(this),
             new AllowlistedAllTargetsGate(Launches, () => new AgentMessagingSettings
             {
                 Remote = Remote,
                 AllowAllTargets = AllowAllTargets,
                 AllowAllTargetSessions = AllowAllTargetSessions
-            })
+            }),
+            .. new[] { fleet }.OfType<IReplyTargetGate>()
         ], this, this, this, Log.Add, Clock, id =>
         {
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { FleetFence = fleet is null ? null : (id, machine) => fleet.Fence(id, machine, () => true), Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -162,6 +163,21 @@ public sealed class AgentLiteDeliveryTests
     }
 
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
+
+    // Relay A: a fleet target's message is authorized again once the typing slot is held: a sender dropped from the roster or a replaced
+    // target process while it waited types nothing. No launch-log entry here, so only the fleet gate and its fence can admit it.
+    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced")]
+    public async Task A_waiting_fleet_message_is_authorized_again_just_before_keys_go(string change)
+    {
+        var (signed, host) = FleetTargetGateTests.Serving(new World());
+        var f = new Fixture(); var roster = signed;
+        var targets = new FleetTargets(f.ProcessOf, (started, process) => process.StartedAt == started.StartedAt);
+        targets.Launched(Target, new(f.ProcessId, f.ProcessAt));
+        f.OnWait = _ => { if (change == "dropped") { roster = null; } else if (change == "replaced") { f.ProcessAt = f.ProcessAt.AddTicks(1); } };
+        var sent = await f.Build(fleet: new FleetTargetGate(targets, () => roster)).DeliverAsync(Envelope("hi", sender: host), "hi", default);
+        Assert.Equal((change == "unchanged", change == "unchanged" ? 1 : 0), (sent.Typed, f.Typed.Count));
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await f.Build().DeliverAsync(Envelope("hi", Guid.NewGuid().ToString(), sender: host), "hi", default));
+    }
     static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false,
         Func<SessionProcess, bool>? processEnded = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,

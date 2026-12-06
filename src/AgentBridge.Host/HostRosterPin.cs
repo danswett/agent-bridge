@@ -52,6 +52,7 @@ public sealed partial class HostRosterReader
             RefreshPin();
             check = UpdateCore(relay, account);
             pinReadbackFailed = (pin is not null || problem is not null) && check.Outcome != "verified";
+            if (pin is not null && Verified is not null && check.Outcome == "verified") { verifiedAt = clock(); }
         }
         Changed?.Invoke();
         return check;
@@ -74,6 +75,19 @@ public sealed partial class HostRosterReader
             if (pin is null && problem is null) { return null; }
             return problem is null && account is not null && pin?.Account == account && Verified?.Account == account ? Verified
                 : throw new InvalidOperationException("refused: this host's pinned device roster is unreadable, another account's or not yet verified");
+        }
+    }
+
+    TimeSpan? verifiedAt;
+
+    // Pinned, and verified within maxAge (relay A's fleet targets): a roster that has not verified recently refuses like an unverified one.
+    internal RosterVerifier? Fresh(string? account, TimeSpan maxAge)
+    {
+        lock (sync)
+        {
+            var verified = Pinned(account);
+            return verified is null || verifiedAt is { } at && clock() - at <= maxAge ? verified
+                : throw new InvalidOperationException("refused: this host's pinned device roster has not verified recently");
         }
     }
 

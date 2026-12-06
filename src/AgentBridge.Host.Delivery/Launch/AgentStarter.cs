@@ -77,6 +77,9 @@ public interface IAgentStarter
     // which may start the agent's own binary); null when that cannot be told, as when the
     // process started has gone.
     bool? Owns(Started started, int processId) => null;
+    // Owns for fleet reply authority (relay A): the session's process at its exact creation time, no tolerance and no unread time
+    // anywhere in the walk; unreadable is null.
+    bool? OwnsExactly(Started started, Started process) => null;
 }
 
 // The agent inherits this process's token, desktop and environment, so this host must itself
@@ -228,7 +231,18 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         finally { CloseHandle(process); }
     }
 
-    public bool? Owns(Started started, int processId)
+    public bool? Owns(Started started, int processId) => Walk(started, processId, strict: false);
+
+    // Running allows a second and an unread time, so a recycled id could pass: the started process and the session's process must each
+    // hold their exact creation time before and after the walk, and every process walked must have a readable one.
+    public bool? OwnsExactly(Started started, Started process)
+    {
+        bool? Ends() => Exactly(started) is not true and var root ? root : Exactly(process) == true ? true : null;
+        return Ends() is not true and var before ? before : Walk(started, process.ProcessId, strict: true) is not true and var own ? own : Ends();
+    }
+    static bool? Exactly(Started started) => CreatedAt(started.ProcessId) is { } at ? at == started.StartedAt : null;
+
+    bool? Walk(Started started, int processId, bool strict)
     {
         if (!Running(started)) { return null; }
         var parents = Parents();
@@ -241,6 +255,7 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             if (!parents.TryGetValue(current, out var parent) || parent == 0 || parent == current) { return false; }
             // An id recycled since: a parent cannot have started after its child.
             var parentCreated = CreatedAt(parent);
+            if (strict && (created is null || parentCreated is null)) { return null; }
             if (created is { } c && parentCreated is { } pc && pc > c) { return false; }
             (current, created) = (parent, parentCreated);
         }

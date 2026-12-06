@@ -633,6 +633,26 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     // (so the session opens idle), found past the resume list's length, with what the machine no
     // longer offers left to its defaults, and never Allow all for a session started by hand, whatever
     // the machine's default.
+    // Relay A: Home Assistant's launch path notes a fleet target with the process it started; a person's device launch, a verification
+    // launch and a restore never do.
+    [Fact]
+    public async Task Only_a_home_assistant_launch_notes_a_fleet_target_with_the_process_it_started()
+    {
+        const string Restored = "79797979-7979-4979-8979-797979797979";
+        Resumable(Restored, app, "Restored");
+        var launcher = Launcher(Config());
+        var (fleet, started) = (new List<(string, Started)>(), new List<Started>());
+        starter.AfterStart = s => { lock (started) { started.Add(s); } };
+        launcher.FleetTargetStarted += (id, s) => { lock (fleet) { fleet.Add((id, s)); } };
+        LaunchRequest Ask() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "API" };
+        var ha = await launcher.LaunchAsync(Ask(), "home-assistant");
+        var restored = await launcher.ResumeAsync(new ResumeAsk(Restored, AgentKind.Copilot, null, RestoreRecorder.RestorePrincipal));
+        var verified = await launcher.LaunchVerificationAsync(Ask(), "device-1");
+        var plain = await launcher.LaunchAsync(Ask(), "device-1");
+        Assert.All([ha, restored, verified, plain], r => Assert.Equal(LaunchOutcome.Started, r.Outcome));
+        lock (fleet) { Assert.Equal([(ha.Session!, started[0])], fleet); }
+    }
+
     [Fact]
     public async Task A_restore_resumes_idle_with_no_prompt_and_never_gives_a_session_started_by_hand_allow_all()
     {

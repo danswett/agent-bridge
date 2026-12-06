@@ -324,6 +324,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // launch call, never a request field. The owner record keeps only an agent principal.
     public event Action<string, string>? SessionOwned;
 
+    // Relay A: the same moment, only for a session Home Assistant's launch path, a fleet launch or an agent under a grant started (never
+    // a person's app or PWA launch, a restore or a verification launch), with the process the launch started. Raised by this host alone.
+    public event Action<string, Started>? FleetTargetStarted;
+    public bool? OwnsFleetTarget(Started started, Started process) => starter.OwnsExactly(started, process);
+
     // A launch already answered Unconfirmed (its window not seen ready in time) whose window is seen
     // ready later, while it is still followed: the restore record counts and shows it restored then
     // (#780). Raised once per launch; a handler that throws costs only itself.
@@ -1474,7 +1479,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     {
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
-                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal };
+                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal,
+                            FleetTarget = !restoring && (agentPrincipal is not null || principal == "home-assistant") };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -1980,10 +1986,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null)) { return; }
+        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && FleetTargetStarted is null)) { return; }
         p.NotedId = id;
         try { SessionStarted?.Invoke(id, p.Launched); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
+        try { if (p.FleetTarget) { FleetTargetStarted?.Invoke(id, p.Started); } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the fleet-target registry could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionOwned?.Invoke(id, p.Principal); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
     }
@@ -2357,6 +2365,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public string? Reservation { get; } = reservation;
         public LaunchedWith Launched { get; } = launched;
         public Action<string>? AuditRegistered;
+        public bool FleetTarget { get; init; }
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
         // The question in the last window that could be read, and when: said when following ends (#4742).

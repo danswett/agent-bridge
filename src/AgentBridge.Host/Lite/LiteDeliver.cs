@@ -44,6 +44,8 @@ public sealed class LiteDeliver(
     internal BusyQueueWatcher? Watcher { get; init; }
     // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
     internal LaneNoticeSink? Notices { get; init; }
+    // Relay A: a fleet target's own recheck (same process, sender still a serving host), asked with the target fence after the slot.
+    internal Func<string, string, Func<bool>>? FleetFence { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
@@ -147,6 +149,7 @@ public sealed class LiteDeliver(
         if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
+        if (stillAllowed is { } listed && FleetFence?.Invoke(id, body.Principal.Machine) is { } fleet) { stillAllowed = () => listed() || fleet(); }
         var allowed = await AllowedAsync(envelope, id);
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }

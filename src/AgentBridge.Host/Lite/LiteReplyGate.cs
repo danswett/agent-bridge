@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
@@ -5,6 +6,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Lite;
@@ -51,12 +53,17 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<RosterVerifier?>? roster = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
-        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
+        // Only the host raises FleetTargetStarted, from its own launch path; nothing a caller or session sends sets it.
+        var fleet = new FleetTargets(id => LiveProcess(source, id), launcher.OwnsFleetTarget);
+        launcher.FleetTargetStarted += fleet.Launched;
+        source.Changed += (_, change) => { if (change.Kind == SessionChangeKind.Removed) { fleet.Forget(change.Id); } };
+        var fleetGate = new FleetTargetGate(fleet, roster ?? (() => null));
+        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings), fleetGate];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
@@ -70,7 +77,7 @@ public static class LiteComposition
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { FleetFence = (id, machine) => fleetGate.Fence(id, machine, () => modeOn() && fenceSettings().RemoteEnabled), Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
@@ -143,5 +150,64 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
         return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
             && settings.RemoteEnabled
             && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets && settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)));
+    }
+}
+
+// Relay A (owner, Nov 20 12:37 PT): sessions this host started for Home Assistant's launch path, a fleet launch or an agent under a grant.
+// In memory only, so a host restart forgets them. An entry is the exact session id and the process LaunchService started for it: only that
+// process at its exact creation time, or one under it (an npm shim's cmd.exe starts the agent), is it. Unreadable refuses and keeps the
+// entry; a known other process ends it. A late note for an older process never replaces a newer one.
+public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Started, Started, bool?> owns)
+{
+    readonly ConcurrentDictionary<string, Started> entries = new(StringComparer.Ordinal);
+
+    public void Launched(string session, Started started) =>
+        entries.AddOrUpdate(session, started, (_, held) => held.StartedAt > started.StartedAt ? held : started);
+
+    // A removed session is never a fleet target again, even if a person brings the same id back.
+    public void Forget(string session) => entries.TryRemove(session, out _);
+
+    internal Started? Capture(string session)
+    {
+        if (!entries.TryGetValue(session, out var launched)) { return null; }
+        var own = live(session) is { StartedAt: { } at } process ? owns(launched, new(process.Id, at)) : null;
+        if (own == false) { entries.TryRemove(KeyValuePair.Create(session, launched)); } // only this entry, never a newer launch's
+        return own == true ? launched : null;
+    }
+}
+
+// A fleet target is typed into only when the sending machine is a serving host in this host's pinned, verified device roster (the
+// serving host, not the agent principal). No pin, a roster unreadable, another account's, not yet verified or not verified recently,
+// or any other sender refuses. Prompts stay person-only: LiteDeliver types only into a session with no question.
+public sealed class FleetTargetGate(FleetTargets targets, Func<RosterVerifier?> roster) : IReplyTargetGate
+{
+    public const string Reason = "the session is not a fleet target for a serving-host sender";
+    // HostRosterObserve refreshes about every five minutes while connected; past this bound a pinned host refuses until one verifies.
+    public static readonly TimeSpan MaxRosterAge = TimeSpan.FromMinutes(15);
+
+    // Only a host refreshing its roster (observe or enforce) has fleet targets: in "off" mode an enrollment can still feed the reader once.
+    internal static Func<RosterVerifier?> Refreshed(Func<string> mode, Func<RosterVerifier?> fresh) =>
+        () => mode() is SecuritySettings.Observe or SecuritySettings.Enforce ? fresh() : null;
+
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
+        Task.FromResult(targets.Capture(targetSession) is not null && ServingHost(env.Body.Principal.Machine) ? GateDecision.Allow() : GateDecision.Refuse(Reason));
+
+    // Asked again once the typing turn has come and just before keys go: the same process and a still-serving sender.
+    internal Func<bool> Fence(string session, string machine, Func<bool> on)
+    {
+        var admitted = targets.Capture(session);
+        return () => on() && admitted is not null && targets.Capture(session) == admitted && ServingHost(machine);
+    }
+
+    bool ServingHost(string machine)
+    {
+        RosterVerifier? verified;
+        try { verified = roster(); }
+        catch (InvalidOperationException) { return false; }
+        if (verified is null) { return false; }
+        lock (verified)
+        {
+            return verified.Serving.TryGetValue(machine, out var add) && !verified.SignerKeyCollides(add) && verified.State.Device(machine)?.Kind == RosterKinds.Host;
+        }
     }
 }

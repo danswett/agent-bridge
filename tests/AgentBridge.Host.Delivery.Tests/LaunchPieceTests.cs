@@ -543,6 +543,7 @@ public sealed class LaunchPieceTests : IDisposable
             }
             Assert.NotEqual(0, agent);
             Assert.True(starter.Owns(started, agent));
+            Assert.True(starter.OwnsExactly(started, new(agent, new DateTimeOffset(Process.GetProcessById(agent).StartTime).ToUniversalTime()))); // the launch recorded the OS creation time itself
             Assert.True(starter.Owns(started, started.ProcessId));
             Assert.False(starter.Owns(started, Environment.ProcessId));
         }
@@ -554,6 +555,19 @@ public sealed class LaunchPieceTests : IDisposable
         while (starter.Running(started) && DateTime.UtcNow < gone) { Thread.Sleep(50); }
         // Once the launcher has gone, nothing can be traced to it.
         Assert.Null(starter.Owns(started, agent));
+    }
+
+    [WindowsFact]
+    public void A_fleet_target_is_owned_only_at_its_exact_creation_time_while_other_callers_keep_the_tolerance()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (starter, me) = (new WindowsAgentStarter(hidden: true), Process.GetCurrentProcess());
+        var started = new Started(me.Id, new DateTimeOffset(me.StartTime).ToUniversalTime());
+        var tick = started with { StartedAt = started.StartedAt.AddTicks(1) };
+        // tick as the session's process: its id recycled since discovery saw it, so it is not the one to own.
+        Assert.Equal<(bool?, bool?, bool?, bool?, bool?, bool)>((true, false, null, null, true, true), (starter.OwnsExactly(started, started), starter.OwnsExactly(tick, tick),
+            starter.OwnsExactly(started, tick), starter.OwnsExactly(started with { ProcessId = 0 }, started), starter.Owns(tick, me.Id),
+            starter.Running(started with { StartedAt = started.StartedAt.AddMilliseconds(500) })));
     }
 
     static string Echo => Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "agent-bridge-console-echo.exe" : "agent-bridge-console-echo");
