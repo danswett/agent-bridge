@@ -578,7 +578,7 @@ support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
 The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).
 The host does not wire a mailbox yet (activation is #5865), so every call is refused `unavailable`.
-The `inbox read` command (#5919) and MCP `read_inbox` (#5920) are the doors that will use these ops.
+The `inbox read` command (#5919, [below](#the-inbox-read-command)) and MCP `read_inbox` (#5920) are the doors that use these ops.
 Pipe only. A script credential is refused, as it is for every op except `fleet.list`, `fleet.find`,
 `agent.send` and the fleet launch.
 
@@ -608,6 +608,26 @@ reason only, never a body or a sender.
 **Page text.** `text` holds the host-headed `owner`, `system` and `agent` sections. An empty mailbox
 reads `No unread messages.`. Expired messages appear only as per-sender counts. The text always ends
 with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pipe message (48 KiB).
+
+#### The `inbox read` command
+
+`agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
+sends `hello`, then `inbox.read`. It prints `text` to stdout as it is, flushes stdout, and only then
+sends `inbox.commit` for the page it served. If printing fails, it commits nothing. A `--page` replay
+commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+fixed words only: never a body, a sender or host error text. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | messages printed and committed (or a replay printed) |
+| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option; nothing is sent |
+| 10 | no unread messages |
+| 11 | no unread messages, only expired counts |
+| 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
+| 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
+| 29 | refused for a reason this command does not know |
+| 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
+| 31 | the page could not be printed and was not committed |
 
 ### The MCP server (`mcp/`)
 
