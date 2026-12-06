@@ -1,0 +1,115 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #5897: own-account lookups (the read a host fleet launch makes first) between two hosts of one account, with a fake link.
+public sealed partial class FleetFindTests
+{
+    const string AccountA = "acct-0000aaaa", AccountB = "acct-1111bbbb";
+
+    async Task<string> Refusal(FleetList op, bool find) => (await Assert.ThrowsAsync<InvalidOperationException>(() => find
+        ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
+        : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })))).Message;
+
+    FleetList OwnAccount(LiteFleetRoster own) => new(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
+
+    static void NamesBothRedacted(string message)
+    {
+        Assert.Contains("refused: notSameAccount:", message);
+        Assert.Contains("account ...aaaa", message);
+        Assert.Contains("account ...bbbb", message);
+        Assert.DoesNotContain(AccountA, message);
+        Assert.DoesNotContain(AccountB, message);
+        Assert.Contains("agent-bridge sign-in", message);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_same_account_relay_reconnect_during_lookup_reads_again_from_the_new_connection(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA) { Reading = () => { if (++reads == 1) { link.Connection = new(); } } };
+        var op = OwnAccount(LiteRoster(frames, new LiteKill(root), link, () => AccountA));
+        if (find) { Assert.Equal("found", (await Find(op, new { sessionId = Node })).GetProperty("result").GetString()); }
+        else
+        {
+            var list = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { include = "content" })), Web);
+            Assert.Equal("own-account", Assert.Single(list.GetProperty("sessions").EnumerateArray()).GetProperty("trust").GetString());
+        }
+        Assert.Equal(2, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_reconnect_that_lands_on_another_account_refuses_naming_both_accounts_and_reads_nothing_from_it(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA) { Reading = () => { reads++; link.Account = AccountB; link.Connection = new(); } };
+        NamesBothRedacted(await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), link, () => AccountA)), find));
+        Assert.Equal(1, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_retry_whose_identity_and_connection_both_moved_to_another_account_refuses_against_the_first_account(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var who = AccountA;
+        var (armed, reads) = (false, 0);
+        string? Identity()
+        {
+            var seen = who;
+            if (armed) { armed = false; who = AccountB; link.Account = AccountB; link.Connection = new(); }
+            return seen;
+        }
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA) { Reading = () => { reads++; link.Connection = new(); armed = true; } };
+        NamesBothRedacted(await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), link, Identity)), find));
+        Assert.Equal(1, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_host_signed_in_to_another_account_than_its_connection_refuses_naming_both_and_the_sign_in_fix(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA) { Reading = () => reads++ };
+        NamesBothRedacted(await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), new LiteLink { Account = AccountA }, () => AccountB)), find));
+        Assert.Equal(0, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_registry_answer_for_another_account_refuses_naming_both(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountB);
+        NamesBothRedacted(await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), new LiteLink { Account = AccountA }, () => AccountA)), find));
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_missing_account_claim_still_fails_closed_as_notSameAccount(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA) { Reading = () => reads++ };
+        var message = await Refusal(OwnAccount(LiteRoster(frames, new LiteKill(root), new LiteLink { Account = AccountA }, () => null)), find);
+        Assert.Contains("refused: notSameAccount:", message);
+        Assert.Contains("(not signed in)", message);
+        Assert.Equal(0, reads);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task No_relay_connection_is_refused_as_notConnected_never_as_another_account(bool find)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var message = await Refusal(OwnAccount(new LiteFleetRoster(() => null, new LiteKill(root), () => AccountA, new())), find);
+        Assert.Contains("refused: notConnected:", message);
+        Assert.DoesNotContain("notSameAccount", message);
+        Assert.Contains("account ...aaaa", message);
+        Assert.Contains("agent-bridge whoami", message);
+    }
+}
