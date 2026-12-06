@@ -113,7 +113,6 @@ function Get-TestFamily([string]$Test) {
     if ($Test.Contains(':')) { return $null }
     $parts = @($Test -split '\.')
     if ($parts.Count -ge 2 -and $parts[-2] -cmatch '^[A-Za-z_]\w*$') { return $parts[-2] }
-    $null
 }
 function Find-FlakyFamily([string]$Family, $Issues) {
     if (-not $Family) { return $null }
@@ -122,7 +121,6 @@ function Find-FlakyFamily([string]$Family, $Issues) {
         if ($issue.author.login -notin $script:TrustedAuthors) { continue }
         if ("$($issue.title)`n$($issue.body)" -cmatch $pattern) { return $issue }
     }
-    $null
 }
 function Get-EntryTests([string]$Entry) {
     $tests = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -163,10 +161,8 @@ function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [
         $commits = @($cmp.commits)
         if ($cmp.total_commits -ne $commits.Count -or $commits.Count -gt 20) { return @('suspects: unavailable (comparison coverage incomplete or over 20 commits)') }
         if (-not $commits.Count) { return @("suspects: none (no commits since green $($Base.Substring(0, 8)))") }
-        $owner, $name = $Repository -split '/', 2
-        $i = 0; $alias = @{}
+        $owner, $name = $Repository -split '/', 2; $i = 0; $alias = @{}
         $fields = ($commits | ForEach-Object { $alias[$_.sha] = "c$i"; $i++; "$($alias[$_.sha]): object(oid: `"$($_.sha)`") { ... on Commit { associatedPullRequests(first: 1) { nodes { number files(first: 100) { nodes { path } pageInfo { hasNextPage } } } } } }" }) -join ' '
-        $repo = $null
         try { $repo = ((Invoke-Gh api graphql -f "query=query { repository(owner: `"$owner`", name: `"$name`") { $fields } }") -join "`n" | ConvertFrom-Json).data.repository }
         catch { $global:LASTEXITCODE = 0; return @('suspects: unavailable (pull request files unreadable)') }
         if (-not $repo) { return @('suspects: unavailable (pull request files unreadable)') }
@@ -204,7 +200,6 @@ function Get-SafeText([string]$Text, [int]$Max = 300) {
     if ($clean.Length -gt $Max) { return $clean.Substring(0, $Max) + ' [truncated]' }
     $clean
 }
-# The table under an entry. No line starts with two spaces, so an entry's test list (B3b) never reads a row as a test.
 function Format-RedClassification($Rows, [string[]]$Suspects) {
     $count = ($Rows | Group-Object Verdict | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
     $lines = @('', "classification (#2558): $count", '', '| job | test | verdict | evidence |', '|---|---|---|---|')
@@ -227,7 +222,13 @@ function Write-MainRedEntry($Issue, $Comments, [string]$Repository, [string]$Tit
         $part += $(if ($part) { "`n" }) + $line; $bytes += $size
     }
     $parts.Add($part)
-    # Publish the attempt marker last; failed continuations remain retryable and successful ones are reused.
+    # Clear changed partial payloads before writing any replacement; identical continuations remain reusable.
+    $partial = @(@($Issue) + @($Comments) | Where-Object { $_ -and $_.body -cmatch "^classification continuation: run=$RunId attempt=$Attempt part=\d+`n" -and $_.body -cnotin $parts })
+    foreach ($saved in $partial) {
+        if ($saved.PSObject.Properties['number']) { $Issue.body = "classification pending: run=$RunId attempt=$Attempt"; Invoke-Gh issue edit $saved.number --repo $Repository --body $Issue.body | Out-Null }
+        else { Invoke-Gh api graphql -f 'query=mutation($id:ID!){deleteIssueComment(input:{id:$id}){clientMutationId}}' -f "id=$($saved.id)" | Out-Null }
+    }
+    $Comments = @($Comments | Where-Object { $_ -notin $partial })
     foreach ($entry in @($parts | Select-Object -Skip 1) + @($parts[0])) {
         if (@(Get-EntryBodies $Issue $Comments | Where-Object { [string]::Equals($_, $entry, [StringComparison]::Ordinal) }).Count) { continue }
         if ($Issue) { Invoke-Gh issue comment $Issue.number --repo $Repository --body $entry | Out-Null }

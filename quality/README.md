@@ -1701,7 +1701,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   AGGREGATE, as is `product-complete` only beside a failed product leg. `-REPEATED` marks previous-attempt
   failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
   since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
-  Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts.
+  Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts or clear changed partial payloads before replacing them.
   Summary write failures warn without suppressing incidents; green retries name the tests that passed.
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named

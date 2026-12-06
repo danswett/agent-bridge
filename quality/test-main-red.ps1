@@ -94,6 +94,12 @@ function Fake-Gh {
             @{ total_commits = $(if ($null -ne $s.totalCommits) { $s.totalCommits } else { $s.commits.Count })
                 commits = @($s.commits | ForEach-Object { @{ sha = $_.sha; commit = @{ message = $_.message } } }) } | ConvertTo-Json -Depth 5; return
         }
+        '^api graphql -f query=mutation' {
+            $id = $args[-1].Substring(3)
+            if (-not @($s.comments | Where-Object { $_.id -ceq $id }).Count -or $args[3] -cne 'query=mutation($id:ID!){deleteIssueComment(input:{id:$id}){clientMutationId}}') { throw 'Unexpected comment deletion' }
+            $s.comments = @($s.comments | Where-Object { $_.id -cne $id })
+            $s.writes += 'delete'; return
+        }
         '^api graphql -f query=' {
             if ($s.graphqlFails) { $global:LASTEXITCODE = 1; return }
             if ($s.nullRepo) { '{"data":{"repository":null}}'; return }
@@ -125,10 +131,10 @@ function Fake-Gh {
             if ($s.failComment -and $text -match $s.failComment) { $global:LASTEXITCODE = 1; return }
             $s.writes += 'comment'
             # GitHub's comment createdAt, one second apart, so legacy completions can be placed in time.
-            $s.comments += @{ body = $text; author = @{ login = 'github-actions' }; createdAt = Get-FakeTime (++$s.clock) }
+            $s.comments += @{ id = "comment-$($s.clock + 1)"; body = $text; author = @{ login = 'github-actions' }; createdAt = Get-FakeTime (++$s.clock) }
             return
         }
-        '^issue edit 9 ' { $s.writes += 'edit'; $s.title = $args[([array]::IndexOf($args, '--title') + 1)]; return }
+        '^issue edit 9 ' { $s.writes += 'edit'; if ($args -contains '--body') { $s.body = $args[-1] } else { $s.title = $args[-1] }; return }
         '^issue close 9 ' {
             $s.closeAttempts++
             if ($s.closeFails -gt 0) { $s.closeFails--; $global:LASTEXITCODE = 1; return }
@@ -468,13 +474,10 @@ function Job([string]$Name, [string[]]$Tests = @(), [bool]$Readable = $true) { [
 function Issue([int]$Number, [string]$Text, [string]$Login = 'danswett') { [pscustomobject]@{ number = $Number; title = $Text; body = ''; author = @{ login = $Login } } }
 Assert ((Get-TestFamily 'FakeHostTests.Method') -ceq 'FakeHostTests' -and (Get-TestFamily 'AgentBridge.Quality.Tests.EfficiencyActiveSessionTests.Viewer') -ceq 'EfficiencyActiveSessionTests' -and
     (Get-TestFamily 'test/sign-in.spec.mjs:80') -ceq 'sign-in.spec.mjs' -and $null -eq (Get-TestFamily 'NoDots')) 'a test''s family is its class, or its spec file''s name'
-$unsupported = @(Get-RedClassification @((Job 'pwa' @('test/x.spec.ts:5'))) @((Issue 1 'answer.spec is flaky')) $null)
-Assert ($unsupported[0].Verdict -ceq 'NEW') 'an unsupported spec suffix cannot become an unrelated class-only flake'
-Reset-Scenario; $s.flaky = @(1..99 | ForEach-Object { Flaky $_ 'Other.Test' })
-Get-FlakyIssues 'o/r' | Out-Null
-$s.flaky += @{ pull_request = @{ url = 'https://github.com/o/r/pull/100' } }
+Assert ((Get-RedClassification @((Job 'pwa' @('test/x.spec.ts:5'))) @((Issue 1 'answer.spec is flaky')) $null).Verdict -ceq 'NEW') 'an unsupported spec suffix cannot become an unrelated class-only flake'
+Reset-Scenario; $s.flaky = @(1..99 | ForEach-Object { Flaky $_ 'Other.Test' }) + @(@{ pull_request = @{ url = 'https://github.com/o/r/pull/100' } })
 $rows = @(Get-RedClassification @((Job 'product' @('A.B.C.Method'))) (Get-FlakyIssues 'o/r') $null)
-Assert ($rows[0].Verdict -ceq 'UNKNOWN' -and @($s.calls).Count -eq 2) 'a full raw page including pull requests is UNKNOWN without another read'
+Assert ($rows[0].Verdict -ceq 'UNKNOWN' -and @($s.calls).Count -eq 1) 'a full raw page including pull requests is UNKNOWN without another read'
 $issues = @((Issue 1 'Flaky: FakeHostTestsX.Other'), (Issue 2 'Flaky: FakeHostTests.Another_method' 'stranger'), (Issue 3 'Flaky: sign-in.spec.mjs:423 on chromium'))
 Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFamily 'sign-in.spec.mjs' $issues).number -eq 3) 'a family matches standing alone, from a trusted author only'
 $issues = @((Issue 10 'Flaky: A.B.C.Method'), (Issue 11 'Flaky: DTests.Other'))
@@ -496,11 +499,9 @@ Assert (($rows | ForEach-Object { "$($_.Verdict):$($_.Evidence)" }) -join '|' -c
 $prev = [Collections.Generic.HashSet[string]]::new([string[]]@('A.B.C.Method', 'X.Y.Z'), [StringComparer]::Ordinal)
 $rows = @(Get-RedClassification @((Job 'product' @('A.B.C.Method', 'X.Y.Z'))) $issues $prev @{ 'X.Y.Z' = 3 })
 Assert ($rows[0].Verdict -ceq 'FLAKE-REPEATED' -and $rows[1].Verdict -ceq 'NEW-REPEATED' -and $rows[1].Evidence -match 'failed again on retry; also in 3 earlier entries') 'a test that failed in the previous attempt is REPEATED, and its recurrence in this incident is counted'
-$fence = '```'
-$entry = "main-red: run=5 attempt=1 sha=abcdef01`nCI on main: x`n`n$fence`nJob: product (windows-latest)`n  A.B.C.Method`nJob: quality-gate`n  no test name was found`n$fence"
+$fence = '```'; $entry = "main-red: run=5 attempt=1 sha=abcdef01`nCI on main: x`n`n$fence`nJob: product (windows-latest)`n  A.B.C.Method`nJob: quality-gate`n  no test name was found`n$fence"
 $withTable = $entry + "`n" + (Format-RedClassification @([pscustomobject]@{ Job = 'p|x'; Test = 'a@b'; Verdict = 'NEW'; Evidence = 'e' }) @('- abc'))
-$set = Get-EntryTests $withTable
-Assert ((@($set) -join ',') -ceq 'A.B.C.Method' -and -not @($withTable -split "`n" | Where-Object { $_ -match '^  ' -and $_ -notmatch '^  (A\.B\.C\.Method|no test name was found)$' }).Count) 'an entry''s tests read the same with its table: no table line starts with two spaces'
+Assert (((Get-EntryTests $withTable) -join ',') -ceq 'A.B.C.Method' -and -not @($withTable -split "`n" | Where-Object { $_ -match '^  ' -and $_ -notmatch '^  (A\.B\.C\.Method|no test name was found)$' }).Count) 'an entry''s tests read the same with its table: no table line starts with two spaces'
 Assert ($withTable -match '\| p/x \| a&#91;at&#93;b \| NEW \| e \|') 'table cells are sanitized: no mention, no pipe'
 $markup = Get-SafeText '![x](https://example.test/a_b)<img>*x*~x~\&'
 Assert ($markup -notmatch '[\\\[\]()*_!<>~]' -and $markup.Contains('&#38;') -and $markup.Contains('&#91;')) 'report text renders Markdown and HTML as literal text'
@@ -511,13 +512,17 @@ foreach ($existing in $false, $true) {
     try { Detect } catch { $publicationFailed = $_.Exception.Message -like 'gh issue comment *' }
     $partial = @($s.body) + @($s.comments | ForEach-Object { $_.body })
     Assert ($publicationFailed -and -not @($partial | Where-Object { $_ -clike 'main-red: *' }).Count) "an incomplete table cannot mark its attempt published (existing=$existing)"
-    $s.failComment = ''; Detect; $published = @($s.body) + @($s.comments | ForEach-Object { $_.body })
+    $before = $s.writes.Count; $retryError = $null; try { Detect } catch { $retryError = $_.Exception.Message }
+    Assert ($s.writes.Count -eq $before -and $retryError -like 'gh issue comment *') "an unchanged partial retry reuses its accepted continuation (existing=$existing)"
+    $s.comments += @{ id = 'obsolete'; body = "classification continuation: run=100 attempt=1 part=99`n| p | A.B.C.Test999 | NEW | obsolete |"; author = @{ login = 'github-actions' }; createdAt = Get-FakeTime (++$s.clock) }
+    $s.flaky = @(Flaky 70 'Flaky: A.B.C.Other'); $s.failComment = ''; Detect
+    $published = @($s.body) + @($s.comments | ForEach-Object { $_.body })
     Assert (@($published | Where-Object { [Text.Encoding]::UTF8.GetByteCount($_) -gt 60000 }).Count -eq 0 -and
         [regex]::Matches(($published -join "`n"), '(?m)^\| p+ \| A\.B\.C\.Test\d+').Count -eq 240 -and
+        ($published -join "`n") -notmatch '\| NEW \|' -and
         @($published | Where-Object { $_ -clike 'main-red: *' }).Count -eq 1 -and $s.comments[-1].body -clike 'main-red: *') "retry preserves every Unicode row once in bounded continuations before committing the entry (existing=$existing)"
 }
-Reset-Scenario
-$s.commits = @(@{ sha = 'a1a1a1a1a1'; message = "Docs only`nbody" }, @{ sha = 'b2b2b2b2b2'; message = 'Host shutdown rework' }, @{ sha = 'c3c3c3c3c3'; message = 'Tweak' })
+Reset-Scenario; $s.commits = @(@{ sha = 'a1a1a1a1a1'; message = "Docs only`nbody" }, @{ sha = 'b2b2b2b2b2'; message = 'Host shutdown rework' }, @{ sha = 'c3c3c3c3c3'; message = 'Tweak' })
 $s.prFiles = @{ 'a1a1a1a1a1' = @{ number = 41; files = @('docs/readme.md') }; 'b2b2b2b2b2' = @{ number = 42; files = @('src/Host/FakeHost.cs') }; 'c3c3c3c3c3' = @{ number = 43; files = @('tests/X/FakeHostTests.cs') } }
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
 Assert ($lines[1] -match '^- c3c3c3c3 #43 Tweak \(touches FakeHostTests\)$' -and $lines[2] -match '^- b2b2b2b2 #42 Host shutdown rework \(touches FakeHost\)$' -and $lines[3] -match '^- a1a1a1a1 #41 Docs only$' -and
@@ -535,8 +540,7 @@ foreach ($failure in 'graphqlFails', 'nullRepo') {
     Assert ($lines.Count -eq 1 -and $lines[0] -ceq 'suspects: unavailable (pull request files unreadable)' -and $LASTEXITCODE -eq 0) "suspects disclose unreadable PR-file evidence ($failure)"
     $s[$failure] = $false
 }
-$s.prFiles = @{}
-$lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+$s.prFiles = @{}; $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
 Assert ($lines.Count -eq 4 -and $lines[1] -match '^- c3c3c3c3 Tweak$') 'commits with no associated PR remain valid unranked suspects'
 foreach ($count in 20, 21) {
     Reset-Scenario; $s.totalCommits = 21
@@ -544,35 +548,27 @@ foreach ($count in 20, 21) {
     $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
     Assert ($lines.Count -eq 1 -and $lines[0] -match 'unavailable' -and $s.calls.Count -eq 1) "an incomplete or over-budget comparison is disclosed before GraphQL ($count of 21 commits)"
 }
-Reset-Scenario; $s.compareFails = $true
-$lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('A.B.C'))
+Reset-Scenario; $s.compareFails = $true; $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('A.B.C'))
 Assert ($lines[0] -match 'unavailable' -and (@(Get-SuspectCommits 'o/r' '' 'fedcba9876' @('A.B.C')))[0] -match 'no green main') 'suspects never throw: a failed read or no green baseline says so'
-Reset-Scenario
-$s.flaky = @((Flaky 70 'Flaky: A.B.C.Method'))
-Detect
+Reset-Scenario; $s.flaky = @((Flaky 70 'Flaky: A.B.C.Method')); Detect
 Assert ($s.body -match '(?m)^\| product \| A\.B\.C\.Method \| FLAKE \| #70 exact \|$' -and -not @($s.calls | Where-Object { $_[0] -eq 'api' -and $_[1] -match 'compare|graphql' }).Count) 'a red entry labels a known flake, and reads no suspects for it'
-Reset-Scenario
-$s.runs = @{ 100 = @('success'); 101 = @('failure') }; $s.run = 101; $s.newest = 101
+Reset-Scenario; $s.runs = @{ 100 = @('success'); 101 = @('failure') }; $s.run = 101; $s.newest = 101
 $s.commits = @(@{ sha = 'd4d4d4d4d4'; message = 'Change C' }); $s.prFiles = @{ 'd4d4d4d4d4' = @{ number = 44; files = @('src/C.cs') } }
 Detect
 Assert ($s.body -match 'NEW \| no open flaky issue names it' -and $s.body -match '(?m)^suspects since green abcdef01 \(1 commit\(s\)\):$' -and $s.body -match '(?m)^- d4d4d4d4 #44 Change C \(touches C\)$') 'a NEW failure lists the commits since the last green main'
-Reset-Scenario
-$s.runs = @{ 99 = @('success'); 100 = @('failure', 'success') }; $s.attempt = 1
-$s.runShas[99] = '9999999999999999'
-$s.commits = @(@{ sha = 'd4d4d4d4d4'; message = 'Change C' })
+Reset-Scenario; $s.runs = @{ 99 = @('success'); 100 = @('failure', 'success') }; $s.attempt = 1
+$s.runShas[99] = '9999999999999999'; $s.commits = @(@{ sha = 'd4d4d4d4d4'; message = 'Change C' })
 Detect
 Assert ($s.body -match 'suspects since green 99999999' -and
     @($s.calls | Where-Object { ($_ -join ' ') -match 'compare/9999999999999999\.\.\.abcdef0123456789' }).Count -eq 1) 'a delayed red attempt ranks from the preceding green, not its successful retry'
-$s.attempt = 2
-Detect
+$s.attempt = 2; Detect
 Assert ($s.comments[-1].body -match '(?m)^classification \(#2558\): flake confirmed, passed on retry: A\.B\.C\.Method$' -and -not $s.open) 'a retry that goes green records which tests passed on retry'
 Reset-Scenario; $s.runs = @{ 100 = @('failure') }; Detect
 $s.runs[100] += @('success', 'failure'); $s.attempt = 3; Detect
 Assert ($s.comments[-1].body -notmatch 'earlier entr') 'a delayed recovery resets classifier recurrence'
 $s.runs[100] += 'failure'; $s.attempt = 4; Detect
 Assert ($s.comments[-1].body -match 'also in 1 earlier entry') 'recurrence counts only failures after recovery'
-$workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\main-red.yml')
-Assert ($workflow -match '(?ms)^    permissions:\s*\n(?:(?:      [^\n]+)\n)*      pull-requests: read\s*$') 'the detector grants PR-file reads to the suspect query'
+Assert ((Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\main-red.yml')) -match '(?ms)^    permissions:\s*\n(?:(?:      [^\n]+)\n)*      pull-requests: read\s*$') 'the detector grants PR-file reads to the suspect query'
 foreach ($knownFlake in $false, $true) {
     Reset-Scenario; $s.runs = @{ 99 = @('failure', 'failure'); 100 = @('failure', 'success') }; $s.attempt = 1; $s.attemptReadFails = $true
     if ($knownFlake) { $s.flaky = @(Flaky 41 'Flaky: A.B.C.Method') }
