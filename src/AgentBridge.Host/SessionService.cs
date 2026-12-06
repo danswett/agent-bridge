@@ -807,6 +807,10 @@ public sealed class SessionService
         var (watch, progress) = Watch(request.Progress);
         if (replies is null) { return new ReplyResult(AnswerOutcome.Refused, "this host does not take replies; reply at the machine"); }
         var takeBack = BeginTakeBack(request.Id, request.Request);
+        // As its keys go (never for a remembered outcome): a transcript read meanwhile must not give the person's words to an agent's send.
+        Action? withdraw = null;
+        var (keysGoing, replyId, words) = (request.KeysGoing, request.Id, request.Text);
+        request = request with { KeysGoing = () => { withdraw = Drivers?.ExpectPerson(replyId, Time.GetUtcNow(), words); keysGoing?.Invoke(); } };
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
@@ -816,6 +820,8 @@ public sealed class SessionService
             push?.Replied(channel.PeerId, request.Id);
             TakeBack(takeBack, answer: false);
         }
+        // Kept wherever a key may have gone, so it can still compete.
+        if (result.KeyDisposition == ReplyKeyDisposition.NoKeysSent) { withdraw?.Invoke(); }
         return progress ? result with { Timings = watch.Timings } : result;
     }
 

@@ -44,7 +44,11 @@ once for that batch. A refused HA send cancels its own generation. Delayed box w
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
-an additional arm before replacing driver state. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
+an additional agent arm before replacing driver state, and HA says "Reply NOT sent" instead of sending.
+A person's host reply registers its words as competing evidence as its keys go (never for a remembered
+outcome; withdrawn if no key went; dropping the oldest at the bound takes any agent send its prompt could match with it), so an agent send of the same words is not attributed. An HA box
+press waiting for its words cancels its arm when a question, baseline, pause or timeout gives it up, and a
+press whose box cannot be read or whose status fails restores the prior arm. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
 and client history reloads within the host's bounded in-memory history. A host restart loses them.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;
 recovered journal-only lane payloads still do not acquire verified-principal attribution (see above).

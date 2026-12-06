@@ -388,6 +388,26 @@ public sealed class ReplyFlowTests : IAsyncLifetime
         return source.Get(Id)?.Driver;
     }
 
+    // #1737: a person's reply of an agent send's words competes with it, so neither is credited; a
+    // remembered outcome types nothing, so it leaves no evidence to take a later agent send's label.
+    [Fact]
+    public async Task A_persons_reply_of_the_same_words_competes_with_an_agent_send_and_a_repeat_leaves_nothing()
+    {
+        var ch = await OpenAsync();
+        drivers.For(Id).ArmAgent(DateTimeOffset.UtcNow, "homeassistant:0f1e2d3c", "same", "Agent");
+        var mine = Guid.NewGuid().ToString();
+        Assert.Equal("delivered", (await ReplyAsync(ch, "same", mine)).Outcome);
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+
+        Assert.Equal("delivered", (await ReplyAsync(ch, "same", mine)).Outcome);
+        Assert.Single(injector.Plans);
+        drivers.For(Id).ArmAgent(DateTimeOffset.UtcNow, "homeassistant:0f1e2d3c", "same", "Agent");
+        Fixture.Append(events, Prompt("same"));
+        await source.RefreshAsync();
+        Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
+    }
+
     [Fact]
     public async Task An_answer_or_reply_from_a_device_takes_the_session_back_from_an_agent_and_one_refused_leaves_it_with_the_agent()
     {

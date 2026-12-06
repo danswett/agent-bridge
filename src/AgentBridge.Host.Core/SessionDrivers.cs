@@ -67,6 +67,10 @@ public sealed class SessionDrivers
     // A person answered or replied from a device: the turn is theirs, as if typed at the machine.
     public void ArmPerson(string id, DateTimeOffset now) => For(id).ArmDriver(Human, now);
 
+    // A person's reply words, as competing evidence for a session this host knows (ExpectPerson).
+    public Action? ExpectPerson(string id, DateTimeOffset now, string? words) =>
+        drivers.TryGetValue(id, out var d) ? d.ExpectPerson(now, words) : null;
+
     internal void Raise(string id)
     {
         if (Changed is not { } handlers) { return; }

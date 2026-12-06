@@ -4,8 +4,13 @@ namespace AgentBridge.Host.Core;
 
 internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? From);
 
+// Arming refused: too many agent replies still wait to be seen. The reply is refused, not sent.
+public sealed class PromptAttributionsFullException() : InvalidOperationException("Too many agent replies are still waiting to reach their session; no reply was sent.");
+
 public sealed partial class SessionDriver
 {
+    long personSends;
+
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
@@ -19,8 +24,35 @@ public sealed partial class SessionDriver
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
         expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
-        if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
+        if (expectedPrompts.Count >= HistoryLimits.Kept)
+        {
+            // A person's words are never refused: losing the oldest evidence only loses a label, and a
+            // person's that goes takes the agent sends of the same words with it, so neither is guessed.
+            if (nextGeneration > 0) { throw new PromptAttributionsFullException(); }
+            var gone = expectedPrompts[0];
+            expectedPrompts.RemoveAt(0);
+            if (gone.Generation < 0 && gone.Words is { } said)
+            {
+                expectedPrompts.RemoveAll(p => p.Generation > 0 && p.Words is { } w && (Matches(w, said, truncated: false) || Matches(said, w, truncated: false)));
+            }
+        }
         expectedPrompts.Add(new(nextGeneration, now, words, label));
+    }
+
+    // A person's reply from a device is about to be typed: its words compete with any agent send
+    // still waiting for the same words, so neither is guessed. Presentation only; it arms nothing.
+    // Returns how to withdraw it when the reply was not typed.
+    public Action? ExpectPerson(DateTimeOffset now, string? words)
+    {
+        if (Collapse(words ?? "") is not { Length: > 0 } said) { return null; }
+        long key;
+        lock (gate)
+        {
+            // Negative, never an arm's generation.
+            key = --personSends;
+            ExpectPrompt(key, now, said, null);
+        }
+        return () => CompleteReply(key, null);
     }
 
     internal (bool IsAgent, string? Label)? AttributionFor(string turn)
@@ -59,7 +91,7 @@ public sealed partial class SessionDriver
                 // Identical agent/owner words in one read cannot be assigned safely.
                 // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
-                if (matches.Length == 1 && group.Count() == 1
+                if (matches.Length == 1 && group.Count() == 1 && group.First().Generation > 0
                     && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1)
                 {
                     var match = matches[0];
