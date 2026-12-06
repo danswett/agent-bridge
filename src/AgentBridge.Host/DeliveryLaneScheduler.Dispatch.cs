@@ -37,7 +37,8 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
-                if (journal.Terminal(request, target, sender) is null && journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
+                if (!journal.MailboxDamaged && !journal.MailboxOwns(request) && journal.Terminal(request, target, sender) is null &&
+                    journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
                 return Query(request, target, sender);
             }
@@ -115,6 +116,13 @@ internal sealed partial class DeliveryLaneScheduler
         {
             if (journal.Find(request) is not { } record || !SameSender(record, target, sender))
             { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
+            // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
+            if (journal.MailboxOwns(request))
+            {
+                if (journal.MailboxOutcome(request, target, sender) is not { } mail) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
+                var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
+                return new(mailed, $"Mailbox: {mail.Outcome}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
+            }
             var terminal = journal.Terminal(request, target, sender);
             var state = terminal?.Outcome switch
             {
