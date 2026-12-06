@@ -118,7 +118,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, TargetFailure = Screens.TargetFailure };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -142,7 +142,7 @@ internal sealed class LaneComposition : IDisposable
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
         string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, int? composerBudget = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -159,7 +159,7 @@ internal sealed class LaneComposition : IDisposable
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
         var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
+            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerBudget: composerBudget);
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
@@ -236,7 +236,7 @@ internal sealed class LaneComposition : IDisposable
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
-    public bool Uncertain => JournalUncertain || Built?.Uncertain == true;
+    public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 

@@ -18,6 +18,7 @@ internal sealed class SessionTracker
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
+    readonly AssistantReceiptSink? _receiptSink;
     readonly MainTextReadIssuer? _mainTextIssuer;
     MainTextPublication? _observedMainText;
     MainTextEnvelope? _candidateMainText;
@@ -50,7 +51,7 @@ internal sealed class SessionTracker
     (SessionStatus Effective, DateTimeOffset? LastEvent, bool Background, IReadOnlyList<Subagent>? Subagents, int? More)? _stall;
 
     public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null,
-        MainTextReadIssuer? mainTextIssuer = null)
+        MainTextReadIssuer? mainTextIssuer = null, AssistantMessageJournal? assistantJournal = null)
     {
         _options = options;
         _time = time;
@@ -74,6 +75,10 @@ internal sealed class SessionTracker
             { _promptChars -= ReadPrompts[0].Text.Length; ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
         };
         _parser.PromptsLost += () => PromptsDiscarded = true;
+        if (assistantJournal is not null && discovered.Agent == AgentKind.Copilot)
+        {
+            _receiptSink = new(discovered.Id, assistantJournal, _parser, options.Log ?? (_ => { }));
+        }
     }
 
     const long PromptChars = (long)HistoryLimits.Kept * HistoryLimits.Prompt;
@@ -195,7 +200,8 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
-            var outcome = _tail.Read(_parser);
+            var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
+            _receiptSink?.Finish(outcome);
             // A read from the start after the first (reset, or another file) may hold rows changed since an arm.
             if (outcome == TailOutcome.Restarted) { PromptsDiscarded |= _readFromStart; _readFromStart = true; }
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);

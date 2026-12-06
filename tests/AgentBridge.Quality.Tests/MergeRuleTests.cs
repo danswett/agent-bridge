@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
-public class MergeRuleTests
+public partial class MergeRuleTests
 {
     const string Head = "abcdef0123456789abcdef0123456789abcdef01";
     const string Older = "0000000123456789abcdef0123456789abcdef01";
@@ -1861,6 +1861,87 @@ public class MergeRuleTests
     }
 
     [Fact]
+    public void A_two_PR_sweep_reports_all_API_calls_once_and_resets_for_the_next_run()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        var github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b });
+        var config = WriteConfig();
+        try
+        {
+            for (var run = 0; run < 2; run++)
+            {
+                var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
+                var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
+                Assert.Equal(run == 0 ? 27 : 25, calls);
+                Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+                Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
+                Assert.Equal(2 * (run + 1), github.Posted.Count);
+                Assert.All(github.Posted, post => Assert.Contains(" success merge-rule ", post, StringComparison.Ordinal));
+            }
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_coalesced_sweep_reports_its_own_calls_without_posting_again()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--all", "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            var output = new StringWriter();
+            var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+            Assert.Equal(0, MergeRuleCommand.Run(args, output, github, OnMain));
+            var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
+            Assert.Equal(4, calls);
+            Assert.Contains("duplicate sweep coalesced", output.ToString(), StringComparison.Ordinal);
+            Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+            Assert.Single(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_refused_sweep_reports_zero_API_calls()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(2, MergeRuleCommand.Run(["--all", "--config", config], output, github,
+                _ => new(Head, MainCommit, Dirty: false)));
+            Assert.Contains("GitHub API calls: 0.", output.ToString(), StringComparison.Ordinal);
+            Assert.Empty(github.Queries);
+            Assert.Empty(github.RestPaths);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_sweep_with_an_unreadable_main_reports_its_failed_API_calls()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            beforeRest: _ => throw new InvalidOperationException("main unreadable"));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
+            Assert.Equal("GitHub API calls: 6.", Assert.Single(output.ToString().Split('\n'),
+                line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal)).Trim());
+            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Empty(github.Checkpoints);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
     public void Duplicate_red_main_events_share_a_generation_but_each_scoped_head_is_still_judged()
     {
         var a = GraphQLPullRequest(Head, number: 42);
@@ -1953,7 +2034,11 @@ public class MergeRuleTests
         try
         {
             string[] force = backstop ? ["--force-sweep"] : [];
-            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], new StringWriter(), github, OnMain, utcNow: () => at));
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], output, github, OnMain, utcNow: () => at));
+            var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+            Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+            Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
             Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));
@@ -2145,7 +2230,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([.. scope, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.DoesNotContain(github.Posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
-            Assert.Equal(scoped ? [] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
+            Assert.Equal(scoped ? ["pending", "success"] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -2268,7 +2353,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
-            Assert.Empty(github.Checkpoints);
+            Assert.Equal(["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
