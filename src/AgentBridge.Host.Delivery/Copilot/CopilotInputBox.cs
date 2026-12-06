@@ -185,6 +185,9 @@ public static partial class CopilotInputBoxReader
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
 
+    // What a handoff may type and still verify: the visible wrapped composer, not just its first row. Bytes overestimate display cells.
+    public static int Budget(CopilotInputBox box) => Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3);
+
     // What the box's first text row starts with, leading spaces aside, when its text starts with
     // '!' (the frame-off box's shell glyph, or a '!' the CLI has not yet taken as shell mode).
     public static readonly IReadOnlyList<string> Bang = [ShellGlyph, $"{Rail} {ShellGlyph}", $"{Rail}{ShellGlyph}"];

@@ -414,7 +414,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_batch_stops_before_a_large_UTF8_member_without_losing_it()
+    public async Task A_batch_stops_before_a_large_UTF8_member_that_alone_is_then_refused_with_a_code()
     {
         using var f = new Fake(dispatch: true, batch: true);
         var sender = new DeliverySender("agent");
@@ -427,10 +427,80 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(last, "target", sender).State);
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(Assert.Single(f.Frames)) <= 16 * 1024);
         Assert.Equal(LaneResult.Waiting, await f.Next());
-        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(last, "target", sender).State);
+        Assert.Equal(("tooLargeToVerify", DeliveryOfferState.Refused), (f.Scheduler.Query(last, "target", sender).Code, f.Scheduler.Query(last, "target", sender).State));
         f.ComposerBudget = 32 * 1024;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(2, f.Sent.Count);
+    }
+
+    // #5875: a hidden console's small visible composer refused an oversize head every 2 s, and the
+    // sticky composer-unverified lane error never cleared because the queue could not drain.
+    [Fact]
+    public async Task An_oversize_message_to_a_hidden_console_is_refused_once_with_a_code_and_later_messages_drain()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (true, false), ComposerBudget = 512 };
+        var sender = new DeliverySender("agent");
+        var big = Guid.NewGuid(); var next = Guid.NewGuid();
+        f.Scheduler.Offer(big, "target", sender, new string('x', 4096), () => true);
+        f.Scheduler.Offer(next, "target", sender, "short", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        var refused = f.Scheduler.Query(big, "target", sender);
+        Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+        Assert.Equal((big.ToString(), DeliveryNoticeCause.TooLargeToVerify), Assert.Single(f.Causes));
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(last, "target", sender).State);
+        Assert.Equal(next.ToString(), Assert.Single(f.Sent).Id);
+        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        Assert.False(f.Scheduler.HasPending("target"));
+        var writes = f.Disk.Count;
+        await f.ObservingFor(TimeSpan.FromSeconds(10));
+        Assert.Equal((writes, 1, 1), (f.Disk.Count, f.Sent.Count, f.Dispatches));
+    }
+
+    [Fact]
+    public async Task An_oversize_head_revoked_during_sizing_keeps_the_revoked_authority_code()
+    {
+        using var f = new Fake(dispatch: true) { ComposerBudget = 512 };
+        var sender = new DeliverySender("agent"); var big = Guid.NewGuid(); var revoked = false;
+        f.Scheduler.Offer(big, "target", sender, new string('x', 4096), () => true, () => revoked);
+        f.BeforeLimit = () => revoked = true;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal("revokedAuthority", f.Scheduler.Query(big, "target", sender).Code);
+    }
+
+    [Fact]
+    public async Task An_unreadable_zero_composer_budget_keeps_the_head_pending_without_a_refusal()
+    {
+        using var f = new Fake(dispatch: true) { ComposerBudget = 0 };
+        var sender = new DeliverySender("agent"); var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", sender, "body", () => true);
+        var writes = f.Disk.Count;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal((DeliveryOfferState.Pending, writes), (f.Scheduler.Query(id, "target", sender).State, f.Disk.Count));
+        Assert.Empty(f.Causes);
+        f.ComposerBudget = 16 * 1024;
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
+    }
+
+    // #5876 review: a refusal at the first dispatch tick never reached a sender already told "pending". The sender's fresh read refuses at Offer.
+    [Fact]
+    public void An_oversize_offer_is_refused_at_send_time_only_by_a_readable_composer_budget()
+    {
+        using var f = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent");
+        var big = new string('x', 4096);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true).State);
+        var refusedId = Guid.NewGuid();
+        var refused = f.Scheduler.Offer(refusedId, "target", sender, big, () => true, composerBudget: 512);
+        Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+        Assert.Equal("tooLargeToVerify", f.Scheduler.Offer(refusedId, "target", sender, big, () => true).Code);
+        Assert.DoesNotContain(f.Records, r => r.Header.Id == refusedId.ToString() && r.State == "enqueued");
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true, composerBudget: 8192).State);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, big, () => true, composerBudget: 0).State);
     }
 
     [Theory]

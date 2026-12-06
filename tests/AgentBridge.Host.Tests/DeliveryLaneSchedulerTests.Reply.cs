@@ -67,14 +67,17 @@ public sealed partial class DeliveryLaneSchedulerTests
         var result = await scheduler.DeliverNextAsync(id);
         if (beforeEnter == "oversize")
         {
+            // #5875: the head is refused once with a code and nothing typed; widening never revives it.
             Assert.Equal(LaneResult.Waiting, result);
-            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Pending, scheduler.Query(request, id, sender).State));
+            Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (scheduler.Query(ids[0], id, sender).State, scheduler.Query(ids[0], id, sender).Code));
+            Assert.Equal(DeliveryOfferState.Pending, scheduler.Query(ids[1], id, sender).State);
             Assert.Empty(console.Text);
             Assert.Equal(0, console.Submits);
             console.Width = 1000;
             await screens.RefreshAsync(id);
             Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
-            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State));
+            Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(ids[1], id, sender).State);
+            Assert.Equal(DeliveryOfferState.Refused, scheduler.Query(ids[0], id, sender).State);
             return;
         }
         var safe = beforeEnter is "" or "aged" or "top" or "urgent-working" or "urgent-working-race";

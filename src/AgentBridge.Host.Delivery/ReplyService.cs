@@ -597,8 +597,7 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is { } handoff)
             {
                 if (keys.Proceed?.Invoke() is { } changed) { return Done(Stale(changed)); }
-                // Bound the visible wrapped composer, not just its first row. Bytes overestimate display cells.
-                if (request.LimitHandoff?.Invoke(Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3)) == false)
+                if (request.LimitHandoff?.Invoke(CopilotInputBoxReader.Budget(box)) == false)
                 { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
                 keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };

@@ -124,8 +124,11 @@ and each member's own session-bound journal MAC. An agent-containing batch spend
 one target handoff slot; a full window never blocks an owner/system-only prefix.
 Before reservation, the visible composer further bounds the batch using conservative UTF-8
 sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
-An item larger than the visible composer stays pending before reservation or typing,
-until a larger window can safely show it; nothing is pasted into a known undersized box.
+A head larger than a readable visible composer is refused once, before reservation or typing, as
+`tooLargeToVerify` (#5875), and later items drain; an unreadable (zero) budget keeps it pending.
+Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
+sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
+Nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
 footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working
 footer; an idle-required handoff retains its no-turn guard unless the background-only wait
