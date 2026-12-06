@@ -1,0 +1,34 @@
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// Older is what a client that predates the mailbox sees (design section 3): read maps to delivered,
+// expired and purged to deliveryDropped.
+internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At);
+
+public sealed partial class DeliveryJournal
+{
+    // Durable: built only from replayed, committed journal records, bound to the target and the authenticated sender.
+    // A held UUID is damaged history: held and logged, never shown, even when it reached read or dropped before
+    // the damage. An uncertain journal may have landed a terminal it never applied, so unread shows nothing.
+    internal MailboxSenderOutcome? MailboxOutcome(Guid request, string target, DeliverySender sender)
+    {
+        lock (gate)
+        {
+            var id = request.ToString("D");
+            if (held.Contains(id) || !mailbox.TryGetValue(id, out var e) || e.Accepted.Session != target ||
+                e.Accepted.Mailbox!.SenderId != sender.Id || (e.Class == "owner") != sender.Owner) { return null; }
+            (string, string)? mapped = (e.State, e.Reason) switch
+            {
+                ("mailboxed", _) when !Uncertain => ("queued", "queued"),
+                ("read", _) => ("read", "delivered"),
+                ("dropped", "ttl") => ("expired", "deliveryDropped"),
+                ("dropped", _) => ("purged", "deliveryDropped"),
+                _ => null,
+            };
+            if (mapped is not { } m) { return null; }
+            var (outcome, older) = m;
+            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt);
+        }
+    }
+}

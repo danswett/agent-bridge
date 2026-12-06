@@ -77,6 +77,8 @@ public sealed class RelayClient : IAsyncDisposable
     public long BlobMaxBytes { get; private set; }
     // The largest feedback bundle (stored bytes) the relay takes, or 0 when it takes none.
     public long FeedbackMaxBytes { get; private set; }
+    // The signed-record budget this connection's relay negotiated in ready; 16 KiB from one that did not.
+    public int RegistryRecordMaxBytes { get; private set; } = RegistryStreamProtocol.LegacyMaxRecordBytes;
     // What the relay advertised in this connection's ready; empty from an older relay. A new
     // connection reads it afresh, so a reconnect to an older relay never keeps a capability.
     public IReadOnlySet<string> Capabilities { get; private set; } = new HashSet<string>();
@@ -327,6 +329,7 @@ public sealed class RelayClient : IAsyncDisposable
             c.AccountId = early ? ready.GetProperty("account").GetString()! : challenge.GetProperty("account").GetString()!;
             c.Login = ready.GetProperty("login").GetString() ?? "";
             c.Capabilities = ReadCapabilities(ready);
+            c.RegistryRecordMaxBytes = RegistryStreamProtocol.RecordBudget(ready);
             if (ready.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.Object && fb.TryGetProperty("max", out var fmax) && fmax.TryGetInt64(out var fm)) { c.FeedbackMaxBytes = Math.Max(0, fm); }
             // Absent from a relay without a blob store, and from one that predates it.
             if (ready.TryGetProperty("blobs", out var blobs) && blobs.ValueKind == JsonValueKind.Object && blobs.TryGetProperty("max", out var max) && max.TryGetInt64(out var m)) { c.BlobMaxBytes = Math.Max(0, m); }

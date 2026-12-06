@@ -1,0 +1,15 @@
+{
+  "Order": 100,
+  "Args": ["channel", "--runtime", "win-x64"],
+  "Code": 0,
+  "Text": "win-x64 win x64",
+  "Usage": [
+    "  app-asset-name channel (--runtime win-x64|win-arm64 | --channel win|win-arm64)",
+    "  app-asset-name name --channel CHANNEL --type Full|Delta|Installer|Portable",
+    "                      [--version VERSION] [--product-name NAME]",
+    "  app-asset-name full-version --channel CHANNEL --file-name NAME",
+    "      Offline naming only. Full/Delta need a version; Installer/Portable need an",
+    "      explicit product name. Does not read project properties or rename files.",
+    "      full-version prints a three-component version or no-match (exit 1)."
+  ]
+}
