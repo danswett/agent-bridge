@@ -1812,11 +1812,15 @@ public abstract partial class LaunchFlowFixture
 
         public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem)?.Console.CommandLine;
 
-        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null, Func<string?>? dispatch = null)
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            try
+            {
+                if (dispatch?.Invoke() is { } refused) { throw new StartRefusedException(refused); }
+                var started = Start(spec); register(started); return Task.FromResult(started);
+            }
             finally { creation?.Release(); }
         }
 

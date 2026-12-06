@@ -328,6 +328,7 @@ public sealed class FleetLaunchCommandsTests
 
     [Theory]
     [InlineData("policy", 5)]
+    [InlineData("live-limit", 5)]
     [InlineData("bad-argument", 2)]
     [InlineData("unavailable", 6)]
     public async Task Explicit_host_refusals_without_usage_keep_their_exit_mapping(string reason, int exit)
@@ -344,6 +345,7 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(1, launches);
         Assert.Equal(exit, result.Exit);
         Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(reason, result.Json.GetProperty("reason").GetString());
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
     }

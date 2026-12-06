@@ -81,7 +81,7 @@ internal static class GateLaunchAudit
             };
         }
         var outcome = fleet ? await launcher.LaunchFleetAsync(request, peer, Prepare, ct)
-            : ingress.Grant is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
+            : ingress.Grant is not null || refusal is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
             : await launcher.LaunchAuditedAsync(request, peer, Prepare, ct);
         if (ingress.Grant is not null && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
         { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }

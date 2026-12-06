@@ -1,6 +1,7 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design only.** No code, setting, permission, grant or rollout changes with this note.
+**Status: design with partial implementation notes.** Only explicitly marked slices are implemented;
+the full queue, remote revalidation, claims and rollout remain proposed.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
 (owner direction relayed Dec 3, 2026, 18:45 PT) under the umbrella
 [#5292](https://github.com/danswett/agent-bridge/issues/5292). It extends, and does not replace,
@@ -270,6 +271,12 @@ and no HA. The parts below already have issues; this note fixes how they fit the
   each request once; unknown process ownership or exit keeps the reservation. The slot recheck counts
   its own reservation once and never charges again. A proven pre-start refusal/failure or verified
   whole-tree exit releases the live reservation, never an unexpired hourly charge.
+  The first [S3 slice (#5552)](https://github.com/danswett/agent-bridge/issues/5552) adds that
+  own-reservation live-cap check to plain agent and person-grant dispatch, and repeats dispatch
+  authority checks after account lookup, immediately before the process starter, and again inside
+  the starter after its bootstrap connection and creation waits, before the client command is sent,
+  abandoning an issued child credential on refusal. This is not the durable queue: S2 charge restoration,
+  fresh remote source challenges (4.1), and queue-wide kill-switch settlement remain unimplemented.
   What remains of #1404 is proof that the native path
   enforces it with HA blocked; no new slice is needed.
 - **Fleet launch grant ([#1448](https://github.com/danswett/agent-bridge/issues/1448)).** Two admission

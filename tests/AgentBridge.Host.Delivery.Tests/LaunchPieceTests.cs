@@ -428,6 +428,33 @@ public sealed class LaunchPieceTests : IDisposable
         creation.Release();
     }
 
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Authority_lapsing_while_the_bootstrap_connects_or_waits_to_create_sends_no_client_command(bool creating)
+    {
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        string? denied = null;
+        using var creation = new SemaphoreSlim(1, 1);
+        if (creating) { Assert.True(creation.Wait(0)); }
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => Assert.Fail("refused console registered"), CancellationToken.None, creation, () => denied);
+        if (!creating) { denied = "grant-revoked"; }
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => throw new Xunit.Sdk.XunitException("client created after authority lapsed")));
+        if (creating)
+        {
+            for (var i = 0; i < 1000 && !pipe.IsConnected; i++) { await Task.Delay(10); }
+            denied = "grant-revoked";
+            creation.Release();
+        }
+
+        Assert.Equal("grant-revoked", (await Assert.ThrowsAsync<StartRefusedException>(() => exchange)).Reason);
+        pipe.Dispose();
+        Assert.Equal(1, await bootstrap);
+        Assert.True(creation.Wait(0));
+    }
+
     [WindowsFact]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public async Task Control_events_preserve_the_console_and_dead_or_untrusted_pipes_cannot_start_a_client()

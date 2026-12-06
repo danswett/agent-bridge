@@ -215,6 +215,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `grant-expired` | Past `expiresAt`, before `notBefore`, or the clock moved backwards |
 | `grant-revoked` | A tombstone exists |
 | `grant-exhausted` | Hourly, daily or live cap (including reservations) would be exceeded |
+| `live-limit` | The target's agent live cap was lowered below current reservations at dispatch; its own reservation counts once and nothing starts. Older CLIs reject this new code as an invalid receipt (exit 7), never permission to retry |
 | `scope` | Workspace, agent, model, launch profile, effort, context, permission, stop target or action outside the grant or narrowed by host policy |
 | `name-gate` | The generic name gate refused: invalid or colliding name |
 | `duplicate-id` | Same request id with a different binding |

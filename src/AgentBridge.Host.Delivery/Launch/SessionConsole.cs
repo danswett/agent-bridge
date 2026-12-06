@@ -17,7 +17,7 @@ internal static class SessionConsole
         return new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
     }
 
-    public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited, SemaphoreSlim? creation = null)
+    public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited, SemaphoreSlim? creation = null, Func<string?>? dispatch = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(exited);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -29,6 +29,8 @@ internal static class SessionConsole
         Started started;
         try
         {
+            // The connection and creation waits can outlast the launch's last authority check.
+            if (dispatch?.Invoke() is { } refused) { throw new StartRefusedException(refused); }
             await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden)).AsMemory(), deadline.Token);
             var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
             started = JsonSerializer.Deserialize<Started>(reply) ?? throw new IOException("The session console returned no client identity.");
