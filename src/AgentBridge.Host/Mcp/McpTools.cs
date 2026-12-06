@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using AgentBridge.Host.Lite;
 
 namespace AgentBridge.Host.Mcp;
 
@@ -12,7 +14,7 @@ public interface IMcpCalls
 }
 
 // The tools, with agent-ha-bridge's names and the results mcp/src/tools.mjs gives, over one host's pipe. Arguments arrive already
-// validated (the server does that, PR7b); nothing here widens what the host allows, and no tool reaches another machine.
+// validated (the server does that, PR7b); nothing here widens what the host allows, and only send reaches another machine, by the host's own agent.send.
 public static class McpTools
 {
     static readonly string[] LaunchSettings = ["agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role"];
@@ -167,6 +169,38 @@ public static class McpTools
         ledger.Remember(request, answer);
         return answer;
     }
+
+    // #5882: a message to a session on one of this person's machines, this one or another, through the local host's agent.send. The host
+    // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
+    // host's, passed on unchanged. A lost answer may have been delivered, so it is unconfirmed, never resent.
+    public static async Task<JsonObject> SendAsync(IMcpCalls host, string machine, string session, string text, CancellationToken ct = default)
+    {
+        var answer = new JsonObject { ["machine"] = machine, ["session_id"] = session };
+        JsonObject? reply;
+        try { reply = Node(await host.CallAsync(LiteAgentSend.Op, new { machine, session, text }, SendTimeout, ct))?.AsObject(); }
+        catch (McpToolException e)
+        {
+            // Only the host's "refused: ..." words mean nothing was sent. Its terminal-audit failure says the message may have been sent, and
+            // other host words or a lost answer prove nothing either way: those are unconfirmed, so the caller never resends.
+            var refused = e.Kind == McpFailure.Error || (e.Kind == McpFailure.Refused && e.Message.StartsWith("refused:", StringComparison.Ordinal)
+                && !e.Message.Contains("may have been sent", StringComparison.Ordinal));
+            answer["outcome"] = refused ? "refused" : "unconfirmed";
+            if (RefusalCode.Match(e.Message) is { Success: true } m) { answer["code"] = m.Groups[1].Value; }
+            answer["reason"] = e.Message;
+            return answer;
+        }
+        answer["outcome"] = reply?["outcome"]?.DeepClone();
+        foreach (var key in new[] { "code", "request" })
+        {
+            if (reply?[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0) { answer[key] = s; }
+        }
+        return answer;
+    }
+
+    // The host may wait up to 30 s for its signing key's file lock and then 10 s for the far host's acknowledgement (AgentLiteSender).
+    static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(45);
+    // agent.send refuses a bad request as "refused: <code>: ..." (docs/protocol/local-pipe.md); any other wording carries no code.
+    static readonly Regex RefusalCode = new(@"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant);
 
     public static async Task<JsonObject> LaunchOptionsAsync(IMcpCalls host, CancellationToken ct = default) =>
         Node(await host.CallAsync("launch.options", new { }, ct: ct))?.AsObject() ?? [];
