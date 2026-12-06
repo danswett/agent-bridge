@@ -30,7 +30,7 @@ for (const fixture of laneFixtures) {
     await expect(listed.locator('.row-main')).toHaveAccessibleName(new RegExp(fixture.queue));
     expect((await listed.locator('.row-main').getAttribute('aria-label')).match(/\bqueued\b/g)).toHaveLength(1);
     if (fixture.badge) { await expect(listed.locator('.badge')).toHaveText(fixture.badge); }
-    if (fixture.question) { await expect(listed.locator('.row-facts:not(.row-queue)')).toContainText('Driven by an agent'); }
+    if (fixture.question) { await expect(listed.locator('.row-facts')).toContainText('Driven by an agent'); }
     await listed.locator('.row-main').click();
     await expect(view(page, id).locator('.status-text')).toContainText(fixture.queue);
     if (fixture.question) { await expect(view(page, id).getByText('Continue?', { exact: true })).toBeVisible(); }

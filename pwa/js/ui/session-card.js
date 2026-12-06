@@ -572,7 +572,7 @@ export class SessionCard {
     e.rowTitle = h('span', { class: 'row-title' });
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
-    e.rowQueue = h('span', { class: 'row-facts row-queue', hidden: true });
+    e.rowQueue = h('span', { class: 'row-queue', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
