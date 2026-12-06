@@ -56,6 +56,15 @@ public sealed class LiteAgentSendTests : IDisposable
     }
 
     [Fact]
+    public async Task An_unwired_sender_reports_off_with_the_caller_id()
+    {
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        var reply = Assert.IsType<LiteSendReply>(await LiteAgentSend.HandleAsync(store, null, hello,
+            JsonDocument.Parse(Body[..^1] + $",\"request\":\"{request}\"}}").RootElement, windows: true, appendAttempt: audit.Append));
+        Assert.Equal(("off", request), (reply.Outcome, reply.Request));
+    }
+
+    [Fact]
     public async Task Urgency_and_reason_reach_the_sender_without_changing_the_authenticated_caller()
     {
         await Send(hello, Body[..^1] + ",\"priority\":\"urgent\",\"reason\":\"release blocked\"}");

@@ -45,7 +45,8 @@ public sealed class AgentLiteSender(
 
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        // Off still echoes a valid caller ID, so the caller can correlate the failure with its request.
+        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ValidRequest(input.Request) ? input.Request! : ""); }
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = input.Request ?? Guid.NewGuid().ToString("D");
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
@@ -70,7 +71,7 @@ public sealed class AgentLiteSender(
         var peerId = ids[0];
         var signed = signer();
         // Making the key can wait up to 30 s on its file lock; messaging turned off or a caller that lapsed meanwhile signs nothing.
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        if (!mode.On) { return Out(LiteKind.Off, "off"); }
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 

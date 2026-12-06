@@ -96,5 +96,5 @@ public static partial class LiteAgentSend
 public sealed class LiteOffSender : ILiteSender
 {
     public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
-        Task.FromResult(new LiteOutcome(LiteKind.Off, null, ""));
+        Task.FromResult(new LiteOutcome(LiteKind.Off, null, AgentLiteSender.ValidRequest(input.Request) ? input.Request! : ""));
 }
