@@ -44,6 +44,10 @@ internal sealed class MailboxStore
         this.time = time ?? TimeProvider.System;
         this.caps = caps ?? new();
         indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
+        // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
+        // so every retained mailbox blob is journaled and counted against the cap. An uncertain journal cannot tell.
+        foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
+        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
         var entries = journal.Mailbox();
         trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
         foreach (var session in entries.Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)))
@@ -76,8 +80,15 @@ internal sealed class MailboxStore
             // The owner reserve keeps an agent flood from locking a person out.
             if (Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0))
             { log($"mailbox offer refused: reason=storeFull class={senderClass}"); return MailboxAdmission.StoreFull; }
-            if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
+            var pending = Path.Combine(indexFolder, item.Request.ToString("N") + ".pending");
+            try
+            {
+                using (var marker = PrivateFolder.CreateNew(pending)) { marker.Flush(true); }
+                if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
+            }
+            catch { Forget(pending); throw; }
             journal.Mailboxed(item, senderClass, priority, size);
+            Forget(pending);
             WriteIndex(item.Target);
             return MailboxAdmission.Queued;
         }
@@ -132,6 +143,9 @@ internal sealed class MailboxStore
         }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException)
         { log($"mailbox index write failed ({x.GetType().Name}); the journal stays authoritative"); }
-        finally { if (File.Exists(temp)) { File.Delete(temp); } }
+        finally { Forget(temp); }
     }
+
+    // Cleanup is never fatal: a stale marker or temp file is reconciled or ignored on the next start.
+    static void Forget(string path) { try { File.Delete(path); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { } }
 }
