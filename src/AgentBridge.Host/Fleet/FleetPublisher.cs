@@ -28,7 +28,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsFieldObservedAt = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -68,7 +68,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         sessionRole = fields.SessionRole,
                         displayRole = fields.DisplayRole,
                         fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
-                        state = s.Status, since = s.StatusSince,
+                        state = s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status, since = s.StatusSince,
+                        error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
+                            ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),

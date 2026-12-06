@@ -196,7 +196,7 @@ public sealed partial class FleetFindTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var live = M("a", true, null) with { MessagingTrust = LiteFleetRoster.Trust,
-            Sessions = [new(Node, "Renamed", "idle", Started, SessionId: Uuid),
+            Sessions = [new(Node, "Renamed", "errored", Started, SessionId: Uuid),
                 new("agent_bridge_fedcba0987654321", "Old name", "idle", Started)] };
         using var output = new StringWriter();
         using var error = new StringWriter();

@@ -100,8 +100,9 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
-`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
-`name` or `machineName` refuses before the roster read. `include: "content"` exposes
+`waiting`, `idle`, `ending`, `agents`, `shell`, `errored` or `parked`.
+Combining this selector with `sessionId`, `machine`, `name` or `machineName`
+refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
 
 The reply is `{ result: "candidates", fleetScope, candidates, machines }`.
@@ -113,10 +114,12 @@ one without a registry record, or a truncated machine has `complete: false` and
 never suppresses another machine's candidates. An empty list does not prove absence
 on incomplete machines. Scope, fresh-read, audit and completion fences still apply.
 
-This is a linear filter over the roster projection, not a holder, class, seat or
-assignment resolver. Even one candidate is never `found`, verified or routing
+Exact role and optional state lookups use a weak index of immutable per-machine
+session rows; mutable custom rosters rebuild it on each read. Current online/stale
+checks and completeness projection remain outside the index. This is not a holder,
+class, seat or assignment resolver. Even one candidate is never `found`, verified or routing
 authority. A send still requires an explicit node ID and its normal checks.
-The Fleet `Get-FleetList` adapter and discovery index are separate follow-ups.
+The Fleet `Get-FleetList` adapter remains a separate follow-up.
 
 ### Historical name enrollment and replacement proposal (#2360)
 

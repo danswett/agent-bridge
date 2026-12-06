@@ -59,7 +59,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     internal bool HasPending(string session)
     {
-        lock (sync) { return Head(session) is not null; }
+        lock (sync) { return Head(session) is not null || parked.ContainsKey(session); }
     }
 
     // True once a journal write failed or a handoff is unconfirmed: nothing more is admitted or dispatched.

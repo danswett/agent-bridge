@@ -4,6 +4,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
+using AgentBridge.Relay;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -86,21 +87,61 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         clock.Time.Advance(TimeSpan.FromMilliseconds(50));
         source.Sessions.Add(FleetPublisherTests.NewSession(4));
         source.Notify();
-        source.Sessions.RemoveAt(0);
-        source.Notify(Events.SessionRemove);
         Assert.False(sent.Reader.TryPeek(out _));
         clock.Time.Advance(TimeSpan.FromMilliseconds(25));
         var second = await Read();
-        Assert.Equal(3, second.GetProperty("sessions").GetArrayLength());
-        Assert.DoesNotContain(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001");
+        Assert.Equal(4, second.GetProperty("sessions").GetArrayLength());
+        Assert.Contains(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001" && s.GetProperty("state").GetString() == "working");
         Assert.Contains(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000004");
         source.Sessions.RemoveAt(0);
-        var next = clock.Expect(75);
         source.Notify(Events.SessionRemove);
         release.SetResult();
-        await next;
-        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
-        Assert.Equal(2, (await Read()).GetProperty("sessions").GetArrayLength());
+        var third = await Read();
+        Assert.Equal(3, third.GetProperty("sessions").GetArrayLength());
+        Assert.DoesNotContain(third.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ended_sessions_leave_the_next_publication_and_reader_list_without_coalescing_while_idle_sessions_remain(bool coalescing)
+    {
+        var registry = new SessionRegistry(clock);
+        var heartbeat = clock.Expect(20000);
+        Start((record, token) =>
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            return Put(record, token);
+        });
+        await Read();
+        await heartbeat;
+        var ended = source.Sessions[0].Id[..16];
+        var idle = source.Sessions[1].Id[..16];
+        var now = clock.GetUtcNow();
+        if (coalescing)
+        {
+            var waiting = clock.Expect(75);
+            source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+            source.Notify();
+            await waiting;
+        }
+        source.Sessions.RemoveAt(0);
+        source.Notify(Events.SessionRemove);
+        var next = await Read();
+        Assert.Equal(now, clock.GetUtcNow());
+        Assert.Equal(2, next.GetProperty("seq").GetInt64());
+        Assert.Equal(2, next.GetProperty("sessions").GetArrayLength());
+        Assert.DoesNotContain(next.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == ended);
+        var reader = RelayFleetRoster.Parse(registry.Read("account").Select(r => JsonSerializer.SerializeToElement(new
+        {
+            machine = r.Machine,
+            online = r.Fresh,
+            record = JsonSerializer.Deserialize<JsonElement>(r.Json),
+        })));
+        var rows = Assert.Single(reader).Sessions;
+        Assert.Equal(2, rows.Count);
+        Assert.DoesNotContain(rows, s => s.Node == "agent_bridge_" + ended);
+        Assert.Equal("idle", Assert.Single(rows, s => s.Node == "agent_bridge_" + idle).State);
     }
 
     [Fact]
@@ -157,7 +198,8 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         var retry = clock.Expect(2000);
         Start(Flaky);
         await retry;
-        source.Notify();
+        source.Sessions.RemoveAt(0);
+        source.Notify(Events.SessionRemove);
         clock.Time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(1, calls);
         disconnected.SetResult();

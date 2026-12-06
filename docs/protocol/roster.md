@@ -199,10 +199,11 @@ the added field. No rollout or new action authority is claimed.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`;
+  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
+  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`

@@ -1263,6 +1263,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsLaunchOffers: relay.Capabilities.Contains(FleetLaunchOffers.RelayCapability),
                 relaySupportsDisplayRole: relay.Capabilities.Contains(DisplayRoles.RelayCapability),
                 relaySupportsHealth: relay.Capabilities.Contains(MachineHealth.RelayCapability), relayRecordMaxBytes: relay.RegistryRecordMaxBytes,
+                relaySupportsLaneErrors: relay.Capabilities.Contains(LaneErrors.RelayCapability),
                 relaySupportsFieldObservedAt: relay.Capabilities.Contains(RosterFieldObservedAt.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
