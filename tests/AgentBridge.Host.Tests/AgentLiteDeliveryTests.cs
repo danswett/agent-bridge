@@ -69,6 +69,7 @@ public sealed class AgentLiteDeliveryTests
         int reads;
         public readonly List<ReplyRequest> Typed = []; public readonly List<string> Log = [];
         public ReplyRequest? LastReply;
+        public int? ComposerBudget; public string[]? ComposerScreen;
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
@@ -135,6 +136,7 @@ public sealed class AgentLiteDeliveryTests
             OnReply?.Invoke();
             OnWait?.Invoke(request.Text!);
             if (request.StillCurrent?.Invoke() == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale, "changed") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
+            if (ComposerBudget is { } budget && request.LimitHandoff?.Invoke(budget) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "too large") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
@@ -150,7 +152,7 @@ public sealed class AgentLiteDeliveryTests
         {
             OnReadScreen?.Invoke();
             if (Interlocked.Increment(ref reads) == 2) { ReplyScreenRead.TrySetResult(); }
-            return Task.FromResult(new ConsoleScreen(Rows, null));
+            return Task.FromResult(new ConsoleScreen(ComposerScreen ?? Rows, null));
         }
     }
     static VerifiedEnvelope Envelope(string text, string request = Req, string target = Target, string sender = "SENDER", string session = "sess-9")
@@ -1299,6 +1301,34 @@ public sealed class AgentLiteDeliveryTests
         public IEnumerable<DeliveryJournalRecord> Records => Disk.Select(bytes =>
             System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!);
         public void Dispose() => Journal.Dispose();
+    }
+
+    // #5876 review: the sender kept its first "pending" after the lane refused the head. A send the last read says cannot fit reads the
+    // composer again and is refused at once with the code; a widened window is read and delivered, never refused from the old size.
+    [Fact]
+    public async Task An_oversize_lane_message_carries_tooLargeToVerify_on_the_LiteDeliver_wire()
+    {
+        const string late = "33333333-3333-3333-3333-333333333333", wide = "44444444-4444-4444-4444-444444444444";
+        static string[] Screen(int width, int height) => [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
+            "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]];
+        var f = new Fixture { ComposerBudget = 600, ComposerScreen = Screen(64, 13) }; f.Launch(LaunchProtocol.Ask);
+        var reads = 0; f.OnReadScreen = () => reads++;
+        using var r = new LaneRig(f);
+        var big = new string('x', 2000);
+        Assert.Equal(LiteKind.Pending, (await r.Send(big)).Outcome);
+        Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
+        var replayed = await ((ILiteReplayQuery)r.Deliver).QueryAsync(Envelope(big), big, default);
+        Assert.Equal((LiteKind.Refused, "tooLargeToVerify"), (replayed.Outcome, replayed.Code));
+        Assert.Equal(600, r.Lane.ComposerBudget(Target));
+        var refused = await r.Send(big, late);
+        Assert.Equal(1, reads);
+        Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
+        Assert.DoesNotContain(r.Records, record => record.Header.Id == late && record.State == "enqueued");
+        (f.ComposerBudget, f.ComposerScreen) = (4000, Screen(204, 23));
+        Assert.Equal(LiteKind.Pending, (await r.Send(big, wide)).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        Assert.EndsWith("] " + big, Assert.Single(f.Typed).Text);
+        Assert.Equal(2, reads);
     }
 
     [Fact]

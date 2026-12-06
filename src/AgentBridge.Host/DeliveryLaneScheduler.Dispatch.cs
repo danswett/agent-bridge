@@ -15,6 +15,9 @@ internal sealed partial class DeliveryLaneScheduler
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     readonly HashSet<Guid> recoverable = [];
+    // #5876: the last readable composer budget per target. Only a hint: a sender reads the composer afresh when it says a message
+    // cannot fit, and only that fresh read refuses at Offer (so a widened window never refuses). An unreadable read or target end forgets it.
+    readonly Dictionary<string, int> composerBudgets = new(StringComparer.Ordinal);
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
@@ -24,7 +27,7 @@ internal sealed partial class DeliveryLaneScheduler
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
-        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null)
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, int? composerBudget = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -62,6 +65,13 @@ internal sealed partial class DeliveryLaneScheduler
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
             { return Refuse("invalid durable binding", "invalidDurableBinding"); }
+            // composerBudget is the caller's read of the composer for this offer, sized as the handoff sizes it; zero is unreadable and never refuses.
+            // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
+            if (composerBudget is { } fresh) { if (fresh > 0) { composerBudgets[target] = fresh; } else { composerBudgets.Remove(target); } }
+            if (composerBudget is { } budget && budget > 0 && (verifiedPrincipal is null
+                ? FrameBytes(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
+                : Lite.LiteDeliver.FramedBytes(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))) > budget)
+            { return Refuse("the message is too large to verify in the target's visible composer", "tooLargeToVerify"); }
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
             if (!sender.Owner && priority is not null && priority.Priority != "normal")
@@ -101,6 +111,9 @@ internal sealed partial class DeliveryLaneScheduler
             return journal.Find(request) is { } record && SameSender(record, record.Session, sender) ? record.Session : null;
         }
     }
+
+    // The target's last readable composer budget, or null; a hint for when to read it again (#5876), never a refusal by itself.
+    public int? ComposerBudget(string target) { lock (sync) { return composerBudgets.TryGetValue(target, out var budget) ? budget : null; } }
 
     public DeliveryOfferStatus Query(Guid request, string target, DeliverySender sender)
     {
@@ -203,6 +216,7 @@ internal sealed partial class DeliveryLaneScheduler
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                     }
                     NoteReadiness(session, (null, null), ready: true);
+                    composerBudgets.Remove(session);
                     return LaneResult.Waiting;
                 }
                 if (GrantLapsed(session, head, authority.Sender))
@@ -268,6 +282,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff,
                 LimitHandoff = columns => { lock (sync) { batch = BatchFor(session, item, batch, columns, checkAuthority: false);
+                    if (columns > 0) { composerBudgets[session] = columns; } else { composerBudgets.Remove(session); }
                     var fits = (authority.Principal is null ? FrameBytes(item) :
                         Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns;
                     // A zero budget is unreadable geometry, not proof the text is too large: keep waiting.
