@@ -211,7 +211,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     public Session? GetForStop(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        Session? full;
+        lock (_gate) { full = _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        // Read the lane live, outside the source lock; clearing it must fence recovery immediately.
+        return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
     public long? StopSafetyGeneration

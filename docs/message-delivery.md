@@ -1,10 +1,10 @@
 # Message delivery: envelope, lanes and journal (#2568)
 
 Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter, judged on a fresh screen and live state, logging `lane recovered` without confirming the original UUID. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Backlog expiry/coalescing remain the "4791 backlog policy" follow-up under [issue 4791](https://github.com/danswett/agent-bridge/issues/4791).
-Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
+Status, 2026-12-03 PT: Phase 1 S1-S6 include production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` is off by default in code, and a fresh install turns it on ([#5883](https://github.com/danswett/agent-bridge/issues/5883), see host-config.md); an upgrade keeps its stored value. Native queue qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 
-With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
+With the flag on, authorized Copilot, Claude and Codex sends with a verified process binding are held in the **host's** protected queue as `queued`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
 The host waits for a positively idle session or the guarded Copilot
 [background-only wait](protocol/agent-lite.md#copilot-background-only-wait), with a positively empty safe main input box,
@@ -27,6 +27,15 @@ expires the snapshot and restarts that timer. No draft is cleared or overwritten
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
+Claude and unqualified Codex normal sends wait for positive idle and a strictly empty
+composer; the legacy Claude busy-queue switch cannot move them onto its mid-turn path.
+They share FIFO batching, journal reservation, authority/process-generation fences and
+draft deferrals. Handoff text is reserved before keys and confirms only by its exact
+new transcript prompt. Host handoffs never retry Enter; uncertainty never replays keys.
+The prepared Codex native path selects Tab, never Enter, and waits for the matching
+taken UserMessage, not a key-write success or an invented queued receipt. It remains
+unreachable until exact adapter/terminal qualification is supplied; there is no new
+Verified capability or live-CLI evidence. Urgent keeps Enter steering, not stop keys.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
@@ -269,13 +278,13 @@ wiring remain deferred; no capability is advertised.
 - **12:27:** the recorded decision says "The role-ID design is approved (12:27)." Person-signed assignments and per-successor approval are detailed in [#3334](https://github.com/danswett/agent-bridge/pull/3334) and [role-ids.md](design/role-ids.md).
 **Nov 21, 2026, 17:05 PT:** the owner re-approved ID-first addressing, per Chief S9 relay to Engineering R6 / brief 313; not yet recorded on main's owner-decisions.md at this edit. This is relayed provenance, not a direct owner quote. Role-ID code remains paused (Nov 19, 17:58 PT); this doc claims no built role routing.
 ## Phase 1 path: owner decisions, Nov 22, 2026, 14:13 and 14:14 PT
-Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling remains a separate owner act.
-- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
+Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling was a separate owner act. Since [#5883](https://github.com/danswett/agent-bridge/issues/5883) a fresh install turns it on.
+- **Flag:** `agentMessaging.laneDelivery`, default off in code; `serve` seeds it on, create-only, for a fresh install's default profile (an upgrade or added profile keeps its stored value or the off default). Read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
 - **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
 - **Agent urgent:** the [owner's urgent addition](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024) supersedes the original Phase 1 exclusion: the CLI/pipe now request urgency against a person-issued capped capability; absent authority demotes to normal.
-- **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling is a separate act; the default stays off in code. Load and stress tests still never run on live machines.
+- **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling was a separate act; the default stays off in code, and a fresh install turns it on (#5883). Load and stress tests still never run on live machines.
 - **Priority, Option A:** authority lives in memory per host run. The journal is audit and subtract only. A restart voids every capability and the person re-issues it. Slice 3a is respun to this after #3721 lands.
-- **Journal cannot open:** with the flag on, delivery refuses and fails closed. There is no legacy typing fallback for a lane target (Copilot). A Claude target is not on the lane and keeps its own busy-queue typing path behind `claudeBusyQueue` (owner option 2, see "Busy sends to Claude" below); the lane does not replace it.
+- **Journal cannot open:** with the flag on, Copilot, Claude and Codex delivery refuses and fails closed. There is no legacy typing fallback. The separate legacy `claudeBusyQueue` path applies only with the lane off.
 ## Inactive qualification source (A-ii-1)
 The source-only producer remains unwired: no launch, reply, submit planner, hooks
 verification or API invokes it. The later authorized controller/SRE control entry
@@ -444,10 +453,10 @@ has not opened yet. A stopped enabled lane never falls through to legacy typing.
 An already built lane keeps authenticated same-UUID queries' original sender/target/body
 binding and outcome; a cold stopped lane does not open the journal to read history.
 Pump shutdown is not evidence that an earlier message was refused.
-The laneDelivery flag stays default off; the later urgent CLI path adds person-capped agent urgency, not cross-node queued acceptance.
-Phase 1 S4 wires LiteDeliver to the lane through LaneComposition only for Copilot targets with laneDelivery on.
-With the flag off, Copilot uses legacy typing with the same guarded background-only exception.
-Claude keeps its separate legacy path (a Claude lane comes later).
+The laneDelivery flag is off by default in code and on for a fresh install (#5883); the later urgent CLI path adds person-capped agent urgency, not cross-node queued acceptance.
+LiteDeliver uses LaneComposition for Copilot, Claude and Codex targets with laneDelivery on.
+With the flag off, Copilot keeps its guarded legacy background-only exception,
+Claude keeps its separate legacy path, and Codex Lite remains refused.
 An offer goes through composition.Offer, whose Offered event wakes the pump; there is no separate Wake call. With the flag on and
 the journal refused, a send is refused busy and never falls back to legacy typing. The host builds one composition and one
 pump. Phase 1 S6 stops it: BeginStop runs once a planned stop holds the delivery fence, or a restart commits, and never before,
@@ -499,12 +508,14 @@ the agent works"); [Codex source](https://github.com/openai/codex/blob/main/code
 Ctrl+C is never an input action: it drops Copilot's queue and can terminate Codex.
 The stop column is descriptive, not an executable plan. Enqueue never appends Enter.
 
-The current lane remains Copilot-only and uses L1's shared composer/idle verdict at
+The current lane supports Copilot, Claude and Codex with the shared composer/idle verdict at
 admission and final fences. Unknown capability holds normal working sessions in the host,
 then sends Enter only when safely ready; urgent stays guarded Enter steer, not interrupt.
-Codex Lite admission stays refused pending approved Azure qualification and its fenced
-delivery/queued-confirmation integration. Claude's separate opt-in legacy `claudeBusyQueue`
-retains its documented tool-boundary semantics; it is not this strict native-queue path.
+Codex native enqueue stays refused pending approved Azure qualification; host-held
+delivery uses the fenced idle handoff. Claude's opt-in legacy `claudeBusyQueue`
+retains tool-boundary semantics only with laneDelivery off.
+Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
+Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
@@ -656,6 +667,11 @@ uses `Submit` explicitly. Compatibility `Enter=false` preserves Queue; removing 
 | 3b | Host-only Offer/Query capacity-before-consumption, final-slot priority checks and truthful demotion; Fleet flags #651 separate | <=400 | after 3a lands on main |
 | 4 | Topic, TTL, summary line, confirmation by id, gap detector, bounded retry; over 250: 4b takes confirmation and retry | ~200 | after 3 |
 ## Busy sends to Claude: let Claude Code queue (Part of #2568; proposed, owner decision pending)
+**Legacy scope only (`laneDelivery` off):** this historical proposal, its option-2
+coexistence ruling and qualification cases below predate the strict host-held path.
+They do not govern lane-enabled Claude: that path always holds normal sends until
+idle, uses the lane journal, and ignores `claudeBusyQueue`. No qualification or
+activation is granted by retaining this history.
 Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged and does not arm it. Goal: stop refusing a working Claude on the default transport, so a busy refusal no longer needs the HA fallback. Phase 1 lane delivery stays Copilot-only and its journal, scheduler and slices are untouched; this is the Lite/`AgentAsync` typing path Claude uses, and **it stays Claude's path with `laneDelivery` on** (owner option 2, #3901): the lane does not replace it. **Rule: the `claudeBusyQueue` flag stays OFF until all of these have landed: slice C (#3865), D2a (#3869), D2b (#3876, #3926, #3952, #3968, #3973 and #3977: the store, the watcher, the derived slot, the arm keeper and the session-end release described below; #3926 holds a slot that nothing clears until #3952 and #3968 land with it, so those three merge together or in that order) slice E with its exit-6 caller fixes (slipgates-fleet #1148), and the option-2 slice (#3901), because the fleet will run with `laneDelivery` on; arming is then a separate owner act, after the SRE qualification in [busy-claude-queue-qualification.md](design/busy-claude-queue-qualification.md) passes.** Register it in the fleet flag registry ([#651](https://github.com/danswett/slipgates-fleet/issues/651)). Line numbers below are for `LiteDeliver.cs` and `ReplyService.cs` on main 269b9a1 and must be re-checked before a slice cites them.
 **Today.** `LiteDeliver` refuses a working Claude unless the flag is on: `Ready(s, busyQueue)` (LiteDeliver.cs:214) is `Question is null && (Status==Idle || busyQueue && Status==Working)`, and the request sets `RequireIdle = !busyQueue` (:133); `AgentAsync` rechecks (ReplyService.cs:715, :749). Lite also checks the composer (:116) and the rate limit. HA (`HaReplies.cs:26`) sets no `RequireIdle`, so it types into a working Claude. `ReplyMode {Steer,Queue}` is read by nothing; `QueueSubmit` (ctrl+q) is Copilot-only.
 ### Verified versus assumed

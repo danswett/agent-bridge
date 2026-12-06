@@ -33,9 +33,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int Dispatches;
         public int ComposerBudget = 16 * 1024;
         public string? LastFrame;
+        public Func<bool>? StillCurrent;
         public bool Active = true;
         public DeliverySender? LastSender;
         public bool LastRequireIdle;
+        public AgentKind Adapter = AgentKind.Copilot;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
             IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
@@ -57,6 +59,7 @@ public sealed partial class DeliveryLaneSchedulerTests
             }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
                 BatchDispatch = batch,
+                Adapter = _ => Adapter,
                 QueueStore = store,
                 TargetFailure = targetFailure,
                 Dispatch = dispatch ? async (request, cancellation) =>
@@ -73,7 +76,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
                         Frames.Add(frame);
-                        Dispatches++; LastFrame = frame;
+                        Dispatches++; LastFrame = frame; StillCurrent = request.StillCurrent;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
                             .Where(e => e.Header is not null).Select(e => e.Header!));
                         await Sending();
@@ -168,6 +171,45 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Screen = (null, null); f.Clock.Advance(TimeSpan.FromMinutes(1)); await f.Next();
         Assert.Equal("other", f.Scheduler.ReadDeferral("target")!.Reason);
         Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+    }
+
+    [Fact]
+    public async Task An_unknown_or_changed_adapter_never_reserves_a_handoff()
+    {
+        using var f = new Fake(dispatch: true) { Adapter = AgentKind.Unknown };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "next turn", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Adapter = AgentKind.Claude;
+        await f.Gate.WaitToTypeAsync();
+        var pending = f.Next();
+        f.Adapter = AgentKind.Codex;
+        f.Gate.DoneTyping();
+        Assert.Equal(LaneResult.Waiting, await pending);
+        Assert.Empty(f.Sent);
+        Assert.DoesNotContain(f.Records, record => record.State == "handoff");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task A_reserved_handoff_keeps_authority_when_its_admission_snapshot_becomes_occupied_or_unknown(bool? empty)
+    {
+        using var f = new Fake(dispatch: true) { Adapter = AgentKind.Claude };
+        f.Sending = () => { f.Screen = (empty.HasValue ? true : null, empty); Assert.True(f.StillCurrent!()); return Task.CompletedTask; };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "next turn", () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+    }
+
+    [Fact]
+    public async Task A_native_queued_receipt_never_claims_strict_after_turn_delivery_or_replays_the_handoff()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Delivered) { Stage = ReplyStage.Queued } };
+        var id = Guid.NewGuid(); var sender = new DeliverySender("sender");
+        f.Scheduler.Offer(id, "target", sender, "next turn", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(id, "target", sender).State);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(1, f.Dispatches);
     }
 
     [Fact]
