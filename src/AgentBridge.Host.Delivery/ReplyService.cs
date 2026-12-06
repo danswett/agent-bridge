@@ -555,14 +555,14 @@ public sealed partial class ReplyService : ISessionReplier
                 // real ones (a draft in them, or a dialog in their place); with only the box and
                 // footer rows held, a screen that grew that under them passed (#843 review).
                 new(footer + 1, ScreenCheck.BlankFrom, []),
-                .. requireIdle
-                    ? SubmitGuard.IdleChecks(state, footer)
-                    : Array.Empty<ScreenRowCheck>(),
             ];
+            // The Enter is checked with the words already in the box, so it holds the box-holding form of the same evidence.
+            ScreenRowCheck[] idle = requireIdle ? SubmitGuard.IdleChecks(state, footer) : [];
+            ScreenRowCheck[] heldIdle = requireIdle ? SubmitGuard.IdleChecks(state, footer, held: true) : [];
             keys = new KeyPlan(
             [
-                line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = mode },
-                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = [.. mode, .. idle] },
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             Func<bool, string?>? finalEffect = null;
             if (stillCurrent is not null)

@@ -159,7 +159,12 @@ safe empty main box's own footer says `Waiting for background agents` or
 `Waiting for background commands`, with `esc stop agents` or `ctrl+c stop agents`
 and no interrupt/edit hint. Counts, a waiting tool call or printed output alone
 never qualify. These footer checks stay on both the text and Enter; a transition
-to generation stops the remaining keys. Only the transcript's own new
+to generation stops the remaining keys. Once the words are in the box, CLI
+1.0.114-1.0.121 draws the same control as `ctrl+c clear input`, with `ctrl+q enqueue`
+while it is processing; an active turn's `interrupt` still takes its place, so the
+Enter's checks, and the post-paste read, accept that form only while the box holds
+text and still refuse any interrupt or edit hint. Before #4791 the Enter refused it
+and the words stayed unsubmitted in the box. Only the transcript's own new
 `user.message` confirms delivery. Missing confirmation is `unconfirmed`, never
 permission to type again. This is Enter, not native Ctrl+Q queue submission.
 
