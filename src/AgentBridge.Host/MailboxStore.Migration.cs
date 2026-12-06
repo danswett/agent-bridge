@@ -20,12 +20,14 @@ internal sealed partial class MailboxStore
             if (Expire(session) > 0 || TtlBatchedNow(session)) { log("mailbox migration refused: reason=ttlBatch"); return []; }
             var cutoff = Cutoff();
             var sized = items.Select(x => (x.Item, Name: MailboxSenderClass.Name(x.Class), Size: Charge(x.Item))).ToArray();
-            Trim(sized.Sum(x => x.Size));
+            // Only an eligible item may claim room: one that stays typed never trims retained mail.
+            var valid = sized.Select(x => OwnerMatches(x.Name, x.Item.Sender) && journal.Migratable(session, x.Item, x.Name) && save(x.Item)).ToArray();
+            Trim(sized.Where((_, i) => valid[i]).Sum(x => x.Size));
             var total = Total();
             var moving = new List<(DeliveryQueueItem, string, long)>();
-            foreach (var (item, name, size) in sized)
+            foreach (var ((item, name, size), i) in sized.Select((x, i) => (x, i)))
             {
-                var reason = !OwnerMatches(name, item.Sender) || !journal.Migratable(session, item, name) || !save(item) ? "invalid"
+                var reason = !valid[i] ? "invalid"
                     : total + size > caps.Store + (name == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null;
                 if (reason is not null) { log($"mailbox migration kept typed: id={item.Request:D} reason={reason} class={name}"); continue; }
                 moving.Add((item, name, size));

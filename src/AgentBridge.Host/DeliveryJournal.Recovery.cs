@@ -5,8 +5,8 @@ namespace AgentBridge.Host;
 public sealed partial class DeliveryJournal
 {
     readonly Dictionary<(string, string), long> laneOrder = [];
-    // First enqueue time of each pending typed item (#5934 migration TTL); a demotion keeps it.
-    readonly Dictionary<(string, string), DateTimeOffset> acceptedAt = [];
+    // The original enqueue of each pending typed item (#5934 migration TTL); a demotion keeps it, migration re-authenticates it.
+    readonly Dictionary<(string, string), DeliveryJournalRecord> firstEnqueue = [];
     readonly Dictionary<string, SortedDictionary<long, DeliveryJournalRecord>> pendingBySession = new(StringComparer.Ordinal);
     readonly HashSet<Guid> unavailablePayloads = [];
     long position;
@@ -35,8 +35,8 @@ public sealed partial class DeliveryJournal
         { pending.Remove(previous); }
         latest[id] = record;
         laneOrder[id] = ++position;
-        if (record.State == "enqueued") { acceptedAt.TryAdd(id, DateTimeOffset.FromUnixTimeMilliseconds(record.RecordedAt.ToUnixTimeMilliseconds())); }
-        else if (record.State != "demoted") { acceptedAt.Remove(id); }
+        if (record.State == "enqueued") { firstEnqueue.TryAdd(id, record); }
+        else if (record.State != "demoted") { firstEnqueue.Remove(id); }
         if (record.State is "enqueued" or "demoted")
         {
             if (pending is null) { pendingBySession[record.Session] = pending = []; }

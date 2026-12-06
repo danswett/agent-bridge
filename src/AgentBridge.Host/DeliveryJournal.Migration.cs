@@ -6,14 +6,15 @@ namespace AgentBridge.Host;
 // reserved, handed off or settled, moves; it lands as `mailboxed` and so is never typed again.
 public sealed partial class DeliveryJournal
 {
-    // A system notice is typed from "system"; any other class from its sender. The acceptance time must be journaled.
+    // A system notice is typed from "system"; any other class from its sender. Recoverable proves only the latest
+    // record, so the original enqueue, whose time the mailbox signs, must authenticate too.
     internal bool Migratable(string session, DeliveryQueueItem item, string cls)
     {
         lock (gate)
         {
             var id = (session, item.Request.ToString("D"));
-            return !mailboxDamaged && item.Target == session && acceptedAt.ContainsKey(id) &&
-                Recoverable(id, item.Request, item.Body) is { } typed &&
+            return !mailboxDamaged && item.Target == session && firstEnqueue.TryGetValue(id, out var first) &&
+                Recoverable(id, item.Request, item.Body) is { } typed && Matches(first, DeliveryEnvelope.NormalizeBody(item.Body)) &&
                 typed.Header.From == (cls == "system" ? "system" : item.Sender.From);
         }
     }
@@ -33,7 +34,7 @@ public sealed partial class DeliveryJournal
             {
                 if (!Migratable(session, item, cls)) { throw new InvalidOperationException("Migration lacks a recoverable typed item."); }
                 var typed = latest[(session, item.Request.ToString("D"))];
-                var at = acceptedAt[(session, item.Request.ToString("D"))];
+                var at = DateTimeOffset.FromUnixTimeMilliseconds(firstEnqueue[(session, item.Request.ToString("D"))].RecordedAt.ToUnixTimeMilliseconds());
                 var (header, body) = DeliveryEnvelope.Prepare(new(cls == "system" ? "system" : item.Sender.From,
                     typed.Header.Id, "m" + ++m, item.At, typed.Header.Priority, 0), item.Body);
                 members.Add(Sealed(session, header, "mailboxed", body, new("mailbox", m, cls, item.Sender.Id, item.Account,

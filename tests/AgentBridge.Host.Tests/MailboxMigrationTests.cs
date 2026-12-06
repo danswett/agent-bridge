@@ -30,7 +30,7 @@ public sealed class MailboxMigrationTests : IDisposable
     DeliveryLaneScheduler Lane(DeliveryJournal j) => new(j, new DeliveryGate(time), _ => (true, true),
         (_, _, _) => throw new InvalidOperationException("typed"), _ => { }, time);
 
-    MailboxStore Store(MailboxCaps? caps = null) => new(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+    MailboxStore Store(MailboxCaps? caps = null, DeliveryJournal? j = null) => new(folder, j ?? journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
         blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, logs.Add, time, caps);
 
     DeliveryJournal Replayed() => new(new byte[32], _ => { }, _ => { },
@@ -204,6 +204,37 @@ public sealed class MailboxMigrationTests : IDisposable
         journal.Write(S, typed.Header, item.Body, DeliveryState.Demoted, reason: "owner words waiting");
         Assert.Equal(1, Migrate(Store()));
         Assert.Equal(accepted, journal.Mailbox(S).Single().Accepted.RecordedAt);
+    }
+
+    [Fact]
+    public void A_replayed_enqueue_time_that_fails_its_mac_stays_typed_behind_an_intact_demotion_while_intact_history_moves()
+    {
+        var accepted = time.GetUtcNow();
+        var intact = Typed(new("peer"), "intact words");
+        var damaged = Typed(new("peer"), "damaged words");
+        foreach (var r in journal.PendingRecords(S)) { journal.Write(S, r.Header, blobs[Guid.Parse(r.Header.Id)].Body, DeliveryState.Demoted, reason: "owner words waiting"); }
+        var i = lines.FindIndex(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options) is { State: "enqueued" } r && r.Header.Id == $"{damaged.Request:D}");
+        var enqueue = JsonSerializer.Deserialize<DeliveryJournalRecord>(lines[i], ProtocolJson.Options)!;
+        lines[i] = JsonSerializer.SerializeToUtf8Bytes(enqueue with { RecordedAt = enqueue.RecordedAt.AddMinutes(-120) }, ProtocolJson.Options);
+        using var replayed = Replayed();
+        var restored = Lane(replayed);
+        restored.Restore(blobs.Values, _ => (() => true, () => false));
+        Assert.Equal(1, restored.MigrateToMailbox(S, Store(j: replayed), id => blobs.GetValueOrDefault(id)));
+        Assert.Equal([(intact.Request, "mailboxed", accepted)], replayed.Mailbox(S).Select(e => (e.Id, e.State, e.Accepted.RecordedAt)));
+        Assert.Equal([damaged.Request], Pending(replayed));
+        Assert.Contains(logs, l => l.Contains($"id={damaged.Request:D} reason=invalid class=agent"));
+    }
+
+    [Fact]
+    public void A_candidate_that_stays_typed_never_trims_retained_read_mail_to_make_room()
+    {
+        var store = Store(new(Store: 2 * MailboxStore.Charge(Item(new("peer"), "filler"))));
+        var read = new[] { Item(new("peer"), "filler"), Item(new("peer"), "filler") };
+        Assert.All(read, r => Assert.Equal(MailboxAdmission.Queued, store.Accept(r, "agent", "normal")));
+        store.Commit(S, read.Select(r => new MailboxChange(r.Request, "read")).ToArray());
+        Typed(new("owner", "owner"), "c", DeliveryClass.Owner);
+        Assert.Equal(0, Migrate(store));
+        Assert.All(read, r => Assert.True(blobs.ContainsKey(r.Request)));
     }
 
     [Fact]
