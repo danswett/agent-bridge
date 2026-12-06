@@ -62,6 +62,22 @@ public sealed class LaneScreensTests
     static readonly string[] Draft = [Box[0], Box[1], Box[2], "\u2503 half a thought", Box[4], " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
     static readonly string[] Working = [Box[0], Box[1], Box[2], "\u2503", Box[4], " \u25D0 Working esc interrupt \u00B7 ctrl+q enqueue"];
 
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public void Other_adapters_require_positive_idle_and_empty_evidence_without_treating_unknown_as_a_draft(AgentKind agent)
+    {
+        string[] Rows(string text) => agent == AgentKind.Claude
+            ? [new('\u2500', 60), "> " + text, new('\u2500', 60)]
+            : ["\u203A " + text, "", text.Length == 0 ? "? for shortcuts" : "model"];
+        var session = new Session { Id = "t", Agent = agent, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() };
+        Assert.Equal((true, true), LaneScreens.Map(session, Rows("")));
+        Assert.Equal((false, true), LaneScreens.Map(session with { Status = SessionStatus.Working }, Rows("")));
+        Assert.Equal((true, false), LaneScreens.Map(session, Rows("private draft")));
+        Assert.Equal((null, null), LaneScreens.Map(session, ["Enter to confirm"]));
+    }
+
     [Fact]
     public void The_screen_is_empty_only_for_the_main_box_without_a_draft_and_idle_only_when_no_turn_runs()
     {

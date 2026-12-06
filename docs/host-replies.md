@@ -9,6 +9,12 @@ one session at once.
 
 ## Which agents
 
+The optional host lane uses the shared strict readiness and generation fences for
+all three adapters; Claude normal sends wait for idle even with its legacy busy
+queue enabled. Journaled handoffs never retry Enter. Codex's prepared native key is
+Tab, still refused without exact adapter/terminal qualification. See
+[message delivery](message-delivery.md); no capability or flag default changes.
+
 | Agent | Replies | Why |
 |---|---|---|
 | Copilot CLI | Yes, typed only into its input box as seen on screen, and only while it is empty and outside shell mode | agent-ha-bridge has long typed replies into it, and its transcript records every prompt (`user.message`) with the text as typed, which confirms one by identity |
@@ -314,6 +320,14 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   which Codex shows only while nothing is typed (idle or working; the box's own text is one
   of several placeholders). An approval's first option also starts `›`, but has no such
   footer and ends "Press enter to confirm or esc to cancel".
+
+Journaled lane handoffs hold only the composer and its closing separator exactly.
+Rows from the composer down get case-insensitive dialog checks and, when idle is required,
+interrupt/stop checks, so unrelated output and spinner redraws do not reject a reserved
+handoff. Only input matching the exact reserved prefix (apart from wrapping whitespace)
+is excluded from dialog scanning; borders, labels and surrounding rows remain guarded
+before every write and final submit. Authority, account, process incarnation and turn
+fences remain, and an uncertain handoff never retries Enter or replays text.
 
 Otherwise the reply is `refused` ("input box is not on its screen", for Codex "already
 typed in Codex's input box", or a box holding a command), and nothing is typed.
