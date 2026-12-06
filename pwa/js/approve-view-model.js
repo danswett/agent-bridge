@@ -1,5 +1,5 @@
 // The approving device A (device-approval.md section 4.1 steps 2 and 4). The person types code 1 (never compares and taps), may edit the
-// name, and only then sees code 2. Approving needs a presence proof; without one this ends in cannot-approve and neither asks the proof
+// name before confirming code 1, and only then sees code 2. Approving needs a presence proof; without one this ends in cannot-approve and neither asks the proof
 // nor signs. The banner is plain text from the device: a screen must draw it with textContent, never as HTML. The model never signs: with a
 // proof it hands the transcript, the name and the proof to `sign`, the caller's one signing path.
 import { EnrollmentTexts } from './device-approval.js';
@@ -55,11 +55,12 @@ export class ApproveViewModel {
   // Code 2, for the person to type at the joining device: null until code 1 has matched.
   get code2() { return this.#approver.code2Shown ?? null; }
 
-  // One to sixty-four characters, nothing hidden. False keeps the old name.
+  // One to sixty-four characters, nothing hidden. The name freezes once code 1 matches; a later edit needs a fresh exchange.
   setName(value) {
     if (hasHidden(value) || CONTROLS.test(value)) return false;
     const trimmed = value.trim();
     if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS) return false;
+    if (trimmed !== this.#name && this.#state !== 'waiting-for-code-1') return false;
     this.#name = trimmed;
     return true;
   }

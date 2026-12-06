@@ -53,6 +53,25 @@ test('a name is one to sixty-four characters with no control characters, and a r
   assert.equal(vm.setName('😀'.repeat(65)), false);
 });
 
+test('renaming after code confirmation is refused without changing the name handed to signing', () => {
+  for (const joinerOk of [false, true]) {
+    const { vm, ex, proof, signed } = approve();
+    assert.equal(vm.setName('Office PC'), true);
+    assert.equal(vm.enterCode1('123 456'), 'match');
+    if (joinerOk) vm.onJoinerOk();
+    const state = vm.state;
+    assert.equal(vm.setName('Another PC'), false);
+    assert.equal(vm.name, 'Office PC');
+    assert.equal(vm.state, state);
+    assert.equal(vm.setName(' Office PC '), true);
+    assert.equal(signed.length, 0);
+    if (!joinerOk) vm.onJoinerOk();
+    assert.equal(vm.approve(), 'approved');
+    assert.equal(signed.length, 1);
+    assert.deepEqual(signed[0], { transcript: ex.transcriptToSign, name: 'Office PC', proof });
+  }
+});
+
 test('the banner names the device, its kind, its id and how long ago it signed in, in fixed phrases', () => {
   assert.equal(approve().vm.banner, 'A new device wants to join: Kitchen laptop, says it is a Windows app, id 3f9a 2c71 b0de 4a5f, signed in 2 min ago');
   assert.equal(ApproveTexts.kindText('<script>', 'x'), 'a device of an unknown kind');
@@ -80,8 +99,8 @@ test('with no presence proof approving ends in cannot-approve and never signs or
 test('with a presence proof approving waits for the joiner\'s ok, then hands this exchange\'s transcript and the edited name to the caller', () => {
   const { vm, ex, proof, signed } = approve('key');
   assert.equal(vm.approve(), 'not-ready');
-  vm.enterCode1('123 456');
   vm.setName('Office PC');
+  vm.enterCode1('123 456');
   assert.equal(vm.approve(), 'not-ready');
   assert.equal(signed.length, 0);
   vm.onJoinerOk();
@@ -100,8 +119,8 @@ test('a joiner ok before code 1 matched is ignored, and a failed signing can be 
   vm.onJoinerOk();
   assert.equal(vm.approve(), 'failed');
   assert.deepEqual([vm.state, vm.statusText], ['ready-to-approve', EnrollmentTexts.GENERIC]);
-  vm.setName('Office PC');
-  assert.equal(vm.name, 'Office PC');
+  assert.equal(vm.setName('Office PC'), false);
+  assert.equal(vm.name, 'Kitchen laptop');
 });
 
 test('an exchange with no transcript ends the attempt instead of signing', () => {
