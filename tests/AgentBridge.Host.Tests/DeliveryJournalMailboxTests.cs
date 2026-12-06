@@ -110,9 +110,20 @@ public sealed class DeliveryJournalMailboxTests
         Assert.Throws<InvalidOperationException>(() => Accept(reopened, a));
         Assert.Throws<InvalidOperationException>(() => Typed(reopened, a));
         Assert.Throws<InvalidOperationException>(() => Accept(reopened, Item()));
-        Assert.True(reopened.SameOffer(b, "agent"));
-        reopened.CommitMailbox("s1", [new(b.Request, "read")]);
-        Assert.Equal(["read"], States(reopened));
+        Assert.Equal(["held"], States(reopened));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(b.Request, "read")]));
+    }
+
+    [Fact]
+    public void A_damaged_uuid_on_a_committed_read_cannot_revive_the_message_for_a_second_read()
+    {
+        var a = Item(); var b = Item();
+        using (var journal = Journal()) { Accept(journal, a); Accept(journal, b); journal.CommitMailbox("s1", [new(a.Request, "read")]); }
+        var forged = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(lines[3]).Replace(a.Request.ToString("D"), Guid.NewGuid().ToString("D")));
+        using var reopened = Journal([.. lines.Take(3), forged, lines[4]]);
+        Assert.Equal(["held", "held"], States(reopened));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(a.Request, "read")]));
+        Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(b.Request, "dropped", "purged")]));
     }
 
     [Fact]
