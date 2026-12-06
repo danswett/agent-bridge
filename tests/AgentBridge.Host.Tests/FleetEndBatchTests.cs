@@ -84,10 +84,7 @@ public sealed class FleetEndBatchTests : IDisposable
     {
         var request = Request();
         var audit = new AgentAuditLog(Folder);
-        var failed = new AgentAuditLog(Folder)
-        {
-            OpenAppendStream = (path, options) => calls.Count > 0 ? throw new IOException("fixture result write") : new(path, options)
-        };
+        var failed = new AgentAuditLog(Folder) { OpenAppendStream = (path, options) => calls.Count > 0 ? throw new IOException("fixture result write") : new(path, options) };
         var first = await Open(audit: failed).HandleAsync(caller, request);
         Assert.Equal(ids.Select(_ => "unproved"), first.Results.Select(r => r.Outcome));
         var replay = await Open(audit: audit).HandleAsync(caller, request);
@@ -176,9 +173,10 @@ public sealed class FleetEndBatchTests : IDisposable
     {
         Assert.True(new AgentAuditLog(Folder).Append(new("local", "", "agent:fixture", [], "agent.reply", "", "delivered")));
         var file = Directory.GetFiles(Path.Combine(Folder, AgentAuditLog.FolderName), "agents-*.jsonl").Single();
-        File.WriteAllText(file, File.ReadAllText(file).TrimEnd('\n')[..^1] + $",\"Action\":\"{FleetEndBatch.Op}\"}}\n");
+        File.WriteAllText(file, File.ReadAllText(file).Replace("\"action\":\"agent.reply\"", $"\"Action\":\"{FleetEndBatch.Op}\",\"action\":\"agent.reply\""));
         Assert.Equal("audit-incomplete", AgentAuditLog.Continuity(Folder, false, _ => { }));
         Assert.False(new AgentAuditLog(Folder).Bootstrap());
+        Assert.Contains("batch replay", new AgentAuditLog(Folder).RotateForFirstGrant(P256KeyPair.Generate(), Guid.NewGuid()));
     }
 
     [Fact]

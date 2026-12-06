@@ -52,7 +52,7 @@ public sealed partial class AgentAuditLog
                 if (File.Exists(Path.Combine(profile, Fleet.Grants.GrantStore.FileName)) || !complete || retained > 0
                     || rows.Any(r => r.Action.StartsWith("grant.", StringComparison.OrdinalIgnoreCase)) || !HasHeads(folder) && rows.Any(r => r.Gate is not null))
                 { return "grant history cannot be proved absent; rotating could hide it"; }
-                if (rows.Any(r => r.Action == FleetEndBatch.Op)) { return "batch replay history cannot be retired before its rebind is implemented"; }
+                if (Streams.Any(launch => Files(folder, launch).SelectMany(File.ReadLines).Any(raw => BatchRow(JsonSerializer.Deserialize<JsonElement>(raw, Json))))) { return "batch replay history cannot be retired before its rebind is implemented"; }
                 if (rows.LastOrDefault(row => row.Action == "fleet.role.accounting") is { } binding
                     && (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)))
                 { return "the role accounting binding is invalid"; }
