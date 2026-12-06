@@ -38,6 +38,18 @@ public class LaunchTests
     }
 
     [Fact]
+    public void End_when_idle_is_only_for_a_new_session_that_is_not_a_lead()
+    {
+        Assert.Null(LaunchProtocol.CheckEndWhenIdle(Launch(resume: "s") with { EndWhenIdle = false, CoordinatorRole = "lead" }));
+        Assert.Null(LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, DisplayRole = "reviewer" }));
+        Assert.Equal("endWhenIdle is only for a new session", LaunchProtocol.CheckEndWhenIdle(Launch(resume: "s") with { EndWhenIdle = true }));
+        Assert.Equal("endWhenIdle is only for a new session", LaunchProtocol.CheckEndWhenIdle(Launch() with
+        { EndWhenIdle = true, Transfer = new LaunchTransfer { From = "device", Session = "s" } }));
+        Assert.Equal("endWhenIdle is refused for a lead", LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, CoordinatorRole = "quality" }));
+        Assert.Equal("endWhenIdle is refused for a lead", LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, DisplayRole = "lead" }));
+    }
+
+    [Fact]
     public void A_role_is_letters_digits_and_hyphens_only_and_may_be_left_out()
     {
         Assert.Null(LaunchProtocol.Check(new LaunchRequest { Request = Uuid, Role = "review-2" }));

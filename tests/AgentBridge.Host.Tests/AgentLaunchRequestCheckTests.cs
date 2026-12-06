@@ -33,6 +33,18 @@ public sealed class AgentLaunchRequestCheckTests
         Assert.NotNull(AgentLaunchRequestCheck.Check(Request(fields), []));
 
     [Theory]
+    [InlineData("\"endWhenIdle\":true")]
+    [InlineData("\"endWhenIdle\":true,\"displayRole\":\"builder\"")]
+    [InlineData("\"endWhenIdle\":false,\"displayRole\":\"lead\"")]
+    public void End_when_idle_is_accepted_for_a_new_session_that_is_not_a_lead(string fields) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request(fields), []));
+
+    [Fact]
+    public void End_when_idle_is_refused_for_a_lead() =>
+        Assert.Equal("endWhenIdle is refused for a lead", AgentLaunchRequestCheck.Check(
+            Request("\"endWhenIdle\":true,\"displayRole\":\"lead\""), []));
+
+    [Theory]
     [InlineData("\"permissions\":\"allowAll\"")]
     [InlineData("\"permissions\":\"ask-only\"")]
     [InlineData("\"permissions\":\"ASK\"")]
