@@ -24,8 +24,7 @@ internal static class Doorbell
 
     internal static DoorbellPointer? Parse(string text)
     {
-        var m = Shape.Match(text);
-        if (!m.Success) { return null; }
+        if (Shape.Match(text) is not { Success: true } m) { return null; }
         long N(int g) => long.Parse(m.Groups[g].ValueSpan, CultureInfo.InvariantCulture);
         return N(3) <= N(4) ? new((int)N(1), (int)N(2), N(3), N(4), m.Groups[5].Value) : null;
     }
@@ -45,8 +44,8 @@ internal interface IDoorbellComposer
 internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
 
 // Evidence from a safe point under every handoff fence, about the ring's bound incarnation (Ended is the existing
-// targetEnded proof). Null is unknown and keeps a ring pending; Since is when
-// idle, positively empty composer and the text's absence from the transcript last started holding together.
+// targetEnded proof). Null is unknown and keeps a ring pending; Since is when idle, positively empty composer and the
+// text's absence from the transcript last started holding together.
 internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty, bool? Unconsumed, DateTimeOffset Since);
 
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
@@ -61,8 +60,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // "rung", or the closed reason nothing was typed.
     internal string Ring(DoorbellTarget target, long position)
     {
-        DoorbellRing ring;
-        string text;
+        string id;
+        string? text;
         lock (store.SessionLock(target.Session))
         {
             var rings = journal.Rings(target.Session);
@@ -70,23 +69,19 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
             if (rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
-                time.GetUtcNow() < Due(target.Session, rings, last))
-            { return "doorbell-waiting"; }
+                time.GetUtcNow() < Due(target.Session, rings, last)) { return "doorbell-waiting"; }
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
-            if (Doorbell.Format(pointer) is not { } formatted) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
-            text = formatted;
-            ring = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
-                position, target.Pid, target.StartedAt, default));
-            // Keys in flight: lane-clear cannot retire this ring until they finish.
-            lastKey[target.Session] = DateTimeOffset.MaxValue;
+            if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
+            id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
+                position, target.Pid, target.StartedAt, default)).Id;
+            // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
+            lastKey[id] = DateTimeOffset.MaxValue;
         }
-        DoorbellKeys keys;
-        try { keys = composer.Type(target.Session, text); }
-        finally { lastKey[target.Session] = time.GetUtcNow(); }
-        if (keys == DoorbellKeys.Submitted) { return "rung"; }
+        try { if (composer.Type(target.Session, text) == DoorbellKeys.Submitted) { return "rung"; } }
+        finally { lastKey[id] = time.GetUtcNow(); }
         // Parked: never re-typed and no timed key retry; only #5527's proof may press Enter for it, once.
-        unsure[ring.Id] = 0;
+        unsure[id] = 0;
         return "doorbell-parked";
     }
 
@@ -110,20 +105,19 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     {
         lock (store.SessionLock(target.Session))
         {
+            // A rejected ring line or a failed journal write leaves the pending ring unknown: nothing retires or presses Enter.
+            if (journal.RingsDamaged || journal.Uncertain) { return "doorbell-parked"; }
             if (journal.Rings(target.Session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
             if (ring.Pid != target.Pid || ring.StartedAt != target.StartedAt) { return "doorbell-parked"; }
             if (lane.Ended == true) { journal.CloseRing(target.Session, ring, "ring-retired", "target-ended"); return "target-ended"; }
             // The 120 s window counts from the later of the ring record and its last key, covering a delayed transcript append.
-            var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(target.Session) }.Max();
-            if (lane is { Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
-            {
-                journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear");
-                return "lane-clear";
-            }
+            var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(ring.Id) }.Max();
+            if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
+            { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
             // Tried only at a positive safe point; only an actual press spends the one Enter.
             if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) &&
                 composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!) && unsure.TryRemove(ring.Id, out _))
-            { lastKey[target.Session] = time.GetUtcNow(); }
+            { lastKey[ring.Id] = time.GetUtcNow(); }
             return "doorbell-parked";
         }
     }

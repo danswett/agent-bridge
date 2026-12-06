@@ -16,6 +16,7 @@ public sealed class DoorbellTests : IDisposable
     readonly FakeComposer composer = new();
     readonly DoorbellTarget target = new(S, 42, 1234);
     long position;
+    bool full;
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
     // Stands in for PR #5527's own-prefix proof, which is not on main yet.
@@ -24,22 +25,17 @@ public sealed class DoorbellTests : IDisposable
         public readonly List<string> Typed = [];
         public int Asked, Entered;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public bool Proof, Crash;
+        public bool Proof;
         public Action? Before;
-        public DoorbellKeys Type(string session, string text)
-        {
-            Before?.Invoke();
-            if (Crash) { throw new IOException("host ended before any key"); }
-            Typed.Add(text);
-            return Keys;
-        }
+        public DoorbellKeys Type(string session, string text) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; } return Proof; }
     }
 
     DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), S, S, new("peer", Owner: owner), "private words",
         "account", new(42, time.GetUtcNow()), time.GetUtcNow());
+    void Append(byte[] line) { if (full) { throw new IOException("disk full"); } lines.Add(line); }
 
-    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], lines.Add, _ => { },
+    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
     (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null)
@@ -122,10 +118,8 @@ public sealed class DoorbellTests : IDisposable
         {
             foreach (var m in minutes)
             {
-                time.Advance(TimeSpan.FromMinutes(m) - TimeSpan.FromSeconds(1));
-                Assert.Equal("doorbell-waiting", RingAndSettle(ringer));
-                time.Advance(TimeSpan.FromSeconds(1));
-                Assert.Equal("rung", RingAndSettle(ringer));
+                time.Advance(TimeSpan.FromMinutes(m) - TimeSpan.FromSeconds(1)); Assert.Equal("doorbell-waiting", RingAndSettle(ringer));
+                time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal("rung", RingAndSettle(ringer));
             }
         }
         Assert.Equal("rung", RingAndSettle(ringer));
@@ -153,25 +147,22 @@ public sealed class DoorbellTests : IDisposable
             Assert.Equal("doorbell-parked", ringer.Ring(target, 5));
             time.Advance(TimeSpan.FromHours(1));
             var since = time.GetUtcNow() - TimeSpan.FromHours(1);
-            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
-            Assert.Equal((1, 0), (composer.Asked, composer.Entered));
+            Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, new(false, true, false, true, since)), composer.Asked, composer.Entered));
             Assert.Equal("doorbell-parked", ringer.Check(target, new(null, null, null, null, since)));
-            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, false, true, true, since)));
-            Assert.Equal((1, 0), (composer.Asked, composer.Entered));
+            Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, new(false, false, true, true, since)), composer.Asked, composer.Entered));
             composer.Proof = true;
             Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
-            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
-            Assert.Equal((2, 1), (composer.Asked, composer.Entered));
+            Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, new(false, true, false, true, since)), composer.Asked, composer.Entered));
             Assert.Equal("doorbell-parked", ringer.Ring(target, 6));
         }
         using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
         Assert.True(Assert.Single(reopened.Rings(S)).Pending);
         Assert.Equal("doorbell-parked", recovered.Ring(target, 7));
-        Assert.Equal("doorbell-parked", recovered.Check(target, new(false, true, false, true, time.GetUtcNow())));
-        Assert.Equal((2, 1), (composer.Asked, composer.Entered));
-        Assert.Single(composer.Typed);
+        Assert.Equal(("doorbell-parked", 2, 1, 1),
+            (recovered.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Asked, composer.Entered, composer.Typed.Count));
         using var damaged = Journal(lines.Select(l => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(l).Replace("\"ring\"", "\"ring-settled\""))));
-        Assert.Equal(("doorbell-parked", 1), (Open(damaged).Item2.Ring(target, 8), composer.Typed.Count));
+        var (_, blind) = Open(damaged);
+        Assert.Equal(("doorbell-parked", "doorbell-parked", 1), (blind.Ring(target, 8), blind.Check(target, Clear(default)), composer.Typed.Count));
     }
 
     [Fact]
@@ -181,10 +172,10 @@ public sealed class DoorbellTests : IDisposable
         using (var journal = Journal())
         {
             var (store, ringer) = Open(journal); store.Accept(item, "agent", "normal");
-            composer.Crash = true;
+            composer.Before = () => throw new IOException("host ended before any key");
             Assert.Throws<IOException>(() => ringer.Ring(target, 5));
         }
-        composer.Crash = false;
+        composer.Before = null;
         using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
         var old = Assert.Single(reopened.Rings(S));
         var oldText = Doorbell.Format(new(old.Tag, old.N, old.First, old.Last, S))!;
@@ -192,6 +183,7 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("doorbell-parked", recovered.Check(target, Clear(since)));
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal("doorbell-parked", recovered.Check(target with { Pid = 43 }, Clear(since)));
+        Assert.Equal("doorbell-parked", recovered.Check(target, Clear(since) with { Ended = null }));
         Assert.Equal("lane-clear", recovered.Check(target, Clear(since)));
         Assert.Equal("mailboxed", Assert.Single(reopened.Mailbox(S)).State);
         Assert.Equal(("ring-retired", "lane-clear"), (reopened.Rings(S)[0].State, reopened.Rings(S)[0].Reason));
@@ -215,5 +207,22 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("target-ended", ringer.Check(target, new(true, null, null, null, time.GetUtcNow())));
         Assert.Equal(("ring-retired", "target-ended"), (journal.Rings(S)[^1].State, journal.Rings(S)[^1].Reason));
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+    }
+
+    [Fact]
+    public void A_newer_ring_stays_parked_while_its_own_keys_are_in_flight_or_after_a_journal_write_fails()
+    {
+        (composer.Keys, composer.Proof) = (DoorbellKeys.Interrupted, true);
+        using var journal = Journal(); var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+        using var typing = new SemaphoreSlim(0); using var finish = new SemaphoreSlim(0);
+        composer.Before = () => { composer.Before = null; typing.Release(); finish.Wait(); };
+        var older = Task.Run(() => ringer.Ring(target, 5)); typing.Wait();
+        Assert.Equal("target-ended", ringer.Check(target, new(true, null, null, null, time.GetUtcNow())));
+        composer.Before = () => { finish.Release(); older.Wait(); time.Advance(TimeSpan.FromMinutes(3));
+            Assert.Equal("doorbell-parked", ringer.Check(target, Clear(default))); };
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 6));
+        full = true;
+        Assert.Throws<IOException>(() => store.Accept(Item(), "agent", "normal"));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, new(false, true, false, true, default)), composer.Asked));
     }
 }

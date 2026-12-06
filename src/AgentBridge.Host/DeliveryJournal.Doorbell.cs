@@ -4,18 +4,13 @@ namespace AgentBridge.Host;
 // message state, and they hold ids only: the exact text is rebuilt from these fields and the session id.
 internal sealed record DoorbellRing(string Id, int Tag, int N, long First, long Last, long Position, int Pid, long StartedAt,
     DateTimeOffset At, string State = "ring", string? Reason = null, DateTimeOffset? Closed = null)
-{
-    public bool Pending => State == "ring";
-}
+{ public bool Pending => State == "ring"; }
 
 public sealed partial class DeliveryJournal
 {
     readonly Dictionary<string, List<DoorbellRing>> rings = new(StringComparer.Ordinal);
 
-    internal DoorbellRing[] Rings(string session)
-    {
-        lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; }
-    }
+    internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
 
     // A rejected record may have been a pending ring of any session; doorbells stay parked (recovery is a later leaf).
     internal bool RingsDamaged { get { lock (gate) { return mailboxRejected > 0; } } }
