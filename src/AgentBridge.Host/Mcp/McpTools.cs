@@ -181,11 +181,13 @@ public static class McpTools
         catch (McpToolException e)
         {
             // Only the host's "refused: ..." words mean nothing was sent. Its terminal-audit failure says the message may have been sent, and
-            // other host words or a lost answer prove nothing either way: those are unconfirmed, so the caller never resends.
-            var refused = e.Kind == McpFailure.Error || (e.Kind == McpFailure.Refused && e.Message.StartsWith("refused:", StringComparison.Ordinal)
-                && !e.Message.Contains("may have been sent", StringComparison.Ordinal));
+            // other host words or a lost answer prove nothing either way: those are unconfirmed, so the caller never resends. The code is
+            // checked first because a refusal can echo caller text (badMachine quotes the machine value), so the words alone prove nothing.
+            var code = RefusalCode.Match(e.Message) is { Success: true } m ? m.Groups[1].Value : null;
+            var maybeSent = code == "auditUnwritable" && e.Message.Contains("may have been sent", StringComparison.Ordinal);
+            var refused = e.Kind == McpFailure.Error || (e.Kind == McpFailure.Refused && e.Message.StartsWith("refused:", StringComparison.Ordinal) && !maybeSent);
             answer["outcome"] = refused ? "refused" : "unconfirmed";
-            if (RefusalCode.Match(e.Message) is { Success: true } m) { answer["code"] = m.Groups[1].Value; }
+            if (code is not null) { answer["code"] = code; }
             answer["reason"] = e.Message;
             return answer;
         }

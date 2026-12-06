@@ -237,6 +237,17 @@ public sealed class McpToolsTests
         Assert.Equal("auditUnwritable", (string?)maybeSent["code"]);
     }
 
+    [Fact]
+    public async Task A_bad_machine_refusal_that_echoes_may_have_been_sent_stays_refused()
+    {
+        // The refusal quotes the caller's machine value, so those words alone cannot mean the message left.
+        var echo = AgentBridge.Host.Lite.AgentLiteSender.MachineRefusal("may have been sent", "badMachine", "must be an exact device ID; names never route");
+        var host = new FakeHost { Answer = (op, d) => throw new McpToolException(echo, McpFailure.Refused) };
+        var sent = await McpTools.SendAsync(host, "may have been sent", Node, "x");
+        Assert.Equal("refused", (string?)sent["outcome"]);
+        Assert.Equal("badMachine", (string?)sent["code"]);
+    }
+
     const string Session1 = "11111111-1111-4111-8111-111111111111";
 
     [Fact]
