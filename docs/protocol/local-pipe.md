@@ -250,7 +250,11 @@ on timeout or caller disconnect, and late completion cannot change the result. D
 during the check prevents saving. `unknown` does not prevent saving, but a failed save returns
 the normal error, not a saved result or warning. No other session's name or identity is returned.
 Older hosts omit `duplicateStatus`; clients must show that as unknown, not absent.
-The App/CLI disclosure and visible warning are follow-on #2519 work; lookup remains unverified.
+The Windows App Details control (#2519) discloses relay visibility before saving
+an explicit public fleet label and shows the typed duplicate result after success.
+Its draft starts blank; failed saves show no saved result. Missing or unrecognized
+`duplicateStatus` reads as unknown. Host CLI disclosure remains separate;
+lookup remains unverified.
 
 At the Windows machine, open your own terminal (not an agent session), use
 `agent-bridge-host sessions --compact` to find the running session's full id, then run:
@@ -261,8 +265,10 @@ agent-bridge-host rename <session-id> "" --profile default
 ```
 
 The second command clears it. The host must already be running; no restart is needed.
-**Windows app steps:** no Rename control ships in this slice. Use the terminal commands above;
-the app Rename entry remains follow-on work on #1777. The local app backend may send the pipe op.
+**Windows app steps:** on a current local session, open Details, read the public-label
+disclosure, enter a public-safe fleet label and press Save label. Blank clears it.
+Remote, read-only, unknown-agent or stale cards cannot save. The label is separate
+from the session title; the host still classifies the caller afresh for the pipe op.
 Registry publication, launch-time `fleetName` and host-linked resume carry-over are also follow-ons;
 setting a name here does not yet make it discoverable through `fleet.find`.
 

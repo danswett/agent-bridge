@@ -87,7 +87,11 @@ less of what the app was handling than a full dump (a stack can still hold the v
 says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, and a freeze that goes on is dumped once. Everything the watchdog does, the beats
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
-again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
+again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and pointer captures on those elements, by type and `x:Name` only
+(never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
+escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
 the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
 slice; recovery UI and the existing feedback submission remain separate work.
@@ -1213,6 +1217,22 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive `agent-bridge-quality app-asset-name` query resolves `channel --runtime win-x64`
+  (or `--channel win`), `name --channel win --type Full --version 0.1.600`, and
+  `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
+  Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
+  and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Package versions require nonempty dot-separated prerelease/build identifiers, preserved
+  as supplied.
+  Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
+  (exit 2) for invalid input. The command self-registers before global catalog option parsing;
+  no app project, assembly, catalog, PowerShell, rename or network is needed. Existing
+  PowerShell callers and packaging/publishing behavior remain unchanged.
+  The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
+  --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
+  case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
+  refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
+  without activating callers or retiring `build/app-channels.ps1`.
 * **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
   first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
   -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
