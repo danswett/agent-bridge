@@ -17,6 +17,7 @@ public sealed class CardContext
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
     public HostConnection? Host { get; init; }
+    internal EnrollmentOrigin EnrollmentOrigin { get; set; }
     public IImageShrinker? Shrinker { get; init; }
     // Another machine's: the relay's blob store, and that machine's relay device id, for files over
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
@@ -63,6 +64,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
     string? receiptKey;
@@ -315,6 +317,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
@@ -445,6 +448,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        fleetName?.Refresh();
         RaiseAll();
     }
 
@@ -540,6 +544,17 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
+        if (enrollment && fleetName is null && ctx.Host is { } localHost)
+        {
+            FleetName = new(name => localHost.RenameSessionAsync(session.Id, name), () =>
+                ctx.Current() && ctx.SnapshotCurrent() && localHost.State == LinkState.Connected
+                && LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App,
+                    ReadOnlyWhy is { Length: > 0 } || localHost.Hello?.Machine.ReadOnly is { Length: > 0 }
+                    || localHost.Status?.ReadOnly is { Length: > 0 } || localHost.Status?.AgentHaBridge is { Length: > 0 }));
+        }
+        else if (!enrollment && fleetName is not null) { fleetName.Dispose(); FleetName = null; }
+        fleetName?.Refresh();
     }
 
     void UpdateReceipt()
@@ -686,6 +701,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();
     }
