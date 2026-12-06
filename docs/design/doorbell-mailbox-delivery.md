@@ -149,7 +149,8 @@ verified typed evidence; neither changes. New records:
   priority, account and the exact target incarnation (session, PID and start time), flushed at
   acceptance.
 - `read`: a terminal state with mailbox-read evidence (the page token, `through`, `more` and a
-  short hash of the page text), distinct from typed `delivered`. `reported` stamps the same
+  short keyed hash of the page text, an HMAC with the journal key so the journal never holds a
+  guessable digest of bodies), distinct from typed `delivered`. `reported` stamps the same
   evidence on a `dropped reason=ttl` entry the page summarized; it is not a state change.
   `read-part` records progress through a message served in parts, against its `parts` record
   (section 3); neither is terminal.

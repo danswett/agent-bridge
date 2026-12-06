@@ -267,6 +267,18 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
+    public void Committed_page_evidence_is_keyed_to_the_journal_never_a_plain_digest_of_the_page_text()
+    {
+        Offer("agent", "yes"); var page = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        var evidence = lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!)
+            .Single(r => r.State == "read").Mailbox!.Page!.Split(' ')[3];
+        Assert.NotEqual(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(page.Text!)))[..16], evidence);
+        using var other = new DeliveryJournal(Enumerable.Repeat((byte)1, 32).ToArray(), _ => { }, _ => { });
+        Assert.NotEqual(evidence, other.PageHash(page.Text!));
+        Assert.Equal(page, Restart().Replay("s1", InS1, page.Page!));
+    }
+
+    [Fact]
     public void Only_expiries_inside_the_seven_day_retention_window_are_summarized()
     {
         var old = Offer("agent", "w", sender: "old"); store.Commit("s1", [new(old.Request, "dropped", "ttl")]);

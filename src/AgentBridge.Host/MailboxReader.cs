@@ -114,10 +114,11 @@ internal sealed class MailboxReader
     internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
-        var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {Hash(page.Reply.Text!)}";
-        var entries = journal.Mailbox(bound.Id);
-        var changes = entries.Where(e => e.State == "mailboxed" && page.Ids.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "read", Page: evidence))
-            .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && page.Expired.Contains(e.Id))
+        var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Reply.Text!)}";
+        // A summary-only page's expiry count is not bounded by its wire size, so membership is a set lookup.
+        var (entries, ids, expired) = (journal.Mailbox(bound.Id), page.Ids.ToHashSet(), page.Expired.ToHashSet());
+        var changes = entries.Where(e => e.State == "mailboxed" && ids.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "read", Page: evidence))
+            .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && expired.Contains(e.Id))
                 .Select(e => new MailboxChange(e.Id, "reported", Page: evidence))).ToArray();
         if (changes.Length > 0) { store.Commit(bound.Id, changes); }
         page.Committed = true;
@@ -151,7 +152,7 @@ internal sealed class MailboxReader
         { if (Frame(e, bound) is not { } frame) { return null; } chosen.Add((e, frame)); }
         var expired = members.Where(e => e.State == "dropped").ToArray();
         var text = Body(chosen) + Summary(expired) + $"end page={token} through={through} more={more}";
-        return Hash(text) != hash ? null : new(token!, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(),
+        return journal.PageHash(text) != hash ? null : new(token!, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(),
             new(text, token, through, more == "true")) { Committed = true };
     }
 
@@ -167,8 +168,6 @@ internal sealed class MailboxReader
         { text.Append(Heading(g.Key)); foreach (var c in g) { text.Append(c.Frame).Append("\n\n"); } }
         return chosen.Count == 0 ? "No unread messages.\n\n" : text.ToString();
     }
-
-    static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16];
 
     InboxReply Refuse(string reason, string ids) { log($"inbox read refused: reason={reason} {ids}"); return new(Refused: reason); }
 

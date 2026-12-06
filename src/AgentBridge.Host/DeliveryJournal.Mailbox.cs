@@ -144,6 +144,11 @@ public sealed partial class DeliveryJournal
 
     internal bool MailboxOwns(Guid id) { lock (gate) { return Migrated(id.ToString("D")); } }
 
+    // A read page's evidence, keyed and domain-separated as Binding is: page text holds bodies, so an unkeyed digest
+    // in the journal would let a journal copy confirm guesses of short bodies.
+    internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
+        StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
+
     bool Mailed(string id) => mailboxDamaged || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
