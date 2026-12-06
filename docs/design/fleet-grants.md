@@ -22,9 +22,11 @@ Before retiring an affected grant gate, verify every local/CLI/remote ingress
 and its callers reaches authenticated role admission with durable caps,
 replay fencing, attributed effect audit and dispatch-time policy checks.
 End retains exact process identity and the existing stop safety gates.
-An unavailable replacement or an uncertain result refuses; never fall back
-to an unchecked no-grant path. Tested admission and separately authorized
-deployment are prerequisites, not outcomes claimed here.
+An unavailable replacement refuses before dispatch; never fall back to an
+unchecked no-grant path. After dispatch, an uncertain launch/end outcome
+remains unconfirmed, retaining the durable intent/reservation and forbidding
+automatic retry: the action may already have happened. Tested admission and
+separately authorized deployment are prerequisites, not outcomes claimed here.
 
 Do not delete shared grant storage, issuance/revocation, wire contracts or
 adapters still used by non-native or other grant callers. Preserve their
