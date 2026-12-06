@@ -124,7 +124,7 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         public string? Unavailable() => null;
         public string? CommandLine(StartSpec spec, out string? problem) => planner.CommandLine(spec, out problem);
         public Started Start(StartSpec spec) => throw failure;
-        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null, Func<string?>? dispatch = null)
         {
             Attempts++;
             if (publish) { register(new Started(4242, DateTimeOffset.UtcNow)); }

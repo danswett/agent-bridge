@@ -78,8 +78,8 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
             return command;
         }
         public Started Start(StartSpec spec) => processes.Start(spec);
-        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null) =>
-            processes.StartAsync(spec, register, creation);
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null, Func<string?>? dispatch = null) =>
+            processes.StartAsync(spec, register, creation, dispatch);
         public bool Running(Started started) => processes.Running(started);
         public bool? Owns(Started started, int processId) => processes.Owns(started, processId);
     }

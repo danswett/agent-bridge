@@ -273,8 +273,9 @@ and no HA. The parts below already have issues; this note fixes how they fit the
   whole-tree exit releases the live reservation, never an unexpired hourly charge.
   The first [S3 slice (#5552)](https://github.com/danswett/agent-bridge/issues/5552) adds that
   own-reservation live-cap check to plain agent and person-grant dispatch, and repeats dispatch
-  authority checks after account lookup and immediately before the process starter, abandoning
-  an issued child credential on refusal. This is not the durable queue: S2 charge restoration,
+  authority checks after account lookup, immediately before the process starter, and again inside
+  the starter after its bootstrap connection and creation waits, before the client command is sent,
+  abandoning an issued child credential on refusal. This is not the durable queue: S2 charge restoration,
   fresh remote source challenges (4.1), and queue-wide kill-switch settlement remain unimplemented.
   What remains of #1404 is proof that the native path
   enforces it with HA blocked; no new slice is needed.

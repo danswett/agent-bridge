@@ -94,6 +94,30 @@ public sealed class LaunchSlotRecheckTests : LaunchFlowFixture
         Assert.Empty(launcher.LaunchedProcesses());
     }
 
+    [Theory]
+    [InlineData("grant-revoked")]
+    [InlineData("kill-switch")]
+    public async Task Authority_lapsing_while_the_starter_waits_for_its_bootstrap_refuses_before_the_client_starts(string reason)
+    {
+        string? denied = null;
+        var credentials = new ChangingCredentials(() => { });
+        starter.Connecting = _ => denied = reason;
+        var launcher = Launcher(Config(), credentials: credentials);
+        var result = await launcher.LaunchAuditedAsync(new LaunchRequest
+        {
+            Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App",
+        }, "fixture", _ => _ => { }, () => denied);
+
+        Assert.Equal((LaunchOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.Empty(starter.Specs);
+        Assert.True(credentials.Abandoned);
+        Assert.False(credentials.Bound);
+        Assert.Empty(launcher.LaunchedProcesses());
+        Assert.Empty(launcher.PendingCopilotLaunches());
+        using var provenance = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(f.Root, "profile", "launch-provenance.json")));
+        Assert.Empty(provenance.RootElement.EnumerateObject());
+    }
+
     sealed class ChangingAccount(Action change) : ILaunchAccount
     {
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)

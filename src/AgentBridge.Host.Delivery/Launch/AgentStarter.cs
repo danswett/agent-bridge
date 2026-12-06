@@ -45,6 +45,12 @@ internal static class ConsoleStartup
 // or why nothing started.
 public sealed record Started(int ProcessId, DateTimeOffset StartedAt);
 
+// The launch's authority lapsed while the starter waited, so no client was created.
+public sealed class StartRefusedException(string reason) : Exception(reason)
+{
+    public string Reason => Message;
+}
+
 // Starts an agent in a console window of its own on the person's desktop. The real one is
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
 public interface IAgentStarter
@@ -58,11 +64,13 @@ public interface IAgentStarter
     Started Start(StartSpec spec);
 
     // Discovery waits only from client creation through register, never for asynchronous setup.
-    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    // dispatch runs after every wait and before the client exists; a reason throws StartRefusedException.
+    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null, Func<string?>? dispatch = null)
     {
         creation?.Wait();
         try
         {
+            if (dispatch?.Invoke() is { } refused) { throw new StartRefusedException(refused); }
             var started = Start(spec);
             register(started);
             return Task.FromResult(started);
@@ -104,7 +112,7 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
 
-    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null, Func<string?>? dispatch = null)
     {
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
@@ -122,7 +130,7 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, dispatch); }
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }

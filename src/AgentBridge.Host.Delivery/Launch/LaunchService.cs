@@ -1486,8 +1486,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null, dispatch);
                 created = null;
+            }
+            catch (StartRefusedException refused)
+            {
+                if (credentialIssued) { credentials!.Abandon(launchId); }
+                provenance.Abandon(key);
+                return Refused(refused.Reason);
             }
             catch (Exception e)
             {
