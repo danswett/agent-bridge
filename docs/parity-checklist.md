@@ -60,6 +60,16 @@ Here **delivered means accepted by the push service**, not received by the phone
 Synthetic tests are not real-device or away-from-home evidence; those checks still
 need recorded audit rows and the device rehearsal.
 
+Run `agent-bridge-host audit phone --client <32-hex device id> [--client <id> ...]`
+to record the check's per-client delivered, answered and relay-answer counts.
+`--profile <name>` selects existing audit history; `--json` prints only client
+counts, missing clients, completeness and the pass result, never raw notice rows.
+Keep that output with the device rehearsal evidence. Exit 0 means every expected
+client has delivery and relay-answer evidence in complete audit history; exit 1
+means missing or incomplete evidence, and exit 2 means invalid arguments. The
+command creates no profile and changes no audit bytes. This completes the command
+surface, not live per-client qualification or proof of physical location.
+
 ## What runs where
 
 The rehearsal needs **two** disposable machines.
@@ -130,9 +140,13 @@ Azure and is idempotent, so a rerun picks up where a failed one stopped:
 It creates only the resource group `rg-agent-bridge-rehearsal` (westus2, tagged
 `purpose=rehearsal-39`). That group holds a Windows 11 Pro VM `REHEARSAL-W` (Standard_D4s_v5,
 which runs nested virtualization for WSL2, with Standard_D4as_v5 as the fallback), a static
-public IP and an NSG. It refuses to run if `az` is signed in as anyone other than
-the soak's pinned or explicitly overridden account (see below), or if an
-existing group of that name lacks the tag. It needs Windows (the password file is DPAPI) and PowerShell 7.3 or later.
+public IP and an NSG. It refuses an existing group of that name if it lacks the tag.
+When the soak pins an account or an expected account is explicitly supplied (including
+the environment override below), a different `az` sign-in is refused unless
+`-AllowOtherAzureUser` is given. A direct run without an expected account or override
+accepts and prints the current sign-in for the requested subscription; it does not
+check against an independently pinned account. It needs Windows (the password file
+is DPAPI) and PowerShell 7.3 or later.
 
 **The sign-in it belongs to (no owner step).** The script, and `build/shadow-soak-vm.ps1`, which calls it, run as the account `az`
 is already signed in as for the requested subscription (`az account show --subscription ...`) and print which account that is. No address is kept in the repo and none is typed into a

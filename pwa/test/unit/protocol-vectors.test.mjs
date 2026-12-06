@@ -185,6 +185,7 @@ const READS = {
   Subagent: { read: readSubagent },
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
   Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
+  QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
   DiscoveryHeld: { read: readDiscoveryHeld },
   // As listAll pages through it: the cursor it reads is the one it sends for the next page.
   SessionList: {
@@ -453,6 +454,8 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  HealthObservation: 'signed registry health is not projected by the PWA yet',
+  MachineHealth: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',

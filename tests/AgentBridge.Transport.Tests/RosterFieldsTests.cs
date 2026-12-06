@@ -243,7 +243,7 @@ public sealed class RosterFieldsTests
         var w = new Wirer(host);
 
         Assert.Equal("bad-record", await w.PutAsync(host, Record("bbbbbbbbbbbbbbbb")));
-        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 20_000))));
+        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 100_000))));
         Assert.Null(await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 2)));

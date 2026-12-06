@@ -206,7 +206,11 @@ then the normal guarded reply path runs. Any attempted deletion returns `cleared
 (`text`, host escape `marks`, `truncated: false`), even if later guards refuse the reply.
 It is never logged. Request memory binds replies to the sender and target; clear replay
 additionally requires the same host verification callbacks and still-current person
-intent. A changed authority generation is refused without escrow or progress.
+intent. Before returning cleared escrow, including a settled or in-flight repeat,
+the host-only confirmation callback is rechecked against the saved escaped draft
+digest; a revoked confirmation returns no draft and preserves the key disposition.
+Signed relay clears use their stable authorization's live disclosure check instead.
+A changed authority generation is refused without escrow or progress.
 No live key validation or production enablement is claimed by this foundation.
 
 ## Attachments (Copilot)
@@ -326,7 +330,7 @@ arrived as about 300 typed and a `[Pasted text]` block, and one of 4514 lost its
 the host wrote whole, in one `WriteConsoleInput`). Replies, Lite and relay messages alike are therefore
 typed as chunks of at most 100 UTF-16 units (`AgentReply.ChunkUnits`, never ending inside a surrogate
 pair), 40 ms apart (`ChunkPauseMs`), the Enter only on the last. They go to the worker as one plan
-(`agent-bridge-keys 2`, unchanged: each chunk is a `send` with its pause), the screen check on the first
+(`agent-bridge-keys 3`: each chunk is a `send` with its pause), the screen check on the first
 send only. 4500 characters took about 3 s and arrived whole in the probe below. Copilot and Codex are
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
@@ -575,6 +579,12 @@ HA-fallback wording does not authorize a fallback for ID-first messaging.
 
 `LiteDeliver` types a verified lite message into one idle Copilot session (or one in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the same guarded background-only wait also counts as ready) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no queue and no retry. Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
 
+An `ask` launch mode is not verified forced-ask isolation. The current launch log cannot
+provide that proof, so this route now refuses `notReplyTarget` with gate reason
+`forcedAskUnproven`, including queued dispatch/recovery. The existing allow-all grants
+(the exact-id grant above or `agentMessaging.allowAllLaunchedTargets`) remain opt-in
+and unchanged; none is enabled as a fallback.
+
 Each evaluated gate also logs its name, decision and refusal reason with the target and request id,
 never message text. An allowed gate ends evaluation; otherwise every refusal is recorded.
 
@@ -597,6 +607,25 @@ This is hygiene, not a security boundary: a model may ignore the marker, and a s
 A reply refused because a complete, non-shell Copilot box holds words (refusal `Occupied`)
 also returns `input`: the box as the host shows it (hidden characters escaped, host `marks`),
 capped at 500 characters, `truncated`, `mode: "text"`, the SHA-256 `digest` of the whole
-escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. This cut only shows: `clearable` is always `false`, no key is
+escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. Slice 2 only showed. `clearable` is true only for a person-class reply, for a one-row box that fits whole, to a relay device the policy `replies.clearAndSend` and the approved devices accept (slice 3b below); otherwise false. In slice 2 no key is
 sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode,
 Claude and Codex boxes carry no `input` yet. The signed clear and policy follow in later slices.
+
+### Clear and send is wired (#804 slice 3b)
+
+A reply through the relay from an approved person's device may carry `clear`, the command it signed for the box it was shown
+(`session.reply:clear`, `target.shown` the `input.digest`). The host checks it with `ReplyClearConfirmations` (relay only, device that signed,
+pwa or app kind, approved device, pinned person key, this session, this reply's own request, 5 minutes, and the digest of the box **as read now
+in the typing slot**), then runs the guarded clear of the foundation. `replies.clearAndSend` is `off` by default, so nothing clears until it is `confirm`.
+
+**The draft source is the screen (the owner's option A).** The draft is the box as the typing slot's screen read shows it. The one loss is
+**outer whitespace**: trailing spaces cannot be told from the row's padding, so leading and trailing spaces are not kept. The digest, the text
+a client shows to confirm, and the returned `cleared` text are all that same text, so a person confirms exactly what is deleted as shown. Interior
+spaces are kept. Clear is not offered for a visibly working box; its draft is still shown. Everything else the foundation requires stays: Copilot, person intent, one row, at most 500 escaped characters, rows pinned to
+the keys, two empty reads. The local pipe, MCP, Lite and Home Assistant lose any `clear` and cannot supply a confirmation or a draft.
+
+A byte-identical signed resend on the same current person-pin generation returns the original outcome and `cleared` without another
+clear or reply, including while the first attempt is pending. Fresh ingress/verifier callbacks do not change that identity. The host
+revalidates the pin generation, person intent, policy, device approval and signed command before lookup and before returning draft text;
+revocation or a changed sender, target or wire request discloses no remembered draft.
+An expired signature also discloses nothing; a foreign replay, even with `clear` omitted, does not claim that no earlier keys went or advise a new-request resend.

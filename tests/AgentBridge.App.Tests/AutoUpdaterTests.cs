@@ -4570,6 +4570,27 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(manager.UpdateUnderWay);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Inconclusive_scans_do_not_block_manual_or_committed_updates(bool departing)
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        var scans = 0;
+        preflight = () => { Interlocked.Increment(ref scans); return InstallationFiles.Unknown; };
+        host.On(HostOps.UpdateDepart, _ => Committed);
+
+        var update = departing ? NowAsync() : auto.RestartToUpdateAsync();
+        await time.FinishAsync(update);
+
+        Assert.True(updater.Applied);
+        Assert.True(prefs.UpdateHandedOver);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.InRange(scans, 3, 15);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_expired_whatever_the_host_refuses_it_with()

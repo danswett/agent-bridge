@@ -28,6 +28,16 @@ public sealed partial class SessionRow : UserControl
     // Loaded and Unloaded can come in either order when a control is moved, so Unloaded counts only
     // once the control is no longer loaded.
     bool attached;
+    bool listVisible;
+    internal bool ListVisible
+    {
+        get => listVisible;
+        set { listVisible = value; SyncQueueVisibility(); }
+    }
+    void SyncQueueVisibility()
+    {
+        if (Card is { } card) { card.Queue.SetRailVisible(this, attached && listVisible); }
+    }
 
     public SessionRow()
     {
@@ -53,6 +63,7 @@ public sealed partial class SessionRow : UserControl
 
     void OnCard(SessionCardViewModel? old, SessionCardViewModel? card)
     {
+        if (attached && old is not null) { old.Queue.SetRailVisible(this, false); }
         if (attached && old is not null) { old.PropertyChanged -= OnCardChanged; }
         if (card is not null)
         {
@@ -60,6 +71,7 @@ public sealed partial class SessionRow : UserControl
             AutomationProperties.SetAutomationId(this, $"Row:{card.Id}");
         }
         if (!attached) { return; }
+        SyncQueueVisibility();
         Bindings.Update();
         Settle();
         NameRow();
@@ -102,6 +114,7 @@ public sealed partial class SessionRow : UserControl
         if (attached) { return; }
         attached = true;
         if (Card is { } c) { c.PropertyChanged += OnCardChanged; }
+        SyncQueueVisibility();
         Bindings.Update();
         Settle();
         NameRow();
@@ -114,6 +127,7 @@ public sealed partial class SessionRow : UserControl
     {
         if (!attached) { return; }
         attached = false;
+        SyncQueueVisibility();
         if (Card is { } c) { c.PropertyChanged -= OnCardChanged; }
         Bindings.StopTracking();
     }

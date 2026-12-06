@@ -31,6 +31,15 @@ Design update, November 12, 2026 (Pacific), #2360: Engineering approved
 This is documentation only, not an implementation or deployment claim. The four follow-on
 workstreams below do not enable routing; #1776 remains the independent verification gate.
 
+Windows App enrollment, #2519 / S-N1 Part B: local person cards now offer an
+explicit public fleet label in Details, with the relay disclosure before Save.
+The draft starts blank, never from session content. The existing `session.rename`
+result supplies the visible duplicate warning only after success; missing or
+unrecognized status from an older host is explicitly unknown. Remote, read-only,
+unknown-agent and stale cards cannot save. No routing or caller authority changes.
+Host CLI completion is separate; the PWA half remains follow-up and requires its
+own approved enrollment authority, not a new remote rename path here.
+
 Source baseline for #2360: `d51108263f399fa1dc4bf81d38b30cf31ff2232e`.
 Runtime evidence follows; the PR #1422 plan is historical, not shipped reader/client behavior.
 
@@ -237,7 +246,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
   guarantee. S-N2a fits signed bytes, marks count/byte omissions `truncated`; S-N2b validates
   `total > published count`, not today's `total > 64` (`RosterFields.cs:52`).
   Today the publisher rejects oversized records rather than
-  byte-truncating (`FleetPublisher.cs:57-60`). The 16/24 KiB and 64-session caps do not rise.
+  byte-truncating (`FleetPublisher.cs:57-60`). The 64-session cap does not rise; the record and frame caps are now negotiated ([roster.md](../protocol/roster.md#negotiated-registry-caps)).
 
 ## Relay frames
 
@@ -808,7 +817,8 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
   name can never become a name.
 * That the registry is memory-only and absent from the blob, logs and metrics.
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
-* The name rules, the "untrusted display text" marking, that `fleet.find` never echoes a name, and
+* The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
+  echoes a session name (display-role discovery exposes names only with `include: "content"`), and
   that no agent-written title (Claude `aiTitle`, Copilot `name:`) reaches the relay.
 * That name-only `found` requires one roster-verified or messaging-only own-account live match; #2360's future duplicate
   selection requires all matches verified and one provably newest signed start. Scope,

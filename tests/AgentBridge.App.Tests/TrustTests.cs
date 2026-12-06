@@ -332,6 +332,30 @@ public sealed class TrustTests : IAsyncLifetime
         Assert.Equal(("Session started.", ""), (page.StatusText, page.Prompt));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("s-1")]
+    public async Task Trusting_a_previous_launch_keeps_the_tick_for_the_next_launch(string? session)
+    {
+        remoteHost.On(LaunchProtocol.Options, _ => Options("there", remoteTrust) with
+        {
+            AgentLaunch = true,
+            Agents = [new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
+            Defaults = new LaunchDefaults { Agent = "copilot", Workspace = "there", Permissions = LaunchProtocol.Ask },
+        });
+        var page = await LaunchAskedAgainAsync(session);
+        await Wait.UntilAsync(() => page.State == "unconfirmed", "the initial outcome");
+        ui.Post(() => page.MayStartAgents = true);
+        var card = page.TrustQuestions.Single();
+        remoteTrust = [];
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => page.State == "started", "the previous launch started");
+        Assert.True(page.MayStartAgents);
+        ui.Post(() => { page.Prompt = "next"; page.Launch(); });
+        await Wait.UntilAsync(() => remoteHost.Sent(LaunchProtocol.Launch).Count == 2, "the next launch");
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, remoteHost.Sent(LaunchProtocol.Launch)[1].GetProperty("agentScope").GetString());
+    }
+
     // A launch whose outcome names q-1, by the time the machine is listed again asked as q-1b:
     // the same folder, agent and time asked.
     async Task<LaunchViewModel> LaunchAskedAgainAsync(string? session)
