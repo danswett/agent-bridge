@@ -509,6 +509,79 @@ public sealed class RosterFieldsTests
         Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
     }
 
+    // #5656 (native launcher 4.4): a claimed session's row carries its opaque claim key, sent only to a relay that says it takes it.
+    [Fact]
+    public async Task The_relay_advertises_that_it_takes_a_claim_on_a_session_row()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
+    }
+
+    static string? CheckClaim(JsonNode? claim, bool present = true)
+    {
+        var record = Record("machine");
+        if (present) { record["sessions"]![0]!["claim"] = claim; }
+        return RosterFields.Check(JsonSerializer.SerializeToElement(record), "machine", out _, out _, out _);
+    }
+
+    [Theory]
+    [InlineData("agent-bridge#5073|builder")]
+    [InlineData("agent-bridge#4567|reviewer|923ad868|gpt")]
+    public void A_fleet_grammar_claim_key_is_accepted(string claim) => Assert.Null(CheckClaim(claim));
+
+    [Fact]
+    public void A_row_without_a_claim_or_with_the_longest_claim_is_accepted()
+    {
+        Assert.Null(CheckClaim(null, present: false));
+        Assert.Null(CheckClaim(new string('k', AgentBridge.Protocol.LaunchClaims.MaxLength)));
+    }
+
+    [Theory]
+    [InlineData("\"\"")]
+    [InlineData("null")]
+    [InlineData("5")]
+    [InlineData("{\"key\":\"agent-bridge#1|builder\"}")]
+    [InlineData("\"agent-bridge#1|builder \"")]
+    [InlineData("\"agent-bridge#1|builder\\nprompt\"")]
+    [InlineData("\"agent-bridge#1|caf\\u00e9\"")]
+    public void A_malformed_claim_refuses_the_whole_record(string raw) =>
+        Assert.Equal("bad-record", CheckClaim(JsonNode.Parse(raw)));
+
+    [Fact]
+    public void An_oversized_claim_refuses_the_whole_record() =>
+        Assert.Equal("bad-record", CheckClaim(new string('k', AgentBridge.Protocol.LaunchClaims.MaxLength + 1)));
+
+    [Fact]
+    public void A_claim_with_a_lone_surrogate_refuses_the_record_rather_than_throwing()
+    {
+        var raw = Record("machine").ToJsonString().Replace("\"id\":", "\"claim\":\"\\uD800\",\"id\":", StringComparison.Ordinal);
+        using var doc = JsonDocument.Parse(raw);
+        Assert.Equal("bad-record", RosterFields.Check(doc.RootElement, "machine", out _, out _, out _));
+    }
+
+    [Fact]
+    public void Sixty_four_rows_with_the_longest_claims_names_and_roles_stay_within_the_record_cap()
+    {
+        var record = Record("machine");
+        record["truncated"] = true; record["total"] = 65; record["sig"] = new string('s', 256);
+        var sessions = record["sessions"]!.AsArray();
+        sessions.Clear();
+        for (var i = 0; i < RosterFields.MaxSessions; i++)
+        {
+            sessions.Add(new JsonObject
+            {
+                ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["name"] = new string('~', RosterFields.MaxNameLength),
+                ["state"] = "working", ["since"] = DateTimeOffset.UtcNow.ToString("o"), ["sessionId"] = Guid.NewGuid().ToString(),
+                ["sessionRole"] = "one-shot", ["displayRole"] = "reviewer", ["claim"] = new string('|', AgentBridge.Protocol.LaunchClaims.MaxLength),
+            });
+        }
+        var json = JsonSerializer.SerializeToElement(record);
+
+        Assert.Null(RosterFields.Check(json, "machine", out _, out _, out _));
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(json.GetRawText()) <= RosterFields.MaxRecordBytes);
+    }
+
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
     // any device of the account returns all of them, each machine's session count equal to what that host published.
     [Fact]
