@@ -57,6 +57,42 @@ function Assert-BetaIsolation($HostExe) {
     }
 }
 
+# serve also scans agent-ha-bridge's registration folders (SessionSourceOptions.ForCurrentUser),
+# which no flag moves. The host gets a scratch TMP/TEMP, but its profile root cannot be redirected,
+# so any registration there or in this temp folder could bring machine sessions into acceptance.
+function Assert-BetaRegistrations($UserHome = [Environment]::GetFolderPath('UserProfile'), $Temp = [IO.Path]::GetTempPath()) {
+    foreach ($root in [IO.Path]::Combine($UserHome, '.agent-ha-bridge', 'runtime'), $Temp) {
+        foreach ($agent in 'agent-bridge-claude', 'agent-bridge-codex') {
+            if (Test-Path -LiteralPath (Join-Path $root $agent)) { throw 'external agent registrations are present' }
+        }
+    }
+}
+
+# Only these fixed, path-free reasons are reported; anything else (system text, child output) is not.
+$script:BetaFailureCodes = @{
+    'Beta tag did not resolve to a commit' = 'commit-invalid'
+    'installed host profile isolation cannot be verified' = 'isolation-unverifiable'
+    'installed host does not support isolated profiles' = 'isolation-unsupported'
+    'external agent registrations are present' = 'external-registrations'
+    'acceptance process did not start' = 'process-start-failed'
+    'acceptance command timed out' = 'command-timeout'
+    'acceptance output drain timed out' = 'output-drain-timeout'
+    'relay readiness timed out' = 'ready-timeout'
+    'relay readiness line is invalid' = 'ready-invalid'
+    'relay readiness port is invalid' = 'ready-invalid'
+    'acceptance relay was not empty and healthy' = 'relay-occupied'
+    'relay or installed host exited before presence' = 'process-exited'
+    'installed host presence timed out' = 'presence-timeout'
+}
+
+function Get-BetaFailureCode($Exception) {
+    if ($Exception -is [OperationCanceledException]) { return 'cancelled' }
+    $message = "$($Exception.Message)"
+    if ($message -cmatch '^acceptance command failed \(exit (-?[0-9]{1,10})\)$') { return "command-exit-$($Matches[1])" }
+    if ($script:BetaFailureCodes.ContainsKey($message)) { return $script:BetaFailureCodes[$message] }
+    return 'unexpected'
+}
+
 function New-BetaIdentity($Root) {
     $folder = Join-Path $Root 'default'
     $null = New-Item -ItemType Directory $folder
@@ -79,6 +115,7 @@ function Invoke-BetaPair($HostExe, $Commit, $RepositoryRoot, [int]$WaitSeconds =
     try {
         if ($Commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Beta tag did not resolve to a commit' }
         Assert-BetaIsolation $HostExe
+        Assert-BetaRegistrations
         $null = New-Item -ItemType Directory $scratch
         $source = Join-Path $scratch 'source'
         $null = New-Item -ItemType Directory $source
@@ -108,7 +145,9 @@ function Invoke-BetaPair($HostExe, $Commit, $RepositoryRoot, [int]$WaitSeconds =
         $identity = Join-Path $scratch 'identity'
         $stage = 'temporary identity creation'
         New-BetaIdentity $identity
-        $hostEnv = @{ AGENT_BRIDGE_PROFILE_ROOT = $identity }
+        $hostTemp = Join-Path $scratch 'temp'
+        $null = New-Item -ItemType Directory $hostTemp
+        $hostEnv = @{ AGENT_BRIDGE_PROFILE_ROOT = $identity; TMP = $hostTemp; TEMP = $hostTemp }
         $stage = 'installed-host sign-in'
         $null = Invoke-BetaCommand $HostExe @('sign-in', '--relay', $relay) $hostEnv $processes 60
         $agentHome = Join-Path $scratch 'agents'
@@ -131,7 +170,7 @@ function Invoke-BetaPair($HostExe, $Commit, $RepositoryRoot, [int]$WaitSeconds =
         }
         if ($result.result -ne 'PASS') { throw 'installed host presence timed out' }
     }
-    catch { $failure = "Beta pairing failed during $stage" }
+    catch { $failure = "Beta pairing failed during $stage ($(Get-BetaFailureCode $_.Exception))" }
     finally {
         for ($i = $processes.Count - 1; $i -ge 0; $i--) {
             $p = $processes[$i]

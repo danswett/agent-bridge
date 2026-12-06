@@ -56,6 +56,10 @@ folder outside uploaded artifacts. Commands, readiness and presence have bounded
 presence means the initially empty relay reports exactly one connected device, the
 only host this step starts. Cleanup runs on success, failure and PowerShell cancellation;
 hard process/job termination still requires the disposable runner to be discarded.
+No host flag moves agent-ha-bridge's registration folders, so the host gets a scratch
+`TMP`/`TEMP` and the step refuses before serving if any exist under
+`~/.agent-ha-bridge/runtime` or the runner's temporary folder. A failure reports its stage
+and a fixed reason code (such as `ready-invalid` or `relay-occupied`), never raw error text.
 Only offline fakes are exercised by `test-beta-acceptance.ps1`. Step 5, feedback,
 architecture-specific workflow dispatch and full acceptance remain separate work.
 

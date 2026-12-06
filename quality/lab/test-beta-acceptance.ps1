@@ -87,6 +87,9 @@ Check 'pairing reports actual results and cleans isolated files and only owned p
     function Assert-BetaIsolation($HostExe) {
         if ($script:pairCase -eq 'unsupported') { throw 'installed host does not support isolated profiles' }
     }
+    function Assert-BetaRegistrations {
+        if ($script:pairCase -eq 'registered') { throw 'external agent registrations are present' }
+    }
     function Invoke-BetaCommand($File, $Arguments, $Environment, $Processes, $Seconds = 120) {
         if ($File -eq 'git' -and $Arguments -contains 'archive') {
             Assert ($Arguments[-1] -eq ('a' * 40)) 'source did not use the resolved Beta commit'
@@ -108,6 +111,8 @@ Check 'pairing reports actual results and cleans isolated files and only owned p
         if ($Arguments -contains 'serve' -and $File -ne 'dotnet') {
             Assert ($Environment.AGENT_BRIDGE_PROFILE_ROOT -eq $script:pairRoot) 'serve used a different identity'
             Assert ($Arguments -contains '--copilot-home' -and $Arguments -contains '--claude-home' -and $Arguments -contains '--codex-home') 'serve reads normal agent homes'
+            $own = Split-Path $script:pairRoot
+            Assert ($Environment.TMP -eq $Environment.TEMP -and $Environment.TMP.StartsWith($own)) 'serve reads shared temporary registrations'
         }
         $p = [pscustomobject]@{ StartInfo = $true; HasExited = $false
             StandardOutput = [IO.StringReader]::new(''); StandardError = [IO.StringReader]::new('') }
@@ -126,6 +131,7 @@ Check 'pairing reports actual results and cleans isolated files and only owned p
     }
     function Read-BetaReady($Process) {
         if ($script:pairCase -eq 'ready') { throw 'relay readiness timed out' }
+        if ($script:pairCase -eq 'invalid') { throw 'relay readiness line is invalid' }
         if ($script:pairCase -eq 'cancel') { throw [OperationCanceledException]::new('cancelled') }
         return 'http://127.0.0.1:12345'
     }
@@ -134,7 +140,10 @@ Check 'pairing reports actual results and cleans isolated files and only owned p
         return @{ ok = $true; online = $(if ($script:pairHealth -eq 1 -and $script:pairCase -ne 'occupied') { 0 } else { 1 }) }
     }
     try {
-        foreach ($case in 'pass', 'unsupported', 'ready', 'occupied', 'signin', 'timeout', 'exit', 'cancel', 'cleanup', 'dispose') {
+        $codes = @{ unsupported = 'isolation-unsupported'; registered = 'external-registrations'; ready = 'ready-timeout'
+            invalid = 'ready-invalid'; occupied = 'relay-occupied'; signin = 'command-exit-4'; timeout = 'presence-timeout'
+            exit = 'process-exited'; cancel = 'cancelled' }
+        foreach ($case in 'pass', 'unsupported', 'registered', 'ready', 'invalid', 'occupied', 'signin', 'timeout', 'exit', 'cancel', 'cleanup', 'dispose') {
             $script:pairCase = $case; $script:pairHealth = 0; $script:pairRoot = $null
             $script:pairStopped = 0; $script:pairDisposed = 0
             $wait = if ($case -eq 'timeout') { 0 } else { 1 }
@@ -142,11 +151,50 @@ Check 'pairing reports actual results and cleans isolated files and only owned p
             Assert ($r.result -eq $(if ($case -eq 'pass') { 'PASS' } else { 'FAIL' })) "wrong result for ${case}: $($r.detail)"
             Assert ($r.detail -and $r.result -ne 'NOT RUN') "missing reason for $case"
             Assert ($r.detail -notlike "*$scratch*" -and $r.detail -notlike "*$script:pairRoot*key*") "private path leaked for $case"
-            $owned = if ($case -eq 'unsupported') { 0 } elseif ($case -in 'pass', 'timeout', 'exit', 'cleanup', 'dispose') { 2 } else { 1 }
+            if ($codes[$case]) { Assert ($r.detail -clike "* ($($codes[$case]))") "reason for $case is not $($codes[$case]): $($r.detail)" }
+            $owned = if ($case -in 'unsupported', 'registered') { 0 } elseif ($case -in 'pass', 'timeout', 'exit', 'cleanup', 'dispose') { 2 } else { 1 }
             $stopped = if ($case -eq 'exit') { 1 } else { $owned }
             Assert ($script:pairStopped -eq $stopped -and $script:pairDisposed -eq $owned) "owned processes leaked for $case"
             if ($script:pairRoot) { Assert (-not (Test-Path (Split-Path $script:pairRoot))) "isolated identity leaked for $case" }
             Assert ((Get-FileHash $normal).Hash -eq $before) "normal identity changed for $case"
+        }
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}
+
+Check 'the isolation gate inspects the installed transport for the UTF-16 marker at either byte alignment' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-iso-test-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory $scratch
+    $exe = Join-Path $scratch 'agent-bridge-host.exe'
+    $dll = Join-Path $scratch 'AgentBridge.Transport.dll'
+    $marker = [Text.Encoding]::Unicode.GetBytes('AGENT_BRIDGE_PROFILE_ROOT')
+    function Get-Refusal { try { Assert-BetaIsolation $exe; return $null } catch { return $_.Exception.Message } }
+    try {
+        Assert ((Get-Refusal) -eq 'installed host profile isolation cannot be verified') 'a missing transport was not refused'
+        [IO.File]::WriteAllBytes($dll, [Text.Encoding]::UTF8.GetBytes('AGENT_BRIDGE_PROFILE_ROOT'))
+        Assert ((Get-Refusal) -eq 'installed host does not support isolated profiles') 'a transport without the UTF-16 marker was accepted'
+        foreach ($pad in 2, 3) {
+            [IO.File]::WriteAllBytes($dll, [byte[]](@(0) * $pad + $marker + @(0)))
+            Assert ($null -eq (Get-Refusal)) "a UTF-16 marker at offset $pad was refused"
+        }
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}
+
+Check 'the registration gate refuses sentinel agent-ha-bridge registrations in the runtime or temporary roots' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-reg-test-$([guid]::NewGuid().ToString('N'))"
+    $userHome = Join-Path $scratch 'home'
+    $temp = Join-Path $scratch 'temp'
+    $null = New-Item -ItemType Directory $userHome, $temp
+    try {
+        Assert-BetaRegistrations $userHome $temp
+        foreach ($sentinel in [IO.Path]::Combine($userHome, '.agent-ha-bridge', 'runtime', 'agent-bridge-claude'), (Join-Path $temp 'agent-bridge-codex')) {
+            $null = New-Item -ItemType Directory $sentinel
+            Set-Content (Join-Path $sentinel 'sentinel.json') '{}'
+            $refused = $false
+            try { Assert-BetaRegistrations $userHome $temp } catch { $refused = $_.Exception.Message -eq 'external agent registrations are present' }
+            Assert $refused "a sentinel registration in $(Split-Path $sentinel -Leaf) was not refused"
+            Remove-Item -LiteralPath $sentinel -Recurse -Force
         }
     }
     finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
