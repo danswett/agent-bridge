@@ -160,22 +160,12 @@ public sealed partial class RelayFleetRoster
         Check();
         var members = signedRoster?.Invoke() is { } roster ? Hosts(roster) : null;
         var now = clock.GetUtcNow();
-        bool Expired(FleetMachine m) => m.ExpiredRead || m.Online && m.HasRegistryRecord &&
-            (view!.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
-                || m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow);
-        var selected = id is null ? view!.Machines : view!.Index.Find(id, machine).ToImmutableArray();
+        var selected = id is null ? view!.Machines : view!.Index.Find(id, machine);
         var machines = selected.Where(m => members?.Contains(m.Id) != false).Select(m =>
             view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
-                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead || m.Online && m.HasRegistryRecord }
+                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }
                 : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)
-                    ? m with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = true } : m).ToImmutableArray();
-        // An incomplete peer never masks a positive exact-ID match.
-        if (id is null || !machines.Any(m => m.Online && FleetSessionIndex.Find(m.Sessions, id).Any()))
-        {
-            if (machines.Any(m => m.Online && m.Truncated)) { attempt.Fail(RosterReadMiss.Truncated); }
-            else if (view!.Machines.Any(m => members?.Contains(m.Id) != false && (machine is null || m.Id == machine) && Expired(m)))
-            { attempt.Fail(RosterReadMiss.Stale); }
-        }
+                    ? m with { Online = false, Verified = false, HasRegistryRecord = false } : m).ToImmutableArray();
         return Task.FromResult(new FleetRosterSnapshot(current.AccountId, machines)
         {
             Completion = build =>
