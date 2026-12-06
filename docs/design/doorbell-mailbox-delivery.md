@@ -354,7 +354,7 @@ delivery; unread mailbox messages stay readable until read, expired or purged.
 caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
 contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
 Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
-mail already overdue in the mailbox expires first, and the move waits a millisecond.
+mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
 
 ## 6. Person-only inbox commands
 
