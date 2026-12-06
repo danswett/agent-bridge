@@ -138,7 +138,7 @@ checkout disables persisted credentials. Registration is controller-only through
 a separately approved short-lived mechanism, never a token in command arguments.
 Do not reuse the administration-read inventory identity as registration authority.
 An approved external registration service retains minting authority; the local
-controller receives only job-scoped JIT configuration through an authenticated
+controller receives only single-use JIT configuration through an authenticated
 channel in memory. No durable admin/registration credential is stored on an
 admitted Windows host. Mechanism, custody and service availability remain open.
 
@@ -155,6 +155,16 @@ Reserve `ab-ci-linux-pr` for a possible later PR pool; it must never coexist wit
 `ab-ci-linux-main` on a runner. Initially **no PR jobs self-host**, same-repo included.
 Do not assign Windows `ab-ci`, `ab-ci-main` or `ab-ci-pr` labels to Linux runners.
 Names above and `AB_CI_LINUX_SELF_HOSTED` are proposed, not shipped configuration.
+
+Single-use JIT configuration limits a runner to one job; it does not bind that
+runner to the intended FULL job. Labels are not authorization: a fork's own
+workflow can request the same tuple, bypassing this repository's routing guard
+and switch. The [external-contributor approval boundary](../../quality/README.md)
+therefore applies even while the Linux switch is off. Before any registration,
+verify "Require approval for all external contributors" fail-closed: unreadable
+or weaker policy rejects registration and fails the policy gate, not a green
+fallback. A person must review each fork run's current changes, including its
+workflow routing, before approving it; approved fork runs must remain hosted.
 
 Use the Windows design's reservation semantics, not its shard output unchanged:
 capacity is online, idle, fully matching Linux runners, bounded by both guest
@@ -174,6 +184,9 @@ trusted-main dispatch/routing contract must reconcile FULL's exact tested SHA,
 read-only permissions, event restrictions, cache policy and literal pool labels
 with the lint and its negative tests before the pilot can run.
 Forks, arbitrary refs, unvalidated dispatches and privileged jobs remain hosted.
+Before registration, tested admission controls must enforce that contract,
+including rejection of fork workflows requesting the Linux labels, same-repo PR
+jobs, mismatched FULL SHA/event/ref and missing or weaker approval policy.
 
 An idle inventory snapshot is not a lease. A guest can disappear or become busy
 after planning; GitHub does not migrate an already queued `runs-on`, and a rerun
