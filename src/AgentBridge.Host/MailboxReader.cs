@@ -46,21 +46,23 @@ internal sealed class MailboxReader
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, live, log) { }
 
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
-    internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null)
+    internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null) => Locked(session, caller, (bound, alive) =>
     {
-        if (Bind(session, caller, out var refused) is not { } bound) { return refused; }
         var limit = long.MaxValue;
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
-        // Lock order: the store's session lock, then this gate. Under it Serve binds again on a fresh snapshot and checks the journal.
-        return store.Locked(bound.Id, () => { var alive = live(); lock (gate)
-        { pages.RemoveAll(p => !alive.Contains(p.Bound)); held.RemoveWhere(h => !alive.Contains(h.Bound)); return Serve(bound, limit, caller, alive); } });
-    }
+        pages.RemoveAll(p => !alive.Contains(p.Bound)); held.RemoveWhere(h => !alive.Contains(h.Bound)); return Serve(bound, limit);
+    });
 
-    InboxReply Serve(InboxSession bound, long limit, ProcessAncestry caller, IReadOnlyList<InboxSession> alive)
+    // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
+    // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
+    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run) =>
+        Bind(session, caller, out var refused) is not { } bound ? refused : store.Locked(bound.Id, () => { lock (gate) { var alive = live();
+        return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
+
+    InboxReply Serve(InboxSession bound, long limit)
     {
-        if (Bind(bound.Id, caller, out var again, alive) != bound) { return again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; }
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
         var entries = journal.Mailbox(bound.Id);
         held.RemoveWhere(h => h.Bound == bound && !entries.Any(e => e.Id == h.Id && e.State == "mailboxed"));
@@ -110,30 +112,19 @@ internal sealed class MailboxReader
     }
 
     // Exactly the stored page text (`last`: the newest page with messages) while all its bodies are retained; commits nothing.
-    internal InboxReply Replay(string? session, ProcessAncestry caller, string token)
-    {
-        if (Bind(session, caller, out var refused) is not { } bound) { return refused; }
-        lock (gate) { return Find(bound, token) is { } p && p.Ids.All(id => load(id) is not null) ? p.Reply : Refuse("page", $"session={bound.Id}"); }
-    }
+    internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
+        Find(bound, token) is { } p && p.Ids.All(id => load(id) is not null) ? p.Reply : Refuse("page", $"session={bound.Id}"));
 
     // The ack boundary: the reader emitted the page, so its still-unread messages become read in one batch.
-    internal InboxReply Commit(string? session, ProcessAncestry caller, string token)
+    internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
     {
-        if (Bind(session, caller, out var refused) is not { } bound) { return refused; }
-        return store.Locked(bound.Id, () =>
-        {
-            lock (gate)
-            {
-                if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
-                var changes = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" && page.Ids.Contains(e.Id))
-                    .Select(e => new MailboxChange(e.Id, "read")).ToArray();
-                if (changes.Length > 0) { store.Commit(bound.Id, changes); }
-                page.Committed = true;
-                reported.UnionWith(page.Expired);
-                return new InboxReply(Page: token);
-            }
-        });
-    }
+        if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
+        var changes = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" && page.Ids.Contains(e.Id))
+            .Select(e => new MailboxChange(e.Id, "read")).ToArray();
+        if (changes.Length > 0) { store.Commit(bound.Id, changes); }
+        page.Committed = true; reported.UnionWith(page.Expired);
+        return new InboxReply(Page: token);
+    });
 
     // Served but not yet committed: expiry must never drop, expire or re-send these. Takes only the gate, so
     // expiry may call it while holding the store's session lock.
@@ -180,9 +171,9 @@ internal sealed class MailboxReader
     {
         var f = e.Accepted.Mailbox!;
         var item = load(e.Id);
-        if (item is null || item.Request != e.Id || item.Target != bound.Id || item.Account != bound.Account ||
-            f.Account != bound.Account || f.Pid != bound.Process.Id || f.StartedAt != bound.Process.StartedAt?.UtcTicks ||
-            !journal.MatchesOffer(e.Accepted, item.Body))
+        // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
+        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || f.Account != bound.Account ||
+            f.Pid != bound.Process.Id || f.StartedAt != bound.Process.StartedAt?.UtcTicks)
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
             return null;
