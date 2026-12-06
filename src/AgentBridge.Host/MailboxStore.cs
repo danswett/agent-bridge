@@ -10,12 +10,12 @@ namespace AgentBridge.Host;
 internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk }
 
 // Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
-internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30);
+internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60);
 
 // Per-session mailbox over the delivery journal (the authority) and DeliveryQueueStore (the only body
 // store). The index file is a cache for later readers and is never read back for a decision.
 // Store only: no read verb (with its durable in-flight page fence), doorbell or wiring yet (#5864; later leaves of #5863).
-internal sealed class MailboxStore
+internal sealed partial class MailboxStore
 {
     // DPAPI adds a header well under this to each blob, so the charged size bounds the stored size.
     const int BlobOverhead = 1024;
@@ -87,6 +87,7 @@ internal sealed class MailboxStore
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
+            RefuseHeldDrops(session, changes);
             journal.CommitMailbox(session, changes);
             WriteIndex(session);
         }

@@ -1,0 +1,96 @@
+using System.Collections.Concurrent;
+
+namespace AgentBridge.Host;
+
+// Count only (design section 4, Q4): no bodies or ranges; at most 16 senders, largest first, then "+k more senders".
+internal sealed record MailboxExpiredSummary(IReadOnlyList<(string Sender, int Count)> Senders, int MoreSenders, DateTimeOffset Through);
+
+// TTL expiry (#5867; docs/design/doorbell-mailbox-delivery.md, section 4). Dedupe needs nothing here: a
+// re-offer of a known UUID, expired or not, is answered Known by Accept and changes nothing.
+internal sealed partial class MailboxStore
+{
+    const int SummarySenders = 16;
+    static readonly TimeSpan SweepPeriod = TimeSpan.FromMinutes(1);
+    readonly ConcurrentDictionary<string, HashSet<Guid>> inFlight = new(StringComparer.Ordinal);
+
+    // #5217: a served but uncommitted page, or a message mid-parts, is never expired, dropped or re-sent, so
+    // its replay returns exactly that page. The read verb holds it while served and releases it after its
+    // commit or once its reader is gone; a restart drops the holds, and recovered parts must hold again.
+    // Only still-unread ids are held, under the lock expiry takes: the caller serves exactly the returned ids.
+    internal IReadOnlyList<Guid> Hold(string session, IEnumerable<Guid> ids)
+    {
+        lock (sessions.GetOrAdd(session, _ => new()))
+        {
+            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet();
+            var held = ids.Where(unread.Contains).Distinct().ToArray();
+            inFlight.GetOrAdd(session, _ => []).UnionWith(held);
+            return held;
+        }
+    }
+
+    internal void Release(string session, IEnumerable<Guid> ids)
+    {
+        lock (sessions.GetOrAdd(session, _ => new())) { if (inFlight.TryGetValue(session, out var held)) { held.ExceptWith(ids); } }
+    }
+
+    // Caller holds the session lock. A read commit of a held message is its normal release path; a drop is
+    // refused, and so is a second TTL batch within one journal millisecond (see TtlBatchedNow).
+    void RefuseHeldDrops(string session, IReadOnlyList<MailboxChange> changes)
+    {
+        if (inFlight.TryGetValue(session, out var held) && changes.Any(c => c.State != "read" && held.Contains(c.Id)))
+        { throw new InvalidOperationException("A message on a served page is never dropped before its commit."); }
+        if (changes.Any(c => c.Reason == "ttl") && TtlBatchedNow(session))
+        { throw new InvalidOperationException("One TTL batch per journal millisecond."); }
+    }
+
+    // Journal times are whole milliseconds: one TTL batch per millisecond keeps a summary's Through exact.
+    bool TtlBatchedNow(string session)
+    {
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds());
+        return journal.Mailbox(session).Any(e => e.Reason == "ttl" && e.Closed >= now);
+    }
+
+    // Run at ring, at read and by the sweep. Unread agent and system messages, urgent included, expire TTL
+    // after host acceptance as one committed batch. Owner words and read messages never expire.
+    internal int Expire(string session)
+    {
+        // At most the 7-day blob retention, so an expired body is still there for a person's show.
+        if (caps.TtlMinutes is < 1 or > 7 * 24 * 60) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
+        lock (sessions.GetOrAdd(session, _ => new()))
+        {
+            if (TtlBatchedNow(session)) { return 0; }
+            var cutoff = time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
+            var held = inFlight.GetValueOrDefault(session) ?? [];
+            var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && e.Class != "owner" &&
+                e.Accepted.RecordedAt <= cutoff && !held.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+            if (due.Length == 0) { return 0; }
+            journal.CommitMailbox(session, due);
+            WriteIndex(session);
+            log($"mailbox expiry: session={session}, expired={due.Length}");
+            return due.Length;
+        }
+    }
+
+    internal int Sweep() =>
+        journal.Mailbox().Where(e => e.State == "mailboxed").Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)).Sum(Expire);
+
+    // Once a minute. A failed sweep (for example an uncertain journal) is logged and tried again next tick;
+    // nothing escapes into the timer thread, where it would end the host.
+    internal ITimer StartSweep() => time.CreateTimer(_ =>
+    {
+        try { Sweep(); }
+        catch (Exception x) when (x is not OutOfMemoryException)
+        { log($"mailbox expiry sweep failed ({x.GetType().Name}); it runs again next minute"); }
+    }, null, SweepPeriod, SweepPeriod);
+
+    // Expiries closed after `since`. The read verb passes back the Through of the summary it served (not its
+    // commit time), so an expiry between serve and commit is counted on the next read rather than lost.
+    internal MailboxExpiredSummary ExpiredSummary(string session, DateTimeOffset since = default)
+    {
+        var expired = journal.Mailbox(session).Where(e => e is { State: "dropped", Reason: "ttl" } && e.Closed > since).ToArray();
+        var counts = expired.GroupBy(e => e.Accepted.Mailbox!.SenderId ?? "", StringComparer.Ordinal).Select(g => (Sender: g.Key, Count: g.Count()))
+            .OrderByDescending(s => s.Count).ThenBy(s => s.Sender, StringComparer.Ordinal).ToArray();
+        return new(counts.Take(SummarySenders).ToArray(), Math.Max(0, counts.Length - SummarySenders),
+            expired.Length == 0 ? since : expired.Max(e => e.Closed!.Value));
+    }
+}
