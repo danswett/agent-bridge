@@ -29,7 +29,7 @@ import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
-import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel } from '../status.js';
+import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
 import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderResolved } from './question-view.js';
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
@@ -929,10 +929,11 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
+    const remaining = statusWithoutQueue(s, rw);
     this.#rowName = {
       drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
       unsaid: [
-        drivenDrawn || badgeFirst ? rw.spoken : rw.facts.slice(1).filter((f) => f !== queue).map(aloud).join(' \u00b7 '),
+        drivenDrawn || badgeFirst ? remaining.spoken : remaining.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
         this.labelled ? null : this.machineName,
       ],

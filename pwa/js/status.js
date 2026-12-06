@@ -41,7 +41,16 @@ export function queueSummary(s) {
   return `${q.pendingCount} queued${age}`;
 }
 
-const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked (${s.queueDeferral.laneError}); clear the input box at the machine`;
+const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;
+const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked ${laneParkingAdvice(s)}`;
+
+export function statusWithoutQueue(s, words) {
+  const queue = queueSummary(s);
+  const parking = s.queueDeferral?.laneError ? laneParkingFact(s) : null;
+  if (!words.facts.some((f) => f === queue || f === parking)) { return words; }
+  const facts = words.facts.filter((f) => f !== queue).map((f) => f === parking ? laneParkingAdvice(s) : f);
+  return { facts, spoken: spokenFacts(facts, words.rule) };
+}
 
 export function sessionStatus(s) {
   const { facts, ...picked } = pick(s);
@@ -56,18 +65,22 @@ export function sessionStatus(s) {
   const driven = s.driver === 'agent';
   // Rules 10-12 (#800) say what is wrong, which the driven badge doesn't: their words and tone stay.
   const attention = ATTENTION_RULES.has(picked.rule);
-  const said = kept.map(aloud).join(SEPARATOR);
   return {
     ...picked,
     facts: kept,
     text: kept.join(SEPARATOR),
     driven,
     tone: driven && !attention ? 'agent' : picked.tone,
-    spoken: picked.rule === 2 || /^\d/.test(said) ? said : said.charAt(0).toLowerCase() + said.slice(1),
+    spoken: spokenFacts(kept, picked.rule),
   };
 }
 
 const SEPARATOR = ' \u00b7 ';
+
+function spokenFacts(facts, rule) {
+  const said = facts.map(aloud).join(SEPARATOR);
+  return rule === 2 || /^\d/.test(said) ? said : said.charAt(0).toLowerCase() + said.slice(1);
+}
 
 function pick(s) {
   if (s.status === 'errored') return { rule: 11, glyph: 'failed', view: 'failed', facts: [!s.question && s.queueDeferral?.laneError ? laneParkingFact(s) : 'Session error'], tone: 'needs' };
