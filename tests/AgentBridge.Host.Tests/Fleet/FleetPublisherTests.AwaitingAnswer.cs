@@ -94,6 +94,26 @@ public sealed partial class FleetPublisherTests
         Assert.Equal("ending", Assert.Single(Published(sent[^1])).GetProperty("state").GetString());
     }
 
+    [Fact]
+    public async Task Asking_or_answering_a_form_without_a_status_change_restamps_the_state_observation()
+    {
+        source.Sessions = [NewSession(1) with { Status = SessionStatus.Working }];
+        var publisher = new FleetPublisher(source, "machine", time: time);
+        async Task<string?> Stamp()
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsFieldObservedAt: true, relaySupportsAwaitingAnswer: true));
+            return Assert.Single(Published(sent[^1])).GetProperty("fieldObservedAt").GetProperty("state").GetString();
+        }
+        var working = await Stamp();
+        Assert.Equal(working, await Stamp());
+        source.Sessions[0] = source.Sessions[0] with { Question = Ask(QuestionKind.Form) with { AskedAt = source.Sessions[0].StatusSince } };
+        var asked = await Stamp();
+        Assert.NotEqual(working, asked);
+        source.Sessions[0] = source.Sessions[0] with { Question = null };
+        Assert.NotEqual(asked, await Stamp());
+    }
+
     [Theory]
     [InlineData(SessionStatus.Working)]
     [InlineData(SessionStatus.Waiting)]
