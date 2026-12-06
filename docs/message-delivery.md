@@ -42,6 +42,16 @@ Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
 No expiry, eviction, routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
+`send --session-id <full id> --expects-reply` has the host write the marker
+before delivery and print its `correlation`. Only an agent session caller with
+a full session id and live incarnation may ask; the full id must name the routed node.
+Off, refused or undeliverable withdraws the fresh marker; any other outcome
+or error keeps it. A reply without a correlation for a possibly sent message
+reports `unconfirmed` (exit 2), so an older host never silently drops the marker.
+Limits: the host checks only that the full id names the routed node, and a
+marker binds the account signed in when it is written, even if a sign-in
+switch lands mid-send. Delivery attribution and Observe wiring come later.
 `HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
 https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
 An incomplete process binding returns unknown (`null`), not a false clear signal.

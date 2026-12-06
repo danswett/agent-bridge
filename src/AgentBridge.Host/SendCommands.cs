@@ -12,7 +12,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
@@ -27,11 +27,13 @@ public static class SendCommands
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
             var urgent = false;
+            var expects = false;
             if (args.Count == 0 || args[0] != "send") { throw new ArgumentException(); }
             for (var i = 1; i < args.Count; i++)
             {
                 var flag = args[i];
                 if (flag == "--urgent" && !urgent) { urgent = true; continue; }
+                if (flag == "--expects-reply" && !expects) { expects = true; continue; }
                 if (flag.StartsWith("--text=", StringComparison.Ordinal) || flag.StartsWith("--reason=", StringComparison.Ordinal))
                 {
                     var equals = flag.IndexOf('=');
@@ -55,6 +57,8 @@ public static class SendCommands
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
+            // S12b: the host's reply marker names the addressee by full session id, so only that form can expect a reply.
+            if (expects && !(byId && FleetSessionId.IsCanonical(sessionId))) { throw new ArgumentException(); }
             if (textFile is not null)
             {
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
@@ -105,10 +109,13 @@ public static class SendCommands
                     session = match.Node;
                 }
                 sent = true;
-                var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                object body = expects ? new { machine, session, text, priority, reason, expectsReply = true, sessionId } : new { machine, session, text, priority, reason };
+                var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                     ?? throw new JsonException();
                 if ((response.Outcome != "off" || response.Request != "") &&
                     (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+                // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
+                if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
                 return response;
 
                 async Task<JsonElement> FindAsync()

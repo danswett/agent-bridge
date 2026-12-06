@@ -1,10 +1,12 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Lite;
 
-public sealed record LiteSendReply(string Outcome, string? Code, string Request);
+// Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -15,7 +17,7 @@ public static partial class LiteAgentSend
     public const int MaxText = 4096;
     public const long MaxSentAge = 86400, SentAtSkew = 120;
 
-    public static async Task<object?> HandleAsync(AgentCredentials? credentials, ILiteSender? sender, IProtocolChannel channel, JsonElement data, CancellationToken ct = default, bool? windows = null, Func<AgentAuditEntry, string?, bool>? appendAttempt = null, TimeProvider? clock = null)
+    public static async Task<object?> HandleAsync(AgentCredentials? credentials, ILiteSender? sender, IProtocolChannel channel, JsonElement data, CancellationToken ct = default, bool? windows = null, Func<AgentAuditEntry, string?, bool>? appendAttempt = null, TimeProvider? clock = null, ReplyMarkers? replies = null)
     {
         credentials?.CheckScriptOperation(channel, Op);
         if (credentials is null || !(windows ?? OperatingSystem.IsWindows()))
@@ -49,6 +51,20 @@ public static partial class LiteAgentSend
         {
             throw new ArgumentException("refused: badText: text must not be blank or hold control characters other than tab, CR and LF");
         }
+        // S12b: the marker binds this caller's canonical session and live incarnation to the addressee's full session id, which
+        // must name the routed node. A script or unbound caller has nothing to bind, so it is refused before anything is written.
+        var expects = data.TryGetProperty("expectsReply", out var flag) && flag.ValueKind == JsonValueKind.True;
+        var addressee = Field(data, "sessionId");
+        if (expects && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session) || caller.RootPid <= 0 ||
+            caller.RootStartUtc <= DateTimeOffset.UnixEpoch))
+        {
+            throw new InvalidOperationException("refused: replyUnbound: only an agent session with a full session id can expect a reply; nothing was sent");
+        }
+        if (expects && FleetSessionId.ForNode(addressee, session) is null)
+        {
+            throw new ArgumentException("refused: badSessionId: expectsReply needs the addressee's full sessionId for this session; nothing was sent");
+        }
+        if (expects && replies is null) { throw new InvalidOperationException("refused: replyUnavailable: this host keeps no reply markers; nothing was sent"); }
         // This local attempt id is not the relay request id, which the sender creates later.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
@@ -56,6 +72,16 @@ public static partial class LiteAgentSend
         try { written = appendAttempt?.Invoke(attempt, text) == true; }
         catch (Exception) { throw AuditUnavailable(); }
         if (!written) { throw AuditUnavailable(); }
+        Guid? correlation = null;
+        if (expects)
+        {
+            try { correlation = replies!.Expect(caller, machine, addressee!); }
+            catch (Exception)
+            {
+                AppendTerminal("refused");
+                throw;
+            }
+        }
         LiteOutcome outcome;
         try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason), ct); }
         catch (Exception)
@@ -64,8 +90,15 @@ public static partial class LiteAgentSend
             throw;
         }
         var name = outcome.Kind.ToString().ToLowerInvariant();
+        // Proven not sent: withdraw the fresh marker, before the terminal audit so its failure cannot keep one. The reply carries
+        // the id exactly while the marker remains.
+        if (correlation is { } id && outcome.Kind is LiteKind.Off or LiteKind.Refused or LiteKind.Undeliverable)
+        {
+            try { if (replies!.NotSent(id)) { correlation = null; } }
+            catch (Exception) { }
+        }
         AppendTerminal(name);
-        return new LiteSendReply(name, outcome.Code, outcome.Request);
+        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation);
 
         void AppendTerminal(string terminal)
         {
