@@ -68,12 +68,12 @@ static class CiSpeedCommand
         catch (RegexMatchTimeoutException e) { throw new ArgumentException("--gate-pattern exceeded its match timeout.", e); }
     }
 
-    static string ReadSnapshot(string path)
+    internal static string ReadSnapshot(string path, string kind = "CI-speed")
     {
         try { return File.ReadAllText(path); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            throw new IOException($"Cannot read CI-speed snapshot '{path}': {e.Message}", e);
+            throw new IOException($"Cannot read {kind} snapshot '{path}': {e.Message}", e);
         }
     }
 
@@ -102,7 +102,7 @@ static class CiSpeedCommand
         => new(Text(job, "name", required: true)!, Clock(job, "created_at"),
             Clock(job, "started_at"), Clock(job, "completed_at"));
 
-    static string? Text(JsonElement item, string field, bool required = false)
+    internal static string? Text(JsonElement item, string field, bool required = false)
     {
         if (item.ValueKind != JsonValueKind.Object) throw new FormatException("Snapshot entries must be objects.");
         if (!item.TryGetProperty(field, out var value) || value.ValueKind == JsonValueKind.Null)
@@ -112,7 +112,7 @@ static class CiSpeedCommand
         return value.GetString();
     }
 
-    static DateTimeOffset? Clock(JsonElement item, string field, bool required = false)
+    internal static DateTimeOffset? Clock(JsonElement item, string field, bool required = false)
     {
         var text = Text(item, field, required);
         if (text is null) return null;
