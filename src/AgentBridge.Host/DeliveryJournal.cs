@@ -154,7 +154,8 @@ public sealed partial class DeliveryJournal : IDisposable
     {
         lock (gate)
         {
-            if (Mailed(header.Id)) { throw new InvalidOperationException("A mailboxed delivery is never typed."); }
+            if (Mailed(header.Id, session, header.From.StartsWith("owner:", StringComparison.Ordinal)))
+            { throw new InvalidOperationException("A mailboxed delivery is never typed."); }
             (header, body) = DeliveryEnvelope.Prepare(header, body);
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);
