@@ -60,6 +60,16 @@ Here **delivered means accepted by the push service**, not received by the phone
 Synthetic tests are not real-device or away-from-home evidence; those checks still
 need recorded audit rows and the device rehearsal.
 
+Run `agent-bridge-host audit phone --client <32-hex device id> [--client <id> ...]`
+to record the check's per-client delivered, answered and relay-answer counts.
+`--profile <name>` selects existing audit history; `--json` prints only client
+counts, missing clients, completeness and the pass result, never raw notice rows.
+Keep that output with the device rehearsal evidence. Exit 0 means every expected
+client has delivery and relay-answer evidence in complete audit history; exit 1
+means missing or incomplete evidence, and exit 2 means invalid arguments. The
+command creates no profile and changes no audit bytes. This completes the command
+surface, not live per-client qualification or proof of physical location.
+
 ## What runs where
 
 The rehearsal needs **two** disposable machines.
