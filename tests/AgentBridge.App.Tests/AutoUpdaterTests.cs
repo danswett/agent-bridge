@@ -23,7 +23,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     readonly Updater updater = new();
     readonly FakeTasks tasks = new();
     readonly FakeProcesses processes = new();
-    readonly FakeTimeProvider time = new(Make.T0);
+    readonly InstallationReleaseClock time = new(Make.T0);
     // The host manager's start and stop timeouts, on a clock that never moves: they wait for the
     // fake host however slow the runner, as HostManagerTests' held stop does (#425). On the wall
     // clock a stall like #909's 7.4 s ran a 2 s stop or 5 s start out with the host on its way.
@@ -32,7 +32,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
-    AppPreferences prefs = new();
+    // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
+    // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
+    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -565,20 +567,21 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_manual_restart_waits_for_a_busy_usage_probe_instead_of_silently_cancelling()
+    public async Task A_manual_restart_abandons_a_usage_probe_that_stays_busy()
     {
         await StartAsync();
         await auto.TickAsync();
-        var finishing = true;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, "a usage probe is finishing"));
-        var press = auto.RestartToUpdateAsync();
-        await Wait.UntilAsync(() => host.Sent(HostOps.ProbeHold).Count > 0, "the manual usage hold");
-        Assert.False(press.IsCompleted);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        finishing = false;
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            held.Advance(manager.ProbeWait + TimeSpan.FromSeconds(1));
+            return new ProbeHoldResult(true, "a usage probe never finishes");
+        });
 
-        Assert.Null(await press);
+        Assert.Null(await auto.RestartToUpdateAsync());
         Assert.True(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
+        Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
+        Assert.Contains("auto-update: abandoning usage probes for the manual install", log);
     }
 
     [Fact]
@@ -719,9 +722,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(await manager.IsRunningAsync());
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task An_update_holds_and_waits_for_the_other_profiles_hosts_in_the_package_before_stopping_this_one()
+    public async Task An_update_can_abandon_other_profiles_probes_without_skipping_package_checks(bool abandon)
     {
         await StartAsync();
         await using var other = new FakeHost();
@@ -738,12 +743,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var applied = false;
 
         // Settings' Update and restart, and the automatic update, both come this way.
-        await updating.StopAndApplyAsync(() => { }, () => applied = true);
+        await updating.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: abandon);
 
         Assert.True(applied);
-        Assert.Equal(3, otherHoldsAtStop);
+        Assert.Equal(abandon ? 0 : 3, otherHoldsAtStop);
         // Held again after this host stopped, just before the hand-over.
-        Assert.True(Volatile.Read(ref otherHolds) > otherHoldsAtStop);
+        if (abandon) { Assert.Empty(other.Sent(HostOps.ProbeHold)); }
+        else { Assert.True(Volatile.Read(ref otherHolds) > otherHoldsAtStop); }
         // Left running for the update to end, not stopped; and one not from the package is not asked.
         Assert.Empty(other.Sent(HostOps.Stop));
         Assert.Empty(elsewhere.Sent(HostOps.ProbeHold));
@@ -1044,7 +1050,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         // The gap settles, and its tick (Arm) asks about the probes; then it looks again as of now.
         time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff}"), "the switch seen off after the probe question");
+        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff} (reason=disabled)"), "the switch seen off after the probe question");
 
         Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
         Assert.False(updater.Applied);
@@ -1126,6 +1132,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
 
         Assert.Equal(AutoUpdater.NotNow, await auto.RestartToUpdateAsync(_ => Task.FromResult(false)));
+        Assert.Contains(log, l => l == "auto-update: manual Restart to update refused reason=cancelled: not now");
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -1466,6 +1473,199 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Contains(log, l => l.StartsWith("auto-update: installing 0.2.0, as it installs between turns", StringComparison.Ordinal));
     }
+
+    // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns (its gap and its
+    // backstop) and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
+    // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
+    void DefaultWindow() => prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
+
+    // Make.T0, 2026-10-28 04:00 UTC, is 21:00 PDT the evening before; the window opens at 09:00 UTC (02:00 PDT) and closes
+    // at 12:00 UTC (05:00 PDT).
+    static readonly DateTimeOffset WindowOpens = new(2026, 10, 28, 9, 0, 0, TimeSpan.Zero);
+
+    void AdvanceTo(DateTimeOffset at) => time.Advance(at - time.GetUtcNow());
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_a_release_outside_the_update_window_waits_for_it_says_so_and_installs_inside_it()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+        await QuietTicksAsync(3);
+
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => updater.Applied, "the install inside the window", TimeSpan.FromSeconds(5));
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_the_backstop_over_a_turn_running_waits_for_the_update_window_too()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        // Past WaitAtMost from T0, but after the window has closed (13:00 UTC is 06:00 PDT): the backstop would install
+        // over the turn now, and the window holds it.
+        AdvanceTo(WindowOpens.AddHours(4));
+        Assert.True(time.GetUtcNow() - Make.T0 > AutoUpdater.WaitAtMost);
+        await auto.TickAsync();
+        await auto.TickAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Restart_to_update_outside_the_update_window_installs_at_once()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.False(updater.Applied);
+
+        Assert.Null(await auto.RestartToUpdateAsync());
+
+        Assert.True(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_devices_Install_outside_the_update_window_installs_as_it_does_inside_it()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Install);
+        await TwoIdleTicksAsync();
+
+        await Wait.UntilAsync(() => updater.Applied, "the device's Install outside the window", TimeSpan.FromSeconds(5));
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    // #4509's review (P2): the gap path itself, outside the window. A session goes idle and the gap settles: unasked, nothing installs.
+    // The settle timer's posted tick is kept (Recording), so the ticks here are the ones that act, not one racing the asserts.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_a_settled_gap_outside_the_update_window_installs_nothing()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        await GoIdleAsync("s1");
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
+        await auto.TickAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+    }
+
+    // #4509's review (P3): Update now is a person's press, and goes outside the window as inside it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_outside_the_update_window_installs_at_once()
+    {
+        DefaultWindow();
+        prefs = prefs with { AutoUpdate = false };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.True(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task The_host_restart_onto_the_apps_installed_files_waits_for_the_update_window_in_either_mode(bool betweenTurns)
+    {
+        DefaultWindow();
+        await StartOldHostAsync(betweenTurns);
+        await QuietTicksAsync(3);
+        Assert.Empty(host.Sent(HostOps.Restart));
+
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync();
+        Assert.Single(host.Sent(HostOps.Restart));
+    }
+
+    // #4468 slice 2: the window and the hold are the person's, per machine (Settings). A hold keeps what installs unasked
+    // waiting at every hour, the window's own included; a person's press still installs.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_hold_keeps_a_ready_release_waiting_even_inside_the_window_and_Restart_to_update_still_installs()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        prefs = prefs with { InstallHold = true };
+        await StartAsync();
+        await QuietTicksAsync(3);
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(3);
+
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
+        Assert.Contains("updates are held on this machine", auto.State.Waiting);
+
+        Assert.Null(await auto.RestartToUpdateAsync());
+        Assert.True(updater.Applied);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_hold_keeps_the_host_restart_waiting_inside_the_window_in_either_mode(bool betweenTurns)
+    {
+        DefaultWindow();
+        prefs = prefs with { InstallHold = true };
+        await StartOldHostAsync(betweenTurns);
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(3);
+
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_window_a_person_set_decides_when_a_release_installs_at_the_fake_clock()
+    {
+        InstallBetweenTurns();
+        prefs = prefs with { InstallWindowStart = "03:00", InstallWindowEnd = "04:00", InstallWindowZone = null };
+        await StartAsync();
+        await QuietTicksAsync(3);
+        Assert.False(updater.Applied);
+        Assert.Contains("waits for the update window 03:00-04:00 Pacific Time", auto.State.Waiting);
+
+        // 21:00 Pacific is inside a window set to 21:00-23:00, so the same release goes at once.
+        prefs = prefs with { InstallWindowStart = "21:00", InstallWindowEnd = "23:00" };
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => updater.Applied, "the install inside the person's window", TimeSpan.FromSeconds(5));
+    }
+
 
     // #3307: unasked, nothing installs over bad-release protection this machine could not check
     // (stale or unreadable); it holds and says why. A fresh policy installs as before.
@@ -1816,7 +2016,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         held.SetResult("another profile's host (pid 77) runs from this installation");
         await press;
 
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation.", banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation", banner.Message);
         Assert.Equal(("Try again", "", true), (banner.ActionLabel, banner.ActionStatus, banner.Failed));
     }
 
@@ -1879,12 +2079,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [InlineData("the update downloaded changed while the host stopped (0.2.0 is no longer the one ready): 0.3.0 is ready now, so choose Restart to update again", "a newer update was downloaded meanwhile")]
     [InlineData(@"Access to the path 'C:\x\y' is denied (0x80070005)", "of an unexpected error")]
     [InlineData("0.2.0 is no longer the update downloaded (0.3.0 is); nothing was installed", "a newer update was downloaded meanwhile")]
-    public void A_failed_installs_reason_is_a_kind_with_no_machine_detail(string why, string kind)
+    public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
         var said = AppUpdateViewModel.DidNotInstall(why, again: true);
-        Assert.Equal($"The update didn't install because {kind}.", said);
-        Assert.DoesNotContain(said, char.IsDigit);
-        Assert.DoesNotContain('\\', said);
+        Assert.Equal($"The update didn't install because {kind}. Details: {why}", said);
     }
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
@@ -2079,7 +2277,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         };
 
         var update = auto.RestartToUpdateAsync();
-        await InstallReleaseWaitTests.FinishAsync(update, () => Volatile.Read(ref probes) < 2, held, time);
+        await time.FinishAsync(update, () => Volatile.Read(ref probes) < 2);
 
         Assert.Equal(0, premature);
         Assert.Null(await update);
@@ -2105,7 +2303,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => !auto.Idle, "the turn that started while files were held");
         released = true;
 
-        await InstallReleaseWaitTests.FinishAsync(update, () => !updater.Applied, held, time);
+        await time.FinishAsync(update, () => !updater.Applied);
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -2114,10 +2312,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Theory]
     [InlineData("scan")]
-    [InlineData("usage-probe")]
     [InlineData("confirm")]
     [Trait("Category", "Network")]
-    public async Task A_turn_arriving_during_a_clear_scan_usage_probe_or_confirmation_is_not_stopped(string phase)
+    public async Task A_turn_arriving_during_a_clear_scan_or_confirmation_is_not_stopped(string phase)
     {
         await StartAsync(null, Make.Session("s1", phase == "confirm" ? SessionStatus.Working : SessionStatus.Idle));
         await auto.TickAsync();
@@ -2131,13 +2328,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         }
         var scans = 0;
         preflight = () => { if (phase == "scan" && ++scans == 1) { Turn(); } return null; };
-        host.On(HostOps.ProbeHold, _ => { if (phase == "usage-probe") { Turn(); } return new ProbeHoldResult(false); });
 
-        await auto.RestartToUpdateAsync(_ => { if (phase == "confirm") { Turn(); return Task.FromResult(true); } return Task.FromResult(false); });
+        var refusal = await auto.RestartToUpdateAsync(_ => { if (phase == "confirm") { Turn(); return Task.FromResult(true); } return Task.FromResult(false); });
 
         Assert.True(changed);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
+        if (phase == "confirm") { Assert.Equal("the sessions changed after confirmation; choose Restart to update again", refusal); }
     }
 
     [Theory]
@@ -2159,7 +2356,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         };
         var press = auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
 
-        await InstallReleaseWaitTests.FinishAsync(press, () => !updater.Applied, held, time);
+        await time.FinishAsync(press, () => !updater.Applied);
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -2177,7 +2374,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         preflight = () => ++scans == 1 ? "a fixture holding runtime.dll" : null;
         var update = auto.RestartToUpdateAsync(_ => { time.Advance(TimeSpan.FromMinutes(3)); return Task.FromResult(true); });
 
-        await InstallReleaseWaitTests.FinishAsync(update, () => scans < 2, held, time);
+        await time.FinishAsync(update, () => scans < 2);
 
         Assert.Null(await update);
         Assert.True(updater.Applied);
@@ -4373,6 +4570,27 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(manager.UpdateUnderWay);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Inconclusive_scans_do_not_block_manual_or_committed_updates(bool departing)
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        var scans = 0;
+        preflight = () => { Interlocked.Increment(ref scans); return InstallationFiles.Unknown; };
+        host.On(HostOps.UpdateDepart, _ => Committed);
+
+        var update = departing ? NowAsync() : auto.RestartToUpdateAsync();
+        await time.FinishAsync(update);
+
+        Assert.True(updater.Applied);
+        Assert.True(prefs.UpdateHandedOver);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.InRange(scans, 3, 15);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_expired_whatever_the_host_refuses_it_with()
@@ -4469,7 +4687,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Departs(Committed);
 
         var press = NowAsync();
-        await InstallReleaseWaitTests.FinishAsync(press, () => true, time);
+        await time.FinishAsync(press);
 
         var last = auto.State.Last!;
         Assert.Equal((UpdateOutcome.Refused, ManageReason.Unavailable), (last.Outcome, last.Code));
@@ -5439,7 +5657,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(1, restarts);
         Assert.Equal((true, true), (banner.Shown, banner.CanRestart));
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation.", banner.Message);
+        Assert.Equal("The update didn't install because another bridge profile is running from this installation. Details: " + why, banner.Message);
 
         // Another release ready since: that failure is old news.
         ready = "0.3.0";
@@ -5483,7 +5701,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         banner.Changed();
 
         Assert.Equal(["Version 0.2.0 is ready. Restart to update.", "Restarting to update\u2026", "during: Restarting to update\u2026",
-            "The update didn't install because another bridge profile is running from this installation."], said);
+            "The update didn't install because another bridge profile is running from this installation. Details: " + why], said);
     }
 
     [Fact]

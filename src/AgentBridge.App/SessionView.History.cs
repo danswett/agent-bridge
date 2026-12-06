@@ -157,6 +157,8 @@ public sealed partial class SessionView
         var from = Math.Max(0, end - 2);
         var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
         var scroll = ConversationScroll;
+        // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
+        if (scroll is not null) { UpdateConversationLayout(HistoryColumn); }
         var atEnd = HistoryAtEnd();
         // Where the view is going, not where an earlier prepend's correction has animated to (ConversationKeep.PrependBaseline).
         var offset = ConversationKeep.PrependBaseline(anchoring, scroll?.VerticalOffset ?? 0);
@@ -221,7 +223,7 @@ public sealed partial class SessionView
         var (session, releases, anchors) = (shownHistory, pinReleases, responseAnchors);
         bool Current() => session == shownHistory && releases == pinReleases && restoreReading is null
             && scrollbarPointers.Count == 0 && !panning && (!ReaderScrolling || anchoring is not null)
-            && keyTarget is null && (opening || !follow.Held || !atEnd && !pinEnd);
+            && keyTarget is null && (opening || !follow.Gripped || !atEnd && !pinEnd);
         void Restore()
         {
             if (!Current() || ConversationScroll is not { } scroll) { return; }

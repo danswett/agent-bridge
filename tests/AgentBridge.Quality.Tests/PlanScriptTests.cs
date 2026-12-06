@@ -7,35 +7,87 @@ namespace AgentBridge.Quality.Tests;
 [Trait("Category", "Process")]
 public class PlanScriptTests
 {
+    // The installer rows each start the plan script, about 2 to 6 s apiece, and a class runs its tests one after
+    // another: four nested classes (each its own xUnit collection, so they run in parallel) hold every row once,
+    // in its order, under the same method name (#2454). Each repeats the class's Process trait, which nesting drops.
+    [Trait("Category", "Process")]
+    public sealed class Installer1
+    {
+        [Theory]
+        [InlineData("pull_request", ".github/workflows/merge-rule.yml", false, true)]
+        [InlineData("pull_request", "quality/merge-rule.yml", false, true)]
+        [InlineData("pull_request", ".github/workflows/ci.yml", true, true)]
+        [InlineData("pull_request", "src/AgentBridge.App/View.cs", true, true)]
+        [InlineData("pull_request", "build/pack-app.ps1", true, true)]
+        [InlineData("pull_request", "Directory.Build.props", true, true)]
+        [InlineData("pull_request", ".github/actions/install-trivy/action.yml", true, true)]
+        public Task The_workflows_plan_selects_the_installer_only_with_its_app_input(
+            string eventName, string changed, bool packages, bool wholeRing) =>
+            CheckPlan(eventName, changed, packages, wholeRing);
+    }
+
+    [Trait("Category", "Process")]
+    public sealed class Installer2
+    {
+        [Theory]
+        [InlineData("push", "docs/guide.md", false, false)]
+        [InlineData("push", "docs/guide.md", false, true)]
+        [InlineData("push", ".github/workflows/merge-rule.yml", false, true)]
+        [InlineData("push", ".github/CODEOWNERS", false, true)]
+        [InlineData("push", "quality/merge-rule.yml", false, true)]
+        [InlineData("push", ".github/workflows/ci.yml", true, true)]
+        public Task The_workflows_plan_selects_the_installer_only_with_its_app_input(
+            string eventName, string changed, bool packages, bool wholeRing) =>
+            CheckPlan(eventName, changed, packages, wholeRing);
+    }
+
+    [Trait("Category", "Process")]
+    public sealed class Installer3
+    {
+        [Theory]
+        [InlineData("push", "src/AgentBridge.App/View.cs", true, false)]
+        [InlineData("push", "src/AgentBridge.App/View.cs", true, true)]
+        [InlineData("push", "build/pack-app.ps1", true, true)]
+        [InlineData("push", "Directory.Build.props", true, true)]
+        [InlineData("push", ".github/actions/install-trivy/action.yml", true, true)]
+        [InlineData("push", "tests/Example.Tests/Test.cs", false, false)]
+        public Task The_workflows_plan_selects_the_installer_only_with_its_app_input(
+            string eventName, string changed, bool packages, bool wholeRing) =>
+            CheckPlan(eventName, changed, packages, wholeRing);
+    }
+
+    [Trait("Category", "Process")]
+    public sealed class Installer4
+    {
+        [Theory]
+        [InlineData("push", "tests/Example.Tests/Shared.cs", true, false)]
+        [InlineData("pull_request", "tests/Example.Tests/Test.cs", false, false)]
+        [InlineData("push", "tests/AgentBridge.Quality.Tests/Test.cs", false, true)]
+        [InlineData("push", "docs/protocol/examples/demo.json", true, false)]
+        [InlineData("push", "unknown/input.txt", false, true)]
+        [InlineData("workflow_dispatch", ".github/workflows/merge-rule.yml", true, true)]
+        public Task The_workflows_plan_selects_the_installer_only_with_its_app_input(
+            string eventName, string changed, bool packages, bool wholeRing) =>
+            CheckPlan(eventName, changed, packages, wholeRing);
+    }
     [Theory]
-    [InlineData("pull_request", ".github/workflows/merge-rule.yml", false, true)]
-    [InlineData("pull_request", "quality/merge-rule.yml", false, true)]
-    [InlineData("pull_request", ".github/workflows/ci.yml", true, true)]
-    [InlineData("pull_request", "src/AgentBridge.App/View.cs", true, true)]
-    [InlineData("pull_request", "build/pack-app.ps1", true, true)]
-    [InlineData("pull_request", "Directory.Build.props", true, true)]
-    [InlineData("pull_request", ".github/actions/install-trivy/action.yml", true, true)]
-    [InlineData("push", "docs/guide.md", false, false)]
-    [InlineData("push", "docs/guide.md", false, true)]
-    [InlineData("push", ".github/workflows/merge-rule.yml", false, true)]
-    [InlineData("push", ".github/CODEOWNERS", false, true)]
-    [InlineData("push", "quality/merge-rule.yml", false, true)]
-    [InlineData("push", ".github/workflows/ci.yml", true, true)]
-    [InlineData("push", "src/AgentBridge.App/View.cs", true, false)]
-    [InlineData("push", "src/AgentBridge.App/View.cs", true, true)]
-    [InlineData("push", "build/pack-app.ps1", true, true)]
-    [InlineData("push", "Directory.Build.props", true, true)]
-    [InlineData("push", ".github/actions/install-trivy/action.yml", true, true)]
-    [InlineData("push", "tests/Example.Tests/Test.cs", false, false)]
-    [InlineData("push", "tests/Example.Tests/Shared.cs", true, false)]
-    [InlineData("pull_request", "tests/Example.Tests/Test.cs", false, false)]
-    [InlineData("push", "tests/AgentBridge.Quality.Tests/Test.cs", false, true)]
-    [InlineData("push", "docs/protocol/examples/demo.json", true, false)]
-    [InlineData("push", "unknown/input.txt", false, true)]
-    [InlineData("workflow_dispatch", ".github/workflows/merge-rule.yml", true, true)]
-    public Task The_workflows_plan_selects_the_installer_only_with_its_app_input(
-        string eventName, string changed, bool packages, bool wholeRing) =>
-        CheckPlan(eventName, changed, packages, wholeRing);
+    [InlineData("docs/nested/guide.md", true, false)]
+    [InlineData("docs/nested/diagram.svg", true, false)]
+    [InlineData("docs/protocol/contract.md", false, true)]
+    [InlineData("docs/protocol/vectors/demo.json", false, true)]
+    [InlineData("docs/fleet-load-limits.json", false, false)]
+    [InlineData("docs/design/session-details.json", false, false)]
+    [InlineData("pwa/README.md", true, false)]
+    [InlineData("src/AgentBridge.App/README.md", false, true)]
+    [InlineData("tests/Example.Tests/README.md", false, false)]
+    [InlineData("quality/README.md", false, false)]
+    [InlineData("docs/protocol/examples/demo.json", false, true)]
+    public Task Only_documentation_PRs_skip_product_and_packaging_not_shipped_or_selection_inputs(string path, bool docsOnly, bool packages) =>
+        CheckPlan("pull_request", path, packages, path.StartsWith("quality/", StringComparison.Ordinal), docsOnly: docsOnly);
+
+    [Fact]
+    public Task Documentation_mixed_with_product_code_keeps_the_PR_product_and_packaging_jobs() =>
+        CheckPlan("pull_request", "docs/nested/guide.md", true, false, anotherFile: "src/AgentBridge.App/View.cs");
 
     [Fact]
     public Task A_test_and_code_change_cannot_skip_main_product() =>
@@ -46,6 +98,19 @@ public class PlanScriptTests
     [InlineData("tests/Example.Tests/Test.cs")]
     public Task A_green_but_unpublished_app_change_is_carried_by_the_next_main_head(string changed) =>
         CheckPlan("push", changed, true, false, unpaidApp: true);
+
+    [Fact]
+    public void The_planner_can_read_check_annotations_without_write_permissions()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var permissions = (YamlMappingNode)((YamlMappingNode)jobs["plan"])["permissions"];
+
+        Assert.Contains(new YamlScalarNode("checks"), permissions.Children.Keys);
+        Assert.Equal("read", permissions["checks"].ToString());
+        Assert.All(permissions.Children.Values, permission => Assert.Equal("read", permission.ToString()));
+    }
 
     [Theory]
     [InlineData("windows-latest", true)]
@@ -75,7 +140,7 @@ public class PlanScriptTests
         string changed, bool runsUnreadable) => CheckPlan("push", changed, true, true, runsUnreadable);
 
     static async Task CheckPlan(
-        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false)
+        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var folder = Fixture.ScratchFolder();
@@ -101,11 +166,11 @@ public class PlanScriptTests
                     kind: unit
                     ring: 1
                     select: always
-                    triggers: [docs/protocol/**]
+                    triggers: [docs/protocol/**, docs/fleet-load-limits.json, docs/design/*.json]
                     platforms: [linux-x64, win-x64, win-arm64]
                     runner: hosted
                     command: see ci.yml
-                    where: ci.yml product, ha-integration, light, pwa-ui, pwa-e2e
+                    where: ci.yml product, ha-integration, light
                     status: exists
                   - id: docs
                     validation_plan: native
@@ -200,7 +265,9 @@ public class PlanScriptTests
                              function global:gh {
                                  $global:LASTEXITCODE = if ($env:CI_PLAN_TEST_RUNS -eq 'unreadable') { 1 } else { 0 }
                                  if ($env:CI_PLAN_TEST_RUNS -eq 'release-debt') {
-                                     if ($args[1] -like '*actions/workflows/*') { git rev-parse HEAD^1 }
+                                     if ($args[1] -like '*head_sha=*') { }
+                                     elseif ($args[1] -like '*actions/workflows/*') { "1`t$(git rev-parse HEAD^1)`t2026-11-01T00:00:00Z" }
+                                     elseif ($args[1] -like '*/jobs?*' -or $args[1] -like '*/annotations?*') { }
                                      elseif ($args[1] -like '*releases?*') { 'v0.1.1' }
                                      else { throw "Unexpected offline gh call: $($args -join ' ')" }
                                  }
@@ -230,8 +297,9 @@ public class PlanScriptTests
             var expected = packages ? "true" : "false";
             Assert.Equal($"app={expected}\napp-installer={expected}",
                 $"app={outputs["app"]}\napp-installer={outputs["app-installer"]}");
-            foreach (var job in new[] { "product", "ha-integration", "pwa-ui", "pwa-e2e" })
-                Assert.Equal(job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
+            foreach (var job in new[] { "product", "ha-integration" })
+                Assert.Equal(job == "product" && docsOnly ? "false"
+                    : job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
                     && !wholeRing && anotherFile is null && !unpaidApp && changed != "tests/Example.Tests/Shared.cs" ? "false"
                     : wholeRing || unpaidApp || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
             Assert.Equal("true", outputs["light"]);

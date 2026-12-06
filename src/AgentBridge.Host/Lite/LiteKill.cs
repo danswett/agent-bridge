@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Lite;
@@ -25,11 +26,15 @@ public sealed class LiteKill : ILiteMode
     readonly Action<string> log;
     readonly TimeProvider time;
     readonly ConcurrentDictionary<CancellationTokenSource, byte> inFlight = new();
+    readonly SemaphoreSlim pushGate = new(1, 1);
+    readonly Dictionary<string, (long Epoch, long Generation)> told = new(StringComparer.Ordinal);
     volatile bool off;
     volatile bool latched;
     // A kill whose "off" the setting did not take, kept in the epoch file so a restart cannot undo it.
     volatile bool held;
+    // Received kills are not forwarded; successful local pushes are remembered per peer instead.
     long pushed;
+    long pushGeneration;
     long seen;
 
     public LiteKill(string folder, Action<string>? log = null, TimeProvider? time = null)
@@ -59,9 +64,11 @@ public sealed class LiteKill : ILiteMode
     // The same answer for a one-shot reader (a command at the machine, a post-check) that has none of a running host's state, and no side
     // effect: a kill record that is there but unreadable, not a file, or held means off; once a kill is recorded only an explicit
     // remote own-account counts, never the default or a scope; no record at all is the default. Anything unclear is off. Quality's P2 on #4316.
-    public static bool IsOn(string folder)
+    public static bool IsOn(string folder) => IsOn(folder, HostSettings.CurrentAgentMessaging(folder));
+
+    // The same, for settings the caller already holds (a file about to be saved, or one read once for several answers).
+    public static bool IsOn(string folder, AgentMessagingSettings settings)
     {
-        var settings = HostSettings.CurrentAgentMessaging(folder);
         if (!settings.RemoteEnabled) { return false; }
         var path = Path.Combine(folder, FileName);
         try
@@ -202,38 +209,57 @@ public sealed class LiteKill : ILiteMode
         return new { applied, epoch = KillEpoch };
     }
 
-    // Tells every present host of the account the latest epoch (the hub checks each static key), when it is newer than the
-    // last told. Called on a short tick, which is also how a kill made by the command in another
+    // Tells every present host of the account the latest epoch (the hub checks each static key), when it is newer than that
+    // host's last acknowledgement. Called on a short tick, which is also how a kill made by the command in another
     // process reaches the other machines.
-    public async Task PushAsync(RelayClient relay, ChannelHub hub, CancellationToken ct = default)
-    {
-        var epoch = ReadEpoch();
-        if (epoch == 0 || epoch <= Interlocked.Read(ref pushed)) { return; }
-        var told = 0;
-        var failed = false;
-        foreach (var p in relay.Snapshot.Presence.Where(p => p.Kind == UsagePeers.HostKind && p.Id != relay.DeviceId))
+    public Task PushAsync(RelayClient relay, ChannelHub hub, CancellationToken ct = default) =>
+        PushAsync(relay.Snapshot.Presence.Where(p => p.Kind == UsagePeers.HostKind && p.Id != relay.DeviceId).Select(p => p.Id).ToArray(), async (peer, epoch, token) =>
         {
             SecureChannel? ch = null;
             try
             {
-                ch = await hub.OpenAsync(p.Id, TimeSpan.FromSeconds(10));
-                if (LiteChannel.Of(ch).Untrusted is { } why) { failed = true; log($"lite: did not tell {Short(p.Id)} of the kill ({why})"); continue; }
-                // Told once the peer holds this epoch, or refused us as untrusted (no epoch); a clock refusal is tried again.
-                var answer = await ch.RequestAsync(Op, new { epoch }, TimeSpan.FromSeconds(10), ct);
+                ch = await hub.OpenAsync(peer, TimeSpan.FromSeconds(10));
+                if (LiteChannel.Of(ch).Untrusted is { } why) { log($"lite: did not tell {Short(peer)} of the kill ({why})"); return false; }
+                // A refusal without an epoch proves no kill; retry after the peer's presence/trust view recovers.
+                var answer = await ch.RequestAsync(Op, new { epoch }, TimeSpan.FromSeconds(10), token);
                 if (answer.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True && answer.TryGetProperty("result", out var result)
                     && result.ValueKind == JsonValueKind.Object && result.TryGetProperty("applied", out var judged) && judged.ValueKind is JsonValueKind.True or JsonValueKind.False
-                    && (!result.TryGetProperty("epoch", out var known) || (known.TryGetInt64(out var at) && at >= epoch))) { told++; }
-                else { failed = true; log($"lite: {Short(p.Id)} did not take the kill"); }
+                    && result.TryGetProperty("epoch", out var known) && known.ValueKind == JsonValueKind.Number
+                    && known.TryGetInt64(out var at) && at >= epoch) { return true; }
+                log($"lite: {Short(peer)} did not take the kill");
+                return false;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception e) { failed = true; log($"lite: could not tell {Short(p.Id)} of the kill ({e.GetType().Name})"); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception e) { log($"lite: could not tell {Short(peer)} of the kill ({e.GetType().Name})"); return false; }
             finally { if (ch is not null) { try { await hub.CloseAsync(ch); } catch (Exception) { } } }
+        }, ct);
+
+    internal async Task PushAsync(IReadOnlyCollection<string> peers, Func<string, long, CancellationToken, Task<bool>> tell, CancellationToken ct = default)
+    {
+        await pushGate.WaitAsync(ct);
+        try
+        {
+            var present = peers.ToHashSet(StringComparer.Ordinal);
+            foreach (var peer in told.Keys.Where(peer => !present.Contains(peer)).ToArray()) { told.Remove(peer); }
+            var epoch = ReadEpoch();
+            if (epoch == 0 || epoch <= Interlocked.Read(ref pushed)) { return; }
+            var generation = Interlocked.Read(ref pushGeneration);
+            foreach (var peer in present)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (told.TryGetValue(peer, out var previous) && previous.Generation == generation && previous.Epoch >= epoch) { continue; }
+                // A reset during the await must not count this acknowledgement toward the next push round.
+                if (await tell(peer, epoch, ct)) { told[peer] = (epoch, generation); }
+            }
         }
-        // Nothing delivered is not told: a peer that connects later still gets it.
-        if (told > 0 && !failed) { Interlocked.Exchange(ref pushed, epoch); }
+        finally { pushGate.Release(); }
     }
 
-    public void ForgetPushed() => Interlocked.Exchange(ref pushed, 0);
+    public void ForgetPushed()
+    {
+        Interlocked.Exchange(ref pushed, 0);
+        Interlocked.Increment(ref pushGeneration);
+    }
 
     // The one reading of a kill record, shared by the host and the one-shot reader: an object with a positive whole epoch; zero, negative or anything else is malformed.
     static bool TryParse(JsonElement root, out long epoch, out bool held)

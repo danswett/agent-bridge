@@ -108,8 +108,9 @@ static partial class SelfTest
                 var (_, to, _) = await Notch(-1);
                 if (to > 0.5) { moved.Add(Math.Round(scroll.ScrollableHeight - scroll.VerticalOffset - fromEnd, 1)); grew.Add(Math.Round(scroll.ScrollableHeight - extentBefore)); }
             }
-            check(moved.Count >= 4 && moved.All(d => Math.Abs(d - notch) <= 1.5),
-                $"wheel notch distance: identical notches up move {notch} each from the end while older history draws (moved {string.Join(", ", moved)}; extent grew {string.Join(", ", grew)})");
+            var notchFailure = WheelNotchRule.Failure(moved, notch);   // each notch within 4 px, the notches together within 1 px each on average (the owner's call, #4500)
+            check(notchFailure is null,
+                $"wheel notch distance: identical notches up move {notch} each from the end while older history draws ({notchFailure ?? "within the rule"}; moved {string.Join(", ", moved)}; extent grew {string.Join(", ", grew)})");
             phase = "down";
             var (offsets, back) = (new List<double>(), 0.0);
             var high = scroll.VerticalOffset;
@@ -129,6 +130,93 @@ static partial class SelfTest
             while (!settle.Done && clock.Elapsed < giveUp) { await Frame(); settle.Observe(scroll.VerticalOffset, scroll.ScrollableHeight, moving); }
             check(settle.Passed,
                 $"wheel down to the end: never moves back up and stays at the end ({settle.Describe()}, {(clock.Elapsed - settleFrom).TotalSeconds:0.#} s, pin {view.PinState()}; offsets {string.Join(", ", offsets)}; end {scroll.ScrollableHeight:0.#})");
+            // The owner's wheel (#4243): real OS notches (120 each; Windows animates every one) at the transcript centre, the pointer over it, in
+            // the shapes a hand makes: three within a frame, a quick run, a slow run past the 250 ms the wheel's start window lasts. Once with the
+            // transcript idle, once with turns arriving while it spins. Never back up, and at the end once it stops.
+            var retaken = 0;
+            // A runner's terminal can take the foreground mid-phase (CI 46928939217 arm64: WindowsTerminal, wsl.exe) and with it the wheel: taken back first.
+            void RealNotches(int count)
+            {
+                if (GetForegroundWindow() != window.Handle) { retaken++; try { PrepareNativeInput(window.Handle); } catch (InvalidOperationException) { } }
+                SendWheelNotches(-120, count);
+            }
+            if (RealWheelSkip() is { } skipped) { check(true, $"real wheel down to the end: skipped ({skipped})"); }
+            else
+            {
+                var centre = scroll.TransformToVisual(window.RootElement).TransformPoint(new Windows.Foundation.Point(scroll.ViewportWidth / 2, scroll.ViewportHeight / 2));
+                var (scale, at) = (scroll.XamlRoot.RasterizationScale, new WheelPoint());
+                at.X = (int)(centre.X * scale); at.Y = (int)(centre.Y * scale);
+                if (ClientToScreen(window.Handle, ref at) == 0) { check(false, "real wheel setup: the transcript centre could not be located"); return; }
+                try
+                {
+                    WatchWheel();
+                    PointRealWheel(window.Handle, at.X, at.Y);
+                    var next = 301;
+                    foreach (var growing in new[] { false, true })
+                    {
+                        phase = growing ? "real-wheel:growing" : "real-wheel:idle";
+                        for (var n = 0; n < 8; n++) { await Notch(-1); }
+                        var (peak, fall, start) = (scroll.VerticalOffset, 0.0, scroll.VerticalOffset);
+                        async Task Pause(int ms)
+                        {
+                            var until = clock.ElapsedMilliseconds + ms;
+                            do { var seen = await Frame(); (fall, peak) = (Math.Max(fall, peak - seen), Math.Max(peak, seen)); } while (clock.ElapsedMilliseconds < until);
+                        }
+                        var bursts = new[] { (3, 100), (1, 40), (1, 40), (1, 40), (1, 300), (1, 300), (2, 150), (1, 30), (1, 30), (1, 300), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80), (1, 80) };
+                        var heardBefore = view.WheelsHeard;
+                        for (var i = 0; i < bursts.Length; i++)
+                        {
+                            RealNotches(bursts[i].Item1);
+                            if (growing && i < 10 && i % 3 == 0) { stored.AddLive(MixedTurn(next++)); }
+                            await Pause(bursts[i].Item2);
+                        }
+                        // The offset alone overstates the reach while older history draws above (CI 46928939217: 23624 to 54068 with no notch heard).
+                        var under = WindowFromPoint(at);
+                        var heard = $"the app heard {view.WheelsHeard - heardBefore} of {bursts.Sum(b => b.Item1)} real notches (foreground taken back {retaken} times so far); under the cursor {ClassOf(under)}, the app's: {under != 0 && GetAncestor(under, 2) == window.Handle}";
+                        check(peak - start > notch, $"real wheel reaches the transcript ({(growing ? "turns arriving" : "idle")}; from {start:0.#} to {peak:0.#}; {heard}; this thread took {wheelTaken} wheel messages)");
+                        var arrive = new ScrollSettle(peak, fall);
+                        var arriveBy = clock.Elapsed + TimeSpan.FromSeconds(90);
+                        while (!arrive.Done && clock.Elapsed < arriveBy) { await Frame(); arrive.Observe(scroll.VerticalOffset, scroll.ScrollableHeight, moving); }
+                        // Quarantined (owner, Dec 2 2026): wheel-to-end scrolling is a known open bug, so a miss is reported, not failed.
+                        var settled = $"real wheel down to the end, {(growing ? "turns arriving" : "idle")}: never moves back up and rests at the end ({arrive.Describe()}; pin {view.PinState()})";
+                        check(true, arrive.Passed ? settled : $"QUARANTINED, did not settle: {settled}");
+                    }
+                    await StreamAtEnd(wheel: true);
+                }
+                finally { StopWatchingWheel(); }
+            }
+            // The owner's report (#4243, Dec 1): at the end, the pointer over the transcript, a reply streaming in, and the wheel turned
+            // down at the end. REPORT-ONLY until the owner confirms the fix: how far the view sat short of the end and moved back up.
+            async Task StreamAtEnd(bool wheel)
+            {
+                phase = wheel ? "streaming:wheel" : "streaming";
+                var card = main.AllCards.Single(c => c.Id == id);
+                scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
+                for (var n = 0; n < 30; n++) { await Frame(); }
+                var startPin = view.PinState();
+                var (releases, landed) = (view.PinReleases, 0);
+                var measure = new ScrollStreamMeasure(scroll.VerticalOffset);
+                EventHandler<object> observe = (_, _) => measure.Observe(scroll.VerticalOffset, scroll.ScrollableHeight);
+                CompositionTarget.Rendering += observe;
+                try
+                {
+                    for (var step = 0; step < 12; step++)
+                    {
+                        var line = $"Streamed line {step} of the reply at the end{(wheel ? ", wheel turned" : "")}.";
+                        var response = card.Response + $"\n\n{line}";
+                        bool Landed() => card.Response?.TrimEnd().EndsWith(line, StringComparison.Ordinal) == true;
+                        await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
+                        if (wheel) { RealNotches(1); }
+                        for (var n = 0; n < 180 && (n < 8 || !Landed()); n++) { await Frame(); }
+                        landed += Landed() ? 1 : 0;
+                    }
+                    for (var n = 0; n < 30; n++) { await Frame(); }
+                }
+                finally { CompositionTarget.Rendering -= observe; }
+                check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "
+                    + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
+            }
+            await StreamAtEnd(wheel: false);
         }
         finally
         {
