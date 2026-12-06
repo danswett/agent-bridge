@@ -129,7 +129,8 @@ Rules:
   through every fence. If the retired one was in fact consumed, the duplicate pointer is harmless:
   it carries no message, and a read of an already-read range finds nothing unread.
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
-  after 10 minutes (**Q6**), through the same fences, with the updated range.
+  after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
+  read resets the backoff. Each goes through the same fences, with the updated range.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
 

@@ -1,0 +1,222 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// Leaf 4 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 1).
+public sealed class DoorbellTests : IDisposable
+{
+    const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-doorbell-" + Guid.NewGuid().ToString("N"));
+    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 5, 20, 0, 0, TimeSpan.Zero));
+    readonly List<byte[]> lines = [];
+    readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
+    readonly FakeComposer composer = new();
+    readonly DoorbellTarget target = new(S, 42, 1234);
+    long position;
+    public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+
+    // Stands in for PR #5527's own-prefix proof, which is not on main yet.
+    sealed class FakeComposer : IDoorbellComposer
+    {
+        public readonly List<string> Typed = [];
+        public int Asked, Entered;
+        public DoorbellKeys Keys = DoorbellKeys.Submitted;
+        public bool Proof, Crash;
+        public Action? Before;
+        public DoorbellKeys Type(string session, string text)
+        {
+            Before?.Invoke();
+            if (Crash) { throw new IOException("host ended before any key"); }
+            Typed.Add(text);
+            return Keys;
+        }
+        public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; } return Proof; }
+    }
+
+    DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), S, S, new("peer", Owner: owner), "private words",
+        "account", new(42, time.GetUtcNow()), time.GetUtcNow());
+
+    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], lines.Add, _ => { },
+        replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
+
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null)
+    {
+        var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+            blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
+        return (store, new(store, journal, composer, time, _ => { }));
+    }
+
+    string RingAndSettle(DoorbellRinger ringer)
+    {
+        var outcome = ringer.Ring(target, ++position);
+        if (outcome == "rung") { Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position)); }
+        return outcome;
+    }
+
+    DoorbellLane Clear(DateTimeOffset since) => new(false, true, true, true, since);
+
+    [Fact]
+    public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
+    {
+        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + S + " --through m122]",
+            Doorbell.Format(new(1, 3, 120, 122, S)));
+        var worst = Doorbell.Format(new(99, 999, 99_999_999, 99_999_999, S))!;
+        Assert.Equal(149, worst.Length);
+        Assert.All(worst, c => Assert.InRange(c, ' ', '~'));
+        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, S), Doorbell.Parse(worst));
+        Assert.Null(Doorbell.Format(new(1, 3, 1, 100_000_000, S)));
+        Assert.Null(Doorbell.Format(new(100, 3, 1, 2, S)));
+        Assert.Null(Doorbell.Format(new(1, 1000, 1, 2, S)));
+        Assert.Null(Doorbell.Format(new(1, 3, 5, 2, S)));
+        Assert.Null(Doorbell.Format(new(1, 3, 1, 2, S.ToUpperInvariant())));
+        Assert.Null(Doorbell.Format(new(1, 3, 1, 2, "s1 --through m9")));
+        Assert.Null(Doorbell.Parse(worst.Replace("--through m99999999", "--through m1")));
+        Assert.Null(Doorbell.Parse(worst + " "));
+    }
+
+    [Fact]
+    public void The_ring_record_is_flushed_before_any_key_and_owner_mail_still_rings_when_agent_mail_fills_the_cap()
+    {
+        using var journal = Journal();
+        var unit = MailboxStore.Charge(Item());
+        var (store, ringer) = Open(journal, new MailboxCaps(2 * unit + 64, unit + 64, 0));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        Assert.Equal(MailboxAdmission.StoreFull, store.Accept(Item(), "agent", "urgent"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(owner: true), "owner", "normal"));
+        composer.Before = () =>
+        {
+            Assert.Contains("\"state\":\"ring\"", Encoding.UTF8.GetString(lines[^1]));
+            time.Advance(TimeSpan.FromMinutes(5));
+            Assert.Equal("doorbell-parked", ringer.Check(target, Clear(time.GetUtcNow() - TimeSpan.FromHours(1))));
+        };
+        Assert.Equal("rung", ringer.Ring(target, 10));
+        Assert.Equal(Doorbell.Format(new(0, 3, 1, 3, S)), Assert.Single(composer.Typed));
+        Assert.All(lines, l => Assert.DoesNotContain("private words", Encoding.UTF8.GetString(l)));
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+    }
+
+    [Fact]
+    public void Only_its_exact_text_consumed_later_in_the_same_incarnation_settles_a_ring_and_a_read_never_does()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var item = Item(); store.Accept(item, "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, 10));
+        var text = composer.Typed[0];
+        Assert.False(ringer.Sighted(target with { Pid = 43 }, text, 11));
+        Assert.False(ringer.Sighted(target, text, 10));
+        Assert.False(ringer.Sighted(target, text.Replace("r=0", "r=1"), 11));
+        store.Commit(S, [new(item.Request, "read")]);
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 12));
+        Assert.True(ringer.Sighted(target, text, 11));
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
+        Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public void An_unanswered_doorbell_re_rings_after_10_30_60_minutes_then_hourly_and_any_committed_read_resets_it()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); var second = Item(); store.Accept(first, "agent", "normal"); store.Accept(second, "agent", "normal");
+        void ReRings(params int[] minutes)
+        {
+            foreach (var m in minutes)
+            {
+                time.Advance(TimeSpan.FromMinutes(m) - TimeSpan.FromSeconds(1));
+                Assert.Equal("doorbell-waiting", RingAndSettle(ringer));
+                time.Advance(TimeSpan.FromSeconds(1));
+                Assert.Equal("rung", RingAndSettle(ringer));
+            }
+        }
+        Assert.Equal("rung", RingAndSettle(ringer));
+        ReRings(10, 30, 60, 60);
+        time.Advance(TimeSpan.FromMinutes(20));
+        store.Commit(S, [new(first.Request, "read")]);
+        ReRings(10);
+        var third = Item(); store.Accept(third, "agent", "normal");
+        store.Commit(S, [new(second.Request, "dropped", "purged")]);
+        ReRings(30);
+        store.Commit(S, [new(third.Request, "read")]);
+        Assert.Equal("nothing-unread", RingAndSettle(ringer));
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        Assert.Equal(8, composer.Typed.Count);
+    }
+
+    [Fact]
+    public void An_unsure_doorbell_parks_the_lane_is_never_retyped_by_time_or_restart_and_takes_Enter_only_through_the_proof()
+    {
+        composer.Keys = DoorbellKeys.Interrupted;
+        using (var journal = Journal())
+        {
+            var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+            Assert.Equal("doorbell-parked", ringer.Ring(target, 5));
+            time.Advance(TimeSpan.FromHours(1));
+            var since = time.GetUtcNow() - TimeSpan.FromHours(1);
+            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
+            Assert.Equal((1, 0), (composer.Asked, composer.Entered));
+            Assert.Equal("doorbell-parked", ringer.Check(target, new(null, null, null, null, since)));
+            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, false, true, true, since)));
+            Assert.Equal((1, 0), (composer.Asked, composer.Entered));
+            composer.Proof = true;
+            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
+            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
+            Assert.Equal((2, 1), (composer.Asked, composer.Entered));
+            Assert.Equal("doorbell-parked", ringer.Ring(target, 6));
+        }
+        using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
+        Assert.True(Assert.Single(reopened.Rings(S)).Pending);
+        Assert.Equal("doorbell-parked", recovered.Ring(target, 7));
+        Assert.Equal("doorbell-parked", recovered.Check(target, new(false, true, false, true, time.GetUtcNow())));
+        Assert.Equal((2, 1), (composer.Asked, composer.Entered));
+        Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public void A_crash_after_the_ring_flush_retires_only_on_positive_lane_clear_and_the_next_ring_is_a_fresh_pointer()
+    {
+        var item = Item();
+        using (var journal = Journal())
+        {
+            var (store, ringer) = Open(journal); store.Accept(item, "agent", "normal");
+            composer.Crash = true;
+            Assert.Throws<IOException>(() => ringer.Ring(target, 5));
+        }
+        composer.Crash = false;
+        using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
+        var old = Assert.Single(reopened.Rings(S));
+        var oldText = Doorbell.Format(new(old.Tag, old.N, old.First, old.Last, S))!;
+        var since = time.GetUtcNow();
+        time.Advance(TimeSpan.FromSeconds(119));
+        Assert.Equal("doorbell-parked", recovered.Check(target, Clear(since)));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-parked", recovered.Check(target with { Pid = 43 }, Clear(since)));
+        Assert.Equal("lane-clear", recovered.Check(target, Clear(since)));
+        Assert.Equal("mailboxed", Assert.Single(reopened.Mailbox(S)).State);
+        Assert.Equal(("ring-retired", "lane-clear"), (reopened.Rings(S)[0].State, reopened.Rings(S)[0].Reason));
+        Assert.Equal("rung", recovered.Ring(target, 9));
+        Assert.Equal(Doorbell.Format(new(old.Tag + 1, 1, 1, 1, S)), Assert.Single(composer.Typed));
+        Assert.True(recovered.Sighted(target, oldText, 10));
+        Assert.Equal(["ring-settled", "ring"], reopened.Rings(S).Select(r => r.State));
+    }
+
+    [Fact]
+    public void After_a_hundred_rings_a_reused_tag_is_not_settled_by_an_older_entry_and_a_proven_end_retires_the_ring()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        for (var i = 0; i < 100; i++) { Assert.Equal("rung", RingAndSettle(ringer)); time.Advance(TimeSpan.FromHours(1)); }
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        Assert.Equal(composer.Typed[0], composer.Typed[^1]);
+        Assert.False(ringer.Sighted(target, composer.Typed[0], 2));
+        Assert.True(journal.Rings(S)[^1].Pending);
+        Assert.Equal("doorbell-parked", ringer.Check(target with { Pid = 43 }, new(true, null, null, null, time.GetUtcNow())));
+        Assert.Equal("target-ended", ringer.Check(target, new(true, null, null, null, time.GetUtcNow())));
+        Assert.Equal(("ring-retired", "target-ended"), (journal.Rings(S)[^1].State, journal.Rings(S)[^1].Reason));
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+    }
+}
