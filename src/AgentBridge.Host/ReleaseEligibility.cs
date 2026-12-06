@@ -75,7 +75,7 @@ public sealed class ReleaseEligibility(IHaltListSource source)
     static HaltCheck Unavailable() => new(null, ReleaseBlockedReason.HaltListUnavailable);
 }
 
-// Verification uses GitHub's HTTPS repository metadata and SHA-256 asset digest, not a new
+// LEGACY path (#3307; a held SignedHaltPolicy supersedes it, a later slice removes it): verification uses GitHub's HTTPS repository metadata and SHA-256 asset digest, not a new
 // signing key or trust in a caller-supplied feed/URL. No log or exception body is exported.
 public sealed class GitHubHaltListSource(HttpClient http, ReleaseDiscovery discovery) : IHaltListSource
 {
