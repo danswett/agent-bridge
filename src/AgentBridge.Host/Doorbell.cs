@@ -60,8 +60,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // "rung", or the closed reason nothing was typed.
     internal string Ring(DoorbellTarget target, long position)
     {
-        string id;
-        string? text;
+        string id; string? text;
         lock (store.SessionLock(target.Session))
         {
             var rings = journal.Rings(target.Session);
@@ -114,10 +113,13 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(ring.Id) }.Max();
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
-            // Tried only at a positive safe point; only an actual press spends the one Enter.
-            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) &&
-                composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!) && unsure.TryRemove(ring.Id, out _))
-            { lastKey[ring.Id] = time.GetUtcNow(); }
+            // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
+            if (lane is { Ended: false, Idle: true } && unsure.TryRemove(ring.Id, out _))
+            {
+                var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
+                try { keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!); }
+                finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+            }
             return "doorbell-parked";
         }
     }
@@ -141,7 +143,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         var partial = rings.LastOrDefault(r => r.At <= read) is { } before &&
             entries.Any(e => e.State != "held" && e.M <= before.Last && !(e.Closed <= read));
         var index = rings.Count(r => r.At > read && r.State == "ring-settled") - (partial ? 0 : 1);
-        return (read > last.Closed!.Value ? read : last.Closed.Value) + Backoff[Math.Clamp(index, 0, Backoff.Length - 1)];
+        return (last.At > read ? last.Closed!.Value : read) + Backoff[Math.Clamp(index, 0, Backoff.Length - 1)];
     }
 
     // Next value mod 100 not held by a ring retired unsighted in the last 24 hours, so a late sighting stays unambiguous.

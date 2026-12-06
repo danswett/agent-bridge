@@ -26,9 +26,9 @@ public sealed class DoorbellTests : IDisposable
         public int Asked, Entered;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof;
-        public Action? Before;
+        public Action? Before, Pressed;
         public DoorbellKeys Type(string session, string text) { Before?.Invoke(); Typed.Add(text); return Keys; }
-        public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; } return Proof; }
+        public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; Pressed?.Invoke(); } return Proof; }
     }
 
     DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), S, S, new("peer", Owner: owner), "private words",
@@ -124,9 +124,9 @@ public sealed class DoorbellTests : IDisposable
         }
         Assert.Equal("rung", RingAndSettle(ringer));
         ReRings(10, 30, 60, 60);
-        time.Advance(TimeSpan.FromMinutes(20));
-        store.Commit(S, [new(first.Request, "read")]);
-        ReRings(10);
+        time.Advance(TimeSpan.FromMinutes(60)); Assert.Equal("rung", ringer.Ring(target, ++position)); time.Advance(TimeSpan.FromMinutes(5));
+        store.Commit(S, [new(first.Request, "read")]); time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position)); ReRings(5);
         var third = Item(); store.Accept(third, "agent", "normal");
         store.Commit(S, [new(second.Request, "dropped", "purged")]);
         ReRings(30);
@@ -134,7 +134,7 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("nothing-unread", RingAndSettle(ringer));
         store.Accept(Item(), "agent", "normal");
         Assert.Equal("rung", RingAndSettle(ringer));
-        Assert.Equal(8, composer.Typed.Count);
+        Assert.Equal(9, composer.Typed.Count);
     }
 
     [Fact]
@@ -150,9 +150,10 @@ public sealed class DoorbellTests : IDisposable
             Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, new(false, true, false, true, since)), composer.Asked, composer.Entered));
             Assert.Equal("doorbell-parked", ringer.Check(target, new(null, null, null, null, since)));
             Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, new(false, false, true, true, since)), composer.Asked, composer.Entered));
-            composer.Proof = true;
-            Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, true, since)));
-            Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, new(false, true, false, true, since)), composer.Asked, composer.Entered));
+            (composer.Proof, composer.Pressed) = (true, () => { Assert.Equal("doorbell-parked", ringer.Check(target, Clear(since))); throw new IOException("Enter landed"); });
+            Assert.Throws<IOException>(() => ringer.Check(target, new(false, true, false, true, since)));
+            Assert.Equal(("doorbell-parked", "doorbell-parked", 2, 1),
+                (ringer.Check(target, new(false, true, false, true, since)), ringer.Check(target, Clear(since)), composer.Asked, composer.Entered));
             Assert.Equal("doorbell-parked", ringer.Ring(target, 6));
         }
         using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
