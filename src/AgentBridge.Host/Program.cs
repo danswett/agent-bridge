@@ -245,6 +245,7 @@ var options = new SessionSourceOptions
     Log = command == "serve" ? Log : null,
     // Serve persists process-generation resume guards, not roster membership (#147).
     StateFile = command == "serve" && serveFolder is not null ? Path.Combine(serveFolder, "sessions-listed.json") : null,
+    AssistantMessageJournalFile = command == "serve" && serveFolder is not null ? Path.Combine(serveFolder, "assistant-receipts.jsonl") : null,
     // session.history's cursors outlive a restart of serve (docs/protocol/v1-history.md).
     HistoryKeyFile = command == "serve" && serveFolder is not null ? Path.Combine(serveFolder, "history-cursor.key") : null,
 };
