@@ -877,7 +877,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Settled(LaunchRequest request, LaunchResult result, string who, string principal)
     {
         PublishStatus(principal, Guid.Parse(request.Request), result.Outcome.ToString().ToLowerInvariant(), result);
-        log($"{who}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Session is { } s ? $" session {Short(s)}" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}");
+        log($"{who}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Session is { } s ? $" session {Short(s)}" : "")}{(result.Reason is null ? "" : $" ({result.Reason.Replace("\n", " | ", StringComparison.Ordinal)})")}");
         var index = Launchers.All.ToList().FindIndex(l => l.Id == request.Agent);
         try { options.Journal?.Record(JournalEvents.LaunchRequested(result.Outcome, index < 0 ? null : index + 1)); }
         catch { /* the journal never decides a launch */ }
@@ -1375,7 +1375,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
             // own gh work needs them.
             if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
-            var spec = new StartSpec(plan.Executable, args, directory, environment);
+            var spec = new StartSpec(plan.Executable, args, directory, environment, CaptureExit: true);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
                 return Refused($"the prompt is too long to start {plan.Launcher.Label} with on this machine: {tooLong}; shorten it, or send the rest as a reply once it has started");
@@ -1480,7 +1480,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     {
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
-                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal };
+                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal,
+                            PrivateOutput = LaunchExitDiagnostics.PrivateOutput(spec) };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -1519,6 +1520,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         finally
         {
             lock (pendingGate) { creatingConsole = null; if (preparing is not null) { pending.Remove(preparing); } }
+            if (preparing is not null) { starter.ReleaseDiagnostics(preparing.Started); }
             if (reservation is not null && reserved is not null) { Worktrees.Release(reserved, reservation); }
             if (created is not null && await DiscardWorktreeAsync(created, key) is { } retained)
             { log($"launch {Short(key)}: the unstarted worktree was retained: {retained}"); }
@@ -1592,12 +1594,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     if (OneShotStarted(p)) { return; }
                     if (Registered(p) is not { } late)
                     {
+                        var diagnostic = p.RegisteredAt is null
+                            ? LaunchExitDiagnostics.Describe(await starter.ExitAsync(p.Started), p.PrivateOutput) : null;
                         log(p.Declined is { } by
                             ? $"launch {Short(p.Key)}: {label} in {p.Where} closed: a person declined to trust the folder (from {by})"
                             : p.RegisteredAt is null
-                            ? $"launch {Short(p.Key)}: {label} (pid {p.Started.ProcessId}) exited before its session registered"
+                            ? $"launch {Short(p.Key)}: {label} (pid {p.Started.ProcessId}) exited before its session registered{(diagnostic is null ? "" : "; " + diagnostic.Replace("\n", " | ", StringComparison.Ordinal))}"
                             : $"launch {Short(p.Key)}: {label} in {p.Where} closed before its window was seen ready");
-                        Decide(p, new LaunchResult(LaunchOutcome.Failed, $"{label} in {p.Where} closed before it started; start it at the machine to see why") { Launched = p.Launched });
+                        Decide(p, new LaunchResult(LaunchOutcome.Failed, $"{label} in {p.Where} closed before it started; {diagnostic ?? "start it at the machine to see why"}") { Launched = p.Launched });
                         return;
                     }
                     p.RegisteredAt ??= options.Time.GetUtcNow();
@@ -1716,6 +1720,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         finally
         {
+            starter.ReleaseDiagnostics(p.Started);
             // Stopped following before its window was seen ready: replies stay held while that agent
             // runs, until a turn runs (HeldForReply).
             var started = p.RegisteredLate || p.Decided.Task.IsCompletedSuccessfully && p.Decided.Task.Result.Outcome == LaunchOutcome.Started;
@@ -2350,6 +2355,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     sealed class Pending(Guid key, Launcher launcher, string sessionId, Started started, string where, DateTimeOffset at, HashSet<string> codexBefore,
         string? worktree, string? reservation, LaunchedWith launched)
     {
+        public (string[] Words, string[] Values) PrivateOutput { get; init; } = ([], []);
         public Guid Key { get; } = key;
         public required string Principal { get; init; }
         public Launcher Launcher { get; } = launcher;
