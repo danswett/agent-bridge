@@ -28,9 +28,11 @@ public sealed partial class RelayFleetRoster
 {
     sealed record LocalView(ILocalFleetRegistry Connection, RelayRegistrySnapshot Registry, PresenceSnapshot Presence,
         ImmutableArray<FleetMachine> Machines, FleetMachineIndex Index, ImmutableDictionary<string, long> Seen, long InvalidationEpoch);
+    // Tied to the snapshot that failed, so a later reset or new connection reads as unavailable, not invalid.
+    sealed record PublicationError(ILocalFleetRegistry Connection, RelayRegistrySnapshot Registry, string Message);
     LocalView? published;
     long invalidationEpoch;
-    string? publicationError;
+    PublicationError? publicationError;
     RelayRegistrySnapshot? previousRegistry;
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
 
@@ -66,7 +68,7 @@ public sealed partial class RelayFleetRoster
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException)
             {
-                publicationError = e.Message;
+                publicationError = new(connection, registry, e.Message);
                 InvalidatePublication();
             }
         }
@@ -147,8 +149,11 @@ public sealed partial class RelayFleetRoster
             var stream = current.RegistrySnapshot;
             if (view is null || view.InvalidationEpoch != Volatile.Read(ref invalidationEpoch)
                 || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
-            { Refuse(publicationError is null ? RosterReadMiss.Unavailable : RosterReadMiss.InvalidRecord,
-                "refused: local fleet registry unavailable: " + (publicationError ?? current.RegistryStreamError ?? "not-ready")); }
+            {
+                var error = Volatile.Read(ref publicationError) is { } p && ReferenceEquals(p.Connection, current) && ReferenceEquals(p.Registry, stream) ? p.Message : null;
+                Refuse(error is null ? RosterReadMiss.Unavailable : RosterReadMiss.InvalidRecord,
+                    "refused: local fleet registry unavailable: " + (error ?? current.RegistryStreamError ?? "not-ready"));
+            }
             if (RegistryReads.FreshRequested && (!ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
             { Refuse(RosterReadMiss.PublicationPending, "refused: local fleet registry update is still being published"); }
         }
@@ -165,7 +170,7 @@ public sealed partial class RelayFleetRoster
                 : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)
                     ? m with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = true } : m).ToImmutableArray();
         // An incomplete peer never masks a positive exact-ID match.
-        if (id is null || !machines.Any(m => m.Online && m.Sessions.Any(s => FleetSessionMatch.Matches(s, id))))
+        if (id is null || !machines.Any(m => m.Online && FleetSessionIndex.Find(m.Sessions, id).Any()))
         {
             if (machines.Any(m => m.Online && m.Truncated)) { attempt.Fail(RosterReadMiss.Truncated); }
             else if (view!.Machines.Any(m => members?.Contains(m.Id) != false && (machine is null || m.Id == machine) && Expired(m)))

@@ -6,10 +6,11 @@ using Xunit;
 public sealed class RosterReadMissTests
 {
     static readonly DateTimeOffset Now = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
-    static JsonElement Frame(bool truncated = false, string machine = "M", string node = "agent_bridge_aaaaaaaaaaaaaaaa", DateTimeOffset? at = null) => JsonSerializer.SerializeToElement(new
+    static JsonElement Frame(bool truncated = false, string machine = "M", string node = "agent_bridge_aaaaaaaaaaaaaaaa", DateTimeOffset? at = null,
+        long seq = 1, string epoch = "0123456789abcdef") => JsonSerializer.SerializeToElement(new
     {
         machine, online = true,
-        record = new { epoch = "0123456789abcdef", seq = 1, at = at ?? Now, truncated,
+        record = new { epoch, seq, at = at ?? Now, truncated,
             sessions = new[] { new { node, state = "idle", since = Now } } },
     });
 
@@ -203,6 +204,43 @@ public sealed class RosterReadMissTests
         reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = null });
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
         Assert.Equal("roster read miss read=2 cause=unavailable", logs[1]);
+    }
+
+    [Fact]
+    public async Task A_registry_stream_reset_after_an_invalid_publication_is_unavailable_not_invalid()
+    {
+        var logs = new List<string>();
+        var reader = new RelayFleetRoster(log: logs.Add);
+        var connection = new LocalFleetRegistryTests.Connection
+        { RegistrySnapshot = new("0123456789abcdef", 1, [JsonSerializer.SerializeToElement(new { machine = "M", online = "bad", record = new { sessions = Array.Empty<object>() } })]) };
+        reader.AttachRegistry(connection);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
+        connection.RegistrySnapshot = null;
+        connection.Registry();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
+        Assert.Equal(["roster read miss read=1 cause=invalid_record", "roster read miss read=2 cause=unavailable"], logs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_fresh_online_record_refused_as_out_of_order_is_charged_as_stale(bool exact)
+    {
+        var logs = new List<string>();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now), log: logs.Add);
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame(seq: 2)]),
+            Snapshot = new([new("M", "M", "host", Now)], []),
+        };
+        reader.AttachRegistry(connection);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(seq: 1)]);
+        connection.Registry();
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(at: Now.AddSeconds(-5), epoch: "fedcba9876543210")]);
+        connection.Registry();
+        var machine = Assert.Single((exact ? await reader.ReadForIdAsync("aaaaaaaaaaaaaaaa", null, default) : await reader.ReadScopedAsync(default)).Machines);
+        Assert.False(machine.Online);
+        Assert.Equal("roster read miss read=1 cause=stale", Assert.Single(logs));
     }
 
     [Theory]

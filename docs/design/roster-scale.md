@@ -145,8 +145,10 @@ connection change, pending publication, membership change, cancellation, timeout
 read failure, truncation and expiry. A late completion-fence refusal charges the
 original read at most once. Existing returned rows and refusal behavior stay intact;
 ordinary offline/known-only rows and absence from a complete, unexpired view are
-not read failures. An incomplete peer never charges a positive exact-ID match.
-Miss causes reset on connection attachment. Absent-ID expiry checks use current
+not read failures; a fresh online record refused as out of order is charged as
+stale. An incomplete peer never charges a positive exact-ID match.
+An invalid-record cause applies only to the connection and registry snapshot that
+failed; a reset or new connection reads as unavailable. Absent-ID expiry checks use current
 membership, machine scope and freshness; pin refusals charge the original read,
 but consumer result-building failures do not.
 

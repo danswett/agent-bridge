@@ -106,7 +106,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 }
                 else if (held is not null)
                 {
-                    machines[i] = held with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead, Name = m.Name ?? held.Name, LastSeen = m.LastSeen ?? held.LastSeen };
+                    // A fresh online record refused as out of order is a stale read, not offline history.
+                    machines[i] = held with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead || m.Online && m.HasRegistryRecord, Name = m.Name ?? held.Name, LastSeen = m.LastSeen ?? held.LastSeen };
                 }
             }
             return machines;
