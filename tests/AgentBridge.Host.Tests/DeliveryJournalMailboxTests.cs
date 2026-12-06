@@ -36,6 +36,8 @@ public sealed class DeliveryJournalMailboxTests
         Assert.False(journal.SameOffer(agent with { Body = "other words" }, "agent"));
         Assert.False(journal.SameOffer(agent with { Account = "other" }, "agent"));
         Assert.False(journal.SameOffer(agent, "owner"));
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { Id = 43 } }, "agent"));
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddTicks(1) } }, "agent"));
         Assert.Null(journal.SameOffer(Item(), "agent"));
         Assert.Throws<InvalidOperationException>(() => Accept(journal, agent));
         Assert.Equal(2, lines.Count);
@@ -95,6 +97,22 @@ public sealed class DeliveryJournalMailboxTests
         Assert.Throws<IOException>(() => Accept(failing, Item()));
         Assert.True(failing.Uncertain);
         Assert.Throws<InvalidOperationException>(() => Accept(failing, Item()));
+    }
+
+    [Fact]
+    public void A_damaged_uuid_cannot_hide_the_original_so_damaged_history_refuses_all_new_routes()
+    {
+        var a = Item(); var b = Item();
+        using (var journal = Journal()) { Accept(journal, a); Accept(journal, b); }
+        var forged = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(lines[0]).Replace(a.Request.ToString("D"), Guid.NewGuid().ToString("D")));
+        using var reopened = Journal([forged, lines[1]]);
+        Assert.False(reopened.SameOffer(a, "agent"));
+        Assert.Throws<InvalidOperationException>(() => Accept(reopened, a));
+        Assert.Throws<InvalidOperationException>(() => Typed(reopened, a));
+        Assert.Throws<InvalidOperationException>(() => Accept(reopened, Item()));
+        Assert.True(reopened.SameOffer(b, "agent"));
+        reopened.CommitMailbox("s1", [new(b.Request, "read")]);
+        Assert.Equal(["read"], States(reopened));
     }
 
     [Fact]
