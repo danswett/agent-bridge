@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.App.Core;
+using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -34,6 +35,7 @@ public partial class App : Application
     RegisteredWaitHandle? showWait;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
+    readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
 
     internal App(AppOptions options, SingleInstance single, bool installed)
     {
@@ -193,6 +195,21 @@ public partial class App : Application
         var launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
+        var feedbackMain = main;
+        var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
+        window.CreateFeedbackDialog = () =>
+        {
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(); }
+            var selected = feedbackMain.Selected;
+            var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
+            var sources = new AppFeedbackSources(
+                () => AppFeedbackSources.Describe(version, prefs.Prereleases ? "prerelease" : "stable",
+                    feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
+                appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
+                (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct));
+            return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync);
+        };
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
         window.CloseRequested += OnWindowClosing;
@@ -299,6 +316,22 @@ public partial class App : Application
         {
             AppLog.Write($"the host did not start: {e.Message}");
         }
+    }
+
+    static async Task<HistoryResult?> ReadFeedbackHistoryAsync(HostConnection host, string id, int limit, CancellationToken ct) =>
+        await host.ReadAsync<HistoryResult>(HistoryProtocol.Op, new HistoryRequest { Id = id, Limit = limit }, ct: ct);
+
+    static async Task<byte[]?> PickFeedbackScreenshotAsync()
+    {
+        var picker = new Windows.Storage.Pickers.FileOpenPicker();
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, MainWindow.CurrentHandle);
+        picker.FileTypeFilter.Add(".png");
+        if (await picker.PickSingleFileAsync() is not { } file) { return null; }
+        using var stream = await file.OpenStreamForReadAsync();
+        var bytes = new byte[FeedbackLimits.MaxScreenshotBytes + 1];
+        var length = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false);
+        if (length > FeedbackLimits.MaxScreenshotBytes) { throw new InvalidDataException("Screenshot too large"); }
+        return bytes[..length];
     }
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what
