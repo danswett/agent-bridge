@@ -37,9 +37,98 @@ public sealed class SessionsFindCommandTests
         Assert.Equal(4, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "Shared", "--json"],
             output, error, "fixture-token", (op, _) => Task.FromResult(op == FleetList.Op
                 ? JsonSerializer.SerializeToElement(new { machines = snapshot.Machines, sessions = snapshot.Sessions }) : Json("{}"))));
-        Assert.Equal(2, output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
-        Assert.Contains("agent_bridge_fedcba0987654321", output.ToString());
+        var result = Json(output.ToString());
+        Assert.Equal("ambiguous", result.GetProperty("result").GetString());
+        Assert.Equal(new[] { Node, "agent_bridge_fedcba0987654321" },
+            result.GetProperty("candidates").EnumerateArray().Select(candidate => candidate.GetProperty("node").GetString()));
         Assert.Contains("ambiguous", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("missing", false, 3), InlineData("missing", true, 3)]
+    [InlineData("local", false, 0), InlineData("local", true, 0)]
+    [InlineData("relay", false, 0), InlineData("relay", true, 0)]
+    [InlineData("both", false, 4), InlineData("both", true, 4)]
+    public async Task Exact_names_return_one_none_or_all_ambiguous_local_and_relay_candidates(string scope, bool json, int expected)
+    {
+        const string name = "SG Lead", peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string peerNode = "agent_bridge_fedcba0987654321", peerId = "fedcba09-8765-4321-2222-222222222222";
+        var local = new
+        {
+            node = Node,
+            sessionId = Uuid,
+            machine = Device,
+            state = "idle",
+            displayRole = "lead",
+            name = scope is "local" or "both" ? name : "Other",
+            machineOnline = true
+        };
+        var relay = new
+        {
+            node = peerNode,
+            sessionId = peerId,
+            machine = peer,
+            state = "working",
+            displayRole = "lead",
+            name = scope is "relay" or "both" ? name : "Other",
+            machineOnline = true
+        };
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var args = new List<string> { "sessions", "find", "--name", name };
+        if (json) { args.Add("--json"); }
+        var code = await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (op, data) =>
+        {
+            calls.Add(op);
+            Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
+            if (op != "fleet.list") { return Task.FromResult(Json("{}")); }
+            var request = JsonSerializer.SerializeToElement(data);
+            Assert.Equal("content", request.GetProperty("include").GetString());
+            Assert.Empty(request.GetProperty("page").EnumerateObject());
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                machines = new[] { new { machine = Device, state = "online", complete = true },
+                    new { machine = peer, state = "online", complete = true } },
+                sessions = new[] { local, relay }
+            }));
+        });
+        Assert.Equal(expected, code);
+        Assert.Equal(new[] { "hello", "agent.hello", "fleet.list" }, calls);
+        if (json)
+        {
+            var result = Json(output.ToString());
+            Assert.Equal(expected switch { 0 => "found", 3 => "notFound", _ => "ambiguous" }, result.GetProperty("result").GetString());
+            var candidates = expected switch
+            {
+                0 => new[] { result.GetProperty("session") },
+                4 => result.GetProperty("candidates").EnumerateArray().ToArray(),
+                _ => []
+            };
+            Assert.Equal(scope == "both" ? 2 : expected == 0 ? 1 : 0, candidates.Length);
+            Assert.Equal(expected switch { 0 => new[] { "result", "session" }, 4 => ["candidates", "result"], _ => ["result"] },
+                result.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+            foreach (var candidate in candidates)
+            {
+                var isLocal = candidate.GetProperty("machine").GetString() == Device;
+                Assert.Equal(isLocal ? Node : peerNode, candidate.GetProperty("node").GetString());
+                Assert.Equal(isLocal ? Uuid : peerId, candidate.GetProperty("sessionId").GetString());
+                Assert.Equal(isLocal ? "idle" : "working", candidate.GetProperty("state").GetString());
+                Assert.Equal("lead", candidate.GetProperty("displayRole").GetString());
+                Assert.Equal(name, candidate.GetProperty("name").GetString());
+            }
+            if (scope == "both")
+            { Assert.Equal(new[] { Device, peer }, candidates.Select(c => c.GetProperty("machine").GetString())); }
+        }
+        else
+        {
+            var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(scope == "both" ? 2 : expected == 0 ? 1 : 0, lines.Length);
+            if (scope is "local" or "both") { Assert.Contains(Node, output.ToString()); Assert.Contains(Device, output.ToString()); }
+            if (scope is "relay" or "both") { Assert.Contains(peerNode, output.ToString()); Assert.Contains(peer, output.ToString()); }
+        }
+        if (expected == 0) { Assert.Empty(error.ToString()); }
+        else { Assert.Contains(expected == 3 ? "notFound" : "ambiguous", error.ToString()); }
     }
 
     [Theory, InlineData(""), InlineData("SG\nLead"), InlineData("SG|Lead")]

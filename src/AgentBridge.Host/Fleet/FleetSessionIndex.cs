@@ -26,21 +26,29 @@ internal sealed class FleetSessionIndex
         matches.Add(session);
     }
 
-    static FleetSessionIndex For(IReadOnlyList<FleetSession> sessions)
+    public static FleetSessionIndex Get(IReadOnlyList<FleetSession> sessions)
     {
         // Only immutable published rows are reusable; custom mutable roster implementations
         // must not retain an index after replacing or editing their contents.
         return sessions is ImmutableList<FleetSession> immutable
-            ? cache.GetValue(immutable, static rows => new(rows)) : new(sessions);
+            ? Prepared(immutable) ?? cache.GetValue(immutable, static rows => new(rows)) : new(sessions);
     }
 
-    public static IEnumerable<FleetSession> FindName(IReadOnlyList<FleetSession> sessions, string name) => For(sessions).names.Find(name);
+    public static FleetSessionIndex? Prepared(ImmutableList<FleetSession> sessions) =>
+        cache.TryGetValue(sessions, out var index) ? index : null;
 
-    public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string id)
+    public IEnumerable<string> LiveIds => rows.Keys.Where(id => Find(id).Any());
+
+    public IEnumerable<FleetSession> Find(string id)
     {
-        var index = For(sessions);
         var key = id.Length == 16 ? "agent_bridge_" + id : id;
-        return index.rows.TryGetValue(key, out var matches)
+        return rows.TryGetValue(key, out var matches)
             ? matches.Where(s => FleetSessionMatch.Matches(s, id)) : [];
     }
+
+    public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string id) =>
+        Get(sessions).Find(id);
+
+    public static IEnumerable<FleetSession> FindName(IReadOnlyList<FleetSession> sessions, string name) =>
+        Get(sessions).names.Find(name);
 }

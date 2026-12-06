@@ -163,6 +163,10 @@ public sealed partial class DeliveryJournal : IDisposable
             }
             latest.TryGetValue(id, out var prior);
             if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
+                prior?.State is "delivered" or "acked" or "dropped" or "refused" &&
+                    !(state == DeliveryState.Acked && prior.State == "delivered") ||
+                state == DeliveryState.Dropped && (prior?.State is not ("enqueued" or "demoted") ||
+                    prior.Header != header || !Matches(prior, body)) ||
                 state is DeliveryState.Dropped or DeliveryState.Refused && (handoffs.ContainsKey(id) || handoffHistory.Contains(id)) ||
                 state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
@@ -265,6 +269,8 @@ public sealed partial class DeliveryJournal : IDisposable
             CryptographicOperations.ZeroMemory(existing);
             throw new InvalidDataException("The delivery journal key is damaged; it is not replaced.");
         }
+        if (File.Exists(JournalFile(diagnosticsFile)) && new FileInfo(JournalFile(diagnosticsFile)).Length > 0)
+        { throw new InvalidDataException("Delivery journal refused: reason=missingKey; existing evidence is not replaced."); }
         var key = RandomNumberGenerator.GetBytes(32);
         try
         {
