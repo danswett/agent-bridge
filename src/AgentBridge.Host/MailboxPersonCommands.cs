@@ -17,7 +17,7 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
     string spillFolder, Func<long> freeDisk, TimeProvider time, Action<string> log, long diskFloor = 1L << 30)
 {
     internal const string Op = "inbox.person";
-    const int SpillFiles = 10, SpillBytes = 8 << 20, NoteBytes = 64, ReplyBytes = 48 << 10;
+    const int SpillFiles = 10, SpillBytes = 8 << 20, NoteBytes = 128, ReplyBytes = 48 << 10;
     static readonly TimeSpan SpillRetention = TimeSpan.FromDays(7);
     static readonly object SpillGate = new();
 
@@ -34,7 +34,7 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         bool Selected(MailboxEntry e) => e.M <= through && (r.Sender is null || Sender(e) == r.Sender);
         return r.Verb switch
         {
-            "show" when r.Text is not null => Body(session, text),
+            "show" when r.Text is not null => Body(session, text, Selected),
             "show" => Show(session, Selected),
             "spill" => Spill(session, Selected),
             "purge" => Purge(session, Selected),
@@ -83,9 +83,9 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
     }
 
     // One body, even an expired one: its blob is retained 7 days. A purged or trimmed body is gone.
-    InboxPersonReply Body(string session, long m)
+    InboxPersonReply Body(string session, long m, Func<MailboxEntry, bool> selected)
     {
-        if (journal.Mailbox(session).FirstOrDefault(e => e.M == m) is not { } e) { return new(Refused: "no-such-message"); }
+        if (journal.Mailbox(session).FirstOrDefault(e => e.M == m && selected(e)) is not { } e) { return new(Refused: "no-such-message"); }
         return Frame(session, e) is { } frame ? Fit(frame + "\n") : new(Refused: "body-unavailable");
     }
 
@@ -125,24 +125,35 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         var entries = journal.Mailbox(session).Where(e => State(e) is "unread" or "expired" && selected(e)).ToArray();
         if (entries.Length == 0) { return new("no messages\n"); }
         var path = Path.Combine(folder, $"{session}-{Guid.NewGuid():N}.txt");
-        var (written, omitted, bytes) = (0, 0, 0L);
-        using (var file = PrivateFolder.CreateNew(path))
+        var (written, omitted, gone, bytes, kept) = (0, 0, 0, 0L, false);
+        try
         {
+            using var file = PrivateFolder.CreateNew(path);
             foreach (var e in entries)
             {
-                if (Frame(session, e) is not { } frame) { continue; }
+                if (Frame(session, e) is not { } frame) { gone++; continue; }
                 var data = Encoding.UTF8.GetBytes(frame + "\n\n");
                 if (omitted > 0 || bytes + data.Length > SpillBytes - NoteBytes) { omitted++; continue; }
                 file.Write(data);
                 (bytes, written) = (bytes + data.Length, written + 1);
             }
-            if (omitted > 0) { file.Write(Encoding.UTF8.GetBytes($"omitted={omitted} (8 MiB spill cap)\n")); }
-            file.Flush(true);
+            file.Write(Encoding.UTF8.GetBytes((omitted > 0 ? $"omitted={omitted} (8 MiB spill cap)\n" : "") + Gone(gone)));
+            file.Flush(true); kept = written > 0;
         }
+        finally
+        {
+            // A failed or empty spill leaves no file behind.
+            try { if (!kept) { File.Delete(path); } }
+            catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log($"inbox spill cleanup failed ({x.GetType().Name})"); }
+        }
+        if (!kept) { log("inbox spill refused: reason=body-unavailable"); return new(Refused: "body-unavailable"); }
         File.SetLastWriteTimeUtc(path, now.UtcDateTime);
-        log($"inbox spill: session={session} count={written} omitted={omitted}");
-        return new(path + "\n");
+        log($"inbox spill: session={session} count={written} omitted={omitted} unavailable={gone}");
+        return new(path + "\n" + Gone(gone));
     }
+
+    // A body purged or trimmed after the listing was read is named, never silently left out.
+    static string Gone(int n) => n > 0 ? $"unavailable={n} (body gone)\n" : "";
 
     InboxPersonReply Purge(string session, Func<MailboxEntry, bool> selected)
     {
@@ -150,10 +161,12 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         return new(string.Create(CultureInfo.InvariantCulture, $"purged={purged} skipped={skipped}{(purged > 0 ? $" seq=m{first}-m{last}" : "")}\n"));
     }
 
-    // Skips the backoff only: a pending ring (parked or awaiting its sighting) is never typed over.
+    // Skips the backoff only: a pending ring (parked or awaiting its sighting) is never typed over, and expiry runs
+    // first (sparing served pages) so a message past its TTL is never rung.
     InboxPersonReply Ring(string session)
     {
         if (live(session) is not { } at) { return new(Refused: "no-live-session"); }
+        store.Expire(session, () => served(session));
         var result = ringer.Ring(at.Target, at.Position, manual: true);
         return result == "rung" ? new("rung\n") : new(Refused: result);
     }
