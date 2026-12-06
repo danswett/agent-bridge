@@ -236,6 +236,32 @@ public sealed class MailboxExpiryTests : IDisposable
     }
 
     [Fact]
+    public void An_overdue_message_mid_parts_resumes_on_a_new_page_and_after_restart_but_a_fresh_overdue_read_stays_blocked()
+    {
+        var notice = Item("host", body: new string('n', 60_000)); var fresh = Item();
+        using (var journal = Journal())
+        {
+            var store = Store(journal);
+            store.Accept(notice, "system", "normal"); store.Accept(fresh, "agent", "normal");
+            Assert.Equal([notice.Request], store.Hold("s1", "p1", [notice.Request]));
+            // The split is fixed durably before the first part is served (design section 3, Parts).
+            store.Commit("s1", [new(notice.Request, "parts")]);
+            store.Release("s1", "p1");
+            time.Advance(TimeSpan.FromMinutes(61));
+            foreach (var why in new[] { "ttl", "purged" })
+            { Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "dropped", why)])); }
+            Assert.Equal([notice.Request], store.Hold("s1", "p2", [notice.Request, fresh.Request]));
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(fresh.Request, "parts")]));
+        }
+        // A restart drops every hold; the durable parts record still protects and resumes the unfinished message.
+        using var reopened = Journal(lines.ToArray()); var again = Store(reopened);
+        Assert.Equal(1, again.Sweep());
+        Assert.Equal([notice.Request], again.Hold("s1", "p3", [notice.Request, fresh.Request]));
+        again.Commit("s1", [new(notice.Request, "read")]);
+        Assert.Equal(["read/", "dropped/ttl"], States(reopened));
+    }
+
+    [Fact]
     public void An_out_of_range_ttl_refuses_expiry_and_a_failed_sweep_is_logged_without_throwing()
     {
         using var journal = Journal(); var logs = new List<string>();

@@ -8,8 +8,9 @@ namespace AgentBridge.Host;
 public sealed record MailboxFields(string Route, long? M = null, string? Class = null, string? SenderId = null,
     string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null);
 
+// Parts: a durable `parts` record fixed this message's split (design section 3), so it is mid-parts until read.
 internal sealed record MailboxEntry(DeliveryJournalRecord Accepted, string State = "mailboxed", string? Reason = null,
-    DateTimeOffset? Closed = null)
+    DateTimeOffset? Closed = null, bool Parts = false)
 {
     public Guid Id => Guid.Parse(Accepted.Header.Id);
     public long M => Accepted.Mailbox!.M!.Value;
@@ -146,10 +147,11 @@ public sealed partial class DeliveryJournal
                 r.Mailbox is { M: > 0 and var m, Class: "owner" or "system" or "agent", Size: >= 0 } &&
                 m > mailboxSeq.GetValueOrDefault(r.Session) && r.Header.Seq == "m" + m;
         }
-        // Read and dropped are terminal; owner words never take the TTL drop.
+        // Read and dropped are terminal; parts is not, and is fixed once. Owner words never take the TTL drop,
+        // and a message mid-parts is never dropped.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
-            (r.State == "read" && r.Reason is null || r.State == "dropped" && r.Reason is "purged" ||
-                r.State == "dropped" && r.Reason is "ttl" && e.Class != "owner");
+            (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)
@@ -159,6 +161,7 @@ public sealed partial class DeliveryJournal
             mailbox[r.Header.Id] = new(r);
             mailboxSeq[r.Session] = r.Mailbox!.M!.Value;
         }
+        else if (r.State == "parts") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Parts = true }; }
         else { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt }; }
     }
 

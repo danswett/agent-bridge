@@ -299,7 +299,9 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
   overdue message is held only by a replay of the page already serving it, never by a new page,
-  even while its expiry waits for the next journal millisecond. A journal left uncertain by a
+  even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
+  and its durable `parts` record, written only by a page holding it, lets later pages hold it,
+  also after a restart. A journal left uncertain by a
   failed write holds nothing and reports no `queued` outcome until recovery.
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages
   existed, as a count per sender only; their bodies stay hidden from the agent, and a person can
