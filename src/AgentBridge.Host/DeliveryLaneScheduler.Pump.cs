@@ -59,7 +59,22 @@ internal sealed partial class DeliveryLaneScheduler
 
     internal bool HasPending(string session)
     {
-        lock (sync) { return Head(session) is not null || parked.ContainsKey(session); }
+        lock (sync) { return Head(session) is not null || parked.ContainsKey(session) || Mailbox?.Owed(session) is not null; }
+    }
+
+    // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
+    // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
+    DoorbellTarget? RingReady(string session, MailboxDelivery mail, bool admitted)
+    {
+        lock (sync)
+        {
+            using var snapshot = BeginFence?.Invoke();
+            if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null || parked.ContainsKey(session) ||
+                mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
+                screen(session) is not { Idle: true, Empty: true }) { return null; }
+            dispatching.Add(session);
+            return target;
+        }
     }
 
     // True once a journal write failed or a handoff is unconfirmed: nothing more is admitted or dispatched.

@@ -55,6 +55,17 @@ public sealed partial class DeliveryJournal
         }
     }
 
+    // A retry's body against its mailbox record; a held or unknown UUID never matches.
+    internal bool MailboxBody(Guid request, string body)
+    {
+        lock (gate)
+        {
+            var id = request.ToString("D");
+            return !held.Contains(id) && mailbox.TryGetValue(id, out var e) &&
+                Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, DeliveryEnvelope.NormalizeBody(body)).Body);
+        }
+    }
+
     // Flushed at acceptance, after the payload blob and before `queued` is answered.
     internal void Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size)
     {
