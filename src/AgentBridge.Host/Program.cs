@@ -114,6 +114,8 @@ if (command == "stop")
     return await StopCommands.RunWithProfileAsync(arguments, Identity.DefaultRoot, () => Refused("end a session"), Console.Out, Console.Error);
 }
 if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "inbox" && arguments.ElementAtOrDefault(1) is "show" or "spill" or "purge" or "ring")
+{ return await InboxCommands.RunAsync(arguments, Identity.DefaultRoot, () => Refused("manage an inbox"), Console.Out, Console.Error); }
 if (command == "grants") { return await GrantCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.Length > 1 && args[1] == "options") { return await FleetOptionsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
@@ -197,6 +199,9 @@ var defaults = readRoots ?? SessionSourceOptions.ForCurrentUser();
 // profile has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
 var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default")
     : command == "ha" && arguments.ElementAtOrDefault(1) == "shadow" ? LoadIdentity().Folder : null;
+// A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
+// an added profile is never written (#5883).
+if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
@@ -468,6 +473,7 @@ switch (command)
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
+        Console.Error.WriteLine("       " + InboxCommands.Usage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host hooks status | hooks install|remove <copilot|claude|codex> [...] [--dry-run]");
         Console.Error.WriteLine("       agent-bridge-host hooks cleanup [--profile <name>]");
@@ -1262,7 +1268,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability),
                 relaySupportsLaunchOffers: relay.Capabilities.Contains(FleetLaunchOffers.RelayCapability),
                 relaySupportsDisplayRole: relay.Capabilities.Contains(DisplayRoles.RelayCapability),
-                relaySupportsHealth: relay.Capabilities.Contains(MachineHealth.RelayCapability), relayRecordMaxBytes: relay.RegistryRecordMaxBytes));
+                relaySupportsHealth: relay.Capabilities.Contains(MachineHealth.RelayCapability), relayRecordMaxBytes: relay.RegistryRecordMaxBytes,
+                relaySupportsLaneErrors: relay.Capabilities.Contains(LaneErrors.RelayCapability),
+                relaySupportsFieldObservedAt: relay.Capabilities.Contains(RosterFieldObservedAt.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");

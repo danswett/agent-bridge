@@ -429,6 +429,7 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [WindowsTheory]
+    [Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]

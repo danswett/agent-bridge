@@ -1648,7 +1648,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
     }
 
-    sealed class Chan : IProtocolChannel
+    internal sealed class Chan : IProtocolChannel
     {
         public string PeerId => "untrusted-wire-id";
         public string PeerName => "fixture";

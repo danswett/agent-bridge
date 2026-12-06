@@ -26,13 +26,16 @@ interface IGitHub
 /// <param name="exec">Runs gh: its exit code, stdout and stderr. A test hands in its own; the default starts the gh process.</param>
 /// <param name="delay">Waits between transient read attempts; injectable so tests do not sleep.</param>
 /// <param name="log">Logs a recovered read's attempt count.</param>
+/// <param name="apiCall">Observes each transport attempt, including failed reads and posts.</param>
 sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)>? exec = null,
-    Action<TimeSpan>? delay = null, Action<string>? log = null) : IGitHub
+    Action<TimeSpan>? delay = null, Action<string>? log = null, Action? apiCall = null) : IGitHub
 {
     public static readonly GhCli Instance = new();
     readonly Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)> run = exec ?? RunProcess;
     readonly Action<TimeSpan> wait = delay ?? Thread.Sleep;
     readonly Action<string> write = log ?? Console.Error.WriteLine;
+
+    internal GhCli ObserveApiCalls(Action observer) => new(exec, delay, log, observer);
 
     public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables)
     {
@@ -119,6 +122,7 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         while (true)
         {
             attempts++;
+            apiCall?.Invoke();
             var (exit, stdout, stderr) = run(list, token);
             var label = $"gh {string.Join(' ', list.Take(4))}";
             if (exit == 0 && !(body && string.IsNullOrWhiteSpace(stdout)))
@@ -366,11 +370,16 @@ static class MergeRuleCommand
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
-        var result = 0;
-        var widened = false;
-        bool dirty;
-        do { result |= RunPass(args, output, github, checkout, utcNow, variable, startRead, ref widened, out dirty); } while (dirty);
-        return result;
+        var counted = new GitHubApiCallCounter(github);
+        try
+        {
+            var result = 0;
+            var widened = false;
+            bool dirty;
+            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, ref widened, out dirty); } while (dirty);
+            return result;
+        }
+        finally { output.WriteLine($"GitHub API calls: {counted.Calls}."); }
     }
 
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,

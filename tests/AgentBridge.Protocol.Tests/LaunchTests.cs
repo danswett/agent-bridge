@@ -19,6 +19,13 @@ public class LaunchTests
         Assert.Null(LaunchProtocol.Check(Launch(model: "")));
     }
 
+    [Theory, InlineData("\"fleet-ado\""), InlineData("[null]"), InlineData("[3]")]
+    public void Task_profile_selection_cannot_be_lossily_read_as_default(string value)
+    {
+        var data = JsonSerializer.Deserialize<JsonElement>($$"""{"request":"{{Uuid}}","agent":"agency","mcpProfiles":{{value}}}""");
+        Assert.Throws<MalformedRecordException>(() => Received.Read<LaunchRequest>(data));
+    }
+
     [Fact]
     public void A_claim_is_opaque_but_bounded_and_watch_inputs_are_strict()
     {
