@@ -34,7 +34,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
     void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null)
     {
         try { journal.Write(session, header, body, state, reason: reason); }
-        catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+        catch (Exception x) when (x is not MailboxDamagedException) { uncertain = true; gate.MarkJournalUncertain(); throw; }
     }
 
     public bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender) =>

@@ -98,6 +98,7 @@ public sealed partial class DeliveryJournal
     {
         var batch = r.Mailbox!.Batch;
         var authentic = Authentic(r);
+        Chain(r, authentic);
         if (authentic && r.Mailbox.Route == "doorbell" && RingApplies(r)) { ApplyRing(r); }
         else if (authentic && r.State == "repaired" && batch is null) { ReplayRepair(r); }
         else if (authentic && r.State == "batch-begin" && batch is not null) { openBatches[batch] = []; }
@@ -108,7 +109,7 @@ public sealed partial class DeliveryJournal
         {
             var members = batch is not null && openBatches.Remove(batch, out var m) ? m : [];
             if (authentic && r.State == "batch-commit" && members.Count == r.Header.N && Valid(members)) { members.ForEach(Apply); }
-            else { Rejected(r); Hold(members.Select(x => x.Header.Id).Append(r.Header.Id)); }
+            else { Rejected(); Hold(members.Select(x => x.Header.Id).Append(r.Header.Id)); }
         }
     }
 
@@ -147,8 +148,9 @@ public sealed partial class DeliveryJournal
     internal bool Quarantined(DeliveryQueueItem item, string senderClass)
     { lock (gate) { return held.Contains(item.Request.ToString("D")) || senderClass != "owner" && Damaged(item.Target); } }
 
-    bool Mailed(string id, string session, bool owner) =>
-        !owner && Damaged(session) || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
+    bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
+
+    bool Refused(string id, string session, bool owner) => !owner && Damaged(session) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
     static string Canon(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id;

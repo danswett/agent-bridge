@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -52,7 +53,7 @@ public sealed class MailboxRepairTests : IDisposable
             Assert.Equal(MailboxAdmission.Damaged, store.Accept(Item("s2"), "system", "urgent"));
             Assert.Contains(log, l => l.Contains("reason=mailbox-damaged"));
             Assert.DoesNotContain(log, l => l.Contains("storeFull"));
-            Assert.Throws<InvalidOperationException>(() => Typed(reopened, Item()));
+            Assert.Throws<MailboxDamagedException>(() => Typed(reopened, Item()));
             Assert.Equal(MailboxAdmission.Queued, store.Accept(owner, "owner", "normal"));
             Assert.Equal(MailboxAdmission.Known, store.Accept(owner, "owner", "normal"));
             Typed(reopened, Item(owner: true));
@@ -79,7 +80,7 @@ public sealed class MailboxRepairTests : IDisposable
             Assert.Equal(MailboxAdmission.Damaged, store.Accept(held, "agent", "normal"));
             Assert.Equal(MailboxAdmission.Damaged, store.Accept(Item(), "agent", "normal"));
             Typed(reopened, Item("s2"));
-            Assert.Throws<InvalidOperationException>(() => Typed(reopened, Item()));
+            Assert.Throws<MailboxDamagedException>(() => Typed(reopened, Item()));
             Assert.Equal(["held", "mailboxed"], States(reopened, "s2"));
         }
         var repaired = lines.Skip(2).ToArray();
@@ -115,5 +116,69 @@ public sealed class MailboxRepairTests : IDisposable
         Assert.True(failing.Uncertain);
         Assert.Throws<InvalidOperationException>(() => store.Repair("s1"));
         Assert.True(failing.MailboxDamaged("s1"));
+    }
+
+    // Repairs `session` under `damaged` and accepts one message there; `moved` rearranges that history and the repair lines.
+    void VoidedBy(byte[][] damaged, Func<byte[][], byte[][]> moved, string session)
+    {
+        var start = lines.Count;
+        var after = Item(session);
+        using (var reopened = Journal(damaged))
+        {
+            var store = Store(reopened);
+            Assert.True(store.Repair(session));
+            Assert.Equal(MailboxAdmission.Queued, store.Accept(after, "agent", "normal"));
+        }
+        var repaired = lines.Skip(start).ToArray();
+        using (var intact = Journal([.. damaged, .. repaired])) { Assert.False(intact.MailboxDamaged(session)); }
+        using var changed = Journal(moved(repaired));
+        Assert.True(changed.MailboxDamaged(session));
+        Assert.Equal("held", changed.Mailbox(session).Single(e => e.Id == after.Request).State);
+    }
+
+    [Fact]
+    public void Replacing_the_members_of_a_rejected_batch_voids_the_repair_and_what_it_admitted()
+    {
+        DeliveryQueueItem a = Item(), b = Item();
+        using (var journal = Journal())
+        {
+            var store = Store(journal);
+            store.Accept(a, "agent", "normal");
+            store.Accept(b, "agent", "normal");
+            journal.CommitMailbox("s1", [new(a.Request, "read"), new(b.Request, "read")]);
+        }
+        // Duplicated members fail the same two-member commit: A,A and B,B are different damaged batches.
+        var h = lines.ToArray();
+        VoidedBy([h[0], h[1], h[2], h[3], h[3], h[5]], r => [h[0], h[1], h[2], h[4], h[4], h[5], .. r], "s1");
+    }
+
+    [Fact]
+    public void Moving_a_rejected_line_past_an_intact_record_voids_the_repair_and_what_it_admitted()
+    {
+        var h = Damaged(out _);
+        VoidedBy(h, r => [h[1], h[0], .. r], "s2");
+    }
+
+    [Fact]
+    public void A_stamped_acceptance_moved_before_the_rejection_it_follows_is_held()
+    {
+        var h = Damaged(out _);
+        // [B, rejected, repair, C] becomes [C, rejected, repair, B]: the rejection keeps its position.
+        VoidedBy([h[1], h[0]], r => [r[1], h[0], r[0], h[1]], "s3");
+    }
+
+    [Fact]
+    public async Task A_damage_refusal_in_the_scheduler_is_an_admission_refusal_and_owner_words_still_deliver()
+    {
+        using var journal = Journal(Damaged(out _));
+        var typed = new List<string>();
+        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true),
+            (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time);
+        static DeliveryHeader Header(DeliveryQueueItem i) => new(i.Sender.From, i.Request.ToString("D"), null, i.At, "normal", 0);
+        DeliveryQueueItem agent = Item(), owner = Item(owner: true);
+        Assert.Throws<MailboxDamagedException>(() => lane.Enqueue("s1", Header(agent), agent.Body, DeliveryClass.Agent));
+        Assert.True(lane.Enqueue("s1", Header(owner), owner.Body, DeliveryClass.Owner));
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s1"));
+        Assert.Equal([owner.Request.ToString("D")], typed);
     }
 }
