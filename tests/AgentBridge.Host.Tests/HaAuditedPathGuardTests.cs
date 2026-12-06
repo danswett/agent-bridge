@@ -16,7 +16,7 @@ public sealed class HaAuditedPathGuardTests
     ];
 
     // What HaRunning must call, so Start cannot bypass the composed delegates.
-    static readonly string[] Required = ["AnswerDelegate(answers, launchAudit)", "StopDelegate(stops, source, launchAudit)", "LaunchDelegate(launcher, launchAudit)"];
+    static readonly string[] Required = ["AnswerDelegate(answers, launchAudit)", "StopDelegate(stops, source, launchAudit)", "LaunchDelegate(launcher, launchAudit, CurrentRoleLaunch)"];
 
     // Owner decision (b): a host with no audit log at all still performs the action; these three lines in HaRunning.cs, by their exact
     // trimmed text, are the only plain calls the scan allows. Anything else, with or without a comment, is red.
@@ -24,7 +24,7 @@ public sealed class HaAuditedPathGuardTests
     [
         ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
         ": stops.StopAsync;",
-        "(request, ct) => audit is null ? launcher.LaunchAsync(request, \"home-assistant\", ct)",
+        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", ct)",
     ];
 
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
@@ -89,6 +89,6 @@ public sealed class HaAuditedPathGuardTests
     public void Dropping_a_composed_delegate_from_Start_turns_the_guard_red()
     {
         var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));
-        Assert.Contains("no longer calls LaunchDelegate(launcher, launchAudit)", string.Join('\n', Check("AgentBridge.Host/HaRunning.cs", real.Replace("LaunchDelegate(launcher, launchAudit)", "null"))));
+        Assert.Contains("no longer calls LaunchDelegate(launcher, launchAudit, CurrentRoleLaunch)", string.Join('\n', Check("AgentBridge.Host/HaRunning.cs", real.Replace("LaunchDelegate(launcher, launchAudit, CurrentRoleLaunch)", "null"))));
     }
 }
