@@ -39,6 +39,8 @@ public class CatalogTests
     [InlineData("src/AgentBridge.App/App.xaml.cs", "design-gen")]
     [InlineData("build/pack-app.ps1", "design-gen")]
     [InlineData("docs/design/ui.md", "design-gen")]
+    [InlineData("docs/design/roster-consumer-boundary.md", "app-core")]
+    [InlineData("src/AgentBridge.Hooks/AtomicAppend.cs", "app-core")]
     [InlineData("tests/AgentBridge.Host.Delivery.Tests/InjectorIntegrationTests.cs", "injector-aot")]
     [InlineData("tests/AgentBridge.Hooks.Tests/HookProcessTests.cs", "hook-aot")]
     [InlineData("docs/parity-checklist.md", "rehearsal-tool")]
@@ -74,6 +76,8 @@ public class CatalogTests
 
         Assert.True(File.Exists(Path.Combine(root, file)), $"{file} no longer exists; update this test");
         Assert.Contains(suite, Fixture.Ids(selection));
+        if (suite == "app-core")
+            Assert.Contains(selection.Suites.Single(s => s.Suite.Id == suite).Reasons, r => r.Rule.StartsWith("triggers ", StringComparison.Ordinal));
     }
 
     // What decides selection must not narrow its own: a change to the selector, its tests or the

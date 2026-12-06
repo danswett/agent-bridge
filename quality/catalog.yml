@@ -308,7 +308,7 @@ suites:
     project: tests/AgentBridge.App.Tests
     # AppBrandTests reads the app's project, the installer's scripts and the host's and app's
     # copy for the product's name (#537), none of which the graph can see.
-    triggers: [src/AgentBridge.App/**, src/AgentBridge.Host/**, src/AgentBridge.Host.Core/**, src/AgentBridge.Host.Delivery/**, src/AgentBridge.HostLauncher/**, build/app-channels.ps1, build/pack-app.ps1, build/publish-prerelease.ps1]
+    triggers: [src/**, docs/design/roster-consumer-boundary.md, build/app-channels.ps1, build/pack-app.ps1, build/publish-prerelease.ps1]
     command: dotnet test tests/AgentBridge.App.Tests -c Release
     where: ci.yml product
     baseline: { tests: 515, seconds: 30 }
