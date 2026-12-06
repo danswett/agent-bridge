@@ -88,6 +88,45 @@ public class RelayMessageIngressTests
         Assert.NotNull(await Queue(store).LookupAsync("7", World.Id("T"), World.Id("H"), "agent:sender", first));
     }
 
+    [Fact]
+    public async Task A_put_whose_socket_closed_mid_commit_is_held_once_after_reopen_and_never_requeued_after_ack()
+    {
+        var store = new Store(); var first = Guid.NewGuid(); var put = Put(first); var host = World.Id("T");
+        await using var app = await App(store);
+        var closed = await Socket.Open(app);
+        store.Block = true;
+        var unanswered = closed.Ask(put);
+        await store.Writing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        closed.Abort(); // The socket closes mid-commit: the write is abandoned and no reply is ever sent.
+        store.Release.SetResult();
+        await closed.DisposeAsync();
+        Assert.Empty(await Queue(store).PendingAsync("7", host));
+        await using (var retry = await Socket.Open(app))
+        {
+            Assert.Equal("queued", (await retry.Ask(put)).GetProperty("state").GetString());
+            retry.Abort(); // Committed, but the sender treats the reply as lost and retries on a new socket.
+        }
+        var second = Put(Guid.NewGuid());
+        await using (var reopened = await Socket.Open(app))
+        {
+            var writes = store.Inner.Writes;
+            Assert.Equal("queued", (await reopened.Ask(put)).GetProperty("state").GetString());
+            Assert.Equal(writes, store.Inner.Writes);
+            Assert.Equal("queued", (await reopened.Ask(second)).GetProperty("state").GetString());
+        }
+        Assert.Equal(first, Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
+        Assert.Equal("delivered-to-host", (await Queue(store).AcknowledgeAsync("7", host, first)).State);
+        await using (var again = await Socket.Open(app))
+        {
+            var writes = store.Inner.Writes;
+            Assert.Equal("delivered-to-host", (await again.Ask(put)).GetProperty("state").GetString());
+            Assert.Equal(writes, store.Inner.Writes);
+        }
+        Assert.Equal(second.GetProperty("request").GetGuid(),
+            Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
+        await Assert.ThrowsAsync<TimeoutException>(() => unanswered);
+    }
+
     [Theory]
     [InlineData(null, true, "H", "host", "unsupported")]
     [InlineData(false, true, "H", "host", "unsupported")]
