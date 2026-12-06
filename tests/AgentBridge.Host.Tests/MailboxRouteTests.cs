@@ -127,13 +127,14 @@ public sealed class MailboxRouteTests
     }
 
     [Fact]
-    public void A_doorbell_naming_another_session_or_one_that_cannot_be_typed_keeps_the_typed_route()
+    public void A_doorbell_naming_another_session_or_one_that_cannot_be_typed_keeps_the_typed_route_and_backlog()
     {
         doors.Advertise(target);
         Assert.Equal(MessageRoute.Typed, Route(p: pointer with { Session = "1f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b" }).Route);
         var other = new DoorbellTarget("not-a-uuid", 42, 1234);
         doors.Advertise(other);
         Assert.Equal(new RouteDecision(MessageRoute.Typed), Route(incarnation: other, p: pointer with { Session = "not-a-uuid" }));
+        Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Copilot, true, MailboxHealth.Healthy, readers, other));
     }
 
     [Fact]

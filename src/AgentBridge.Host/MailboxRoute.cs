@@ -56,10 +56,12 @@ internal static class MailboxRouting
             _ => false,
         };
 
-    // Whether a session's typed backlog may move to its mailbox: never while the setting excludes it.
+    // Whether a session's typed backlog may move to its mailbox: never while the setting excludes it, and never for
+    // a session no doorbell can name, or the moved backlog would have no way to reach the reader.
     internal static bool MayMigrate(string mode, AgentKind agent, bool fleetLaunched, MailboxHealth health, ProvenReaderGate readers,
         DoorbellTarget incarnation) =>
-        health == MailboxHealth.Healthy && Covers(mode, agent, fleetLaunched) && readers.Proven(incarnation);
+        health == MailboxHealth.Healthy && Covers(mode, agent, fleetLaunched) && readers.Proven(incarnation) &&
+        Doorbell.Format(new(0, 1, 1, 1, incarnation.Session)) is not null;
 
     // The route for one message, decided once: the doorbell text (which names --session-id) for a covered,
     // proven reader, the typed route otherwise, and neither when the shared store refuses.
