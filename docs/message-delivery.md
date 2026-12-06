@@ -27,15 +27,11 @@ expires the snapshot and restarts that timer. No draft is cleared or overwritten
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
-Claude and unqualified Codex normal sends wait for positive idle and a strictly empty
-composer; the legacy Claude busy-queue switch cannot move them onto its mid-turn path.
-They share FIFO batching, journal reservation, authority/process-generation fences and
-draft deferrals. Handoff text is reserved before keys and confirms only by its exact
-new transcript prompt. Host handoffs never retry Enter; uncertainty never replays keys.
-The prepared Codex native path selects Tab, never Enter, and waits for the matching
-taken UserMessage, not a key-write success or an invented queued receipt. It remains
-unreachable until exact adapter/terminal qualification is supplied; there is no new
-Verified capability or live-CLI evidence. Urgent keeps Enter steering, not stop keys.
+Claude/Codex normal sends require strictly empty composers, an idle snapshot and no
+interrupt/stop footer. ReplyService repeats the fresh screen checks before reservation.
+[Adapter/terminal policy](#lanes-and-key-path-slice-2) preserves FIFO, draft/authority/process
+fences, exact transcript confirmation and Enter-only urgent steering. Native Codex Tab
+stays unqualified/unreachable; there is no retry, replay, flag change or live-CLI evidence.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
@@ -653,11 +649,9 @@ uses `Submit` explicitly. Compatibility `Enter=false` preserves Queue; removing 
 | 3b | Host-only Offer/Query capacity-before-consumption, final-slot priority checks and truthful demotion; Fleet flags #651 separate | <=400 | after 3a lands on main |
 | 4 | Topic, TTL, summary line, confirmation by id, gap detector, bounded retry; over 250: 4b takes confirmation and retry | ~200 | after 3 |
 ## Busy sends to Claude: let Claude Code queue (Part of #2568; proposed, owner decision pending)
-**Legacy scope only (`laneDelivery` off):** this historical proposal, its option-2
-coexistence ruling and qualification cases below predate the strict host-held path.
-They do not govern lane-enabled Claude: that path always holds normal sends until
-idle, uses the lane journal, and ignores `claudeBusyQueue`. No qualification or
-activation is granted by retaining this history.
+**Legacy scope only (`laneDelivery` off):** this historical proposal and qualification
+cases do not govern lane-enabled Claude (strict idle journaled sends, ignoring `claudeBusyQueue`);
+retaining them grants no qualification or activation.
 Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged and does not arm it. Goal: stop refusing a working Claude on the default transport, so a busy refusal no longer needs the HA fallback. Phase 1 lane delivery stays Copilot-only and its journal, scheduler and slices are untouched; this is the Lite/`AgentAsync` typing path Claude uses, and **it stays Claude's path with `laneDelivery` on** (owner option 2, #3901): the lane does not replace it. **Rule: the `claudeBusyQueue` flag stays OFF until all of these have landed: slice C (#3865), D2a (#3869), D2b (#3876, #3926, #3952, #3968, #3973 and #3977: the store, the watcher, the derived slot, the arm keeper and the session-end release described below; #3926 holds a slot that nothing clears until #3952 and #3968 land with it, so those three merge together or in that order) slice E with its exit-6 caller fixes (slipgates-fleet #1148), and the option-2 slice (#3901), because the fleet will run with `laneDelivery` on; arming is then a separate owner act, after the SRE qualification in [busy-claude-queue-qualification.md](design/busy-claude-queue-qualification.md) passes.** Register it in the fleet flag registry ([#651](https://github.com/danswett/slipgates-fleet/issues/651)). Line numbers below are for `LiteDeliver.cs` and `ReplyService.cs` on main 269b9a1 and must be re-checked before a slice cites them.
 **Today.** `LiteDeliver` refuses a working Claude unless the flag is on: `Ready(s, busyQueue)` (LiteDeliver.cs:214) is `Question is null && (Status==Idle || busyQueue && Status==Working)`, and the request sets `RequireIdle = !busyQueue` (:133); `AgentAsync` rechecks (ReplyService.cs:715, :749). Lite also checks the composer (:116) and the rate limit. HA (`HaReplies.cs:26`) sets no `RequireIdle`, so it types into a working Claude. `ReplyMode {Steer,Queue}` is read by nothing; `QueueSubmit` (ctrl+q) is Copilot-only.
 ### Verified versus assumed

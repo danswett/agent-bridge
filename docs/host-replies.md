@@ -9,11 +9,8 @@ one session at once.
 
 ## Which agents
 
-The optional host lane uses the shared strict readiness and generation fences for
-all three adapters; Claude normal sends wait for idle even with its legacy busy
-queue enabled. Journaled handoffs never retry Enter. Codex's prepared native key is
-Tab, still refused without exact adapter/terminal qualification. See
-[message delivery](message-delivery.md); no capability or flag default changes.
+The optional three-adapter host lane follows [shared readiness/generation/native-key fences](message-delivery.md#lanes-and-key-path-slice-2).
+Journaled handoffs never retry Enter; no capability or flag default changes.
 
 | Agent | Replies | Why |
 |---|---|---|
@@ -321,13 +318,12 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   of several placeholders). An approval's first option also starts `›`, but has no such
   footer and ends "Press enter to confirm or esc to cancel".
 
-Journaled lane handoffs hold only the composer and its closing separator exactly.
-Rows from the composer down get case-insensitive dialog checks and, when idle is required,
-interrupt/stop checks, so unrelated output and spinner redraws do not reject a reserved
-handoff. Only input matching the exact reserved prefix (apart from wrapping whitespace)
-is excluded from dialog scanning; borders, labels and surrounding rows remain guarded
-before every write and final submit. Authority, account, process incarnation and turn
-fences remain, and an uncertain handoff never retries Enter or replays text.
+Journaled handoffs hold the composer and closing separator exactly. Shared case-insensitive
+non-composer dialog/interrupt/stop checks run at readiness, the fresh pre-reservation read,
+each write and final submit (turn hints only when idle is required). Only proven reserved
+input is excluded, ignoring wrapping whitespace; borders and labels remain guarded.
+Unrelated output/spinner redraws may change. Authority/account/process/turn fences remain;
+uncertain handoffs never retry Enter or replay text.
 
 Otherwise the reply is `refused` ("input box is not on its screen", for Codex "already
 typed in Codex's input box", or a box holding a command), and nothing is typed.

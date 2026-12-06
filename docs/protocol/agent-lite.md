@@ -135,12 +135,8 @@ Batching preserves each UUID/sender and checks every member's final authority;
 the UTF-8 burst budget limits a submission, never admission to the durable backlog.
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
-Claude and unqualified Codex normal handoffs require positive idle and strictly
-empty composers, regardless of `claudeBusyQueue`. Their host-held path reserves
-the journal before keys and never retries Enter. Codex's prepared native key is
-Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
-An enqueue-only Claude receipt is not strict after-turn delivery and settles
-unconfirmed, never authorizing another handoff.
+Claude/Codex follow [strict host-held delivery](../message-delivery.md#lanes-and-key-path-slice-2), not legacy busy queues or unqualified native Tab.
+No flag is enabled; Claude enqueue-only evidence settles unconfirmed, never authorizing another handoff or Enter retry.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed

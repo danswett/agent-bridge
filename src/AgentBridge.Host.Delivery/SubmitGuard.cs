@@ -23,7 +23,8 @@ public static class SubmitGuard
         if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }
         var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
         if (box is null) { return (null, null); }
-        return (session.Question is null && session.Status == SessionStatus.Idle,
+        return (session.Question is null && session.Status == SessionStatus.Idle &&
+            box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows)),
             ComposerReady(session.Agent, box, strictClaude: true));
     }
 
