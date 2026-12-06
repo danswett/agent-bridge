@@ -1,6 +1,6 @@
-{"Order":100,"Args":["--help"],"Code":0,"Text":"TLS/DNS not run","Usage":[
+{"Order":100,"Args":["--help"],"Code":0,"Text":"TLS and public DNS","Usage":[
   "  relay-probe [--target production|production-slipgates|production-names|staging|old|all | --url URL]",
   "              [--expect-version SHA] [--json]",
-  "      Anonymous relay health, readiness, version, push key and CORS. TLS/DNS not run.",
+  "      Anonymous relay health, readiness, version, push key, CORS, TLS and public DNS.",
   "      Exits 0 for pass, 1 for failures, 2 for warnings only."
 ]}
