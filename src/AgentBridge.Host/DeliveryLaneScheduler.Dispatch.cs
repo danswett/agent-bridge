@@ -49,6 +49,9 @@ internal sealed partial class DeliveryLaneScheduler
             var revokedProof = false;
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
+            // Damage quarantine refuses before anything is saved: its own Refused record would be refused too.
+            if (journal.Refuses(target, header))
+            { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses this route.", "mailbox-damaged"); }
             DeliveryOfferStatus Refuse(string reason, string code)
             {
                 LatchJournalUncertainty();

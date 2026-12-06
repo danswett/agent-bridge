@@ -46,7 +46,7 @@ public sealed partial class DeliveryJournal
         }
     }
 
-    // A repair counts only against the exact rejected history replay has seen at its position; a stale one is ignored.
+    // A repair counts only against the exact rejected history replay has seen at its position; ReplayMailbox rejects any other.
     void ReplayRepair(DeliveryJournalRecord r)
     {
         if (damage is not null && r.Mailbox!.Damage == damage) { repairs[r.Session] = damage; }

@@ -134,6 +134,37 @@ public sealed class MailboxRepairTests : IDisposable
         using var changed = Journal(moved(repaired));
         Assert.True(changed.MailboxDamaged(session));
         Assert.Equal("held", changed.Mailbox(session).Single(e => e.Id == after.Request).State);
+        Assert.DoesNotContain("mailboxed", States(changed, session));
+    }
+
+    [Fact]
+    public void Restoring_a_later_rejected_line_never_revives_an_older_repair_or_what_it_admitted()
+    {
+        var h = Damaged(out _);
+        var start = lines.Count;
+        using (var journal = Journal(h))
+        { var s = Store(journal); s.Repair("s2"); s.Accept(Item("s2"), "agent", "normal"); s.Accept(Item("s3", owner: true), "owner", "normal"); }
+        var later = lines.Skip(start).ToArray();
+        var d2 = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(later[2]).Replace("\"owner\"", "\"agent\""));
+        VoidedBy([.. h, later[0], later[1], d2], r => [.. h, .. later, .. r], "s2");
+    }
+
+    [Fact]
+    public async Task A_refused_durable_offer_saves_nothing_returns_mailbox_damaged_and_owner_words_still_deliver()
+    {
+        using var journal = Journal(Damaged(out _));
+        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, time)
+        {
+            Dispatch = (r, c) => { _ = r.HandoffText!(); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
+            QueueStore = new DeliveryQueueStore(folder),
+        };
+        DeliveryQueueItem agent = Item(), owner = Item(owner: true);
+        var refused = lane.Offer(agent.Request, "s1", agent.Sender, agent.Body, () => true, durable: agent);
+        Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (refused.State, refused.Code));
+        Assert.Empty(new DeliveryQueueStore(folder).ReadAll(Assert.Fail));
+        Assert.False(lane.HasPending("s1"));
+        lane.Offer(owner.Request, "s1", owner.Sender, owner.Body, () => true, durable: owner);
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s1"));
     }
 
     [Fact]
@@ -153,10 +184,11 @@ public sealed class MailboxRepairTests : IDisposable
     }
 
     [Fact]
-    public void Moving_a_rejected_line_past_an_intact_record_voids_the_repair_and_what_it_admitted()
+    public void Moving_or_restoring_a_rejected_line_voids_the_repair_and_what_it_admitted()
     {
         var h = Damaged(out _);
         VoidedBy(h, r => [h[1], h[0], .. r], "s2");
+        VoidedBy(h, r => [lines[0], h[1], .. r], "s2");
     }
 
     [Fact]

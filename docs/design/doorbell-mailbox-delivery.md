@@ -193,8 +193,8 @@ held UUID. Owner words are still admitted, within the caps. The person's repair 
 journals a `repaired` record bound to a fingerprint chained over all mailbox history up to the last
 rejection (so it binds batch members, positions and order, and a repair moved before that rejection
 cannot match); that session's new routes resume, its held entries stay held, and any other damage
-(even a restored or moved line) voids every repair. A damage refusal is an admission refusal, never a
-journal fault, so it does not latch the lane uncertain and owner words still deliver. Accepted risks: a UUID hidden by damage may be admitted again (a duplicate), and a blob only a
+(even a restored or moved line, whose stamp then names other history) voids every repair. A damage refusal is an admission refusal, never a
+journal fault: an offer is refused before its payload is saved, the lane is not latched uncertain and owner words still deliver. Accepted risks: a UUID hidden by damage may be admitted again (a duplicate), and a blob only a
 rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
 verb is wired with the person gate.
 

@@ -105,6 +105,9 @@ public sealed partial class DeliveryJournal
         var batch = r.Mailbox!.Batch;
         var authentic = Authentic(r);
         Chain(r, authentic);
+        // A live stamp always equals the damage replay has seen at its position; any other came from other history, so it
+        // is a rejection: the record then fails every stamp check and FinishMailboxReplay holds it.
+        if (authentic && r.Mailbox.Damage is { } stamp && stamp != damage) { Rejected(); }
         if (authentic && r.Mailbox.Route == "doorbell" && RingApplies(r)) { ApplyRing(r); }
         else if (authentic && r.State == "repaired" && batch is null) { ReplayRepair(r); }
         else if (authentic && r.State == "batch-begin" && batch is not null) { openBatches[batch] = []; }
