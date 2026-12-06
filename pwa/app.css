@@ -1426,6 +1426,14 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
   border: 0; background: none; color: var(--ab-text); font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); cursor: pointer;
 }
 @media (pointer: coarse) and (not (any-pointer: fine)) { .prompt-toggle { min-height: var(--tap); } }
+/* Automatic turn headers share one line; only their prompt folds, never the reply beneath it. */
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ab-space-2); align-items: center;
+}
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-label { grid-column: 1; grid-row: 1; min-width: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-toggle { grid-column: 2; grid-row: 1; margin-top: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-preview { grid-column: 1 / -1; grid-row: 2; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-full { grid-column: 1 / -1; grid-row: 3; min-width: 0; }
 /* Disclosure (ui.md §5.3): the chevron turns, and what opens settles in a nudge down while its space
    opens at once; closing is at once. The tokens are 0 under reduced motion, so it is instant. */
 .prompt-chevron { color: var(--ab-text2); transition: transform var(--ab-motion-disclosure-exit-duration) var(--ab-motion-disclosure-exit-ease); }
