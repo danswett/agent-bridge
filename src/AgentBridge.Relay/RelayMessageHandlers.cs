@@ -16,7 +16,7 @@ public interface IRelayMessagePeer
 
 // Inert per-socket core: no startup registration, backend, capability advertisement or wire caller.
 public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessagePeer peer,
-    ILogger<RelayMessageHandlers> log, TimeProvider? time = null)
+    ILogger<RelayMessageHandlers> log, TimeProvider? time = null, RelayMessageTargetResolver? targets = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly SemaphoreSlim reconcile = new(1, 1);
@@ -43,7 +43,8 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             else
             {
                 var session = Text(message, "session");
-                if (request == Guid.Empty || host is null || string.IsNullOrWhiteSpace(session))
+                var resolve = type == "message-put" && targets is not null;
+                if (request == Guid.Empty || (!resolve && (host is null || string.IsNullOrWhiteSpace(session))))
                 { throw new RelayQueueException("bad-request"); }
                 if (type == "message-put")
                 {
@@ -51,6 +52,16 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
                         capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
                     { throw new RelayQueueException("bad-request"); }
+                    if (resolve)
+                    {
+                        if (NotText(message, "host") || NotText(message, "account")) { throw new RelayQueueException("bad-request"); }
+                        // Queue only the trusted roster's single match; failures never fall back to the named host.
+                        var resolved = await targets!.ResolveAsync(peer.Account, Text(message, "account"), target,
+                            session, lifetime.Token);
+                        if (resolved.Code is { } code) { throw new RelayQueueException(code); }
+                        (host, session) = (resolved.Host, resolved.Session);
+                    }
+                    if (host is null || string.IsNullOrWhiteSpace(session)) { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session, Convert.FromBase64String(capsule));
                     receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token);
@@ -144,4 +155,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
     static string? Text(JsonElement message, string name) =>
         message.ValueKind == JsonValueKind.Object && message.TryGetProperty(name, out var value) &&
         value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    static bool NotText(JsonElement message, string name) =>
+        message.TryGetProperty(name, out var value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null);
 }
