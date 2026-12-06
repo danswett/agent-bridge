@@ -575,6 +575,12 @@ The writer leaves `seq` null until supplied by the later reservation; it never r
 Its in-memory handoffs provide the parser verifier; restart classification/replay is slice 2.
 The file is `delivery.jsonl`, with a CurrentUser DPAPI-protected `delivery.key` in the same folder.
 A key that cannot be read is never replaced; a post-handoff write failure retains uncertainty.
+If `delivery.key` is missing beside a nonempty `delivery.jsonl`, opening refuses with
+`reason=missingKey`, preserving the journal without generating a replacement key.
+An empty journal may initialize a new key. Drops require a matching durable enqueue
+or demotion and no historical handoff. Legacy terminal records cannot transition back
+to typing, uncertainty or delivery; delivered may only advance to acknowledged.
+Authenticated terminal outcomes keep their existing idempotent first-outcome behavior.
 1. **Identity and journal.** Every delivery has `from`, `id`, `at`, and a `seq` once reserved. The journal is JSON lines beside the host diagnostics journal: metadata (including sender/target IDs), length and an HMAC-SHA256 under a
    DPAPI-protected host key, never text. `enqueued` (flushed before any ack), `handoff` (pre-key
    reservation), `typed` (post-key: injector result, box check, time), `delivered` (verified header in a user

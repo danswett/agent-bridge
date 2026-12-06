@@ -40,13 +40,20 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
+    // Called under sync. A parked deferral was created at the interruption; its oldest item is the remaining queue's.
+    QueueDeferral Pending(string session, QueueDeferral deferral)
+    {
+        var pending = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Select(i => i.Header.At).ToArray() : [];
+        var oldest = pending.Length > 0 ? pending.Min() : deferral.OldestPendingAt;
+        return deferral with { PendingCount = pending.Length, OldestPendingAt = oldest, OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - oldest).TotalSeconds) };
+    }
+
     internal QueueDeferral? ReadDeferral(string session)
     {
         lock (sync)
         {
+            if (parked.TryGetValue(session, out var entry)) { return Pending(session, entry.Deferral); }
             var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
-            if (parked.TryGetValue(session, out var entry)) { return entry.Deferral with { PendingCount = count,
-                OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - entry.Deferral.OldestPendingAt).TotalSeconds) }; }
             return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
                 && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)
                     ? snapshot with { PendingCount = count } : null;

@@ -20,7 +20,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 if (reason is not null) { parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = reason } }; return LaneResult.Waiting; }
-                if (Head(session) is not null) { deferrals[session] = new() { Snapshot = entry.Deferral }; }
+                if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral) }; }
                 foreach (var id in entry.Headers) { fences.Remove((session, id)); }
                 parked.Remove(session); return LaneResult.HandedOff;
             }

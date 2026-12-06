@@ -8,14 +8,14 @@ public sealed partial class DeliveryLaneSchedulerTests
 {
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("unknown"), InlineData("revoked"), InlineData("hash"), InlineData("busy")]
-    [InlineData("submit"), InlineData("submit-unknown"), InlineData("worker"), InlineData("worker-exited"), InlineData("worker-fence")]
+    [InlineData("submit"), InlineData("submit-unknown"), InlineData("submit-fence"), InlineData("worker"), InlineData("worker-exited"), InlineData("worker-fence")]
     public async Task Interrupted_own_type_gets_one_Enter_foreign_type_gets_none_and_empty_drains_only_fresh_UUIDs(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
         fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
         var console = new BatchConsole(events, "", "") { InterruptPaste = !mode.StartsWith("submit", StringComparison.Ordinal),
-            InterruptSubmit = mode.StartsWith("submit", StringComparison.Ordinal), SubmitUnknown = mode is "unknown" or "submit-unknown", FingerprintWrong = mode == "hash" };
+            InterruptSubmit = mode is "submit" or "submit-unknown", SubmitUnknown = mode is "unknown" or "submit-unknown", FingerprintWrong = mode == "hash" };
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
@@ -25,10 +25,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct) };
         source.QueueDeferral = scheduler.ReadDeferral;
-        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "own" or "submit" or "worker-exited" or "busy";
+        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "own" or "submit" or "submit-fence" or "worker-exited" or "busy";
+        // submit-fence: the host's final check refuses Enter after the paste, which proves no submit key went.
+        if (mode == "submit-fence") console.AfterPaste = () => { current = false; console.AfterPaste = null; };
         var original = Guid.NewGuid(); scheduler.Offer(original, id, sender, "body", () => current);
-        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); current = true;
+        fixture.Time.Advance(TimeSpan.FromSeconds(1)); var freshAt = fixture.Time.GetUtcNow();
         var fresh = Guid.NewGuid(); scheduler.Offer(fresh, id, sender, "fresh body", () => true);
+        Assert.Equal(freshAt, scheduler.ReadDeferral(id)!.OldestPendingAt);
         if (mode == "foreign") console.Text += " other"; if (mode == "revoked") current = false;
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.NeedsYou, scheduler.ReadDeferral(id)!.Since), (source.Get(id)!.Class, source.Get(id)!.ClassSince));

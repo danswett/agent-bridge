@@ -30,7 +30,9 @@ public sealed partial class ReplyService
                 .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
             ],
         };
-        var result = (await injector.InjectAsync(pid, keys with { Sends = [submit] })) with { TextWritten = pasted.TextWritten, TextFingerprint = pasted.TextFingerprint };
+        var sent = await injector.InjectAsync(pid, keys with { Sends = [submit] });
+        // A host-side fence refusal returns NothingTyped without worker records; it still proves no submit key went.
+        var result = sent with { TextWritten = pasted.TextWritten, TextFingerprint = pasted.TextFingerprint, SubmitWritten = sent.Status == InjectionStatus.NothingTyped ? false : sent.SubmitWritten };
         return result.Status == InjectionStatus.Typed ? result : result with
         {
             Status = InjectionStatus.Interrupted,
@@ -58,8 +60,9 @@ public sealed partial class ReplyService
         string? owned = write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
         var reason = "composer-unverified";
-        bool Current(bool ready) => (!ready || gate.WorkersExited) && authority(ready) is null
-            && (!ready || source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
+        // Readiness comes from this recovery's fresh screen and live state; the original send's readiness read a pre-paste screen.
+        bool Current(bool ready) => authority(false) is null && (!ready || !gate.HasUncertainWorker
+            && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
             var key = Guid.Parse(request.Request);
@@ -69,7 +72,7 @@ public sealed partial class ReplyService
                 await gate.WaitToTypeAsync();
                 try
                 {
-                    if (!gate.WorkersExited) { return reason; }
+                    if (gate.HasUncertainWorker) { return reason; }
                     var screen = await InputBoxAsync(session.ProcessId!.Value);
                     if (screen.Box is not null) { owned = null; return null; }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
