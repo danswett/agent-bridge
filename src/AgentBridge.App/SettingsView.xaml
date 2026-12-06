@@ -216,6 +216,17 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
     
+                <TextBlock Style="{StaticResource AbSectionTitle}" Text="Project folders" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="{x:Bind core:SettingsViewModel.WorkspaceApprovalScope}" />
+                <Button Content="Add folder..." AutomationProperties.AutomationId="AddWorkspace"
+                        IsEnabled="{x:Bind ViewModel.CanApproveWorkspace, Mode=OneWay}" Click="OnAddWorkspace" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                           Text="{x:Bind ViewModel.WorkspaceApprovalAvailability, Mode=OneWay}"
+                           Visibility="{x:Bind local:Ui.Some(ViewModel.WorkspaceApprovalAvailability), Mode=OneWay}" />
+                <TextBlock x:Name="WorkspaceApprovalStatusLine" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                           AutomationProperties.AutomationId="WorkspaceApprovalStatus" AutomationProperties.LiveSetting="Polite"
+                           Text="{x:Bind ViewModel.WorkspaceApprovalStatus, Mode=OneWay}" />
+
                 <TextBlock Style="{StaticResource AbSectionTitle}" Text="Test an agent connection" />
                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="{x:Bind ViewModel.VerificationStateText, Mode=OneWay}" AutomationProperties.AutomationId="VerificationState" />
                 <local:WrapRow Spacing="8">
@@ -494,7 +505,7 @@
                             </StackPanel>
                         </RadioButton>
                     </RadioButtons>
-                    <local:WrapRow Spacing="12">
+                    <local:WrapRow Spacing="12" Visibility="{x:Bind local:Ui.Show(ViewModel.InstallWindowEditable), Mode=OneWay}">
                         <TimePicker Header="Window starts" AutomationProperties.AutomationId="InstallWindowStart" ClockIdentifier="24HourClock" IsEnabled="{x:Bind ViewModel.InstallWindowEditable, Mode=OneWay}" Time="{x:Bind ViewModel.InstallWindowStartTime, Mode=TwoWay}" />
                         <TimePicker Header="Window ends" AutomationProperties.AutomationId="InstallWindowEnd" ClockIdentifier="24HourClock" IsEnabled="{x:Bind ViewModel.InstallWindowEditable, Mode=OneWay}" Time="{x:Bind ViewModel.InstallWindowEndTime, Mode=TwoWay}" />
                     </local:WrapRow>

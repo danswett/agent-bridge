@@ -266,6 +266,8 @@ public sealed record EndedRow(string Key, string Title, string Meta);
 // What holds Most recent still while it lasts (#1858); typing is the card's Editing.
 public enum ListHold { Pointer, Focus }
 
+public sealed record GroupChoice(string Id, string Name, int Count, bool Current);
+
 // What a card's menu, keyboard and drag do to its place in the list (#164).
 public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
 {
@@ -273,8 +275,54 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     public bool CanMoveUp => main.CanMove(card, -1);
     public bool CanMoveDown => main.CanMove(card, 1);
     public bool CanDrag => main.Order.Sort == SessionSort.Yours;
-    public bool MoveUp() => main.Move(card, -1);
-    public bool MoveDown() => main.Move(card, 1);
+    public bool MoveUp(Action<string>? announce = null) => Move(-1, announce);
+    public bool MoveDown(Action<string>? announce = null) => Move(1, announce);
+    bool Move(int delta, Action<string>? announce)
+    {
+        var before = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
+        if (!main.Move(card, delta)) { return false; }
+        var after = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
+        announce?.Invoke(before?.Id != after?.Id
+            ? after is not null ? $"Moved to {after.Name}" : $"Removed from {before!.Name}"
+            : delta < 0 ? "Moved up" : "Moved down");
+        return true;
+    }
     public void TogglePin() => main.SetPinned(card, !card.Pinned);
+
+    // The row menu's groups (G5b): every group with its count and whether this row is in it.
+    public IReadOnlyList<GroupChoice> GroupChoices
+    {
+        get
+        {
+            var mine = main.Order.Groups.GroupOf(Key);
+            var counts = main.GroupCounts;
+            return [.. main.Groups.Select(g => new GroupChoice(g.Id, g.Name, counts.GetValueOrDefault(g.Id), g.Id == mine))];
+        }
+    }
+    public bool InGroup => main.Order.Groups.GroupOf(Key) is not null;
+    public bool CanRemoveFromGroup => InGroup;
+    public void MoveToGroup(string id)
+    {
+        main.MoveToGroup(card, id);
+        // A hidden row must not take focus later when its group is expanded.
+        if (!main.Sessions.Contains(card)) { card.WantsRowFocus = false; }
+    }
+    public void RemoveFromGroup() => main.RemoveFromGroup(card);
+    // Why a new group can't be made with this name, in words for the dialog; null when it can.
+    public string? NewGroupProblem(string name)
+    {
+        if (!main.AllCards.Contains(card)) { return "This session is no longer available."; }
+        if (main.Groups.Count >= 32) { return "At most 32 groups can be kept."; }
+        try { main.Order.Groups.ValidateName(name); return null; }
+        catch (ArgumentException e) { return e.Message; }
+    }
+    // Makes the group and moves this session into it; throws ArgumentException for a name NewGroupProblem refuses.
+    public string NewGroup(string name)
+    {
+        if (NewGroupProblem(name) is { } problem) { throw new ArgumentException(problem, nameof(name)); }
+        var id = main.CreateGroup(name);
+        main.MoveToGroup(card, id);
+        return id;
+    }
     public bool Drop(string dragged, bool after) => main.Place(dragged, card, after);
 }

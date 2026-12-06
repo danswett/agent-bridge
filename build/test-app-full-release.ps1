@@ -34,10 +34,14 @@ $verify = $installer.IndexOf('Assert-AppInstallerInput ')
 $execute = $installer.IndexOf('Start-Process $setup')
 Assert ($verify -ge 0 -and $execute -gt $verify) 'verifies provenance before execution'
 foreach ($required in '-Commit $env:TESTED -RunId $env:GITHUB_RUN_ID', 'Get-PeMachine',
-    'Write-AppDistributionEvidence', 'app-self-test.ps1', 'test-app-self-test-cause.ps1',
+    'Write-AppDistributionEvidence', 'app-self-test.ps1', 'app-self-test-cause --evidence',
     'Binary diagnostic input refused', 'ReparsePoint', 'public-installed-selftest') {
     Assert ($installer.Contains($required)) "preserves installer check: $required"
 }
+Assert (-not $installer.Contains('test-app-self-test-cause.ps1')) 'does not call the retired installed-process evidence script'
+$build = $installer.IndexOf('run: dotnet build tools/AgentBridge.Quality -c Release')
+$judge = $installer.IndexOf(' app-self-test-cause --evidence ')
+Assert ($build -ge 0 -and $judge -gt $build) 'builds the native installed-process evidence judge before using it'
 Assert ($installer -notmatch 'id-token: write|environment: signing|azure/login@') 'installer cannot sign'
 Assert ($sign -match "vars.APP_SIGNING == 'true'") 'signing explicitly enabled'
 Assert ($sign -match 'environment: signing' -and $sign -match 'id-token: write') 'only signer holds signing identity'

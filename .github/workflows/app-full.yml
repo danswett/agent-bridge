@@ -119,7 +119,7 @@ jobs:
       - uses: ./.github/actions/install-trivy
       - name: SBOM of those same published bytes
         shell: pwsh
-        run: ./build/app-ci-sbom.ps1 -Publish out/app/publish -Version $env:APP_VERSION -Runtime win-x64 -Out "$env:RUNNER_TEMP/sbom"
+        run: dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish out/app/publish --version $env:APP_VERSION --runtime win-x64 --out "$env:RUNNER_TEMP/sbom"
       - name: Tested unsigned packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -189,10 +189,17 @@ jobs:
           Write-AppDistributionEvidence -Publish "$env:RUNNER_TEMP/installer-input/publish" -Releases out/app/releases -Version $env:APP_VERSION -Runtime win-x64 -Installed "$root/current" -Out "$logs/distribution-evidence.json"
           ./build/app-self-test.ps1 -Exe "$root/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
           exit $LASTEXITCODE
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: ${{ !cancelled() }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the native installed-process evidence judge
+        if: ${{ !cancelled() }}
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Check installed process exit cause
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: ./build/test-app-self-test-cause.ps1 -Evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-cause --evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
       - name: Stage named installed self-test text, never dumps or archives
         if: always()
         id: installed-selftest-text

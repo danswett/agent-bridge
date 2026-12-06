@@ -65,7 +65,7 @@ public sealed class GroupTests : IDisposable
     }
 
     [Fact]
-    public void Pin_boundary_drops_keep_membership_while_unpinned_moves_stay_in_their_group()
+    public void Pin_boundary_drops_keep_membership()
     {
         var order = new SessionOrder(null);
         OrderEntry[] rows = [E("a"), E("b"), E("c")];
@@ -78,7 +78,6 @@ public sealed class GroupTests : IDisposable
         Assert.True(order.Place(K("a"), K("b"), false));
         order.Arrange(rows);
         Assert.Equal(id, order.Groups.GroupOf(K("a")));
-        Assert.False(order.Move(K("a"), 1));
         Assert.False(order.Place(K("a"), K("b"), false));
         Assert.True(order.Move(K("a"), -1));
         Assert.Equal(["a", "c", "b"], order.Arrange(rows).Sessions.Select(e => e.Session.Id));
@@ -236,6 +235,31 @@ public sealed class GroupTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void Incomplete_snapshots_do_not_expire_members_that_have_not_arrived_yet(bool reload)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var order = new SessionOrder(FilePath, clock);
+        var id = order.Groups.Create("Work");
+        var remote = SessionOrder.KeyOf("remote", "a");
+        order.Groups.SetGroup(K("a"), id);
+        order.Groups.SetGroup(remote, id);
+        clock.Advance(TimeSpan.FromDays(31));
+        if (reload) { order = new SessionOrder(FilePath, clock); }
+
+        order.Arrange([E("b")], settled: machine => machine == "remote");
+        Assert.Equal(id, order.Groups.GroupOf(K("a")));
+        Assert.Equal(id, new SessionOrder(FilePath, clock).Groups.GroupOf(K("a")));
+        Assert.Null(order.Groups.GroupOf(remote));
+
+        order.Arrange([E("b")], settled: _ => true);
+        Assert.Null(order.Groups.GroupOf(K("a")));
+        Assert.Null(new SessionOrder(FilePath, clock).Groups.GroupOf(K("a")));
+        Assert.Single(order.Groups.Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Listing_stamps_throttle_saves_but_keep_exact_retention_in_memory_and_after_flush(bool reload)
     {
         var clock = new FakeTimeProvider(Make.T0);
@@ -300,7 +324,8 @@ public sealed class GroupTests : IDisposable
         main.SelectedMachine = main.Machines[0];
         main.RemoveFromGroup(card);
         Assert.Equal(["b", "a"], main.Sessions.Select(c => c.Id));
-        Assert.False(main.Move(card, -1));
+        Assert.True(main.Move(card, -1));
+        Assert.Equal(id, main.Order.Groups.GroupOf(key));
         main.DeleteGroup(id);
         Assert.Empty(main.Groups);
     }

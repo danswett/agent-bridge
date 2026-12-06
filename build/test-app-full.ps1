@@ -16,12 +16,37 @@ Assert ($app -notmatch 'id-token: write|environment: signing') 'app has no signi
 Assert ($text -match 'ref: \$\{\{ needs.verify.outputs.tested \}\}') 'checkout uses verified source'
 Assert ($text -match 'APP_VERSION: \$\{\{ needs.verify.outputs.version \}\}') 'version uses verified FAST counter'
 Assert ($text -notmatch 'github\.(sha|run_number)') 'never substitute caller source or FULL counter'
-foreach ($command in 'pack-app.ps1', 'app-ci-self-test.ps1', 'app-ci-sbom.ps1') {
+foreach ($command in 'pack-app.ps1', 'app-ci-self-test.ps1') {
     Assert ($text.Contains("./build/$command")) "calls $command"
 }
+Assert ($text.Contains('dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish')) 'calls native app-ci-sbom'
+Assert (-not $text.Contains('./build/app-ci-sbom.ps1')) 'does not call the retired SBOM script'
 Assert ($text -notmatch 'continue-on-error:') 'x64 self-test and SBOM failures are strict'
 Assert ($text -notmatch 'publish-prerelease.ps1|actions/attest@') 'no release activation'
 Assert ($text -match 'if-no-files-found: error') 'missing output fails closed'
+$snapshot = $text.IndexOf('name: Published bytes for later signing integration')
+$selftest = $text.IndexOf('name: Published x64 self-test')
+Assert ($snapshot -ge 0 -and $selftest -ge 0 -and $snapshot -lt $selftest) 'snapshot signing input before running the app'
+$root = Split-Path $PSScriptRoot -Parent
+$catalog = Get-Content -LiteralPath (Join-Path $root 'quality\catalog.yml') -Raw
+$covered = @{}
+foreach ($where in [regex]::Matches($catalog, '(?m)^    where: (?<value>[^\r\n]+)')) {
+    $file = ''
+    foreach ($item in $where.Groups['value'].Value -split '[,;]') {
+        $entry = $item.Trim()
+        if ($entry -match '^(?<file>\S+\.ya?ml)(?: (?<job>.*))?$') {
+            $file = $Matches.file
+            $entry = $Matches['job']
+        }
+        if ($file -eq 'app-full.yml') { $covered[$entry] = $true }
+    }
+}
+foreach ($job in [regex]::Matches($text, '(?m)^  (?<job>verify|app|app-installer|sign):')) {
+    Assert ($covered.ContainsKey($job.Groups['job'].Value)) 'catalog covers each preparatory workflow job'
+}
+$inventory = Get-Content -LiteralPath (Join-Path $root 'tests\AgentBridge.Quality.Tests\MergeRuleTests.cs') -Raw
+$excluded = [regex]::Match($inventory, '(?s)string\[\] OnlyOnTheDefaultBranchOrByHand\s*=\s*\[(?<names>.*?)\];')
+Assert ($excluded.Groups['names'].Value.Contains('"FULL app preparation"')) 'callable definition is excluded from PR workflow inventory'
 $match = [regex]::Match($text, '(?ms)        run: \|\r?\n(?<script>(?:          [^\r\n]*(?:\r?\n|$))+)')
 Assert $match.Success 'metadata guard exists'
 $guard = [scriptblock]::Create(($match.Groups['script'].Value -replace '(?m)^          ', ''))

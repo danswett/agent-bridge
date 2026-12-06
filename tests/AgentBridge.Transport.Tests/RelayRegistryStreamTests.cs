@@ -1,3 +1,5 @@
+using System.Net.WebSockets;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading.Channels;
 using Xunit;
@@ -55,6 +57,29 @@ public sealed class RelayRegistryStreamTests
         }
         finally { await f.Stop(); }
         Assert.Null(f.Stream.Snapshot);
+    }
+
+    [Fact]
+    public async Task Sixteen_maximum_registry_changes_during_bootstrap_complete_without_resync()
+    {
+        var f = new Fixture();
+        try
+        {
+            f.Stream.Start(true);
+            var baseline = await f.NextRead();
+            for (var revision = 1; revision <= 16; revision++)
+            {
+                var json = Delta(revision).GetRawText();
+                f.Stream.ApplyChanged(Json(json.Insert(1, new string(' ', AgentBridge.Protocol.RegistryStreamProtocol.MaxFrameBytes - json.Length))));
+            }
+            baseline.SetResult([End()]);
+            Assert.Equal(16L, (await f.NextUpdate())?.Revision);
+            Assert.Null(f.Stream.Error);
+            Assert.False(f.Failed.Task.IsCompleted);
+            Assert.Equal(1, f.Subscriptions);
+            Assert.Equal(1, f.Gets);
+        }
+        finally { await f.Stop(); }
     }
 
     [Fact]
@@ -149,5 +174,65 @@ public sealed class RelayRegistryStreamTests
             Assert.Null(f.Stream.Snapshot);
         }
         finally { await f.Stop(); }
+    }
+
+    static RelayClient ClientWithCompletion(ClientWebSocket socket, Task completion)
+    {
+        var client = Assert.IsType<RelayClient>(Activator.CreateInstance(typeof(RelayClient),
+            BindingFlags.Instance | BindingFlags.NonPublic, null,
+            [socket, "test-device", new Uri("https://relay.invalid")], null));
+        var stream = Assert.IsType<RelayRegistryStream>(typeof(RelayClient)
+            .GetField("registryStream", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client));
+        typeof(RelayRegistryStream).GetProperty(nameof(RelayRegistryStream.Completion))!.SetValue(stream, completion);
+        return client;
+    }
+
+    [Fact]
+    public async Task Faulted_registry_completion_still_disposes_socket_repeatedly_and_retains_diagnostic()
+    {
+        using var socket = new ClientWebSocket();
+        var failure = new ArgumentException("registry subscriber failed");
+        var client = ClientWithCompletion(socket, Task.FromException(failure));
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var error = await Record.ExceptionAsync(() => client.DisposeAsync().AsTask());
+            Assert.Equal(WebSocketState.Closed, socket.State);
+            Assert.Null(error);
+            Assert.Equal(failure.Message, client.RegistryStreamError);
+        }
+    }
+
+    [Fact]
+    public async Task Faulted_registry_cleanup_does_not_replace_the_callers_original_failure()
+    {
+        using var socket = new ClientWebSocket();
+        var client = ClientWithCompletion(socket, Task.FromException(new ArgumentException("registry subscriber failed")));
+        var original = new IOException("caller failed");
+
+        var error = await Record.ExceptionAsync(async () =>
+        {
+            try { throw original; }
+            finally { await client.DisposeAsync(); }
+        });
+
+        Assert.Same(original, error);
+        Assert.Equal(WebSocketState.Closed, socket.State);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Completed_or_cancelled_registry_cleanup_disposes_socket_repeatedly_without_failure(bool cancelled)
+    {
+        using var socket = new ClientWebSocket();
+        var client = ClientWithCompletion(socket, cancelled
+            ? Task.FromCanceled(new CancellationToken(true)) : Task.CompletedTask);
+
+        await client.DisposeAsync();
+        await client.DisposeAsync();
+
+        Assert.Equal(WebSocketState.Closed, socket.State);
+        Assert.Equal("disconnected", client.RegistryStreamError);
     }
 }

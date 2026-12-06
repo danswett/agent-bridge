@@ -88,6 +88,8 @@ internal static partial class SilentRevert
 
     public static Report Check(string repo, string baseRef, string head, int? ownPr, Limits? limits = null)
     {
+        // Zero names unattributed commits, not a pull request that can be excluded.
+        if (ownPr is <= 0) { throw new ArgumentOutOfRangeException(nameof(ownPr), "The pull request number must be positive."); }
         limits ??= new Limits();
         var clock = Stopwatch.StartNew();
         var mergeBase = ChangedFiles.Git(repo, "merge-base", baseRef, head).Trim();
@@ -186,6 +188,19 @@ internal static partial class SilentRevert
         foreach (var note in report.Notes) { text.Append($"::notice title=silent-revert::not checked: {note}\n"); }
         return text.ToString().TrimEnd();
     }
+
+    const string Usage = """
+          silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
+              The silent-revert guard (#4465): for every line this change deletes against its merge base,
+              names the merged pull request that last changed it (git blame, the "(#N)" of the squash
+              subject) and the deleted test methods. A warning only: it exits 0 once its arguments parse (what it could not do is a note; a bad option exits 2). --pr leaves out its own.
+              Bounded: a hard time box (--max-seconds, 90) and line budget (--max-lines, 20000), and lines older
+              than a shallow clone are reported as not checked, not blamed on its boundary commit.
+
+        """;
+
+    [QualityCommand("silent-revert", Usage, 2)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(Program.ParseOptions(args), output);
 
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {

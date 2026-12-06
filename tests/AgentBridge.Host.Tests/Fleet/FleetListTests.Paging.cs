@@ -132,15 +132,37 @@ public sealed partial class FleetListTests
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
+        var time = new StepTime();
         var open = true;
-        roster.Completion = build => open ? build() : throw new InvalidOperationException("refused: notSameAccount: changed");
-        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        roster.Completion = build => { Assert.True(time.Reads > 0); return open ? build() : throw new InvalidOperationException("refused: notSameAccount: changed"); };
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
         var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
         open = false;
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(Next(next))));
         Assert.Contains("notSameAccount", refusal.Message);
         open = true;
         await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task Held_pages_recheck_health_record_and_observation_age_without_changing_sessions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        roster.Machines = BigFleet().Select((m, i) => m with
+        {
+            HasRegistryRecord = true, Order = ("0123456789abcdef", 1, i == 0 ? Started : time.GetUtcNow()),
+            Health = new(new("0.1.0", i == 0 ? time.GetUtcNow() : Started), i == 3 ? new("current", Started.AddSeconds(120)) : null),
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.True(m.TryGetProperty("health", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        var before = await List(op, chan, Next(cursor));
+        time.Advance(TimeSpan.FromSeconds(10));
+        var after = await List(op, chan, Next(cursor));
+        Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
+        Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
     }
 
     [Fact]
@@ -157,6 +179,8 @@ public sealed partial class FleetListTests
     sealed class StepTime : TimeProvider
     {
         public TimeSpan Elapsed { get; set; }
+        public int Reads { get; private set; }
+        public override DateTimeOffset GetUtcNow() { Reads++; return Started; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Elapsed.Ticks;
     }

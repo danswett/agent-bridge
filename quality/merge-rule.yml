@@ -9,6 +9,15 @@
 # Only pull requests into this branch are judged; main's ruleset protects only it.
 base: main
 
+# WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
+# Non-sensitive trial to Dec 8; Quality's decision changes only these values.
+size_cap:
+  sensitive: { soft: 400, hard: 460 }
+  non_sensitive: { soft: 800, hard: 920 }
+  # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
+  exceptions:
+    - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
+
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
 # doesn't post the same verdict again. Main's ruleset accepts merge-rule only from this App.
@@ -101,6 +110,7 @@ main_green:
   reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
     - product
+    - product-complete
     - ha-integration
     - light
     - app (win-x64)
