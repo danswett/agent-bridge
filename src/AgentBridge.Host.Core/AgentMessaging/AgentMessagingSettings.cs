@@ -20,7 +20,8 @@ namespace AgentBridge.Host.Core.AgentMessaging;
 //                    session. Counts only while messaging is explicitly on (remote "own-account" or scope "same-person"), so the
 //                    default never opens one; otherwise such a target falls back to Home Assistant.
 //   allowAllTargetSessions [] (default): exact session ids allowed with allowAllTargets on; names and wildcards grant nothing.
-//   allowAllLaunchedTargets false (default): all live allow-all launches here, independently of the list path.
+//   allowAllLaunchedTargets true when absent (#5884), false when set false or invalid: all live allow-all launches here, independently
+//                    of the list path. Counts only while messaging is explicitly on, like the flags around it.
 //   laneDelivery     false (default): the owner-gated lane delivery path (docs/message-delivery.md). Counts only while messaging is
 //                    explicitly on; a consumer must also AND it with liteKill.On. Nothing reads it yet. The Scope property has no
 //                    consumer yet either: PR4's Settings control (docs/design/beta-messaging.md) is the first.
@@ -135,6 +136,8 @@ public sealed record AgentMessagingSettings
             if (launched.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { AllowAllLaunchedTargets = launched.ValueKind == JsonValueKind.True }; }
             else { problems.Add("agentMessaging.allowAllLaunchedTargets is not true or false, so the all-launched grant is off"); }
         }
+        // #5884: absent means on, so a fresh install's launched sessions receive with no hand-set grant; the explicit-on check below still applies.
+        else { settings = settings with { AllowAllLaunchedTargets = true }; }
         if (s.TryGetProperty("laneDelivery", out var lane))
         {
             if (lane.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { LaneDelivery = lane.ValueKind == JsonValueKind.True }; }
