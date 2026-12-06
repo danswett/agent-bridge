@@ -200,6 +200,35 @@ public class AssistantMessageJournalTests
         Assert.Contains("assistant receipt journal: transcript-gap", logs);
     }
 
+    [Theory, InlineData("reordered", "Reordered,Later", false), InlineData("duplicate", "Later", false), InlineData("nested", "Later", true), InlineData("deep", "", true)]
+    [InlineData("unreadOddName", "Later", false), InlineData("oddContentName", "Later", true), InlineData("shadowedData", "Shadowed,Later", false)]
+    [InlineData("turnStartOddName", "Later", false), InlineData("longOddName", "", true), InlineData("rawByteName", "Later", false)]
+    public void The_streamed_envelope_reads_receipts_like_the_whole_event(string shape, string texts, bool gap)
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "events.jsonl");
+        var logs = new List<string>();
+        const string at = "\"timestamp\":\"2026-10-28T04:00:02Z\"";
+        Fixture.Append(path, Copilot.TurnStart(1), shape switch
+        {
+            "reordered" => "{\"data\":{\"x\":[{\"content\":\"No\"}],\"con\\u0074ent\":\"Reordered\"}," + at + ",\"ty\\u0070e\":\"assistant.message\"}",
+            "duplicate" => "{\"type\":\"assistant.message\"," + at + ",\"data\":{\"content\":\"Duplicate\"},\"type\":\"user.message\"}",
+            "nested" => "{\"type\":\"assistant.message\"," + at + ",\"x\":{\"data\":{\"content\":\"Nested\"}}}",
+            "unreadOddName" => "{\"ty\\uD800\":0,\"agentId\":\"child\"}",
+            "turnStartOddName" => "{\"type\":\"assistant.turn_start\",\"a\\uD800\":0}",
+            "longOddName" => "{\"type\":\"assistant.message\",\"t\\uD800\\u0041\\u0041\\u0041\\u0041\":0}",
+            "rawByteName" => "{\"type\":\"assistant.turn_start\",\"t\\u0041~\":0}",
+            "oddContentName" => "{\"type\":\"assistant.message\"," + at + ",\"data\":{\"conten\\uD800\":\"Bad\"}}",
+            "shadowedData" => "{\"type\":\"assistant.message\"," + at + ",\"data\":{\"conten\\uD800\":\"Bad\"},\"data\":{\"content\":\"Shadowed\"}}",
+            _ => "{\"type\":\"user.message\",\"x\":" + new string('[', 256) + new string(']', 256) + "}",
+        }, Copilot.Assistant("Later", 4));
+        File.WriteAllBytes(path, [.. File.ReadAllBytes(path).Select(b => b == '~' ? (byte)0xFF : b)]);
+        using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), logs.Add);
+        Read(path, f.Options(), journal, logs);
+        Assert.Equal(texts.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(Hash), journal.Read("session").Select(r => r.TextHash));
+        Assert.Equal(gap, logs.Contains("assistant receipt journal: transcript-gap"));
+    }
+
     static byte[] Bytes(string path)
     {
         using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
