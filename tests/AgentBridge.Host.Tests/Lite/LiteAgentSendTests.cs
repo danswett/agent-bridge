@@ -407,7 +407,7 @@ public sealed class LiteAgentSendTests : IDisposable
     }
 
     // S12b (#5658): --expects-reply writes the S12a marker before the sender runs and reports its id. A send proven not to have
-    // left (off, refused, undeliverable) withdraws it; anything that may have been sent keeps it, across a host restart.
+    // left (off, undeliverable, a local refusal) withdraws it; anything that may have been sent keeps it, across a host restart.
     const string Caller = "11111111-2222-4333-8444-555555555555", Addressee = "01234567-89ab-cdef-0123-456789abcdef";
     static readonly string Account = new('a', 32);
     static readonly string Expects = $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","expectsReply":true,"sessionId":"{{Addressee}}"}""";
@@ -442,7 +442,7 @@ public sealed class LiteAgentSendTests : IDisposable
     {
         var caller = SessionCaller();
         string[] before = [];
-        sender.Next = new(kind, null, "r");
+        sender.Next = new(kind, null, "r") { NothingSent = kind == LiteKind.Refused };
         sender.BeforeSend = () => before = MarkersOnDisk();
         using (var markers = new ReplyMarkers(root, () => Account))
         {
@@ -473,7 +473,7 @@ public sealed class LiteAgentSendTests : IDisposable
     public async Task Expects_reply_withdraws_a_not_sent_marker_even_when_the_terminal_audit_fails()
     {
         var caller = SessionCaller();
-        sender.Next = new(LiteKind.Refused, "busy", "r");
+        sender.Next = new(LiteKind.Refused, "credential", "r") { NothingSent = true };
         var appends = 0;
         bool Append(AgentAuditEntry entry, string? text) => ++appends == 1;
         using var markers = new ReplyMarkers(root, () => Account);
@@ -505,26 +505,28 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Empty(MarkersOnDisk());
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("agent.send is Windows-only")]
     public async Task Through_the_local_api_expects_reply_reaches_the_marker_store()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         using var markers = new ReplyMarkers(root, () => Account);
         var handler = LocalApi.Handler(null!, null!, null!, credentials: store, lite: sender, audit: audit, replyMarkers: markers);
         var reply = Assert.IsType<LiteSendReply>(await handler(SessionCaller(), LiteAgentSend.Op, JsonDocument.Parse(Expects).RootElement));
         Assert.Equal(reply.Correlation?.ToString("D"), Assert.Single(MarkersOnDisk()));
     }
 
-    // LiteReceiver answers refused/deliveryFailed after a delivery fault, when keys may already have been typed, and
-    // AgentLiteSender keeps that refusal: the question may have arrived, so its marker must stay.
-    [Fact]
-    public async Task Expects_reply_keeps_the_marker_when_the_receiver_faults_after_handoff()
+    // A receiver can refuse after keys may have been typed: deliveryFailed after a fault, or a reply refused with MayHaveBeenSent,
+    // which LiteDeliver reports as a plain busy/notReplyTarget. So every receiver refusal keeps the marker and reads unconfirmed.
+    [Theory]
+    [InlineData(LiteReceiver.DeliveryFailed)]
+    [InlineData(LiteCodes.NotReplyTarget)]
+    [InlineData(LiteCodes.Busy)]
+    public async Task Expects_reply_keeps_the_marker_and_reports_unconfirmed_when_the_receiver_refuses(string code)
     {
         var caller = SessionCaller();
-        sender.Next = new(LiteKind.Refused, LiteReceiver.DeliveryFailed, "r");
+        sender.Next = new(LiteKind.Refused, code, "r");
         using var markers = new ReplyMarkers(root, () => Account);
         var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
-        Assert.Equal(("refused", LiteReceiver.DeliveryFailed), (reply.Outcome, reply.Code));
+        Assert.Equal(("unconfirmed", code), (reply.Outcome, reply.Code));
         Assert.Equal(Assert.Single(MarkersOnDisk()), reply.Correlation?.ToString("D"));
     }
 

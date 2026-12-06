@@ -55,12 +55,15 @@ First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
 `send --session-id <full id> --expects-reply` has the host write the marker
 before delivery and print its `correlation`. Only an agent session caller with
 a full session id and live incarnation may ask; the full id must name the routed node.
-Off, undeliverable or a refusal other than `deliveryFailed` withdraws the fresh
-marker; `deliveryFailed` (the receiver faulted after handoff, so keys may have
-been typed), any other outcome or an error keeps it. `expectsReply` must be a
+Off, undeliverable or a refusal the sending host made before anything left it
+withdraws the fresh marker. Any receiver refusal (`deliveryFailed`, or `busy`
+or `notReplyTarget` when keys may have been typed), any other outcome or an
+error keeps it. `expectsReply` must be a
 JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
-`refused`/`deliveryFailed` reports `unconfirmed` (exit 2, do not resend),
-keeping any correlation. Any other possibly sent reply without a correlation
+A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
+code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+`refused`/`deliveryFailed` from an older host also reports `unconfirmed`. Any
+other possibly sent reply without a correlation
 also reports `unconfirmed`, so an older host never silently drops the marker.
 Limits: the host checks only that the full id names the routed node, and a
 marker binds the account signed in when it is written, even if a sign-in

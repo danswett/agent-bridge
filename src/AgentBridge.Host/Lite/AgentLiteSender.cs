@@ -49,7 +49,8 @@ public sealed class AgentLiteSender(
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = Guid.NewGuid().ToString("D");
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
+        // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
+        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
 
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
@@ -110,7 +111,8 @@ public sealed class AgentLiteSender(
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
-                "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
+                // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
+                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
             };
         }

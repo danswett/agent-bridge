@@ -99,14 +99,18 @@ public static partial class LiteAgentSend
             throw;
         }
         var name = outcome.Kind.ToString().ToLowerInvariant();
-        // Proven not sent: withdraw the fresh marker, before the terminal audit so its failure cannot keep one. The reply carries
-        // the id exactly while the marker remains. refused/deliveryFailed is not proof: the receiver returns it after a delivery
-        // fault, when keys may already have been typed.
-        if (correlation is { } id && (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable ||
-            outcome.Kind == LiteKind.Refused && outcome.Code != LiteReceiver.DeliveryFailed))
+        // Proven not sent (off, undeliverable, or a refusal this host made before anything left it): withdraw the fresh marker,
+        // before the terminal audit so its failure cannot keep one. The reply carries the id exactly while the marker remains.
+        // Any receiver refusal may follow typed keys (a delivery fault, a MayHaveBeenSent refusal reported as busy), so it keeps
+        // the marker and reads unconfirmed: never resend. Marker expiry is a follow-up; until then busy refusals leave markers.
+        if (correlation is { } id)
         {
-            try { if (replies!.NotSent(id)) { correlation = null; } }
-            catch (Exception) { }
+            if (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused, NothingSent: true })
+            {
+                try { if (replies!.NotSent(id)) { correlation = null; } }
+                catch (Exception) { }
+            }
+            else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
         }
         AppendTerminal(name);
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation);
