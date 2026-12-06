@@ -61,9 +61,11 @@ public static partial class LiteAgentSend
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
-            throw;
+            // Dispatch may have reached the target; a pipe error would be mistaken for a pre-send refusal.
+            return new LiteSendReply("unconfirmed", "senderError", "");
         }
-        var name = outcome.Kind.ToString().ToLowerInvariant();
+        var name = outcome.Kind == LiteKind.Refused && outcome.Code == LiteReceiver.DeliveryFailed
+            ? "unconfirmed" : outcome.Kind.ToString().ToLowerInvariant();
         AppendTerminal(name);
         return new LiteSendReply(name, outcome.Code, outcome.Request);
 

@@ -84,8 +84,10 @@ never completes the request ([v1-sessions.md, Progress](v1-sessions.md#progress)
 The first request must be `hello`. Every v1 op and event works as on a relay channel,
 served by the same `SessionService` and `UsageService`, except `push.*`: Web Push is for
 devices that reach the host through the relay (`push` is not in hello's capabilities
-here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
-reading for a process inside an agent session ([below](#who-may-manage-the-host)).
+here). Hello's capabilities on the pipe add `host.manage` for the app. An agent process
+gets session reads and usage, plus `agent.send` on Windows hosts with agent credentials.
+This remote-agent capability never grants person-only `session.reply`; dispatch still
+requires an accepted `agent.hello` principal ([below](#who-may-manage-the-host)).
 
 `load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
@@ -536,9 +538,10 @@ target and text hash/byte length. Free-form sender codes are not logged. If this
 returns false or throws, the caller receives
 `refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent`,
 not a successful reply; the host does not resend. A sender exception or cancellation
-is recorded as `unconfirmed` before being rethrown, without logging exception text:
-delivery cannot be established. If that terminal append fails, `auditUnwritable`
-takes precedence over the sender error.
+is recorded and returned as `unconfirmed` with `senderError` and an empty request,
+without logging exception text. Receiver `deliveryFailed` also becomes `unconfirmed`,
+preserving code and request: delivery may have happened; never resend. If that terminal
+append fails, `auditUnwritable` takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
@@ -588,8 +591,22 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
-are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
-are ignored.
+are checked (types, 16 KiB text) before any pipe call. `machine` arguments are ignored.
+
+The .NET stdio server (`agent-bridge-host mcp`) also resolves a non-local
+`reply_to_agent_session` ID through `fleet.find`, then sends once through `agent.send`
+on the same authenticated agent connection. Only one live, matching own-account
+target on another machine is accepted; local node and short aliases resolve locally first.
+Self-machine targets, unknown local machine identity, names, ambiguous, incomplete,
+unverified and offline matches never send. The `agent.send` hello capability exposes this remote path without granting
+`sessions.reply`; local person-only replies remain refused for agents.
+The host enforces C3 same-person scope and writes the calling credential's
+attempt and terminal audit records. Remote text keeps `agent.send`'s 4096-character
+limit. Replies return its `delivered`, `refused`, `undeliverable`, `unconfirmed` or
+`off` outcome plus `code` and `request` when present; `pending`/`queued` are reported
+as `unconfirmed`, never as delivery. A lost send response is also `unconfirmed`:
+never resend or fall back. Remote replies carry no local turn marker (`since`).
+Local replies, reads, launches and stops are unchanged; the Node server stays local.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`
