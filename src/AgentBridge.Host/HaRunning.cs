@@ -44,22 +44,36 @@ public sealed class HaRunning : IAsyncDisposable
         (request, ct) =>
         {
             var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
-            if (policy.Enabled || problem is not null)
+            if ((policy.Enabled || problem is not null) && FleetRefusal(launcher, request, policy, problem) is { } refused)
             {
-                bool FleetRole(string? role) => role is "builder" or "reviewer"
-                    || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
-                if (FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null
-                    || request.Resume is { } resumed && launcher.HasFleetLaunchProvenance(resumed))
-                {
-                    return Task.FromResult(new LaunchResult(LaunchOutcome.Refused,
-                        problem is null ? "Home Assistant fleet launch is disabled; use the native fleet launch route."
-                            : "Home Assistant fleet launch is refused: its native fleet launch policy could not be read.")
-                    { Code = problem is null ? "ha-fleet-launch-disabled" : "ha-fleet-launch-policy-unavailable" });
-                }
+                return Task.FromResult(refused);
             }
             return audit is null ? launcher.LaunchAsync(request, "home-assistant", ct)
                 : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct);
         };
+
+    // The code rides in the reason too: the connector publishes only the reason as Home Assistant's note.
+    static LaunchResult? FleetRefusal(AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, LaunchRequest request,
+        FleetRoleLaunchPolicy policy, string? problem)
+    {
+        bool FleetRole(string? role) => role is "builder" or "reviewer"
+            || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
+        var (why, code) = problem is null
+            ? ("Home Assistant fleet launch is disabled; use the native fleet launch route", "ha-fleet-launch-disabled")
+            : ("Home Assistant fleet launch is refused: its native fleet launch policy could not be read", "ha-fleet-launch-policy-unavailable");
+        var fleet = FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null;
+        if (!fleet && request.Resume is { } resumed)
+        {
+            // Fail closed: a resume whose fleet launch record cannot be read may be a fleet session's.
+            try { fleet = launcher.HasFleetLaunchProvenance(resumed); }
+            catch (Exception)
+            {
+                fleet = true;
+                (why, code) = ("Home Assistant resume is refused: this session's fleet launch record could not be read", "ha-fleet-launch-provenance-unavailable");
+            }
+        }
+        return fleet ? new LaunchResult(LaunchOutcome.Refused, $"{why} ({code}).") { Code = code } : null;
+    }
 
     internal static (FleetRoleLaunchPolicy Policy, string? Problem) ReadRoleLaunch(string folder, Action<string> log)
     {

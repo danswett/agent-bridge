@@ -31,11 +31,35 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         {
             var result = await HaRunning.LaunchDelegate(launcher, audit, () => (Enabled, null))(Request(field, role), CancellationToken.None);
 
-            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-            Assert.Equal("ha-fleet-launch-disabled", result.Code);
+            RefusedAndPublished(result, "ha-fleet-launch-disabled");
             Assert.Contains("native", result.Reason);
             Assert.Equal(0, launcher.Calls);
         }
+    }
+
+    // HaConnector publishes only LaunchNote (the reason) as the card's note and the request's outcome note, never Code.
+    static void RefusedAndPublished(LaunchResult result, string code)
+    {
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal(code, result.Code);
+        Assert.Contains(code, AgentBridge.HomeAssistant.HaConnector.LaunchNote(result), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task An_HA_resume_whose_fleet_provenance_cannot_be_read_is_refused_by_name_before_either_launcher(bool audited, bool unreadablePolicy)
+    {
+        launcher.LookupFails = true;
+        var request = Request() with { Resume = "unrelated-unfinished-launch", Prompt = null };
+        (FleetRoleLaunchPolicy, string?) policy = unreadablePolicy ? (FleetRoleLaunchPolicy.Off, "agents: unreadable") : (Enabled, null);
+
+        var result = await HaRunning.LaunchDelegate(launcher, audited ? new(folder) : null, () => policy)(request, CancellationToken.None);
+
+        RefusedAndPublished(result, "ha-fleet-launch-provenance-unavailable");
+        Assert.Equal(0, launcher.Calls);
     }
 
     [Theory]
@@ -109,8 +133,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
 
         var result = await HaRunning.LaunchDelegate(launcher, new(folder), () => (Enabled, null))(Request("sessionRole", "one-shot"), CancellationToken.None);
 
-        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-        Assert.Equal("ha-fleet-launch-disabled", result.Code);
+        RefusedAndPublished(result, "ha-fleet-launch-disabled");
         Assert.Equal(0, launcher.Calls);
     }
 
@@ -131,8 +154,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
 
         var refused = await launch(Request("sessionRole", "one-shot"), CancellationToken.None);
 
-        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
-        Assert.Equal("ha-fleet-launch-policy-unavailable", refused.Code);
+        RefusedAndPublished(refused, "ha-fleet-launch-policy-unavailable");
         Assert.NotEmpty(problems);
         Assert.Equal(0, launcher.Calls);
         Assert.Equal(LaunchOutcome.Started, (await launch(Request(), CancellationToken.None)).Outcome);
@@ -153,8 +175,11 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         public bool Fleet { get; set; }
         public string? RecordedSessionRole { get; set; }
         public string? RecordedCoordinatorRole { get; set; }
-        public bool HasFleetLaunchProvenance(string session) => session == "recorded-session"
-            && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null || RecordedCoordinatorRole is not null);
+        public bool LookupFails { get; set; }
+        // As LaunchProvenance does for unreadable provenance or any unfinished launch, including an unrelated one.
+        public bool HasFleetLaunchProvenance(string session) => LookupFails
+            ? throw new InvalidOperationException("refused: an unfinished launch has no durable process binding")
+            : session == "recorded-session" && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null || RecordedCoordinatorRole is not null);
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
         {

@@ -124,7 +124,10 @@ before either the audited launcher or its legacy no-audit fallback. The result
 is `refused`, code `ha-fleet-launch-disabled`, with a note directing the caller
 to the native route. Names, prompts and display-only roles are not identity.
 Unreadable or malformed policy refuses identifiable fleet requests with
-`ha-fleet-launch-policy-unavailable` and logs the policy problem. Valid disabled
+`ha-fleet-launch-policy-unavailable` and logs the policy problem. While either
+refusal applies, a resume whose fleet provenance cannot be read is refused with
+`ha-fleet-launch-provenance-unavailable`. Each note Home Assistant shows ends
+with its code. Valid disabled
 policy and non-fleet HA requests retain their existing launch behavior.
 This restriction grants no native authority and enables no native ingress.
 
