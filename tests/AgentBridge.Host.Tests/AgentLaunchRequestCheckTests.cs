@@ -30,6 +30,22 @@ public sealed class AgentLaunchRequestCheckTests
         Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));
 
     [Theory]
+    [InlineData("lead")]
+    [InlineData("builder")]
+    [InlineData("reviewer")]
+    [InlineData("helper")]
+    public void A_claim_with_a_known_display_role_is_allowed(string role) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(
+            Request($"\"claim\":\"assigned-slice\",\"displayRole\":\"{role}\""), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"displayRole\":null")]
+    public void A_claim_without_a_display_role_has_a_named_refusal(string role) =>
+        Assert.Equal("claim requires displayRole", AgentLaunchRequestCheck.Check(
+            Request("\"claim\":\"assigned-slice\"" + role), []));
+
+    [Theory]
     [InlineData("\"claim\":42")]
     [InlineData("\"claim\":\"\"")]
     [InlineData("\"claim\":\"a\\nb\"")]

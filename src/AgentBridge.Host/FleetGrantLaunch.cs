@@ -55,7 +55,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
-            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim }) is not null)
+            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
+                Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
         return input;
     }

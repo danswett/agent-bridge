@@ -208,6 +208,42 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Claim_and_display_role_flags_or_json_submit_the_metadata_once(bool json)
+    {
+        var input = Input with { Claim = "assigned-slice", DisplayRole = "builder" };
+        var launches = 0;
+        var result = await Run(json ? ["fleet", "launch", "--json", "-"]
+            : [.. Flags, "--claim", input.Claim, "--display-role", input.DisplayRole], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(input, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        }, input: JsonSerializer.Serialize(input, ProtocolJson.Options));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_claim_without_a_display_role_refuses_before_contacting_the_host(bool json)
+    {
+        var result = await Run(json ? ["fleet", "launch", "--json", "-"] : [.. Flags, "--claim", "assigned-slice"],
+            (_, _) => throw new Exception("must not connect"),
+            input: JsonSerializer.Serialize(Input with { Claim = "assigned-slice" }, ProtocolJson.Options));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+    }
+
+    [Theory]
     [InlineData("version")]
     [InlineData("permissions")]
     [InlineData("resume")]

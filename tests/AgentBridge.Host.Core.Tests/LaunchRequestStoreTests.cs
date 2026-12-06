@@ -346,6 +346,46 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal(EnqueueStatus.Used, Open().Enqueue("recent", "two").Status);
     }
 
+    [Theory]
+    [InlineData("queued", false)]
+    [InlineData("launched", false)]
+    [InlineData("launched", true)]
+    public void An_older_claim_without_a_display_role_reopens_without_losing_dedupe_evidence(string state, bool expired)
+    {
+        var now = _time.GetUtcNow();
+        var session = state == "launched" ? "\"session\":\"session-a\"," : "";
+        File.WriteAllText(FilePath, $$"""
+            {"version":1,"requests":[
+            {"id":"old","state":"{{state}}","textHash":"{{Hash("one")}}",{{session}}
+             "claim":"assigned-slice","queuedAt":"{{now:o}}","changedAt":"{{now:o}}"}]}
+            """);
+        if (expired) { _time.Advance(LaunchRequestStore.Retention); }
+
+        var store = Open();
+
+        Assert.Equal(expired ? EnqueueStatus.Used : EnqueueStatus.Existing, store.Enqueue("old", "one").Status);
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("old", "different").Status);
+        if (!expired) { Assert.Equal("assigned-slice", store.Get("old")!.Claim); Assert.Null(store.Get("old")!.DisplayRole); }
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "two").Status);
+    }
+
+    [Theory]
+    [InlineData("\"claim\":\"a\\nb\"")]
+    [InlineData("\"claim\":\"assigned-slice\",\"displayRole\":\"unknown\"")]
+    public void Invalid_stored_claim_metadata_still_refuses_without_erasing_evidence(string fields)
+    {
+        var now = _time.GetUtcNow();
+        File.WriteAllText(FilePath, $$"""
+            {"version":1,"requests":[
+            {"id":"old","state":"queued","textHash":"{{Hash("one")}}",{{fields}},
+             "queuedAt":"{{now:o}}","changedAt":"{{now:o}}"}]}
+            """);
+        var before = File.ReadAllBytes(FilePath);
+
+        Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
     [Fact]
     public void At_the_used_id_cap_a_new_id_is_refused_until_the_oldest_are_past_the_age_bound()
     {

@@ -39,7 +39,7 @@ public static partial class LaunchProtocol
 
     // Null when the request can be acted on; otherwise why not, for a refused outcome. Whether
     // the values name something this machine offers is the host's (launch.options).
-    public static string? Check(LaunchRequest launch)
+    public static string? Check(LaunchRequest launch, bool requireClaimDisplayRole = true)
     {
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
@@ -77,6 +77,7 @@ public static partial class LaunchProtocol
         }
         if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
         { return "claim must be 1 to 200 characters without control characters"; }
+        if (requireClaimDisplayRole && launch.Claim is not null && launch.DisplayRole is null) { return "claim requires displayRole"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";

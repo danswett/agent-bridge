@@ -101,7 +101,7 @@ public static class FleetLaunchCommands
                 promptFile = value;
             }
             else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
-                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role")
+                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
