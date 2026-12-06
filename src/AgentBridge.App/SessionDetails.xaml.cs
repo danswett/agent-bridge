@@ -89,6 +89,7 @@ public sealed partial class SessionDetails : UserControl
     }
 
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
+    async void OnSaveFleetName(object sender, RoutedEventArgs e) { if (Card?.FleetName is { } name) { await name.SaveAsync(); } }
     async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }
