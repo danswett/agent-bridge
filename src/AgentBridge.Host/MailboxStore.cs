@@ -66,7 +66,7 @@ internal sealed partial class MailboxStore
     internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)
     {
         // The class comes from the authenticated ingress principal, so an agent is never filed as owner.
-        if (senderClass is not ("owner" or "system" or "agent") || (senderClass == "owner") != item.Sender.Owner ||
+        if (senderClass is not ("owner" or "system" or "agent") || !OwnerMatches(senderClass, item.Sender) ||
             priority is not ("urgent" or "normal" or "fyi") || !SessionId.IsMatch(item.Target))
         { throw new ArgumentException("Mailbox offer lacks its authenticated class or session.", nameof(senderClass)); }
         lock (sessions.GetOrAdd(item.Target, _ => new()))
@@ -97,6 +97,10 @@ internal sealed partial class MailboxStore
             return MailboxAdmission.Queued;
         }
     }
+
+    // The one owner rule, on admission and again on read: only the owner class carries the owner flag, so a blob
+    // altered after admission cannot raise an agent to owner (or lower an owner) before authorization.
+    internal static bool OwnerMatches(string senderClass, DeliverySender sender) => (senderClass == "owner") == sender.Owner;
 
     internal void Commit(string session, IReadOnlyList<MailboxChange> changes)
     {
