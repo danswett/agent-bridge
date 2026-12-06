@@ -17,6 +17,14 @@ public sealed class AgentLaunchRequestCheckTests
     public void A_plain_ask_only_request_is_allowed() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
+    [Theory, InlineData("[]"), InlineData("""["fleet-kusto","fleet-ado"]""")]
+    public void An_agent_session_launch_may_carry_ordered_task_profile_opt_ins(string value) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request("\"agent\":\"agency\",\"mcpProfiles\":" + value), []));
+
+    [Theory, InlineData("\"fleet-ado\""), InlineData("[3]"), InlineData("[null]"), InlineData("""["fleet-ado","fleet-ado"]""")]
+    public void Malformed_task_profile_opt_ins_are_refused(string value) =>
+        Assert.NotNull(AgentLaunchRequestCheck.Check(Request("\"agent\":\"agency\",\"mcpProfiles\":" + value), []));
+
     [Fact]
     public void An_agent_launch_may_name_its_new_sessions_role() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));

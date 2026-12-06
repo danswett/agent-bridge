@@ -41,6 +41,7 @@ public static partial class LaunchProtocol
     // the values name something this machine offers is the host's (launch.options).
     public static string? Check(LaunchRequest launch)
     {
+        if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -49,6 +50,7 @@ public static partial class LaunchProtocol
             if (Encoding.UTF8.GetByteCount(value) > MaxName) { return $"the {name} is longer than {MaxName} bytes"; }
             if (value.Any(char.IsControl)) { return $"the {name} holds control characters"; }
         }
+
         // Model, effort and context reach a command line, so they are refused outright unless
         // they look like what an agent names its own: never a space, a quote or a leading dash.
         foreach (var (name, value) in new[] { ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -121,6 +123,18 @@ public static partial class LaunchProtocol
         return launch.CoordinatorRole is not null || launch.DisplayRole == "lead" ? "endWhenIdle is refused for a lead" : null;
     }
 
+    public static string? CheckMcpProfiles(IReadOnlyList<string>? profiles)
+    {
+        if (profiles is null) { return null; }
+        if (profiles.Count > MaxChoices) { return $"mcpProfiles carries at most {MaxChoices} task profiles"; }
+        if (profiles.Any(p => p is null || Encoding.UTF8.GetByteCount(p) > MaxName || p == "fleet-base" || !FleetProfileName().IsMatch(p)))
+        { return "mcpProfiles must contain fleet task-profile names, not fleet-base"; }
+        return profiles.Distinct(StringComparer.Ordinal).Count() == profiles.Count ? null : "mcpProfiles contains duplicate task profiles";
+    }
+
+    [GeneratedRegex(@"\Afleet-[a-z][a-z0-9-]*\z")]
+    private static partial Regex FleetProfileName();
+
     // The prompt as it reaches the agent: every control character, line breaks included, and
     // the Unicode line and paragraph separators become spaces, and the ends are trimmed. A
     // command line holds one line, and an Enter inside it would submit part of the prompt.
@@ -159,6 +173,8 @@ public sealed record LaunchRequest
     public string? Resume { get; init; }
     public string? FleetName { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
@@ -216,6 +232,8 @@ public sealed record LaunchedWith
     public string? Cwd { get; init; }
     public bool? Worktree { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
