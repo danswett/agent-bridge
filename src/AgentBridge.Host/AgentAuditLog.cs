@@ -269,7 +269,7 @@ public sealed partial class AgentAuditLog
                 try
                 {
                     using var doc = JsonDocument.Parse(raw);
-                    if (doc.RootElement.TryGetProperty("action", out var action) && action.ValueEquals(FleetEndBatch.Op)) { throw new IOException("unanchored batch history"); }
+                    if (BatchRow(doc.RootElement)) { throw new IOException("unanchored batch history"); }
                     if (doc.RootElement.TryGetProperty("previousTailIncomplete", out var incomplete) && incomplete.GetBoolean())
                     { fault = "audit-incomplete"; }
                 }
@@ -561,7 +561,7 @@ public sealed partial class AgentAuditLog
             var folder = Path.Combine(profile, FolderName);
             var fault = HeadFault(folder, launch);
             if (ReadHead(folder, launch) is null && Files(folder, launch).SelectMany(File.ReadLines).Any(raw =>
-                JsonSerializer.Deserialize<JsonElement>(raw, Json) is var row && (row.TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null || row.TryGetProperty("action", out var action) && action.ValueEquals(FleetEndBatch.Op))))
+                JsonSerializer.Deserialize<JsonElement>(raw, Json) is var row && (row.TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null || BatchRow(row))))
             { return "audit-incomplete"; }
             return VerifyProfile(profile, launch, log, chainOnly: true).Intact ? fault
                 : ReadHead(folder, launch) is null ? "audit-incomplete" : "coverage-break";
@@ -761,6 +761,9 @@ public sealed partial class AgentAuditLog
         value = default;
         return false;
     }
+    // The case-insensitive reader keeps the last of duplicate "action" aliases; any alias naming the batch op is batch evidence.
+    static bool BatchRow(JsonElement row) => row.ValueKind == JsonValueKind.Object && row.EnumerateObject().Any(p => p.Name.Equals("action", StringComparison.OrdinalIgnoreCase)
+        && p.Value.ValueKind == JsonValueKind.String && string.Equals(p.Value.GetString(), FleetEndBatch.Op, StringComparison.OrdinalIgnoreCase));
     // Said when it changes, not on every append (Retain runs after each one).
     string? runsSaid;
     void SayOnce(string line)
@@ -786,8 +789,7 @@ public sealed partial class AgentAuditLog
                         {
                             using var doc = JsonDocument.Parse(line);
                             // Batch bindings never expire, including refusals without a single-stop intent.
-                            if (Member(doc.RootElement, "action", out var batch) && batch.GetString() == FleetEndBatch.Op)
-                            { unreadable.Add(name); batchDays.Add(name); }
+                            if (BatchRow(doc.RootElement)) { unreadable.Add(name); batchDays.Add(name); }
                             // The reader's own rules (Web defaults) match property names whatever their letter case, so this does too.
                             if (!Member(doc.RootElement, "gate", out var gate)) { continue; }
                             if (gate.ValueKind != JsonValueKind.Object || !Member(gate, "run", out var id) || !id.TryGetGuid(out var run)) { unreadable.Add(name); continue; }

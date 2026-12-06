@@ -21,10 +21,11 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
         var input = request with { Sessions = request.Sessions.ToArray() };
         FleetEndBatchReceipt Refused(string reason)
         { audit.Say($"fleet end batch refused: {reason}"); return new(input.Request, [], reason); }
+        // A canonical ID and its 16-hex alias resolve to one target, so they count once.
         if (input.Request == Guid.Empty || input.Sessions.Count is < 1 or > 200
-            || input.Sessions.Distinct(StringComparer.Ordinal).Count() != input.Sessions.Count
             || input.Sessions.Any(s => !(FleetSessionId.IsCanonical(s) || input.Grant != Guid.Empty && s is { Length: 16 }
-                && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))))
+                && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+            || input.Sessions.DistinctBy(s => s.Replace("-", "")[..16], StringComparer.Ordinal).Count() != input.Sessions.Count)
         { return Refused("bad-argument"); }
         AgentAuditEntry Entry(string target, string outcome, string reason) =>
             new("local", input.Request.ToString(), principal(caller), caller.Chain, Op, target, outcome, reason);

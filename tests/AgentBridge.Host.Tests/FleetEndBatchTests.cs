@@ -149,11 +149,12 @@ public sealed class FleetEndBatchTests : IDisposable
     }
 
     [Fact]
-    public async Task Duplicates_invalid_ids_and_grantless_derived_ids_are_refused_before_dispatch()
+    public async Task Duplicates_alias_pairs_invalid_ids_and_grantless_derived_ids_are_refused_before_dispatch()
     {
         var request = Request();
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Request = Guid.Empty })).Reason);
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Sessions = [ids[0], ids[0]] })).Reason);
+        Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Sessions = [ids[0], ids[0].Replace("-", "")[..16]] })).Reason);
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Sessions = ["not-a-session"] })).Reason);
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Grant = Guid.Empty, Sessions = [ids[0][..8] + ids[1][..8]] })).Reason);
         Assert.Empty(calls);
@@ -168,6 +169,16 @@ public sealed class FleetEndBatchTests : IDisposable
         Assert.Equal("audit-unavailable", (await Open().HandleAsync(caller, request)).Reason);
         Assert.False(new AgentAuditLog(Folder).Bootstrap());
         Assert.Equal(ids.Length, calls.Count);
+    }
+
+    [Fact]
+    public void An_unanchored_row_whose_differently_cased_action_alias_names_the_batch_is_never_trusted_or_adopted()
+    {
+        Assert.True(new AgentAuditLog(Folder).Append(new("local", "", "agent:fixture", [], "agent.reply", "", "delivered")));
+        var file = Directory.GetFiles(Path.Combine(Folder, AgentAuditLog.FolderName), "agents-*.jsonl").Single();
+        File.WriteAllText(file, File.ReadAllText(file).TrimEnd('\n')[..^1] + $",\"Action\":\"{FleetEndBatch.Op}\"}}\n");
+        Assert.Equal("audit-incomplete", AgentAuditLog.Continuity(Folder, false, _ => { }));
+        Assert.False(new AgentAuditLog(Folder).Bootstrap());
     }
 
     [Fact]
