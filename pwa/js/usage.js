@@ -265,10 +265,10 @@ export const readOn = (entry) => (entry.readBy?.name ? `read on ${entry.readBy.n
 // The same, as facts for a machine's row (#213): { sessions, version, readOnly, held }, each a
 // short phrase or null; the reasons are the host's own words, for a tooltip, never the row.
 export function machineFacts({ sessions = null, hostVersion = null, dev = false, held = null, readOnly = null, registry = null } = {}) {
-  // `registry`: 'live' or 'stale' when the count is the relay's registry copy, which is unsigned until hostSign (#1776).
+  // `registry` ('live' or 'stale': an unsigned relay copy until hostSign, #1776) is said in the count, so its row, tooltip and redraw key carry it.
+  const count = Number.isInteger(sessions) && sessions >= 0 ? `${sessions} session${sessions === 1 ? '' : 's'}` : null;
   return {
-    ...(registry ? { registry: registry === 'stale' ? 'stale, unverified' : 'unverified' } : {}),
-    sessions: Number.isInteger(sessions) && sessions >= 0 ? `${sessions} session${sessions === 1 ? '' : 's'}` : null,
+    sessions: count && registry ? `${count} (${registry === 'stale' ? 'stale, ' : ''}unverified)` : count,
     version: hostVersion ? `${hostVersion}${dev ? ' (dev)' : ''}` : null,
     readOnly: typeof readOnly === 'string' && readOnly ? readOnly : null,
     held: typeof held === 'string' && held ? held : null,

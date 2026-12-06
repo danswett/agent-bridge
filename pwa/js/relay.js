@@ -200,10 +200,10 @@ export class Relay {
   }
 
   // The subscription first, then the get: the get's reply proves the subscription is already in place, so
-  // nothing changes between them unseen. A relay from before the registry ignores both frames.
-  watchRegistry() {
+  // nothing changes between them unseen. A relay from before the registry ignores both frames. subscribe false: the get alone, again.
+  watchRegistry(subscribe = true) {
     if (!this.open) { return; }
-    this.#ws.send(JSON.stringify({ t: 'registry-subscribe' }));
+    if (subscribe) { this.#ws.send(JSON.stringify({ t: 'registry-subscribe' })); }
     this.#ws.send(JSON.stringify({ t: 'registry-get', id: 1 }));
   }
 

@@ -142,6 +142,8 @@ test('watching the registry subscribes first, then gets, and hands registry fram
 
   r.watchRegistry();
   assert.deepEqual(relay.sent.slice(-2), ['registry-subscribe', 'registry-get']);
+  r.watchRegistry(false);
+  assert.deepEqual(relay.sent.slice(-2), ['registry-get', 'registry-get'], 'asking again does not subscribe twice');
   for (const m of [{ t: 'registry', known: [] }, { t: 'registry-changed', machine: 'a', removed: true }]) {
     relay.socket.onmessage({ data: JSON.stringify(m) });
   }

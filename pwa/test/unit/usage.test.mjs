@@ -366,4 +366,7 @@ test('a machine\'s row facts are short phrases, with the read-only and held reas
   assert.deepEqual(machineFacts({ sessions: 1, hostVersion: '0.2.0', held: 'an unrecognised copilot process' }),
     { sessions: '1 session', version: '0.2.0', readOnly: null, held: 'an unrecognised copilot process' });
   assert.deepEqual(machineFacts({}), { sessions: null, version: null, readOnly: null, held: null });
+  // A registry count carries its marker in the count itself, so the row, its tooltip and its redraw key all do.
+  assert.equal(machineFacts({ sessions: 2, registry: 'stale' }).sessions, '2 sessions (stale, unverified)');
+  assert.equal(machineFacts({ sessions: 1, registry: 'live' }).sessions, '1 session (unverified)');
 });

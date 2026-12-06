@@ -61,6 +61,9 @@ export class FleetRegistryView {
     }
   }
 
+  // The socket that said so is gone (connection.js): nothing reads as live until the next get.
+  offline() { for (const e of this.#machines.values()) { e.online = false; } }
+
   snapshot() {
     const wall = this.now();
     const mono = this.mono();
@@ -86,7 +89,7 @@ export class FleetRegistryView {
   #accept(id, e, rec) {
     const at = timeOf(rec, 'at');
     if (!isObject(rec) || rec.machine !== id || typeof rec.epoch !== 'string' || !/^[0-9a-f]{16}$/.test(rec.epoch)
-      || !Number.isSafeInteger(rec.seq) || rec.seq < 1 || at === null || Math.abs(at - this.now()) > LIVE_WINDOW_MS) { return false; }
+      || !Array.isArray(rec.sessions) || !Number.isSafeInteger(rec.seq) || rec.seq < 1 || at === null || Math.abs(at - this.now()) > LIVE_WINDOW_MS) { return false; }
     // Equal is accepted: the relay serves the same snapshot until the host's next heartbeat.
     const old = e.held;
     if (old && (old.epoch === rec.epoch ? rec.seq < old.seq : at <= old.at)) { return false; }

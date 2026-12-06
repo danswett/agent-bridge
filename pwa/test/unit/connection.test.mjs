@@ -484,3 +484,36 @@ test('the registry is watched once per relay socket and its frames build one sna
   assert.deepEqual(conn.registry.snapshot(), []);
   assert.equal(events.length, 2);
 });
+
+const registryPart = (machine, extra = {}, at = new Date().toISOString()) => ({ t: 'registry', machine, name: 'box', online: true, lastSeen: at, record: { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] }, ...extra });
+
+test('a change heard while the get reply arrives outlives that snapshot, unless at or below its watermark', async () => {
+  for (const [revision, left] of [[6, 0], [5, 1]]) {
+    const { conn, relays } = connected();
+    await conn.start();
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', { generation: '0123456789abcdef', revision: 5 }));
+    relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision });
+    relays[0].onRegistry({ t: 'registry', known: [], generation: '0123456789abcdef', revision: 5 });
+    relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision: 5 });
+    assert.equal(conn.registry.snapshot().length, left);
+  }
+});
+
+test('a slow-down refusal of the registry get is logged and asked again later; any other is logged, and a drop leaves nothing live', async (t) => {
+  const { conn, relays } = connected();
+  const logs = [];
+  conn.on('log', (line) => logs.push(line));
+  await conn.start();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  relays[0].onRegistry({ t: 'registry', id: 1, error: 'slow-down' });
+  t.mock.timers.tick(1000);
+  relays[0].onRegistry({ t: 'registry', id: 1, error: 'too-large-for-client-update-needed' });
+  t.mock.timers.tick(60_000);
+  assert.equal(relays[0].watched, 2);
+  assert.match(logs.join('\n'), /slow-down[\s\S]*too-large-for-client-update-needed/);
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+  relays[0].onRegistry({ t: 'registry', known: [] });
+  relays[0].close(1006, 'gone');
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  conn.stop();
+});

@@ -125,3 +125,8 @@ test('a record is verified only when the verifier says so and one it refuses is 
   no.view.applyChanged(no.changed(no.record()));
   assert.deepEqual(no.view.snapshot(), []);
 });
+
+test('a record whose sessions are missing or not a list is refused, so no row reads a count from it', () => {
+  const { view, record, part, known } = setup();
+  for (const sessions of [undefined, null, {}]) { view.applyGet([part({ ...record(), sessions }), known()]); assert.equal(view.snapshot()[0].record, null); }
+});

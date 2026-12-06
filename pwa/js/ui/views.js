@@ -1283,7 +1283,7 @@ function machineHealth(bars) {
 // what a host reports is shown; freshness is not a health diagnosis.
 function machineTile({ name, raw, bars, sessions = [], onSelect, onLaunch, more, expanded = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
-  const running = !raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions;
+  const running = !raw?.sessions ? 'Not reported yet' : raw.sessions === '0 sessions' ? 'No sessions running' : raw.sessions;
   const contents = h('div', { hidden: !expanded },
     sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}` },
       sessions.map((session) => h('li', null, session.title || 'Untitled session'))) : null,
