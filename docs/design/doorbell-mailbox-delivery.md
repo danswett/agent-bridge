@@ -349,6 +349,13 @@ plus at most one doorbell for the rest, instead of 190 typed turns. Handed-off a
 items keep today's rule: never replayed. Turning the setting off routes new messages to typed
 delivery; unread mailbox messages stay readable until read, expired or purged.
 
+#5934 supplies the unwired move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
+#5865 calls it under the setting, reader proof and gate. Items move in typed lane order. An item the
+caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
+contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
+Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
+mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
+
 ## 6. Person-only inbox commands
 
 `agent-bridge-host inbox show|spill|purge|ring --session-id <id> [--sender <id>] [--through m<N>]`
