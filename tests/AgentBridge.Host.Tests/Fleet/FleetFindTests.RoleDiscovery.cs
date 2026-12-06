@@ -2,17 +2,17 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class FleetFindTests
 {
-    [Theory]
+    [WindowsTheory("Fleet reads use Windows credential attribution")]
     [InlineData(Node)]
     [InlineData("1234567890abcdef")]
     [InlineData(Uuid)]
     public async Task Exact_id_lookup_keeps_awaiting_answer_sessions_live_without_weakening_stale_or_ending_fences(string id)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, SessionId: Uuid);
         var result = await Find(Op(DiscoveryMachine("a", row) with { Verified = true }), new { sessionId = id });
         Assert.Equal("awaitingAnswer", result.GetProperty("session").GetProperty("state").GetString());
@@ -90,10 +90,9 @@ public sealed partial class FleetFindTests
         Assert.False(result.TryGetProperty("session", out _));
     }
 
-    [Fact]
+    [WindowsFact("Fleet reads use Windows credential attribution")]
     public async Task Display_role_discovery_without_a_state_filter_keeps_awaiting_answer_candidates()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, DisplayRole: "builder");
         var result = await Find(Op(DiscoveryMachine("a", row)), new { displayRole = "builder" });
         Assert.Equal("awaitingAnswer", Assert.Single(result.GetProperty("candidates").EnumerateArray()).GetProperty("state").GetString());
@@ -166,5 +165,13 @@ public sealed partial class FleetFindTests
             Find(op, new { displayRole = "builder", account = "account-b" }));
         Assert.Contains(missingScope ? "authenticated account scope" : "changed during discovery", error.Message);
         Assert.Equal(1, roster.Reads);
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
     }
 }
