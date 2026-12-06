@@ -2,8 +2,10 @@ using System.Reflection;
 using System.Xml.Linq;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
+using AgentBridge.Transport;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
 public sealed class FeedbackDialogTests
@@ -20,6 +22,25 @@ public sealed class FeedbackDialogTests
         BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException()))], null)!;
     static object? Read(object view, string name) => Dialog.Value.GetProperty(name)!.GetValue(view);
     static void Act(object view, string name) => Dialog.Value.GetMethod(name)!.Invoke(view, null);
+
+    [Fact]
+    public void The_apps_feedback_sender_uses_a_client_that_disables_redirects_and_cookies()
+    {
+        var app = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "App.xaml.cs"))).GetRoot();
+        var field = app.DescendantNodes().OfType<FieldDeclarationSyntax>()
+            .Single(f => f.Declaration.Variables.Any(v => v.Identifier.ValueText == "feedbackHttp"));
+        var factory = app.DescendantNodes().OfType<ObjectCreationExpressionSyntax>()
+            .Single(e => e.Type.ToString() == "FeedbackSenderFactory");
+        Assert.Equal("feedbackHttp", factory.ArgumentList!.Arguments[2].Expression.ToString());
+        var probe = Compile("FeedbackHttpProbe",
+            "using System.Net.Http; using AgentBridge.Transport; public class FeedbackHttpProbe { " +
+            field + " public HttpClient Client => feedbackHttp; }").GetType("FeedbackHttpProbe")!;
+        using var client = (HttpClient)probe.GetProperty("Client")!.GetValue(Activator.CreateInstance(probe))!;
+        var handler = Assert.IsType<SocketsHttpHandler>(typeof(HttpMessageInvoker)
+            .GetField("_handler", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client));
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.False(handler.UseCookies);
+    }
 
     [Fact]
     public void Unavailable_dialog_neither_gathers_nor_offers_to_send()
@@ -106,18 +127,21 @@ public sealed class FeedbackDialogTests
                 _ => new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch) });
         }
     }
-    static Type Compile()
+    static Type Compile() => Compile("FeedbackDialogProbe",
+        File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml.cs")), Stubs)
+        .GetType("AgentBridge.App.FeedbackDialog")!;
+    static Assembly Compile(string name, params string[] sources)
     {
         var refs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
-            .Append(typeof(FeedbackSendViewModel).Assembly.Location).Distinct().Select(p => MetadataReference.CreateFromFile(p));
-        var compilation = CSharpCompilation.Create("FeedbackDialogProbe", [
-            CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml.cs"))),
-            CSharpSyntaxTree.ParseText(Stubs), CSharpSyntaxTree.ParseText("global using System; global using System.IO; global using System.Threading.Tasks;")],
+            .Append(typeof(FeedbackSendViewModel).Assembly.Location).Append(typeof(BlobHttp).Assembly.Location)
+            .Distinct().Select(p => MetadataReference.CreateFromFile(p));
+        var compilation = CSharpCompilation.Create(name,
+            sources.Append("global using System; global using System.IO; global using System.Threading.Tasks;").Select(s => CSharpSyntaxTree.ParseText(s)),
             refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         using var output = new MemoryStream();
         var result = compilation.Emit(output);
         Assert.True(result.Success, string.Join("\n", result.Diagnostics));
-        return Assembly.Load(output.ToArray()).GetType("AgentBridge.App.FeedbackDialog")!;
+        return Assembly.Load(output.ToArray());
     }
     const string Stubs = """
         namespace Microsoft.UI.Xaml {

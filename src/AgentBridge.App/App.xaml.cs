@@ -35,7 +35,7 @@ public partial class App : Application
     RegisteredWaitHandle? showWait;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
-    readonly HttpClient feedbackHttp = new();
+    readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
 
     internal App(AppOptions options, SingleInstance single, bool installed)
     {
