@@ -40,20 +40,26 @@ public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster,
     async Task<RelayMessageTargetResolution> TryResolveAsync(string account, string? requestedAccount,
         string? host, string? session, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(account) || (host is not null && !Wire.IsDeviceId(host)) || !IsSession(session) ||
-            (requestedAccount is not null && string.IsNullOrWhiteSpace(requestedAccount)))
+        if (!RelayTargetKeyStore.Account(account) || (host is not null && !Wire.IsDeviceId(host)) || !IsSession(session) ||
+            (requestedAccount is not null && !RelayTargetKeyStore.Account(requestedAccount)))
         { return Fail(RelayMessageTargetProblem.BadRequest); }
         if (requestedAccount is not null && requestedAccount != account) { return Fail(RelayMessageTargetProblem.OtherAccount); }
         ct.ThrowIfCancellationRequested();
         IReadOnlyList<RelayMessageTargetEntry> rows;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(Deadline);
-        try { rows = await roster.EntriesAsync(account, deadline.Token).WaitAsync(deadline.Token); }
+        try
+        {
+            rows = await roster.EntriesAsync(account, deadline.Token).WaitAsync(deadline.Token);
+            // A synchronous read returns a completed task, which WaitAsync never checks against the token.
+            deadline.Token.ThrowIfCancellationRequested();
+        }
         catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or TimeoutException or
             InvalidDataException or HttpRequestException or Azure.RequestFailedException or
             Azure.Identity.AuthenticationFailedException or OperationCanceledException)
         { return Fail(RelayMessageTargetProblem.Unavailable); }
-        var listed = rows.Where(row => row is not null && row.Host is not null && Wire.IsDeviceId(row.Host) &&
+        var listed = rows.Where(row => row is not null && RelayTargetKeyStore.Account(row.Account) &&
+                row.Host is not null && Wire.IsDeviceId(row.Host) &&
                 IsSession(row.Session) && row.Session == session &&
                 (host is null || string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase)))
             .ToList();

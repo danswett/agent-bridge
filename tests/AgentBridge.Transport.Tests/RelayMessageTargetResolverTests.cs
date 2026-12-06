@@ -10,12 +10,14 @@ public class RelayMessageTargetResolverTests
 
     internal sealed class FakeRoster(params RelayMessageTargetEntry[] entries) : IRelayMessageTargetRoster
     {
+        public RelayMessageTargetEntry[] Entries = entries;
+        public Action? During;
         public bool Fail;
         public int Reads;
         public Task<IReadOnlyList<RelayMessageTargetEntry>> EntriesAsync(string account, CancellationToken ct)
         {
-            Reads++;
-            return Fail ? throw new IOException() : Task.FromResult<IReadOnlyList<RelayMessageTargetEntry>>(entries);
+            Reads++; During?.Invoke();
+            return Fail ? throw new IOException() : Task.FromResult<IReadOnlyList<RelayMessageTargetEntry>>(Entries);
         }
     }
 
@@ -76,9 +78,35 @@ public class RelayMessageTargetResolverTests
     [Fact]
     public async Task Malformed_roster_rows_are_never_candidates()
     {
-        var roster = new FakeRoster(new("7", "not-a-host", "s1"), new("7", A, ""), new("7", B, new string('s', 257)));
+        var roster = new FakeRoster(new("7", "not-a-host", "s1"), new("7", A, ""), new("7", B, new string('s', 257)),
+            new(null!, A, "s3"), new("", A, "s3"), new("x8", B, "s3"), new("08", B, "s3"));
         Assert.Equal(RelayMessageTargetProblem.Unknown, (await Resolve(roster, null, "s1")).Problem);
         Assert.Equal(RelayMessageTargetProblem.Unknown, (await Resolve(roster, B, new string('s', 256))).Problem);
+        Assert.Equal(RelayMessageTargetProblem.Unknown, (await Resolve(roster, null, "s3")).Problem);
+    }
+
+    [Theory]
+    [InlineData("7", "not-an-account")]
+    [InlineData("7", "7\n")]
+    [InlineData("7", "07")]
+    [InlineData("not-an-account", null)]
+    [InlineData("7\n", "7\n")]
+    public async Task A_malformed_authenticated_or_requested_account_is_refused_without_reading_the_roster(
+        string account, string? requested)
+    {
+        var roster = new FakeRoster(new RelayMessageTargetEntry(account, A, "s1"));
+        var resolved = await Resolver(roster).ResolveAsync(account, requested, A, "s1");
+        Assert.Equal((RelayMessageTargetProblem.BadRequest, 0), (resolved.Problem, roster.Reads));
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_during_a_synchronous_roster_read_propagates_rather_than_resolving()
+    {
+        using var caller = new CancellationTokenSource();
+        var roster = new FakeRoster(new RelayMessageTargetEntry("7", A, "s1")) { During = caller.Cancel };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Resolver(roster).ResolveAsync("7", null, A, "s1", caller.Token));
+        Assert.Equal(1, roster.Reads);
     }
 
     [Theory]

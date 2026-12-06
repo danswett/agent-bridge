@@ -106,6 +106,28 @@ public class RelayMessageQueueTests
         Assert.Equal(2, store.Inner.Writes);
     }
 
+    [Fact]
+    public async Task Racing_hostless_accepts_resolved_to_two_hosts_bind_the_request_to_one_host_and_one_entry()
+    {
+        var store = new RaceStore(); var offer = Offer();
+        var results = await Task.WhenAll(Queue(store).AcceptHostlessAsync("7", Host, offer),
+            Queue(store).AcceptHostlessAsync("7", Sender.ToUpperInvariant(), offer));
+        Assert.Equal(results[0], results[1]);
+        Assert.Equal((1, 1), (store.Inner.Writes, store.RejectedWrites));
+        Assert.Single((await Queue(store).PendingAsync("7", Host)).Concat(await Queue(store).PendingAsync("7", Sender)));
+        Assert.Equal(results[0], await Queue(store).AcceptHostlessAsync("7", Host, offer));
+        await Code("request-conflict", () => Queue(store).AcceptHostlessAsync("7", Sender, offer with { Capsule = [9] }));
+        var other = results[0].Host == Host ? Sender : Host;
+        await Code("request-conflict", () => Queue(store).BoundAsync("7", offer with { Capsule = [9] }));
+        await Assert.ThrowsAsync<ArgumentException>(() => Queue(store).BoundAsync("7", offer with { Capsule = [] }));
+        Assert.Null(await Queue(store).BoundAsync("7", offer with { Principal = "other" }));
+        await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("7\n" + results[0].Host))), [1], null, default);
+        await Code("migration-required", () => Queue(store).BoundAsync("7", offer));
+        await Code("migration-required", () => Queue(store).AcceptHostlessAsync("7", other, offer));
+        Assert.Equal("queued", (await Queue(store).AcceptAsync("7", other, offer)).State);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

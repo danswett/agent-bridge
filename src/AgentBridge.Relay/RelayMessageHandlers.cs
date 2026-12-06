@@ -52,19 +52,29 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
                         capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
                     { throw new RelayQueueException("bad-request"); }
-                    if (resolve)
+                    if (resolve && (NotText(message, "host") || NotText(message, "account")))
+                    { throw new RelayQueueException("bad-request"); }
+                    var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
+                        session!, Convert.FromBase64String(capsule));
+                    if (!resolve) { receipt = await queue.AcceptAsync(peer.Account, host!, offer, lifetime.Token); }
+                    else
                     {
-                        if (NotText(message, "host") || NotText(message, "account")) { throw new RelayQueueException("bad-request"); }
                         // Queue only the trusted roster's single match; failures never fall back to the named host.
                         var resolved = await targets!.ResolveAsync(peer.Account, Text(message, "account"), target,
                             session, lifetime.Token);
-                        if (resolved.Code is { } code) { throw new RelayQueueException(code); }
-                        (host, session) = (resolved.Host, resolved.Session);
+                        // A host-less retry keeps the host its request was first bound to, even after the session moves.
+                        if (target is null && resolved.Problem is RelayMessageTargetProblem.Unknown or
+                                RelayMessageTargetProblem.Ambiguous or RelayMessageTargetProblem.Unavailable &&
+                            await queue.BoundAsync(peer.Account, offer, lifetime.Token) is { } bound)
+                        { (host, receipt) = bound; }
+                        else if (resolved.Code is { } code) { throw new RelayQueueException(code); }
+                        else if (target is null)
+                        {
+                            host = resolved.Host!;
+                            (host, receipt) = await queue.AcceptHostlessAsync(peer.Account, host, offer, lifetime.Token);
+                        }
+                        else { host = resolved.Host!; receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
                     }
-                    if (host is null || string.IsNullOrWhiteSpace(session)) { throw new RelayQueueException("bad-request"); }
-                    var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
-                        session, Convert.FromBase64String(capsule));
-                    receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token);
                 }
                 else if (type == "message-ack")
                 {

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -30,18 +31,53 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null);
     sealed record Document(int Version, List<Entry> Entries);
 
-    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default)
+    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default) =>
+        AcceptCore(account, host, offer, null, ct);
+
+    // A host-less put binds its request to the first host that accepted it, atomically with acceptance, so a retry
+    // after the session moves returns that host's receipt rather than queueing the request in a second mailbox.
+    public async Task<(string Host, Receipt Receipt)> AcceptHostlessAsync(string account, string host, Offer offer,
+        CancellationToken ct = default)
+    {
+        var bound = new StrongBox<string>();
+        var receipt = await AcceptCore(account, host, offer, bound, ct);
+        if (bound.Value != host.ToLowerInvariant()) { await RunAsync(t => CheckLegacyAsync(account, bound.Value!, t), ct); }
+        return (bound.Value!, receipt);
+    }
+
+    // Read-only: the host and receipt a host-less request is already bound to, for a retry the roster can no longer resolve.
+    public Task<(string Host, Receipt Receipt)?> BoundAsync(string account, Offer offer, CancellationToken ct = default)
+    {
+        var (bind, _, digest) = Prepare(offer);
+        return RunAsync<(string Host, Receipt Receipt)?>(async token =>
+        {
+            var (_, document) = await ReadAsync(Name(account), token);
+            if (document.Entries.Find(e => Binds(e, bind)) is not { } e) { return null; }
+            if (e.Digest != digest) { throw new RelayQueueException("request-conflict"); }
+            await CheckLegacyAsync(account, e.TargetHost, token);
+            return (e.TargetHost, ReceiptFor(e));
+        }, ct);
+    }
+
+    static (Offer Offer, byte[] Capsule, string Digest) Prepare(Offer offer)
     {
         ArgumentNullException.ThrowIfNull(offer);
         if (offer.Request == Guid.Empty || !Wire.IsDeviceId(offer.SenderHost) ||
             !Text(offer.Principal) || !Text(offer.Session) || offer.Capsule is not { Length: > 0 and <= MaxCapsuleBytes })
         { throw new ArgumentException("Invalid relay message offer.", nameof(offer)); }
-        offer = offer with { SenderHost = offer.SenderHost.ToLowerInvariant() };
         var capsule = offer.Capsule.ToArray();
-        var digest = Convert.ToHexString(SHA256.HashData(capsule));
+        return (offer with { SenderHost = offer.SenderHost.ToLowerInvariant() }, capsule,
+            Convert.ToHexString(SHA256.HashData(capsule)));
+    }
+
+    Task<Receipt> AcceptCore(string account, string host, Offer offer, StrongBox<string>? bound, CancellationToken ct)
+    {
+        (offer, var capsule, var digest) = Prepare(offer);
         return ChangeAsync(account, host, entries =>
         {
-            var target = entries.Where(e => e.TargetHost == host.ToLowerInvariant()).ToList();
+            var mailbox = (bound is null ? null : entries.Find(e => Binds(e, offer))?.TargetHost) ?? host.ToLowerInvariant();
+            if (bound is not null) { bound.Value = mailbox; }
+            var target = entries.Where(e => e.TargetHost == mailbox).ToList();
             if (target.Find(e => e.Request == offer.Request) is { } prior)
             {
                 if (prior.SenderHost != offer.SenderHost || prior.Principal != offer.Principal ||
@@ -52,12 +88,15 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             if (target.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
             CheckAdmissionBounds(target, offer);
             CheckAccountBounds(entries, offer);
-            entries.Add(new(offer.Request, host.ToLowerInvariant(), offer.SenderHost, offer.Principal, offer.Session,
+            entries.Add(new(offer.Request, mailbox, offer.SenderHost, offer.Principal, offer.Session,
                 digest, capsule, clock.GetUtcNow(), Queued));
             return (new Receipt(offer.Request, Queued), true);
         }, ct);
     }
 
+    static bool Binds(Entry e, Offer offer) => e.Request == offer.Request &&
+        string.Equals(e.SenderHost, offer.SenderHost, StringComparison.OrdinalIgnoreCase) &&
+        e.Principal == offer.Principal && e.Session == offer.Session;
     // At most the oldest unacknowledged offer of each session; a reconnect reads the same heads.
     public Task<IReadOnlyList<Delivery>> PendingAsync(string account, string host, CancellationToken ct = default) =>
         RunAsync(async token =>
@@ -171,11 +210,16 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     async Task<(StoredRoster? Stored, Document Document)> ReadMailboxAsync(string account, string host, CancellationToken ct)
     {
         var name = Name(account, host);
+        await CheckLegacyAsync(account, host, ct);
+        return await ReadAsync(name, ct);
+    }
+
+    async Task<bool> CheckLegacyAsync(string account, string host, CancellationToken ct)
+    {
         // Never mistake an earlier inert mailbox's accepted custody for an unknown request.
         var legacy = "messages/v1/" + Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(account + "\n" + host.ToLowerInvariant())));
-        if (await store.ReadAsync(legacy, ct) is not null) { throw new RelayQueueException("migration-required"); }
-        return await ReadAsync(name, ct);
+        return await store.ReadAsync(legacy, ct) is null ? true : throw new RelayQueueException("migration-required");
     }
 
     async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
@@ -197,9 +241,12 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     static bool Text(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 256;
-    static string Name(string account, string host)
+    static string Name(string account, string host) => Wire.IsDeviceId(host) ? Name(account) :
+        throw new ArgumentException("Invalid relay message mailbox.");
+
+    static string Name(string account)
     {
-        if (account is not { Length: > 0 and <= 20 } || account.Any(c => c is < '0' or > '9') || !Wire.IsDeviceId(host))
+        if (account is not { Length: > 0 and <= 20 } || account.Any(c => c is < '0' or > '9'))
         { throw new ArgumentException("Invalid relay message mailbox."); }
         return "messages/v2/" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(account)));
     }

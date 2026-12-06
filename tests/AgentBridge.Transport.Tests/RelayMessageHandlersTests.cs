@@ -374,6 +374,31 @@ public class RelayMessageHandlersTests
         Assert.Equal("a", Assert.Single(await Queue(store).PendingAsync("7", Host)).Message.Session);
     }
 
+    [Fact]
+    public async Task A_hostless_put_retried_after_its_session_moves_or_ends_returns_the_original_host_and_receipt()
+    {
+        const string Moved = "cccccccccccccccccccccccccccccccc";
+        var store = new Store(); var peer = new Peer(Sender); var request = Guid.NewGuid();
+        var roster = new RelayMessageTargetResolverTests.FakeRoster(new RelayMessageTargetEntry("7", Host, "a"));
+        Task Send(string capsule = "AQID", Guid? id = null) => new RelayMessageHandlers(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance,
+            targets: RelayMessageTargetResolverTests.Resolver(roster)).HandleAsync(JsonSerializer.SerializeToElement(
+            new { t = "message-put", request = id ?? request, session = "a", principal = "principal", capsule }));
+        await Send();
+        roster.Entries = [new("7", Moved, "a")]; await Send();
+        roster.Entries = []; await Send();
+        Assert.All(peer.Replies, reply => Assert.Equal((Host, "queued", null),
+            (reply.GetProperty("host").GetString(), reply.GetProperty("state").GetString(), reply.GetProperty("error").GetString())));
+        await Send("CQ=="); await Send("");
+        Assert.Equal(["request-conflict", "bad-request"], peer.Replies.Skip(3).Select(r => r.GetProperty("error").GetString()));
+        Assert.Single(await Queue(store).PendingAsync("7", Host));
+        Assert.Empty(await Queue(store).PendingAsync("7", Moved));
+        await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("7\n" + Moved))), [1], null, default);
+        roster.Entries = [new("7", Moved, "a")]; await Send(id: Guid.NewGuid());
+        Assert.Equal((Moved, "migration-required"),
+            (peer.Replies.Last().GetProperty("host").GetString(), Error(peer)));
+    }
+
     sealed class Peer(string device) : IRelayMessagePeer
     {
         public string Account => "7";
