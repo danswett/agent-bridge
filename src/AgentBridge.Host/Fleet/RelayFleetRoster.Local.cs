@@ -155,6 +155,9 @@ public sealed partial class RelayFleetRoster
         Check();
         var members = signedRoster?.Invoke() is { } roster ? Hosts(roster) : null;
         var now = clock.GetUtcNow();
+        bool Expired(FleetMachine m) => m.ExpiredRead || m.Online && m.HasRegistryRecord &&
+            (view!.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
+                || m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow);
         var selected = id is null ? view!.Machines : view!.Index.Find(id, machine).ToImmutableArray();
         var machines = selected.Where(m => members?.Contains(m.Id) != false).Select(m =>
             view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
@@ -165,7 +168,7 @@ public sealed partial class RelayFleetRoster
         if (id is null || !machines.Any(m => m.Online && m.Sessions.Any(s => FleetSessionMatch.Matches(s, id))))
         {
             if (machines.Any(m => m.Online && m.Truncated)) { attempt.Fail(RosterReadMiss.Truncated); }
-            else if (machines.Any(m => m.ExpiredRead) || view!.Machines.Any(m => m.ExpiredRead && (machine is null || m.Id == machine)))
+            else if (view!.Machines.Any(m => members?.Contains(m.Id) != false && (machine is null || m.Id == machine) && Expired(m)))
             { attempt.Fail(RosterReadMiss.Stale); }
         }
         return Task.FromResult(new FleetRosterSnapshot(current.AccountId, machines)
@@ -175,9 +178,13 @@ public sealed partial class RelayFleetRoster
                 lock (accountGate)
                 {
                     Check();
-                    var final = signedRoster?.Invoke() is { } verified ? Hosts(verified) : null;
-                    if (members is null ? final is not null : final is null || !members.SetEquals(final))
-                    { Refuse(RosterReadMiss.MembershipChanged, "refused: fleet membership changed during lookup"); }
+                    try
+                    {
+                        var final = signedRoster?.Invoke() is { } verified ? Hosts(verified) : null;
+                        if (members is null ? final is not null : final is null || !members.SetEquals(final))
+                        { Refuse(RosterReadMiss.MembershipChanged, "refused: fleet membership changed during lookup"); }
+                    }
+                    catch (InvalidOperationException) { attempt.Fail(RosterReadMiss.MembershipChanged); throw; }
                     return build();
                 }
             },

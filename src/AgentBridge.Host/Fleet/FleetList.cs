@@ -135,7 +135,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         lock (cache)
         {
             if (relay is { } previous) { previous.RegistryChanged -= Refresh; previous.PresenceChanged -= PresenceUpdated; }
-            cache.Clear(); removed.Clear(); previousRegistry = null; Volatile.Write(ref published, null); connectionEpoch++;
+            cache.Clear(); removed.Clear(); previousRegistry = null; publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
             Volatile.Write(ref relay, connection);
             if (connection is not null) { connection.RegistryChanged += Refresh; connection.PresenceChanged += PresenceUpdated; }
         }

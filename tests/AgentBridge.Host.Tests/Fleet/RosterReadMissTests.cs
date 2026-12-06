@@ -6,10 +6,10 @@ using Xunit;
 public sealed class RosterReadMissTests
 {
     static readonly DateTimeOffset Now = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
-    static JsonElement Frame(bool truncated = false, string machine = "M", string node = "agent_bridge_aaaaaaaaaaaaaaaa") => JsonSerializer.SerializeToElement(new
+    static JsonElement Frame(bool truncated = false, string machine = "M", string node = "agent_bridge_aaaaaaaaaaaaaaaa", DateTimeOffset? at = null) => JsonSerializer.SerializeToElement(new
     {
         machine, online = true,
-        record = new { epoch = "0123456789abcdef", seq = 1, at = Now, truncated,
+        record = new { epoch = "0123456789abcdef", seq = 1, at = at ?? Now, truncated,
             sessions = new[] { new { node, state = "idle", since = Now } } },
     });
 
@@ -58,6 +58,8 @@ public sealed class RosterReadMissTests
             : await reader.ReadScopedAsync(default);
         Assert.Single(snapshot.Machines);
         Assert.True((bool)snapshot.CompleteRead(() => true));
+        Assert.Throws<InvalidOperationException>(() => snapshot.CompleteRead(() => throw new InvalidOperationException("consumer failure")));
+        Assert.Equal(0, reader.ReadMetrics.Snapshot.Misses);
         reader.AttachRegistry(null);
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
         Assert.Equal("roster read miss read=2 cause=disconnected", Assert.Single(logs));
@@ -84,18 +86,22 @@ public sealed class RosterReadMissTests
         Assert.Equal(1, reader.ReadMetrics.Snapshot.Misses);
     }
 
-    [Fact]
-    public async Task A_late_completion_refusal_converts_the_same_read_to_a_miss_only_once()
+    [Theory]
+    [InlineData(false, "connection_changed")]
+    [InlineData(true, "membership_changed")]
+    public async Task A_late_completion_refusal_converts_the_same_read_to_a_miss_only_once(bool pinFailure, string cause)
     {
         var logs = new List<string>();
-        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now), log: logs.Add);
+        var refused = false;
+        var reader = new RelayFleetRoster(() => refused ? throw new InvalidOperationException("private pin failure") : null,
+            time: new FakeTimeProvider(Now), log: logs.Add);
         reader.AttachRegistry(new LocalFleetRegistryTests.Connection
         { RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]) });
         var snapshot = await reader.ReadScopedAsync(default);
-        reader.AttachRegistry(null);
+        if (pinFailure) { refused = true; } else { reader.AttachRegistry(null); }
         Assert.Throws<InvalidOperationException>(() => snapshot.CompleteRead(() => true));
         Assert.Throws<InvalidOperationException>(() => snapshot.CompleteRead(() => true));
-        Assert.Equal("roster read miss read=1 cause=connection_changed", Assert.Single(logs));
+        Assert.Equal($"roster read miss read=1 cause={cause}", Assert.Single(logs));
         Assert.Equal(1, reader.ReadMetrics.Snapshot.Reads);
         Assert.Equal(1, reader.ReadMetrics.Snapshot.Misses);
     }
@@ -150,6 +156,21 @@ public sealed class RosterReadMissTests
     }
 
     [Fact]
+    public async Task An_expired_peer_does_not_charge_a_positive_exact_match()
+    {
+        var logs = new List<string>();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now), log: logs.Add);
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame(at: Now.AddSeconds(-61)), Frame(machine: "B", node: "agent_bridge_bbbbbbbbbbbbbbbb")]),
+            Snapshot = new([new("M", "M", "host", Now), new("B", "B", "host", Now)], []),
+        });
+        Assert.Single((await reader.ReadForIdAsync("bbbbbbbbbbbbbbbb", null, default)).Machines);
+        Assert.Equal(0, reader.ReadMetrics.Snapshot.Misses);
+        Assert.Empty(logs);
+    }
+
+    [Fact]
     public async Task Expiry_during_publication_is_charged_but_ordinary_offline_truncated_history_is_not()
     {
         var time = new FakeTimeProvider(Now.AddSeconds(61));
@@ -179,6 +200,38 @@ public sealed class RosterReadMissTests
             { machine = "M", name = "private", online = "secret", record = new { sessions = Array.Empty<object>() } })]) });
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
         Assert.Equal("roster read miss read=1 cause=invalid_record", Assert.Single(logs));
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = null });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
+        Assert.Equal("roster read miss read=2 cause=unavailable", logs[1]);
+    }
+
+    [Theory]
+    [InlineData(null, false, false, 1, 61)]
+    [InlineData("M", false, false, 1, 61)]
+    [InlineData("B", false, false, 0, 61)]
+    [InlineData(null, true, false, 0, 61)]
+    [InlineData(null, true, true, 0, 61)]
+    [InlineData(null, false, true, 1, 61)]
+    [InlineData(null, false, false, 1, 86401)]
+    public async Task Absent_ids_charge_only_expiry_in_the_current_membership_and_machine_scope(string? machine, bool exclude, bool expiredAtPublication, int misses, int seconds)
+    {
+        var time = new FakeTimeProvider(expiredAtPublication ? Now.AddSeconds(61) : Now);
+        var logs = new List<string>();
+        AgentBridge.Roster.RosterVerifier? membership = null;
+        var reader = new RelayFleetRoster(() => membership, time: time, log: logs.Add);
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]) });
+        if (exclude)
+        {
+            var world = new World();
+            world.Genesis("P");
+            membership = new(world.AccountId, world.GenerationId, () => world.Now);
+            world.Feed(membership, "G");
+        }
+        if (!expiredAtPublication) { time.Advance(TimeSpan.FromSeconds(seconds)); }
+        Assert.Empty((await reader.ReadForIdAsync("bbbbbbbbbbbbbbbb", machine, default)).Machines);
+        Assert.Equal(misses, reader.ReadMetrics.Snapshot.Misses);
+        Assert.Equal(misses, logs.Count);
+        if (misses != 0) { Assert.Equal("roster read miss read=1 cause=stale", Assert.Single(logs)); }
     }
 
     [Fact]

@@ -146,6 +146,9 @@ read failure, truncation and expiry. A late completion-fence refusal charges the
 original read at most once. Existing returned rows and refusal behavior stay intact;
 ordinary offline/known-only rows and absence from a complete, unexpired view are
 not read failures. An incomplete peer never charges a positive exact-ID match.
+Miss causes reset on connection attachment. Absent-ID expiry checks use current
+membership, machine scope and freshness; pin refusals charge the original read,
+but consumer result-building failures do not.
 
 `RosterSloMeasurements` uses the same counter and five-nines budget arithmetic.
 Zero observations are unknown, not a passing SLO; at 100,000 reads one miss
