@@ -54,11 +54,13 @@ public static class HostConfigFile
         using var held = Lock(folder);
         var path = Path.Combine(folder, HostSettings.FileName);
         JsonObject root;
+        string? original = null;
         if (File.Exists(path))
         {
             try
             {
-                root = JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
+                original = File.ReadAllText(path);
+                root = JsonNode.Parse(original, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
                     ?? throw new InvalidOperationException($"{path} is not a JSON object; fix it by hand first");
             }
             catch (JsonException e) { throw new InvalidOperationException($"{path} is not valid JSON ({e.Message}); fix it by hand first"); }
@@ -123,6 +125,10 @@ public static class HostConfigFile
         }
         if (fleetRoleLaunch is not null)
         {
+            // Checked again under the lease: another writer may have saved an invalid policy after the
+            // caller read the file, and replacing it would turn that refusal into a success.
+            if (original is not null && HostSettings.Parse(original, path) is var (saved, problem) && (problem is not null || saved.AgentsProblems.Count != 0))
+            { throw new InvalidOperationException("refused: fix the host configuration before changing role launch settings"); }
             if (root["agents"] is not JsonObject agents)
             {
                 if (root.ContainsKey("agents")) { throw new InvalidOperationException("refused: agents must be an object"); }

@@ -6,6 +6,8 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
+// Each case serves a real pipe (a Unix socket off Windows), so it stays out of ring 0.
+[Trait("Category", "Network")]
 public sealed class FleetRoleLaunchSettingsTests : IAsyncLifetime
 {
     const string Op = "host.agents.fleetRoleLaunch";
@@ -186,6 +188,17 @@ public sealed class FleetRoleLaunchSettingsTests : IAsyncLifetime
             await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(Op, Change(Policy.Replace("true", "false", StringComparison.Ordinal))));
         }
         Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData("""{"agents":{"fleetRoleLaunch":{}}}""")]
+    [InlineData("""{"agents":{"fleetRoleLaunch":{"enabled":true,"livePerMachine":0,"launchesPerCallerPerHour":3,"leadRoles":["Chief"]}}}""")]
+    public void An_invalid_policy_saved_after_the_caller_checked_is_refused_under_the_lease_not_overwritten(string text)
+    {
+        File.WriteAllText(Config, text);
+        var policy = FleetRoleLaunchPolicy.Read(JsonSerializer.Deserialize<JsonElement>(Policy), []);
+        Assert.Throws<InvalidOperationException>(() => HostConfigFile.Patch(folder, null, null, fleetRoleLaunch: policy));
+        Assert.Equal(text, File.ReadAllText(Config));
     }
 
     [Fact]
