@@ -170,6 +170,41 @@ public sealed class MergeStallAlarmTests
     }
 
     [Fact]
+    public void A_warning_is_claimed_only_after_the_replacement_is_durably_committed()
+    {
+        using var files = new Scratch(); var targets = new List<string>(); var commitFails = false;
+        var store = new FileAlarmStateStore(files.State, (temporary, target) =>
+        {
+            Assert.Equal(files.Root, Path.GetDirectoryName(temporary));
+            targets.Add(target);
+            File.Move(temporary, target, overwrite: true);
+            if (commitFails) throw new IOException("directory commit failed");
+        });
+        Assert.True(new MergeStallAlarm(store, new Clock()).Evaluate(Repo, true, Start.AddHours(-2)).Warn);
+        Assert.Equal([Path.GetFullPath(files.State)], targets);
+        commitFails = true;
+        var later = new Clock { Now = Start.AddHours(2) };
+        Assert.Throws<IOException>(() => new MergeStallAlarm(store, later).Evaluate(Repo, true, null));
+        Assert.Equal(2, targets.Count);
+        Assert.Empty(Directory.GetFiles(files.Root, "*.tmp"));
+    }
+
+    [Fact]
+    public void State_directory_links_are_committed_before_every_warning_claim()
+    {
+        using var files = new Scratch(); var committed = new List<string>();
+        var nested = Path.GetFullPath(Path.Combine(files.Root, "new", "deeper"));
+        var store = new FileAlarmStateStore(Path.Combine(nested, "state.json"),
+            (temporary, target) => File.Move(temporary, target, overwrite: true), committed.Add);
+        string[] links = [Path.GetDirectoryName(nested)!, Path.GetFullPath(files.Root)];
+        Assert.True(new MergeStallAlarm(store, new Clock()).Evaluate(Repo, true, Start.AddHours(-2)).Warn);
+        Assert.Equal(links, committed.Take(2));
+        committed.Clear(); // Already-existing directories may still be uncommitted from a failed run.
+        Assert.True(new MergeStallAlarm(store, new Clock { Now = Start.AddHours(2) }).Evaluate(Repo, true, null).Warn);
+        Assert.Equal(links, committed.Take(2));
+    }
+
+    [Fact]
     public void Native_command_consumes_an_explicit_snapshot_without_GitHub_or_host_actions()
     {
         using var files = new Scratch(); var clock = new Clock();
