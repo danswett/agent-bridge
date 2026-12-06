@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgentBridge.Host.Core.Updates;
 
@@ -11,13 +12,15 @@ public sealed record HaltPolicySnapshot(VerifiedHaltPolicy? Policy, DateTimeOffs
 public sealed partial class ReleaseDiscovery
 {
     public static readonly TimeSpan PolicyInterval = TimeSpan.FromHours(1);
-    public const string HaltPolicyList = "https://api.github.com/repos/danswett/agent-bridge/releases?per_page=100";
+    // The first ten releases: halts.json is on the newest, and a hundred releases of a dozen assets each ran past PolicyLargest, so
+    // the read failed on a machine running v0.1.7522. A newest release outside the first ten renews nothing (fail closed).
+    public const string HaltPolicyList = "https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10";
+    // The relay's copy of the same list (the Worker serves per_page 1-100), read only while GitHub's policy read fails and the relay grace is open.
+    public const string CdnPolicyList = "https://releases.slipgates.com/repos/danswett/agent-bridge/releases?per_page=10";
     const int PolicyLargest = 4 * 1024 * 1024;
-    // The anti-rollback floor has its own file because releases before the verifier rewrite FileName in their own shape,
-    // dropping seq: a floor kept there was lost on a rollback, and an older signed copy then cleared a halt (#3327 review).
+    // The anti-rollback floor has its own file: releases before the verifier rewrite FileName without seq, so a floor there was lost on rollback (#3327 review).
     public const string FloorFileName = "halt-policy-floor.json";
-    // How far one accepted policy may move its key's floor: over eleven years of hourly signing, yet a stolen key cannot
-    // push a floor to long.MaxValue. Each key has its own floor, so a successor key starts fresh without any migration.
+    // How far one accepted policy may move its key's floor (11+ years hourly) so a stolen key cannot push it to long.MaxValue; floors are per key.
     public const long MaxSequenceJump = 100_000;
     string FloorPath => Path.Combine(folder, FloorFileName);
     string[] pinned = [];
@@ -25,7 +28,8 @@ public sealed partial class ReleaseDiscovery
         DateTimeOffset? AttemptedAt = null, long Attempt = 0, long Verified = 0);
 
     public HaltPolicySnapshot HaltPolicy => PolicyView(memory.HaltPolicy);
-    HaltPolicySnapshot PolicyView(HaltPolicyCache? policy) => new(policy?.Policy, policy?.At,
+    HaltPolicySnapshot PolicyView(HaltPolicyCache? held) => View(Floored(held));
+    HaltPolicySnapshot View(HaltPolicyCache? policy) => new(policy?.Policy, policy?.At,
         !unsaved && policy?.Policy?.Body is not null && policy.At is { } at && at <= time.GetUtcNow()
         && time.GetUtcNow() - at < GithubRevalidateEvery && (policy.Policy.Sequence == 0 || policy.Policy.Expires > time.GetUtcNow()));
     public async Task<HaltPolicySnapshot> ReadHaltPolicyAsync(
@@ -39,8 +43,7 @@ public sealed partial class ReleaseDiscovery
             var state = Sane(Read(), now);
             var policy = state.HaltPolicy ?? new(null, null, DateTimeOffset.MinValue, null);
             if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(policy); }
-            // Legacy path: once a signed policy was ever accepted (or the floor can't be read), no unsigned GitHub answer
-            // may replace or renew the stored one, even after an older release rewrote it without its seq.
+            // Legacy path: once a signed policy was accepted (or the floor is unreadable) no unsigned answer replaces or renews it, even after a rollback.
             if (policy.Policy is { Sequence: > 0 } || Floors(policy) is not { Count: 0 }) { return PolicyView(policy); }
             if (policy.AttemptedAt > now || policy.NotBefore > now + PolicyInterval + BackoffJitter)
             {
@@ -63,11 +66,19 @@ public sealed partial class ReleaseDiscovery
             now = time.GetUtcNow();
             try
             {
-                if (answer.Status == HttpStatusCode.NotModified && policy.Policy is not null && policy.ETag is not null) { policy = policy with { At = now, Verified = policy.Attempt }; }
+                if (answer.Status == HttpStatusCode.NotModified && policy.Policy is not null && policy.ETag is not null)
+                {
+                    policy = policy with { At = now, Verified = policy.Attempt };
+                    Renewed("GitHub (not modified)", policy);
+                }
                 else if (answer.Status == HttpStatusCode.OK && answer.Body is { } body)
                 {
                     var verified = await verify(body, cancellationToken);
-                    if (policy.Policy is null || verified.Release >= policy.Policy.Release) { policy = policy with { Policy = verified, At = now, ETag = answer.ETag, Verified = policy.Attempt }; }
+                    if (policy.Policy is null || verified.Release >= policy.Policy.Release)
+                    {
+                        policy = policy with { Policy = verified, At = now, ETag = answer.ETag, Verified = policy.Attempt };
+                        Renewed("GitHub", policy);
+                    }
                     else { log?.Invoke("update policy: older GitHub policy ignored; known halts retained"); }
                 }
                 else
@@ -77,7 +88,34 @@ public sealed partial class ReleaseDiscovery
                         state = BackedOff(state, answer, now, HaltPolicyList);
                         if (answer.Wait is { } wait && now + Clamp(wait) > policy.NotBefore) { policy = policy with { NotBefore = now + Clamp(wait) }; }
                     }
-                    log?.Invoke("update policy: GitHub policy unavailable; stored policy was not renewed");
+                    // GitHub's policy read failed (a limit, a 5xx or other refusal, no answer at all, a body past the cap or not a
+                    // release list), the relay grace of the release list is open, and the relay's copy of the same list is
+                    // fresh: its halts.json carrier is still downloaded from github.com and checked against the size and
+                    // sha256 the list names, so a relay can hide a new halt for at most the grace, never forge one.
+                    // GitHub's own answer wins.
+                    if (answer.Status != HttpStatusCode.NotModified && RelayWindow(state, now)
+                        && await AskCdnPolicyAsync(cancellationToken) is { } relayed)
+                    {
+                        var verified = await verify(relayed.Body, cancellationToken);
+                        // The relay path never clears a halt: a policy that omits one already known is
+                        // refused, whole. Only GitHub's own answer clears (a reviewed edit).
+                        var omitted = policy.Policy?.Halted?.Except(verified.Halted ?? [], StringComparer.Ordinal).Any() == true;
+                        if (omitted) { log?.Invoke("update policy: a relay policy that omits a known halt was refused; known halts retained"); }
+                        else if (policy.Policy is null || verified.Release >= policy.Policy.Release)
+                        {
+                            // Owner decision (Chief, #2225, Nov 23): a halt list the relay served that passed the whole verification
+                            // here extends the relay grace as a GitHub answer does. An older list, one that omits a known halt,
+                            // one past its Age or one that failed verification never reaches this line.
+                            state = state with { RelayVerifiedAt = now };
+                            // Stale a revalidation period before the relay grace ends, so the 6 hours of freshness never run
+                            // past its end (the grace now counts from the later of GitHub's last answer and this).
+                            var graceEnd = RelayGraceEnd(state)!.Value;
+                            policy = policy with { Policy = verified, At = Earlier(now - relayed.Age, graceEnd - GithubRevalidateEvery), ETag = null, Verified = policy.Attempt };
+                            Renewed($"the relay's list, its copy {Span(relayed.Age)} old; {GitHubSaid(answer)}", policy);
+                        }
+                        else { log?.Invoke("update policy: older relay policy ignored; known halts retained"); }
+                    }
+                    else { log?.Invoke($"update policy: GitHub policy unavailable ({GitHubSaid(answer)}); stored policy was not renewed"); }
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException
@@ -92,9 +130,8 @@ public sealed partial class ReleaseDiscovery
         finally { turn.Release(); }
     }
 
-    // The one door for a signed policy from any source (GitHub asset, CDN, relay copy). `verify` throws InvalidDataException
-    // naming the refusal; a refusal changes nothing stored, so it never lowers protection. Only a newer sequence lifts a halt.
-    // `slots` is the verifier's pinned key ids, oldest slot first: the sole authority on which key retires which.
+    // The one door for a signed policy from any source. `verify` throws InvalidDataException naming the refusal, which changes nothing stored;
+    // only a newer sequence lifts a halt. `slots` is the verifier's pinned key ids, oldest first: the sole authority on which key retires which.
     public async Task<HaltPolicySnapshot> OfferSignedHaltPolicyAsync(string source, string[] slots, Func<DateTimeOffset, VerifiedHaltPolicy> verify, CancellationToken cancellationToken = default)
     {
         await turn.WaitAsync(cancellationToken);
@@ -114,10 +151,8 @@ public sealed partial class ReleaseDiscovery
                     var index = floors?.FindIndex(f => f.Kid == offered.Kid) ?? -1;
                     var floor = index >= 0 ? floors![index].Seq : 0;
                     var known = policy.Policy is { Sequence: > 0 } signed && signed.Kid == offered.Kid && signed.Sequence == offered.Sequence ? signed : null;
-                    // A key is retired once any key in a later pinned slot has been accepted here, whether or not this machine
-                    // ever saw the retired key: its still-unexpired copies would otherwise pass their own floor and undo the
-                    // successor's halts. Delivery order decided this before (#3326 R3js), so a late predecessor copy took over.
-                    // Keys in the floor that are no longer pinned cannot verify, so they rank nothing.
+                    // A key is retired once any later pinned slot was accepted here, even if this machine never saw it, never by delivery
+                    // order (#3326 R3js): its unexpired copies would undo the successor's halts. Unpinned floor keys rank nothing.
                     var slot = Array.IndexOf(slots, offered.Kid);
                     why = offered.Sequence < 1 || offered.Kid is not { Length: > 0 } ? "unsigned" : floors is null ? "floor unreadable"
                         : slot < 0 || slots.Distinct(StringComparer.Ordinal).Count() != slots.Length ? "key slot unknown"
@@ -147,51 +182,86 @@ public sealed partial class ReleaseDiscovery
         finally { turn.Release(); }
     }
 
-    // {"v":1,"keys":[{"kid","seq"}]}: each key's highest accepted seq; list order means nothing (pinned slots rank keys). null
-    // means unreadable, which refuses every signed policy: never read as zero. A missing file (first use, or deleted by a
-    // local admin) starts from the signed policy still held, never below it.
+    // {"v":1,"keys":[{"kid","seq"}]}: each key's highest accepted seq. null (any wrong shape or type) is unreadable and refuses every
+    // signed policy, never zero. A missing file (first use, or a local admin) starts from the signed policy still held.
     List<(string Kid, long Seq)>? Floors(HaltPolicyCache policy)
     {
         try
         {
             if (!File.Exists(FloorPath)) { return policy.Policy is { Sequence: > 0, Kid: { Length: > 0 } kid } held ? [(kid, held.Sequence)] : []; }
             using var json = JsonDocument.Parse(File.ReadAllBytes(FloorPath));
-            var root = json.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("v", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var version)
-                || version != 1 || !root.TryGetProperty("keys", out var keys) || keys.ValueKind != JsonValueKind.Array) { return null; }
+            if (json.RootElement.GetProperty("v").GetInt32() != 1) { return null; }
             var floors = new List<(string Kid, long Seq)>();
-            foreach (var e in keys.EnumerateArray())
+            foreach (var e in json.RootElement.GetProperty("keys").EnumerateArray())
             {
-                if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("kid", out var k) || k.ValueKind != JsonValueKind.String || k.GetString() is not { Length: > 0 } kid
-                    || !e.TryGetProperty("seq", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetInt64(out var seq) || seq < 1 || floors.Exists(f => f.Kid == kid))
-                { return null; }
+                if (e.GetProperty("kid").GetString() is not { Length: > 0 } kid || e.GetProperty("seq").GetInt64() is var seq && seq < 1 || floors.Exists(f => f.Kid == kid)) { return null; }
                 floors.Add((kid, seq));
             }
             return floors;
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or KeyNotFoundException or FormatException) { return null; }
     }
 
     // Temp file then replace, as Write does, so a torn write leaves the previous floor.
     void WriteFloors(List<(string Kid, long Seq)> floors)
     {
-        var temp = FloorPath + ".tmp";
-        using (var stream = File.Create(temp))
-        using (var json = new Utf8JsonWriter(stream))
-        {
-            json.WriteStartObject();
-            json.WriteNumber("v", 1);
-            json.WriteStartArray("keys");
-            foreach (var (kid, seq) in floors) { json.WriteStartObject(); json.WriteString("kid", kid); json.WriteNumber("seq", seq); json.WriteEndObject(); }
-            json.WriteEndArray();
-            json.WriteEndObject();
-        }
-        File.Move(temp, FloorPath, overwrite: true);
+        File.WriteAllText(FloorPath + ".tmp", new JsonObject { ["v"] = 1, ["keys"] = new JsonArray([.. floors.Select(f => new JsonObject { ["kid"] = f.Kid, ["seq"] = f.Seq })]) }.ToJsonString());
+        File.Move(FloorPath + ".tmp", FloorPath, overwrite: true);
     }
+    // The relay's list for the policy carrier: its own 200 for exactly this page, within the wait,
+    // saying how old its copy is (at most CdnOldest), and no larger than a GitHub list may be.
+    async Task<(string Body, TimeSpan Age)?> AskCdnPolicyAsync(CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, CdnPolicyList);
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bounded.CancelAfter(CdnWait);
+        try
+        {
+            using var response = await cdnHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token);
+            var refused = response.StatusCode != HttpStatusCode.OK ? $"the relay answered {(int)response.StatusCode}"
+                : response.RequestMessage?.RequestUri?.AbsoluteUri is { } answered && answered != CdnPolicyList ? "the relay sent the check elsewhere"
+                : response.Headers.Age is not { } age ? "the relay didn't say how old its copy is"
+                : age < TimeSpan.Zero || age > CdnOldest ? $"its copy was {Span(age)} old"
+                : response.Content.Headers.ContentLength > PolicyLargest ? "its list was too large" : null;
+            if (refused is not null) { log?.Invoke($"update policy: the relay's list was not used, as {refused}"); return null; }
+            await using var stream = await response.Content.ReadAsStreamAsync(bounded.Token);
+            using var bytes = new MemoryStream();
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, bounded.Token)) > 0)
+            {
+                if (bytes.Length + read > PolicyLargest) { log?.Invoke("update policy: the relay's list was not used, as it was too large"); return null; }
+                bytes.Write(buffer, 0, read);
+            }
+            return (System.Text.Encoding.UTF8.GetString(bytes.GetBuffer(), 0, (int)bytes.Length), response.Headers.Age!.Value);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            log?.Invoke("update policy: the relay could not be reached");
+            return null;
+        }
+    }
+
+    static DateTimeOffset Earlier(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
+
+    // The fleet's positive signal: ONE info line on every successful renewal, with where it came from, the release the policy
+    // names and the time it now counts from (At; it is fresh for six hours from it).
+    // A log sink that throws never skips what follows: the renewed policy is saved after this, whatever the sink does.
+    void Renewed(string from, HaltPolicyCache policy)
+    {
+        try { log?.Invoke($"update policy: renewed from {from}, release 0.1.{policy.Policy?.Release}, At={policy.At:O}"); }
+        catch (Exception) { }
+    }
+
+    // What GitHub really did, for the log: the status it sent, or that nothing came back (a timeout, a broken connection or a body past the cap).
+    static string GitHubSaid(Answer answer) => answer.Status == 0 ? "GitHub gave no answer"
+        : answer.Status == HttpStatusCode.OK ? "GitHub answered HTTP 200 with something other than a release list"
+        : $"GitHub answered HTTP {(int)answer.Status}";
+
     static long NextAttempt(HaltPolicyCache policy) =>
         policy.Attempt >= policy.Verified && policy.Attempt is >= 0 and < long.MaxValue ? policy.Attempt + 1 : throw new IOException("update policy: cache generation unavailable");
-    // A cache the floor does not vouch for is never fresh: a signed policy away from its key's floor (its cache write failed
-    // after the floor moved, or the floor went back), or an unsigned one once any floor exists (#3326 review 1979a45a).
+    // Never fresh unless the live floor vouches for it, checked on every view as another process may move it: a signed policy at its key's floor, or an unsigned one with no floor (#3326 review 1979a45a).
     HaltPolicyCache? Floored(HaltPolicyCache? cache) => cache?.Policy is { } held && Floors(cache) is var floors
         && (held.Sequence > 0 ? floors?.Find(f => f.Kid == held.Kid).Seq != held.Sequence : floors is not { Count: 0 }) ? cache with { At = null } : cache;
     // Verification generations, not Saved or clock stamps, order same-release changes.

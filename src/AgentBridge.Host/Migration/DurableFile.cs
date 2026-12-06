@@ -35,11 +35,11 @@ public static class DurableFile
 
     // Replaces a file another program owns, if it still hashes to expected (null: if it is still
     // absent).
-    public static void Replace(string path, byte[] bytes, string? expected)
+    public static void Replace(string path, byte[] bytes, string? expected, Func<string, string?, bool>? plainMatches = null)
     {
-        Check(path, expected);
+        Check(path, expected, plainMatches);
         AfterCheck.Value?.Invoke(path);
-        var target = Target(path);
+        var target = plainMatches is null ? Target(path) : path;
         // A rename would leave the other names on the old contents, and rewriting in place could
         // leave every name truncated if cut short. Migrate refuses such a file in preflight; one
         // made since is left for the person, its contents in the snapshot.
@@ -55,6 +55,7 @@ public static class DurableFile
             {
                 Flushed(staged, bytes);
                 BeforeCommit.Value?.Invoke(target);
+                if (plainMatches is not null) { CheckPlain(target); }
                 // Never over a file created since the check.
                 try { File.Move(staged, target, overwrite: false); }
                 catch (IOException) when (File.Exists(target)) { throw new ChangedMeanwhileException(path); }
@@ -72,11 +73,12 @@ public static class DurableFile
         {
             Flushed(partial, bytes);
             BeforeCommit.Value?.Invoke(target);
+            if (plainMatches is not null) { CheckPlain(target); }
             // What this replaces is kept aside and checked: a save that landed after the check
             // above is put back, rather than lost under this write.
             try { File.Replace(partial, target, displaced, ignoreMetadataErrors: true); }
             catch (FileNotFoundException) when (!File.Exists(target)) { throw new ChangedMeanwhileException(path); }
-            planned = MigrationRecord.Hash(displaced) == expected;
+            planned = Matches(displaced, expected, plainMatches);
             if (!planned)
             {
                 AfterReplace.Value?.Invoke(target);
@@ -87,7 +89,7 @@ public static class DurableFile
                 {
                     throw new IOException($"{path} changed while it was being rewritten, and the save that landed could not be put back ({e.Message}); it is in {displaced}", e);
                 }
-                if (MigrationRecord.Hash(ours) != MigrationRecord.Hash(bytes))
+                if (!Matches(ours, MigrationRecord.Hash(bytes), plainMatches))
                 {
                     var newer = ours;
                     ours = null;
@@ -106,14 +108,15 @@ public static class DurableFile
 
     // Deletes a file another program owns, if it still hashes to expected. A link is removed,
     // not its target, as Remove-Item does. Moved aside first and checked, as Replace does.
-    public static void Remove(string path, string? expected)
+    public static void Remove(string path, string? expected, Func<string, string?, bool>? plainMatches = null)
     {
-        Check(path, expected);
+        Check(path, expected, plainMatches);
         if (!File.Exists(path) && new FileInfo(path).LinkTarget is null) { return; }
         var displaced = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.old");
         BeforeCommit.Value?.Invoke(path);
+        if (plainMatches is not null) { CheckPlain(path); }
         File.Move(path, displaced);
-        if (MigrationRecord.Hash(displaced) != expected)
+        if (!Matches(displaced, expected, plainMatches))
         {
             if (File.Exists(path)) { throw new IOException($"{path} changed while it was being removed, and was written again since; the save that landed is in {displaced}"); }
             File.Move(displaced, path);
@@ -146,9 +149,23 @@ public static class DurableFile
     internal static readonly AsyncLocal<Action<string>?> AfterCheck = new();
     internal static readonly AsyncLocal<Action<string>?> BeforeDelete = new();
 
-    static void Check(string path, string? expected)
+    // The opt-in resource policy also forbids resolving links and bounds displaced/restore reads.
+    static bool Matches(string path, string? expected, Func<string, string?, bool>? plainMatches)
+        => plainMatches?.Invoke(path, expected) ?? (MigrationRecord.Hash(path) == expected);
+
+    static void CheckPlain(string path)
     {
-        if (MigrationRecord.Hash(path) != expected) { throw new ChangedMeanwhileException(path); }
+        try
+        {
+            if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            { throw new ChangedMeanwhileException(path); }
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+    }
+
+    static void Check(string path, string? expected, Func<string, string?, bool>? plainMatches)
+    {
+        if (!Matches(path, expected, plainMatches)) { throw new ChangedMeanwhileException(path); }
     }
 
     // The file a write to path lands in: the final target of a symbolic link, or path itself.

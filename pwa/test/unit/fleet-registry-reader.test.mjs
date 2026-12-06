@@ -47,6 +47,28 @@ test('only an active host add in the pinned account and generation verifies a re
   assert.deepEqual(await s.read(s.make(), new FleetRegistryReader(s.options)), []);
 });
 
+test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
+  const s = await setup();
+  const offered = s.make({ launch: { v: 1, launchRequest: true,
+    agents: [{ id: 'copilot', models: ['gpt-6.1-sol'], efforts: [], contexts: [] }],
+    workspaces: [{ label: 'repo', isolate: true }] } });
+  const tampered = structuredClone(offered);
+  tampered.record.launch.workspaces[0].label = 'other';
+  assert.deepEqual(await s.read(tampered), []);
+  assert.deepEqual(await s.read(offered), [{ machine: offered.machine, online: true,
+    sessions: offered.record.sessions, truncated: offered.record.truncated, verified: true }]);
+  assert.deepEqual(await s.read(offered), []);
+});
+
+test('lane parking errors are signed closed metadata, never prompt text or idle', async () => {
+  const s = await setup();
+  const error = { kind: 'not-responding', code: 'lane-parked', reason: 'foreign-draft' };
+  const parked = { ...oracle.record.sessions[0], state: 'errored', error };
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, text: 'draft' } }] })), []);
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, reason: 'draft' } }] })), []);
+  assert.equal((await s.read(s.make({ sessions: [parked] })))[0].sessions[0].state, 'errored');
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';
@@ -62,6 +84,18 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
   const duplicate = JSON.stringify(s.make()).replace('"seq":2', '"seq":2,"seq":2');
   assert.deepEqual(await s.reader.read([utf8(duplicate)]), []);
   assert.equal((await s.read(s.make())).length, 1);
+});
+
+test('signed machine health preserves sessions without exposing health and stays signature bound', async () => {
+  const s = await setup();
+  const offered = s.make({ health: { hostVersion: { value: '0.1.123', observedAt: oracle.record.at } } });
+  const tampered = structuredClone(offered);
+  tampered.record.health.hostVersion.value = '9.9.9';
+  assert.deepEqual(await s.read(tampered), []);
+  const accepted = await s.read(offered);
+  assert.deepEqual(accepted[0].sessions, offered.record.sessions);
+  assert.equal(accepted[0].verified, true);
+  assert.equal(Object.hasOwn(accepted[0], 'health'), false);
 });
 
 test('authority changing during WebCrypto verification discards the in-flight record', async () => {

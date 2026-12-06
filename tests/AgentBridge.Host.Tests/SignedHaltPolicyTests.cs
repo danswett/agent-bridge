@@ -24,11 +24,8 @@ public sealed class SignedHaltPolicyTests : IDisposable
     static string Pub(ECDsa key) => Codec.Base64Url(Point(key));
     static string Z(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
-    string Payload(long seq, string halted = "\"0.1.7\"", double issuedHours = 0, double lifeDays = 1)
-    {
-        var issued = time.GetUtcNow().AddHours(issuedHours);
-        return $$"""{"v":1,"seq":{{seq}},"issued":"{{Z(issued)}}","expires":"{{Z(issued.AddDays(lifeDays))}}","halts":{"v":1,"halted":[{{halted}}]""" + "}}";
-    }
+    string Payload(long seq, string halted = "\"0.1.7\"", double issuedHours = 0, double lifeDays = 1) => time.GetUtcNow().AddHours(issuedHours) is var issued
+        ? $$"""{"v":1,"seq":{{seq}},"issued":"{{Z(issued)}}","expires":"{{Z(issued.AddDays(lifeDays))}}","halts":{"v":1,"halted":[{{halted}}]""" + "}}" : "";
 
     static byte[] Envelope(ECDsa key, string signed, string? carried = null, string alg = "ES256", byte[]? sig = null, string extra = "")
     {
@@ -59,6 +56,7 @@ public sealed class SignedHaltPolicyTests : IDisposable
     {
         using var discovery = Discovery();
         await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyA, Payload(5)));
+        File.Delete(Path.Combine(folder, ReleaseDiscovery.FloorFileName)); // a local admin: rebuilt from the held policy, never from zero
         using var stranger = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var lift = Payload(6, "");
         (byte[] Envelope, string Reason)[] offers =
@@ -88,23 +86,18 @@ public sealed class SignedHaltPolicyTests : IDisposable
     }
 
     [Fact]
-    public async Task Rotation_accepts_either_pinned_key_and_refuses_a_retired_or_unprovisioned_one()
+    public async Task Rotation_accepts_either_pinned_key_and_refuses_a_retired_unprovisioned_twice_pinned_or_unslotted_one()
     {
         using var discovery = Discovery();
         Assert.Equal(5, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyA, Payload(5)))).Policy!.Sequence);
         Assert.Equal(6, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(6)))).Policy!.Sequence);
         Assert.Equal(6, (await new SignedHaltPolicy(["", Pub(TestOnlyKeyB)]).OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyA, Payload(7)))).Policy!.Sequence);
         Assert.Equal(6, (await SignedHaltPolicy.Production.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(8)))).Policy!.Sequence);
-        Assert.Equal(2, logs.Count(line => line.EndsWith("(unknown key); stored policy kept", StringComparison.Ordinal)));
-    }
-
-    [Fact]
-    public async Task A_key_pinned_twice_trusts_no_key_instead_of_throwing()
-    {
-        using var discovery = Discovery();
-        var doubled = new SignedHaltPolicy([Pub(TestOnlyKeyA), Pub(TestOnlyKeyA)]);
-        Assert.Null((await doubled.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyA, Payload(5)))).Policy);
-        Assert.EndsWith("(unknown key); stored policy kept", Assert.Single(logs), StringComparison.Ordinal);
+        // A key pinned twice trusts no key instead of throwing.
+        Assert.Equal(6, (await new SignedHaltPolicy([Pub(TestOnlyKeyB), Pub(TestOnlyKeyB)]).OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(9)))).Policy!.Sequence);
+        Assert.Equal(3, logs.Count(line => line.EndsWith("(unknown key); stored policy kept", StringComparison.Ordinal)));
+        Assert.Equal(6, (await discovery.OfferSignedHaltPolicyAsync("relay", ["other"], _ => new(0, "{}", [], 7, time.GetUtcNow().AddDays(1), "k"))).Policy!.Sequence);
+        Assert.EndsWith("(key slot unknown); stored policy kept", logs[^1], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -124,12 +117,13 @@ public sealed class SignedHaltPolicyTests : IDisposable
     }
 
     // What a release before the verifier does to the shared cache: it rewrites it in its own record shape, without seq,
-    // expires or kid. It never writes the floor file.
-    void LegacyRewrite()
+    // expires or kid. It never writes the floor file. `lift` also replaces the halts with its own unsigned empty list.
+    void LegacyRewrite(bool lift = false)
     {
         var path = Path.Combine(folder, ReleaseDiscovery.FileName);
         var state = JsonNode.Parse(File.ReadAllText(path))!;
         foreach (var name in new[] { "sequence", "expires", "kid" }) { state["haltPolicy"]!["policy"]!.AsObject().Remove(name); }
+        if (lift) { (state["haltPolicy"]!["policy"]!["body"], state["haltPolicy"]!["policy"]!["halted"]) = ("""{"v":1,"halted":[]}""", new JsonArray()); }
         File.WriteAllText(path, state.ToJsonString());
     }
 
@@ -152,11 +146,8 @@ public sealed class SignedHaltPolicyTests : IDisposable
     public async Task A_stolen_key_cannot_jump_its_sequence_past_the_bound_and_the_next_key_alone_recovers_from_its_own_floor()
     {
         using var discovery = Discovery();
-        foreach (var jump in new[] { long.MaxValue, ReleaseDiscovery.MaxSequenceJump + 1 })
-        {
-            Assert.Null((await Trust.OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(jump)))).Policy);
-            Assert.EndsWith("(sequence jump too large); stored policy kept", logs[^1], StringComparison.Ordinal);
-        }
+        foreach (var jump in new[] { long.MaxValue, ReleaseDiscovery.MaxSequenceJump + 1 }) { Assert.Null((await Trust.OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(jump)))).Policy); }
+        Assert.Equal(2, logs.Count(line => line.EndsWith("(sequence jump too large); stored policy kept", StringComparison.Ordinal)));
         Assert.Equal(ReleaseDiscovery.MaxSequenceJump, (await Trust.OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(ReleaseDiscovery.MaxSequenceJump)))).Policy!.Sequence);
         time.Advance(TimeSpan.FromDays(2));
         using var rebuilt = Discovery();
@@ -164,27 +155,18 @@ public sealed class SignedHaltPolicyTests : IDisposable
         Assert.Equal((true, 1L, 0), (next.Fresh, next.Policy!.Sequence, next.Policy.Halted.Length));
     }
 
-    [Fact]
-    public async Task Accepting_the_next_key_retires_the_previous_one_so_its_unexpired_copies_cannot_be_replayed()
+    // Retirement follows the pinned slot order, not the order copies reach a machine (#3326 review R3js: successor first).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Accepting_the_next_key_retires_the_previous_one_so_its_unexpired_copies_cannot_be_replayed(bool predecessorFirst)
     {
         using var discovery = Discovery();
         var lastOfA = Envelope(TestOnlyKeyA, Payload(5, ""));
-        await Trust.OfferAsync(discovery, "cdn", lastOfA);
+        if (predecessorFirst) { await Trust.OfferAsync(discovery, "cdn", lastOfA); }
         Assert.Equal(1, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(1)))).Policy!.Sequence);
         var replay = await Trust.OfferAsync(discovery, "relay", lastOfA);
         Assert.Equal((1L, "0.1.7"), (replay.Policy!.Sequence, Assert.Single(replay.Policy.Halted)));
-        Assert.EndsWith("(retired key); stored policy kept", logs[^1], StringComparison.Ordinal);
-        Assert.Equal(2, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(2, "")))).Policy!.Sequence);
-    }
-
-    // Retirement follows the pinned slot order, not the order copies reach a machine (#3326 review R3js).
-    [Fact]
-    public async Task R3js_fresh_machine_takes_successor_then_a_late_predecessor_copy_is_refused_and_successor_stays_live()
-    {
-        using var discovery = Discovery();
-        Assert.Equal(1, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(1, "\"0.1.9\"")))).Policy!.Sequence);
-        var late = await Trust.OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(5, "")));
-        Assert.Equal((1L, "0.1.9"), (late.Policy!.Sequence, Assert.Single(late.Policy.Halted)));
         Assert.EndsWith("(retired key); stored policy kept", logs[^1], StringComparison.Ordinal);
         Assert.Equal(2, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(2, "")))).Policy!.Sequence);
     }
@@ -205,15 +187,6 @@ public sealed class SignedHaltPolicyTests : IDisposable
     }
 
     [Fact]
-    public async Task A_key_missing_from_the_pinned_slot_order_is_refused()
-    {
-        using var discovery = Discovery();
-        var offered = new VerifiedHaltPolicy(0, "{}", [], 1, time.GetUtcNow().AddDays(1), "k");
-        Assert.Null((await discovery.OfferSignedHaltPolicyAsync("relay", ["other"], _ => offered)).Policy);
-        Assert.EndsWith("(key slot unknown); stored policy kept", Assert.Single(logs), StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task Another_process_reading_the_predecessor_adopts_the_successors_lower_sequence()
     {
         using var reader = Discovery();
@@ -224,12 +197,13 @@ public sealed class SignedHaltPolicyTests : IDisposable
     }
 
     [Fact]
-    public async Task A_cache_behind_its_floor_after_a_failed_write_is_not_fresh_after_a_restart()
+    public async Task A_cache_behind_its_floor_after_a_failed_write_is_not_fresh_in_a_running_process_or_after_a_restart()
     {
+        using var running = Discovery();
+        await Trust.OfferAsync(running, "cdn", Envelope(TestOnlyKeyA, Payload(5, "")));
         var first = Discovery();
-        await Trust.OfferAsync(first, "cdn", Envelope(TestOnlyKeyA, Payload(5, "")));
         var blocked = Directory.CreateDirectory(Path.Combine(folder, ReleaseDiscovery.FileName + ".tmp"));
-        Assert.False((await Trust.OfferAsync(first, "cdn", Envelope(TestOnlyKeyA, Payload(6)))).Fresh);
+        Assert.Equal((false, false), ((await Trust.OfferAsync(first, "cdn", Envelope(TestOnlyKeyA, Payload(6)))).Fresh, running.HaltPolicy.Fresh));
         blocked.Delete();
         first.Dispose();
         using var client = new HttpClient(http);
@@ -240,11 +214,7 @@ public sealed class SignedHaltPolicyTests : IDisposable
     public async Task An_unsigned_cache_that_replaced_a_signed_halt_while_its_floor_survives_is_unavailable()
     {
         using (var first = Discovery()) { await Trust.OfferAsync(first, "cdn", Envelope(TestOnlyKeyA, Payload(5))); }
-        LegacyRewrite();
-        var path = Path.Combine(folder, ReleaseDiscovery.FileName);
-        var state = JsonNode.Parse(File.ReadAllText(path))!;
-        (state["haltPolicy"]!["policy"]!["body"], state["haltPolicy"]!["policy"]!["halted"]) = ("""{"v":1,"halted":[]}""", new JsonArray());
-        File.WriteAllText(path, state.ToJsonString());
+        LegacyRewrite(lift: true);
         using var client = new HttpClient(http);
         Assert.Equal(new HaltCheck(null, ReleaseBlockedReason.HaltListUnavailable), await new ReleaseEligibility(new GitHubHaltListSource(client, Discovery())).IsHalted("0.1.7"));
     }
@@ -265,17 +235,6 @@ public sealed class SignedHaltPolicyTests : IDisposable
         using var client = new HttpClient(http);
         await new ReleaseEligibility(new GitHubHaltListSource(client, discovery)).IsHalted("0.1.7");
         Assert.Equal(0, http.Count);
-    }
-
-    // A deleted floor file (a local admin) is rebuilt from the signed policy still held, never from zero.
-    [Fact]
-    public async Task A_deleted_floor_still_refuses_an_older_sequence_of_the_held_policy()
-    {
-        using var discovery = Discovery();
-        await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyA, Payload(5)));
-        File.Delete(Path.Combine(folder, ReleaseDiscovery.FloorFileName));
-        Assert.Equal(5, (await Trust.OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(4, "")))).Policy!.Sequence);
-        Assert.EndsWith("(older sequence); stored policy kept", logs[^1], StringComparison.Ordinal);
     }
 
     sealed class Requests : HttpMessageHandler

@@ -1,9 +1,7 @@
-using System.Diagnostics;
 using System.Text.Json.Nodes;
 
 namespace AgentBridge.Quality.Tests;
 
-[Trait("Category", "Process")]
 public class CiWasteTests
 {
     private static JsonObject Snapshot() => JsonNode.Parse(File.ReadAllText(Path.Combine(
@@ -30,12 +28,16 @@ public class CiWasteTests
                 run["jobs"] = new JsonArray();
                 run["plan"] = JsonNode.Parse("""{"changed_files":["docs/example.md"],"long_jobs":[]}""");
                 if (run["id"]!.GetValue<long>() == 43586721146)
+                {
                     run["plan"] = JsonNode.Parse("""{"changed_files":["app/example.cs"],"long_jobs":["app"]}""");
+                    run["jobs"] = new JsonArray(Job(run, "app"));
+                }
                 if (run["id"]!.GetValue<long>() == 43553451372)
                     run["jobs"] = new JsonArray(
                         Job(run, "pwa-ui (chromium 1/3)"), Job(run, "pwa-ui (chromium 2/3)"),
                         Job(run, "pwa-ui (chromium 3/3)"), Job(run, "pwa-ui (firefox)"),
                         Job(run, "pwa-ui (webkit 1/3)"),
+                        new JsonObject { ["name"] = "app", ["status"] = "completed", ["conclusion"] = "success", ["started_at"] = null },
                         Job(run, "pwa-ui (chromium 1/3)", "completed", "skipped"),
                         Job(run, "pwa-ui (chromium 2/3)", "queued"),
                         Job(run, "app (win-x64)", "completed", "skipped"), Job(run, "app-installer (win-x64)", "queued"));
@@ -82,6 +84,35 @@ public class CiWasteTests
         Assert.Equal(sameHead || beforeFinish ? 0 : 1, result["waste"]!["failedThenReplacedObserved"]!.GetValue<int>());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Different_prs_or_equal_creation_times_do_not_supersede(bool differentPr)
+    {
+        var older = Snapshot()["workflow_runs"]!.AsArray().Single(r => r!["id"]!.GetValue<long>() == 43547869768)!.DeepClone();
+        older["conclusion"] = "failure";
+        var newer = older.DeepClone();
+        newer["head_sha"] = "different";
+        if (differentPr) newer["pull_requests"] = new JsonArray(99999);
+        else newer["created_at"] = older["created_at"]!.DeepClone();
+        if (differentPr) newer["created_at"] = older["updated_at"]!.DeepClone();
+        var result = await Report(new JsonObject { ["workflow_runs"] = new JsonArray(older, newer) });
+        Assert.Equal(0, result["waste"]!["supersededObserved"]!.GetValue<int>());
+        Assert.Equal(0, result["waste"]!["failedThenReplacedObserved"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task Successful_runs_replaced_at_finish_are_not_failed_runs()
+    {
+        var runs = Snapshot()["workflow_runs"]!.AsArray();
+        var older = runs.Single(r => r!["id"]!.GetValue<long>() == 43547869768)!.DeepClone();
+        var newer = runs.Single(r => r!["id"]!.GetValue<long>() == 43549544866)!.DeepClone();
+        older["conclusion"] = "success";
+        older["updated_at"] = newer["created_at"]!.DeepClone();
+        var result = await Report(new JsonObject { ["workflow_runs"] = new JsonArray(older, newer) });
+        Assert.Equal(0, result["waste"]!["failedThenReplacedObserved"]!.GetValue<int>());
+    }
+
     [Fact]
     public async Task The_window_uses_the_latest_sixty_pr_runs_not_input_order_or_other_events()
     {
@@ -102,6 +133,98 @@ public class CiWasteTests
         Assert.Equal(2, result["waste"]!["cancelled"]!.GetValue<int>());
     }
 
+    [Theory]
+    [InlineData("""{"workflow_runs":null}""")]
+    [InlineData("""{"workflow_runs":[null]}""")]
+    [InlineData("""{"workflow_runs":[{"event":"pull_request","created_at":"invalid"}]}""")]
+    public void Malformed_snapshots_are_refused(string json) =>
+        Assert.Throws<FormatException>(() => CiWasteCommand.Report(JsonNode.Parse(json), 60));
+
+    [Theory]
+    [InlineData("id", "null")]
+    [InlineData("run_attempt", "\"\"")]
+    [InlineData("head_sha", "\" \"")]
+    [InlineData("status", "null")]
+    [InlineData("updated_at", "\"invalid\"")]
+    [InlineData("pull_requests", "{}")]
+    [InlineData("pull_requests", "[0]")]
+    [InlineData("jobs", "{}")]
+    [InlineData("jobs", "[null]")]
+    [InlineData("jobs", "[{}]")]
+    [InlineData("jobs", """[{"name":"unrelated","status":"queued","conclusion":null}]""")]
+    [InlineData("jobs", """[{"name":"unrelated","status":"queued","started_at":null}]""")]
+    [InlineData("jobs", """[{"name":"unrelated","conclusion":null,"started_at":null}]""")]
+    [InlineData("jobs", """[{"status":"queued","conclusion":null,"started_at":null}]""")]
+    [InlineData("jobs", """[{"name":"app","status":"completed","conclusion":"success","started_at":"invalid"}]""")]
+    [InlineData("plan", """{"changed_files":[],"long_jobs":"app"}""")]
+    [InlineData("plan", "[]")]
+    public async Task Malformed_run_or_incomplete_job_evidence_is_refused(string field, string json)
+    {
+        var run = Snapshot()["workflow_runs"]![0]!.DeepClone();
+        run[field] = JsonNode.Parse(json);
+        await Assert.ThrowsAsync<FormatException>(() => Report(new JsonObject { ["workflow_runs"] = new JsonArray(run) }));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("61")]
+    [InlineData("x")]
+    public void Out_of_range_limits_are_refused(string limit)
+    {
+        using var output = new StringWriter();
+        Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", "--runs-file", "unused", "--limit", limit], output));
+        Assert.Equal("", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("--runs-file")]
+    [InlineData("--limit")]
+    public void Missing_or_unknown_options_are_refused(string option)
+    {
+        using var output = new StringWriter();
+        Assert.Contains("--runs-file is required.", Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste"], output)).Message);
+        Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", option], output));
+        Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", option, "unused", "--unknown", "value"], output));
+        Assert.Equal("", output.ToString());
+    }
+
+    [Fact]
+    public async Task Malformed_json_is_refused_without_partial_output()
+    {
+        var fixture = Path.Combine(Path.GetTempPath(), $"ci-waste-{Guid.NewGuid():N}.json");
+        try
+        {
+            await File.WriteAllTextAsync(fixture, "{");
+            using var output = new StringWriter();
+            Assert.Throws<FormatException>(() => Program.Run(["ci-waste", "--runs-file", fixture], output));
+            Assert.Equal("", output.ToString());
+        }
+        finally { File.Delete(fixture); }
+    }
+
+    [Fact]
+    public void Limits_ordering_empty_evidence_and_push_deduplication_are_preserved()
+    {
+        var older = Snapshot()["workflow_runs"]![0]!.DeepClone();
+        older["pull_requests"] = new JsonArray(20, 3);
+        older["jobs"] = new JsonArray();
+        older["plan"] = JsonNode.Parse("""{"changed_files":["docs/example.md"],"long_jobs":[]}""");
+        var newer = older.DeepClone();
+        newer["id"] = 1;
+        newer["created_at"] = "2026-12-01T00:00:00Z";
+        newer["status"] = "in_progress";
+        var snapshot = new JsonObject { ["workflow_runs"] = new JsonArray(older, newer) };
+        var result = CiWasteCommand.Report(snapshot, 60);
+        Assert.Equal(1, result["runs"]![0]!["id"]!.GetValue<int>());
+        Assert.Equal("3,20/" + newer["head_sha"], result["runs"]![0]!["pushKey"]!.GetValue<string>());
+        Assert.Single(result["noLongJobPushes"]!["observed"]!.AsArray());
+        Assert.Equal("KNOWN", result["longJobs"]!["status"]!.GetValue<string>());
+        Assert.Equal(1, CiWasteCommand.Report(snapshot, 1)["sampledRuns"]!.GetValue<int>());
+        Assert.Empty(CiWasteCommand.Report(JsonNode.Parse("""{"workflow_runs":[]}"""), 60)["runs"]!.AsArray());
+        newer["plan"] = JsonNode.Parse("""{"changed_files":[]}""");
+        Assert.False(CiWasteCommand.Report(snapshot, 1)["runs"]![0]!["planKnown"]!.GetValue<bool>());
+    }
+
     private static JsonObject Job(JsonNode run, string name, string status = "completed", string conclusion = "success") =>
         new() { ["name"] = name, ["status"] = status, ["conclusion"] = conclusion,
             ["started_at"] = run["run_started_at"]!.DeepClone() };
@@ -112,26 +235,9 @@ public class CiWasteTests
         try
         {
             await File.WriteAllTextAsync(fixture, snapshot.ToJsonString());
-            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(
-                         ChangedFiles.RepoRoot(AppContext.BaseDirectory), "tools", "measure-ci-waste.ps1"),
-                         "-RunsFile", fixture })
-                start.ArgumentList.Add(arg);
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-            var error = process.StandardError.ReadToEndAsync();
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
-            try { await process.WaitForExitAsync(timeout.Token); }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) when (process.HasExited) { }
-                await process.WaitForExitAsync();
-                throw new TimeoutException($"CI-waste reporter timed out after 120 s.{await error}{await stdout}");
-            }
-            var output = await stdout;
-            Assert.True(process.ExitCode == 0, (await error) + output);
-            return JsonNode.Parse(output)!.AsObject();
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["ci-waste", "--runs-file", fixture], output));
+            return JsonNode.Parse(output.ToString())!.AsObject();
         }
         finally { File.Delete(fixture); }
     }

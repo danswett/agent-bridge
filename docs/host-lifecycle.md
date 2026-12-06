@@ -11,6 +11,27 @@ remote restart (`manage.restart`, [v1-sessions.md](protocol/v1-sessions.md#manag
 which leaves only through `TryAcquireQuiet`, `AnnouncePlanned` and `CommitDeparture` with
 purpose `RemoteRestart`.
 
+## Session reaper dry-run fault boundaries
+
+The reaper remains dry-run: every session is kept, with live-mode gates and stop
+authority unchanged. Non-fatal cycle failures are logged by exception type and
+retried on the next fifteen-minute tick. A failing `Completed` subscriber is
+logged separately after receipt persistence; it cannot block other subscribers
+or later cycles. Disposal logs non-fatal cancellation/loop faults rather than
+replacing a caller's error, and releases its cancellation source.
+Fatal subscriber and shutdown faults propagate even when nested in exception
+wrappers or aggregate entries.
+
+Requested caller/shutdown cancellation propagates without an evidence-failure
+receipt. A reader cancellation without either request, or the two-minute read
+timeout, still produces unavailable-evidence diagnostics and never authorizes ending.
+JSON retention is unchanged: 256 files, 16 MiB, seven days, preserving the approved
+receipt and refusing unsafe deletion when approval/settings are unknown.
+This addresses only the loop/disposal/cancellation findings from
+[issue 4901](https://github.com/danswett/agent-bridge/issues/4901).
+That issue remains open for deferred orphan-temp sweeping and linked-parent
+hardening; this change adds no filesystem cleanup or receipt-writer changes.
+
 ## One host, one delivery gate
 
 `ServeAsync` creates one `DeliveryGate` and shares it with answers, replies
@@ -37,7 +58,10 @@ exited: the worker injector kills a failed worker's process tree and hands the g
 its exit (`InjectorWorkerException.Exited`); any other injector exception, or an exit
 that cannot be awaited, refuses stops for the rest of the process. A stop that is
 refused leaves a waiting restart uncancelled; the restart is interrupted only once
-the stop holds the fence.
+the stop holds the fence. A session stop (`StopService`) may pass a provisional
+exclusion but never a committing or committed one, which answers Busy. It fails
+closed on the same proof: while any failed worker is unproven it never terminates
+or reports ended, and keeps the PID handle (and its own typing fence) until proof.
 
 Quiet means **no delivery/mutation in flight and no typing now**. Running turns,
 questions and session `Working`/`Idle` state are not consulted. #819 and #801
@@ -109,7 +133,7 @@ installed by this slice.
 
 ### Committed-departure watchdog (#805 N1)
 
-A committed guard fences deliveries until the process exits, so a follow-on action
+A committed guard fences deliveries, session stops included, until the process exits, so a follow-on action
 that fails after commit (an update apply that throws, a restart that never happens)
 would leave the host refusing deliveries for ever. `DepartureWatchdog` notices that.
 
@@ -276,9 +300,8 @@ errors and hash mismatch yield `HaltListUnavailable`, with no cached-empty or
 custom-feed fallback. Reads have a ten-second timeout. There is no new service
 endpoint, polling loop, signing key or installer.
 
-This **legacy path** (#3307) is verified GitHub release metadata, not an independent publisher
-signature. A signed policy accepted by `SignedHaltPolicy.OfferAsync` supersedes it (see
-[design §4.1](design/updates-fast-fleet-update.md)); a later slice removes it. Its trust is GitHub HTTPS/repository write authority, like release
+This **legacy path** (#3307; a signed policy accepted by `SignedHaltPolicy.OfferAsync` supersedes it, see [design §4.1](design/updates-fast-fleet-update.md), and a later slice removes it) is verified GitHub release metadata, not an independent publisher
+signature. Its trust is GitHub HTTPS/repository write authority, like release
 discovery; it does not prove a separate signed policy. No raw URL/exception,
 identity or IP is logged. Consumers call the read-only adapter from their
 existing cadence and again before apply; no stale downloaded-package policy

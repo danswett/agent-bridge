@@ -4,6 +4,54 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
+public sealed record SessionPosition(double Offset, bool AtEnd, ScrollAnchor? Block = null, string? Turn = null, double TurnTop = 0, string? ResponseTurn = null);
+public sealed record SessionReading(string Key, SessionPosition? Position);
+
+// Only opaque session/turn keys and geometry, never transcript content.
+public sealed class SessionRecovery
+{
+    readonly string? path;
+    readonly Action<string> log;
+    public SessionReading? Current { get; private set; }
+
+    public SessionRecovery(string? path, Action<string> log)
+    {
+        this.path = path;
+        this.log = log;
+        try
+        {
+            if (path is not null && File.Exists(path))
+            {
+                var reading = JsonSerializer.Deserialize<SessionReading>(File.ReadAllText(path));
+                if (reading is not null && string.IsNullOrEmpty(reading.Key)) { throw new JsonException("Missing session key."); }
+                Current = reading;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            log($"session reading not loaded: {e.Message}");
+        }
+    }
+
+    public void Remember(SessionReading? reading)
+    {
+        if (Current == reading) { return; }
+        Current = reading;
+        if (path is null) { return; }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            // A crash during the write leaves the previous complete record readable.
+            File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(reading));
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"session reading not saved: {e.Message}");
+        }
+    }
+}
+
 // Whether each session's card is folded, kept across restarts of the app (pwa/js/ui/
 // fold-store.js). It also remembers which question last opened a card: a new question opens a
 // folded card once, so it is never folded away unseen, but folding it again while the same
@@ -104,6 +152,15 @@ public sealed record AppPreferences
     public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.RestartToUpdate;
     [JsonIgnore]
     public UpdateWhenReady WhenReady => WhenUpdateReady ?? DefaultWhenReady;
+    // The update window (#4468, owner Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
+    // turns and the host's version heal, goes only between these local times (HH:mm) in this time zone; a person's press
+    // never waits for it. Unset, each is InstallWindow's default, so a later default reaches every machine nobody set.
+    public string? InstallWindowStart { get; init; }
+    public string? InstallWindowEnd { get; init; }
+    public string? InstallWindowZone { get; init; }
+    // A person's hold (Settings, #4468): nothing unasked installs at any hour until they turn it off; their press still does.
+    // The hours above are kept meanwhile, for when it is off.
+    public bool InstallHold { get; init; }
     // Set just before an update is applied, and cleared by the new version's first start, which
     // announces it: the version updated from, and the new one's release notes.
     public string? UpdatedFrom { get; init; }

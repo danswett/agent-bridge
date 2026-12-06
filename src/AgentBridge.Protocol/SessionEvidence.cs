@@ -6,8 +6,10 @@ namespace AgentBridge.Protocol;
 // Shared ingress/read validation; only this closed projection can become extension data.
 public sealed class SessionEvidence
 {
+    // The relay advertises this in ready.capabilities when its allow-list takes the evidence members; a host sends them only then.
+    public const string RelayCapability = "rosterEvidence";
     public static IReadOnlyCollection<string> Members { get; } = Array.AsReadOnly(new[]
-        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished" });
+        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "startedAt", "error" });
     readonly Dictionary<string, JsonElement> fields;
     SessionEvidence(Dictionary<string, JsonElement> fields) => this.fields = fields;
     public Dictionary<string, JsonElement> Copy() => new(fields);
@@ -22,8 +24,12 @@ public sealed class SessionEvidence
             var valid = p.Name switch
             {
                 "stale" => Boolean(v),
+                "error" => LaneErrors.Valid(v),
                 "openAsks" or "unsentLength" => v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) && n >= 0,
                 "unsentHash" => Hash(v),
+                "startedAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { Length: 20 } started
+                    && DateTimeOffset.TryParseExact(started, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _),
                 "observedAt" or "lastReplyAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { } stamp
                     && (stamp.Length == 20 || stamp.Length is >= 22 and <= 28 && stamp[19] == '.' && stamp[20..^1].All(char.IsAsciiDigit))
                     && DateTimeOffset.TryParseExact(stamp,
@@ -83,4 +89,11 @@ public sealed class SessionEvidence
         var seen = new HashSet<string>(StringComparer.Ordinal);
         return v.EnumerateObject().All(p => names.Contains(p.Name, StringComparer.Ordinal) && seen.Add(p.Name));
     }
+}
+public static class LaneErrors
+{
+    public const string RelayCapability = "registryLaneErrors";
+    static readonly JsonElement Composer = JsonSerializer.Deserialize<JsonElement>("""{"kind":"not-responding","code":"lane-parked","reason":"composer-unverified"}""");
+    static readonly JsonElement Foreign = JsonSerializer.Deserialize<JsonElement>("""{"kind":"not-responding","code":"lane-parked","reason":"foreign-draft"}""");
+    public static bool Valid(JsonElement value) => value.ValueKind == JsonValueKind.Object && (JsonElement.DeepEquals(value, Composer) || JsonElement.DeepEquals(value, Foreign));
 }
