@@ -81,6 +81,13 @@ internal sealed class DeliveryQueueStore
         return [.. items];
     }
 
+    // Null when the payload is gone or unreadable: the reader holds that message rather than guessing.
+    internal DeliveryQueueItem? TryLoad(Guid request)
+    {
+        try { return Read(FileOf(request)); }
+        catch (Exception e) when (Unavailable(e)) { return null; }
+    }
+
     static bool Unavailable(Exception e) =>
         e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException or ArgumentException;
 
