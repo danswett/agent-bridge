@@ -260,6 +260,8 @@ public sealed class StandaloneHooks(
         }
         if (agent == "codex") { ManagedInstructions.CheckNotShadowed(Path.Combine(homes.Codex, "AGENTS.override.md")); }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
+        var mcp = agent == "copilot" ? CopilotMcpRegistration.Plan(Home(agent), profile,
+            Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe"), install: true) : null;
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
         // Preflight let a leftover through only as unused; it is judged again here, just before it is renamed.
@@ -287,6 +289,7 @@ public sealed class StandaloneHooks(
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
         RefreshHook();
+        mcp?.Apply();
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -350,6 +353,8 @@ public sealed class StandaloneHooks(
             if (before is not null) { root = Read(path); Unregister(root, agent); }
         }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: true);
+        var mcp = agent == "copilot" ? CopilotMcpRegistration.Plan(Home(agent), profile,
+            Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe"), install: false) : null;
         var original = agent == "claude" && root is not null ? ClaudeOriginal(root, output) : null;
         Preflight(agent, removing: true);
         output.WriteLine($"{(dryRun ? "Would remove" : "Removing")} only {agent} hooks owned by {profile}.");
@@ -361,6 +366,7 @@ public sealed class StandaloneHooks(
         var owner = Path.Combine(Home(agent), OwnerFile);
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, MigrationRecord.Hash(owner));
+        mcp?.Apply();
         if (agent == "codex")
         {
             if (present)

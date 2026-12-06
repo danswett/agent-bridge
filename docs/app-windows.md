@@ -1534,7 +1534,15 @@ which always runs it unelevated.
 The app writes no agent hook registrations itself. Its Settings agent rows ask the host
 (`host.agents.setup`) to set up, repair or remove this profile's own Copilot CLI, Claude Code or
 Codex hooks; the host writes them (`StandaloneHooks`) beside a record of what it owns
-(`agent-bridge-owner.json`), so a removal takes only that. Beside agent-ha-bridge those rows are
+(`agent-bridge-owner.json`), so a removal takes only that.
+Copilot setup also registers `agent-bridge-host.exe mcp` as `agent-bridge` in
+`mcp-config.json`. Its separate `agent-bridge-mcp.json` record contains only Bridge's
+definition and ownership, never other servers or credentials. Repair is idempotent;
+removal keeps unrelated config bytes, comments and unknown keys. Malformed config,
+duplicate keys or an edited/foreign Bridge entry fail before setup writes anything.
+The server inherits session credentials; registration stores none and changes no
+fleet allowlist or launch behavior ([beta messaging](design/beta-messaging.md)).
+Beside agent-ha-bridge those rows are
 read-only: the host is read-only and refuses setup (`AgentSetupService`, and
 `StandaloneHooks.Preflight` while agent-ha-bridge is active or its directory remains), reports
 the hooks as blocked, and the rows say "Read-only · this machine's bridge is older" with no verb.
