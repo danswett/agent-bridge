@@ -171,6 +171,111 @@ public class RelayMessageIngressTests
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
     }
 
+    [Theory]
+    [InlineData("oversize", "host", true, "frame-too-large")]
+    [InlineData("json", "host", true, "bad-request")]
+    [InlineData("put", "app", true, "not-approved")]
+    [InlineData("put", "host", false, "not-approved")]
+    public async Task Message_socket_refuses_oversize_and_unauthenticated_frames_before_queuing(
+        string frame, string kind, bool approved, string code)
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H"), kind, approved);
+        await using (var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer))
+        {
+            var put = JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid()));
+            byte[] bytes = frame switch
+            {
+                "oversize" => [.. put[..^1], .. ",\"pad\":\""u8, .. Enumerable.Repeat((byte)'x', Wire.MaxFrame), .. "\"}"u8],
+                "json" => "{\"t\":\"message-put\""u8.ToArray(),
+                _ => put
+            };
+            await socket.HandleAsync(bytes);
+            Refused(await peer.Next(), code);
+            Assert.Equal(frame == "put" && kind == "host" ? 1 : 0, peer.Approvals);
+        }
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_puts_only_through_ingress_admission_and_subscribed_target_drains_same_store()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var sockets = app.Services.GetRequiredService<RelayMessageSockets>();
+        var sender = new Peer(World.Id("H")); var target = new Peer(World.Id("T")); var request = Guid.NewGuid();
+        await using (var socket = sockets.Attach(sender))
+        {
+            // The inert handlers' own put path would accept both; only ingress admission refuses them.
+            var unframed = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unframed["capsule"] = Convert.ToBase64String(new byte[200]);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unframed));
+            Refused(await sender.Next(), "bad-request");
+            var unapproved = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unapproved["host"] = World.Id("G");
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unapproved));
+            Refused(await sender.Next(), "not-approved");
+            Assert.Empty(store.Inner.Names);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+            Assert.Equal("queued", (await sender.Next()).GetProperty("state").GetString());
+        }
+        var host = sockets.Attach(target);
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        var deliver = await target.Next("message-deliver");
+        Assert.Equal(request, deliver.GetProperty("request").GetGuid());
+        Assert.Null((await target.Next()).GetProperty("error").GetString());
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
+        Assert.Equal(RelayMessageQueue.DeliveredToHost, (await target.Next()).GetProperty("state").GetString());
+        Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
+        target.Disconnect.Cancel();
+        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_subscribe_without_a_worker()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T"));
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        Refused(await peer.Next(), "unsupported");
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_disconnect_during_token_ignoring_approval_ends_the_put_without_custody()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var pending = socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid())));
+        peer.Disconnect.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        peer.Hold.SetResult(true);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    sealed class Peer(string device, string kind = "host", bool approved = true) : IRelayMessagePeer
+    {
+        readonly Channel<JsonElement> sent = Channel.CreateUnbounded<JsonElement>();
+        public readonly CancellationTokenSource Disconnect = new();
+        public int Approvals;
+        public TaskCompletionSource<bool>? Hold;
+        public string Account => "7";
+        public string Device => device;
+        public string Kind => kind;
+        public CancellationToken Disconnected => Disconnect.Token;
+        public Task<bool> ApprovedAsync(CancellationToken ct) { Interlocked.Increment(ref Approvals); return Hold?.Task ?? Task.FromResult(approved); }
+        public Task SendAsync(object control, CancellationToken ct)
+        { sent.Writer.TryWrite(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
+        // A worker tick may re-offer the head; callers name the control they expect next.
+        public async Task<JsonElement> Next(string t = "message-result")
+        {
+            while (true)
+            {
+                var m = await sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                if (m.GetProperty("t").GetString() == t) { return m; }
+            }
+        }
+    }
+
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
