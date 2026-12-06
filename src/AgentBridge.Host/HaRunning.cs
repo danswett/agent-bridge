@@ -45,20 +45,26 @@ public sealed class HaRunning : IAsyncDisposable
         {
             // Asked at admission and again at dispatch (#5612): a request waiting on discovery or another start must not outlive a
             // policy change, on any path, audited or not.
+            // The resume's fleet record is read once, by the first dispatch fence whatever the policy then says: later fences run after
+            // this launch writes its own unbound record, which the lookup cannot read past (a failed read stays failed, so it stays closed).
+            Lazy<bool>? resumeIsFleet = request.Resume is { } resumed ? new(() => launcher.HasFleetLaunchProvenance(resumed)) : null;
             LaunchResult? Refusal()
             {
                 var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
-                return policy.Enabled || problem is not null ? FleetRefusal(launcher, request, policy, problem) : null;
+                return policy.Enabled || problem is not null ? FleetRefusal(resumeIsFleet, request, policy, problem) : null;
             }
             if (Refusal() is { } refused) { return Task.FromResult(refused); }
-            Func<string?> dispatch = () => Refusal()?.Reason;
+            Func<string?> dispatch = () =>
+            {
+                try { _ = resumeIsFleet?.Value; } catch (Exception) { }   // kept by the Lazy for FleetRefusal to refuse on
+                return Refusal()?.Reason;
+            };
             return audit is null ? launcher.LaunchAsync(request, "home-assistant", dispatch, ct)
                 : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct, dispatch: dispatch);
         };
 
     // The code rides in the reason too: the connector publishes only the reason as Home Assistant's note.
-    static LaunchResult? FleetRefusal(AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, LaunchRequest request,
-        FleetRoleLaunchPolicy policy, string? problem)
+    static LaunchResult? FleetRefusal(Lazy<bool>? resumeIsFleet, LaunchRequest request, FleetRoleLaunchPolicy policy, string? problem)
     {
         bool FleetRole(string? role) => role is "builder" or "reviewer"
             || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
@@ -66,10 +72,10 @@ public sealed class HaRunning : IAsyncDisposable
             ? ("Home Assistant fleet launch is disabled; use the native fleet launch route", "ha-fleet-launch-disabled")
             : ("Home Assistant fleet launch is refused: its native fleet launch policy could not be read", "ha-fleet-launch-policy-unavailable");
         var fleet = FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null;
-        if (!fleet && request.Resume is { } resumed)
+        if (!fleet && resumeIsFleet is not null)
         {
             // Fail closed: a resume whose fleet launch record cannot be read may be a fleet session's.
-            try { fleet = launcher.HasFleetLaunchProvenance(resumed); }
+            try { fleet = resumeIsFleet.Value; }
             catch (Exception)
             {
                 fleet = true;

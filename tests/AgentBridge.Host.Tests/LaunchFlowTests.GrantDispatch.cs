@@ -113,5 +113,25 @@ public sealed class LaunchGrantDispatchTests : LaunchFlowFixture
         }
     }
 
+    // The pre-start fences ask HA dispatch again after the resume's own unbound provenance row is written; that row must not
+    // read as an unfinished launch and refuse an ordinary resume.
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 3)]   // enabled only once the launch has written its own record
+    [InlineData(true, 3)]
+    public async Task An_HA_resume_of_a_non_fleet_session_still_starts_while_native_fleet_launch_is_enabled(bool audited, int offFor)
+    {
+        const string Id = "57575757-5757-4757-8757-575757575757";
+        Resumable(Id, app, "A person's session");
+        var profile = Directory.CreateDirectory(Path.Combine(f.Root, "ha-profile")).FullName;
+        var asked = 0;
+        var launch = AgentBridge.Host.HaRunning.LaunchDelegate(Launcher(Config()), audited ? new(profile) : null,
+            () => (new AgentBridge.Host.FleetRoleLaunchPolicy { Enabled = ++asked > offFor }, null));
+        var result = await launch(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Resume = Id }, CancellationToken.None);
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        Assert.Single(starter.Specs);
+    }
+
     static LaunchRequest Request() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App" };
 }
