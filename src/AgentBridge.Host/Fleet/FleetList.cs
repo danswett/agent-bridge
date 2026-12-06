@@ -20,6 +20,9 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [JsonIgnore] internal string? MessagingTrust { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
+    MachineHealth? health;
+    [JsonIgnore] internal Func<MachineHealth?>? HealthReader { get; init; }
+    [JsonIgnore] public MachineHealth? Health { get => HealthReader is { } read ? read() : health; init => health = value; }
 }
 
 public sealed record FleetSession(string Node, string? Name, string State, DateTimeOffset Since, string? Id = null,
@@ -27,7 +30,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [property: JsonIgnore] SessionEvidence? Evidence = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRole = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DisplayRole = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DisplayRole = null,
+    [property: JsonIgnore] JsonElement? Metadata = null);
 
 public interface IFleetRoster
 {
@@ -54,15 +58,18 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     public static readonly TimeSpan CacheAge = TimeSpan.FromHours(24);
     ILocalFleetRegistry? relay;
     readonly Func<RosterVerifier?>? signedRoster;
+    readonly Func<RosterVerifier?>? healthRoster;
     readonly Func<string?>? currentAccount;
     readonly TimeProvider clock;
     readonly object accountGate;
     long connectionEpoch;
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
 
-    public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null)
+    public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null,
+        Func<RosterVerifier?>? verifiedHealth = null)
     {
         signedRoster = verifiedRoster;
+        healthRoster = verifiedHealth ?? verifiedRoster;
         this.currentAccount = currentAccount;
         clock = time ?? TimeProvider.System;
         this.accountGate = accountGate ?? new();
@@ -80,7 +87,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         lock (cache)
         {
             var now = clock.GetTimestamp();
-            var machines = Parse(frames, signedRoster?.Invoke() is { } roster ? Hosts(roster) : null).ToList();
+            var roster = signedRoster?.Invoke();
+            var machines = Parse(frames, roster is null ? null : Hosts(roster), healthSource: healthRoster).ToList();
             var listed = machines.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var id in cache.Keys.Where(id => !listed.Contains(id) || clock.GetElapsedTime(cache[id].Seen, now) >= CacheAge).ToList()) { cache.Remove(id); }
             for (var i = 0; i < machines.Count; i++)
@@ -156,7 +164,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
 
     // Known-only machines have no sessions; registry liveness and supplied metadata take precedence.
     // A machine outside `members` is skipped before its record is read.
-    public static IReadOnlyList<FleetMachine> Parse(IEnumerable<JsonElement> frames, IReadOnlySet<string>? members = null)
+    public static IReadOnlyList<FleetMachine> Parse(IEnumerable<JsonElement> frames, IReadOnlySet<string>? members = null, RosterVerifier? healthRoster = null,
+        Func<RosterVerifier?>? healthSource = null)
     {
         var machines = new List<FleetMachine>();
         var known = new List<FleetMachine>();
@@ -195,12 +204,14 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                         s.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String ? model.GetString() : null, SessionEvidence.Read(s, futureAttention: true),
                         s.TryGetProperty("sessionId", out var fullId) && fullId.ValueKind == JsonValueKind.String ? fullId.GetString() : null,
                         s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
-                        s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null));
+                        s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
+                        s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null));
                 }
             }
             JsonElement? launch = hasRegistryRecord && rec.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
+            var healthRecord = hasRegistryRecord && rec.TryGetProperty("health", out _) ? rec.Clone() : (JsonElement?)null;
             machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order)
-            { Launch = launch });
+            { Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null });
         }
         foreach (var entry in known)
         {
@@ -218,6 +229,18 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             }
         }
         return machines;
+    }
+
+    static MachineHealth? ReadHealth(RosterVerifier? roster, string id, JsonElement record)
+    {
+        if (roster is null || !record.TryGetProperty("health", out var health)
+            || !record.TryGetProperty("machine", out var machine) || machine.ValueKind != JsonValueKind.String || machine.GetString() != id) { return null; }
+        lock (roster)
+        {
+            return roster.AcceptHostSign && roster.Serving.TryGetValue(id, out var add) && !roster.SignerKeyCollides(add)
+                && roster.Graph[add].Body.Device is { Kind: RosterKinds.Host, HostSign: { } key }
+                && FleetRecordSigning.Verify(record, key) ? MachineHealth.Read(health) : null;
+        }
     }
 
     static DateTimeOffset? LastSeen(JsonElement frame) =>
@@ -269,7 +292,8 @@ public sealed record FleetListSession(string Machine, string Node, string State,
 
 public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MachineName,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastSeen, bool Complete);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastSeen, bool Complete,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null);
 
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
 // agent.hello lists its own account's sessions. The reply is built field by field from
@@ -457,9 +481,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     {
         var snapshot = await ReadAsync(ct);
         laps.Lap("read");
-        var result = List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow());
-        laps.Lap("project");
-        var done = snapshot.CompleteRead(() => Complete(caller, result));
+        var done = snapshot.CompleteRead(() =>
+        {
+            var result = List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow());
+            laps.Lap("project");
+            return Complete(caller, result);
+        });
         laps.Lap("complete");
         return done;
     }
@@ -476,6 +503,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust,
             // A role only from a live row: a cached one says nothing about the session now.
             m.Online ? s.SessionRole : null, RoleTrust(m, m.Online ? s.SessionRole : null), m.Online ? s.DisplayRole : null))).ToList(),
+        ProjectMachines(machines, now));
+
+    static List<FleetListMachine> ProjectMachines(IReadOnlyList<FleetMachine> machines, DateTimeOffset now) =>
         machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
-            m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated)).ToList());
+            m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
+            m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
+                ? m.Health?.Fresh(now) : null)).ToList();
 }

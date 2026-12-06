@@ -20,7 +20,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 ```text
 {
   "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "displayRole"?, "sessionRole"?, "sessionRoleTrust"? } ],
-  "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete" } ]
+  "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete", "health"? } ]
 }
 ```
 
@@ -37,6 +37,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - `machineName` is the relay's existing machine display name, independent of `include`: at most 64 raw UTF-16 code units, then trimmed. Control, format, unpaired surrogate and line/paragraph separator characters (Cc, Cf, Cs, Zl, Zp) are rejected before trimming; ordinary Unicode and valid emoji pairs stay. Missing, non-string, empty, overlong or invalid values are omitted, never guessed. It is display text, not an identity; `machine` remains the ID.
 - `machines` includes the caller's account-scoped registry and `known` machines, ordered by machine ID. Its `state` is `online` or `offline`. An expired registry record stays offline; a known-only machine uses the relay's supplied socket `online` flag, so a connected host without a record remains online, without invented sessions. A missing flag from an older relay is treated as offline. Registry liveness and supplied metadata win regardless of frame order; `known` fills only missing last-seen metadata and missing display names on machines with no sessions. A registry machine with sessions keeps its original display name, including omission, so session and lookup replies stay unchanged. `known` never overrides a registry machine's liveness.
 - `complete` is true only when the machine is online and an untruncated registry snapshot has been received, including an explicitly empty snapshot. Offline, truncated and online-known-only machines report false. A reader may treat a name as absent only when every machine reports `complete: true`.
+- Machine `health` optionally contains `hostVersion` and `updateState`, each `{value, observedAt}`. Update values are `current`, `pending` or `failed`; absent means unknown. Only a pinned serving host's signed, matching, live record supplies health; observations and records outside the 60-second freshness window are omitted. See [the machine-health wire contract](roster.md#session-registry-each-machines-sessions). It is informational only and never grants authority.
 - `lastSeen` is the existing relay metadata timestamp, serialized like session `since`. Missing or null metadata omits the field; no current-time or other default is invented. Invalid timestamps fail the read explicitly. No new relay disclosure or persistence is added.
 - A machine that is offline or has not reported lately has no fresh record. Its last accepted rows are kept in memory and listed with `machineOnline: false` and `stale: true` (#2643), for at most 24 hours. A refused out-of-order record also leaves them stale. They drop at once when the machine leaves the relay's `registry` and `known` lists, the signed device roster, or this host's relay connection. Once the host holds a pinned, verified device roster, only its serving hosts are read; without a pin, rows pass unverified as before. A pin that is unreadable, another account's or not yet verified refuses the read instead (#3262). `fleet.find` verification, matching and result precedence are unchanged; stale rows are never live, and a known-only machine has no session to match.
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
@@ -99,8 +100,9 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
-`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
-`name` or `machineName` refuses before the roster read. `include: "content"` exposes
+`waiting`, `idle`, `ending`, `agents`, `shell`, `errored` or `parked`.
+Combining this selector with `sessionId`, `machine`, `name` or `machineName`
+refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
 
 The reply is `{ result: "candidates", fleetScope, candidates, machines }`.
@@ -112,10 +114,12 @@ one without a registry record, or a truncated machine has `complete: false` and
 never suppresses another machine's candidates. An empty list does not prove absence
 on incomplete machines. Scope, fresh-read, audit and completion fences still apply.
 
-This is a linear filter over the roster projection, not a holder, class, seat or
-assignment resolver. Even one candidate is never `found`, verified or routing
+Exact role and optional state lookups use a weak index of immutable per-machine
+session rows; mutable custom rosters rebuild it on each read. Current online/stale
+checks and completeness projection remain outside the index. This is not a holder,
+class, seat or assignment resolver. Even one candidate is never `found`, verified or routing
 authority. A send still requires an explicit node ID and its normal checks.
-The Fleet `Get-FleetList` adapter and discovery index are separate follow-ups.
+The Fleet `Get-FleetList` adapter remains a separate follow-up.
 
 ### Historical name enrollment and replacement proposal (#2360)
 

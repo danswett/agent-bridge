@@ -175,7 +175,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig`; a
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
   session is `id, node, name, state, since` (`state`: `working`, `waiting`, `idle`, `ending`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
@@ -203,6 +203,41 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
   `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
   sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
+  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
+  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
+  The single observation must describe a person/launcher claim with `untrusted`
+  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  malformed tuples, wrong types, other enrichment groups and over-budget
+  metadata refuse the whole record. The enclosing `metadata` key must be
+  unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
+  plus the raw value's UTF-8 bytes, including value whitespace; surrounding
+  formatting whitespace is excluded, but still counts against the raw record cap.
+  Existing displayRole/sessionRole stay independent; negotiated readers follow
+  the extension's legacy/metadata role conflict rule. No metadata establishes
+  routing, holder, grant or action authority.
+  This ingress slice preserves metadata internally, but does not publish or
+  expose it to legacy consumers. Negotiated record/frame/session limits are unchanged.
+  The signed size test measures even 64 nameless rows with the shortest role
+  and a canonical role ID at 17,787 bytes (96-character signature reserve);
+  maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.
+  The negotiated 96 KiB cap does not itself enable metadata publication/projection.
+  Optional machine `health` is sent only when this connection's `ready` advertises
+  `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
+  only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;
+  update state is `current`, `pending` or `failed`, from the locally reporting updater,
+  never its diagnostic text. Unknown fields are absent. Both observations refresh on
+  the existing heartbeat without causing extra publishes; update state observes the
+  last local report only while that app channel is open. This timestamp is the host's
+  reading of held state, not the app report's time. The PWA's signed registry reader
+  accepts health without exposing it in its session projection. `fleet.list` includes health in its per-machine projection
+  (paged or unpaged) only from a matching machine record signed by its pinned, serving,
+  noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
+  older-than-60-second records and observations are omitted; an observation more than
+  60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
+  The publisher reserves signature room before signing once, retaining health inside
+  its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).

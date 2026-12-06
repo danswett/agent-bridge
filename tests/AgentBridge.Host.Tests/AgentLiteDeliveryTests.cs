@@ -655,7 +655,8 @@ public sealed class AgentLiteDeliveryTests
             await pump.WhenIdleAsync();
             Assert.Single(f.Typed);
             Assert.False(reopened.HasPending(Target));
-            Assert.Equal(DeliveryOfferState.Unconfirmed, reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Equal(outcome == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
+                reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
@@ -1561,7 +1562,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
         Assert.Contains($"request {next} \u00B7 not typed by your user] new", Assert.Single(f.Typed).Text);
         Assert.Equal(next, Assert.Single(r.Records, record => record.State == "handoff").Header.Id);
-        Assert.Equal("revoked authority", (await r.Send()).Code);
+        Assert.Equal("revokedAuthority", (await r.Send()).Code);
         Assert.DoesNotContain(r.Records, record => record.Header.Id == Req && record.State == "handoff");
     }
 

@@ -274,6 +274,64 @@ Separate policy retry state from legacy API backoff; unrelated API quota cannot
 suppress browser-policy refresh. Bounded Retry-After/backoff schedules transport
 retries but never extends signature validity.
 
+## Reconciliation of the earlier signed-policy carry
+
+The earlier [design](https://github.com/danswett/agent-bridge/pull/3327) and
+[verifier](https://github.com/danswett/agent-bridge/pull/3326) for
+[issue 3307](https://github.com/danswett/agent-bridge/issues/3307) proposed ES256
+keys before the existing-signer/fixed-anchor decision. This reconciliation
+supersedes their design intent **in part**, not their implementation or key
+proposal. It admits no code, new key, activation or release of the Later hold.
+The retained findings map to the accepted catalog v1 direction as follows:
+
+1. **Final-boundary expiry.** Recheck signed `issuedAt <= now < expiresAt`
+   and known halts at the final download/install/departure commit boundary,
+   not just when constructing a snapshot. A receipt younger than six hours
+   cannot make an expired or future-issued signed body fresh. Preserve this
+   distinction in future wiring tests; the legacy digest path is unchanged.
+   [Expiry finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635074519).
+2. **Trusted order, including concurrent writers.** Catalog v1 has one
+   publisher sequence, not per-key sequence domains. Merge under the same
+   installation lock using that verified sequence, never response arrival or
+   app release number. A lower sequence cannot replace a newer snapshot;
+   equal-sequence/different-body equivocation retains known halts and makes
+   protection unavailable. Tests must include a delayed lower-sequence writer.
+   [Arrival-order finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829463)
+   and [cross-process finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829573).
+3. **Halt content and floors are one state.** Keep the verified body, sequence,
+   signed validity, known halts and channel floors together in the existing
+   `halt-policy-state.json`, under the installation lock/atomic replacement.
+   Do not revive a floor-only file or put signed policy back in the legacy
+   `release-discovery.json`, where digest-only writers can replace it.
+   Failed persistence establishes no freshness; retained halts still refuse
+   in the current process. Restart recovers only saved state: this does **not**
+   promise preservation of unsaved halts/observations, or change the documented
+   lost/malformed-state-as-new-install boundary.
+   [Failed-save finding](https://github.com/danswett/agent-bridge/pull/3326#discussion_r4635829530)
+   and [legacy-writer finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635822618).
+4. **Unreadable is not verified.** An untrusted catalog signer or unsupported
+   policy format renews nothing and cannot be treated as an empty checked
+   policy. Retain known halts within the saved/in-process boundary above;
+   a person's exception never overrides a known halt. Do not promise that an
+   older binary can authenticate a successor key it does not know, or claim
+   rollback resistance against arbitrary same-user binary/state replacement.
+   [Unknown-key rollback finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4636903790).
+5. **Recovery is not a sequence reset.** The accepted v1 publisher uses one
+   monotonically increasing sequence; expiry, receipt time and signer changes
+   cannot lower a saved floor. Exhaustion holds publication for an explicit
+   Engineering/owner recovery ruling, never wraparound or a counter reset.
+   A compromised authorized signer can poison sequence/discovery floors or
+   deny service; this carry makes no guaranteed recovery-availability claim.
+   [Recovery finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635082699)
+   and [rollback-writer finding](https://github.com/danswett/agent-bridge/pull/3327#discussion_r4635082740).
+
+**Parked until owner lifts Later / authorizes a new key:** per-key slot ranking,
+unknown-successor-key predecessor barriers and key-specific recovery/epoch
+transitions from the old ES256 proposal. They are not catalog v1 requirements
+or permission to add keys, epochs, a new anchor or migration code.
+[halt-list-signing.md](halt-list-signing.md) remains an unapproved alternative;
+implementation and any supported-binary migration require separate admission.
+
 ## Publishing authority and owner decisions
 
 Halt edits remain reviewed `ops/halts.json` changes landed by Quality. Only the

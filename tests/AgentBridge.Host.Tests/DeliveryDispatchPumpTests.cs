@@ -40,7 +40,8 @@ public sealed class DeliveryDispatchPumpTests
         public DeliveryJournal? Journal;
         public readonly LaneComposition Lane;
         public DeliveryDispatchPump Pump;
-        public bool Idle = true, Flag = true, FailWrite;
+        public bool? Idle = true, Empty = true;
+        public bool Flag = true, FailWrite;
         public int Reads, Opens, SettingsReads, Writes;
         public Func<Task> Reading = () => Task.CompletedTask;
         public Func<Task> BeforeHandoff = () => Task.CompletedTask;
@@ -51,7 +52,7 @@ public sealed class DeliveryDispatchPumpTests
             Flag = flag;
             Gate = new(Clock);
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
-                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock)
+                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, Empty); }, Clock)
                 { TargetFailure = id => Sessions.Removed.Contains(id) ? "targetEnded" : null },
                 "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
@@ -164,21 +165,143 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
-    public async Task Unconfirmed_latches_survive_reoffers_removal_toggles_and_pump_recreation()
+    public async Task Only_the_unconfirmed_UUID_stays_latched_across_reoffers_removal_toggles_and_pump_recreation()
     {
         await using var f = new Fake { Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)) };
         var first = f.Offer(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
         Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Offer(first, "t", new("agent"), "body " + first, () => true).State);
-        f.Offer(); f.Sessions.Change(removed: true); f.Sessions.Change();
+        f.Idle = false;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Reading = () => { entered.TrySetResult(); return release.Task; };
+        var second = f.Offer(); await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        f.Sessions.Change(removed: true); f.Sessions.Change();
+        release.SetResult();
         f.Flag = false; f.Pump.Wake("t"); f.Flag = true; f.Pump.Wake("t");
         f.Clock.Advance(TimeSpan.FromSeconds(20)); await f.Pump.WhenIdleAsync();
         await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
         f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        Assert.Equal(["t", "t"], f.Sent);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Offer(first, "t", new("agent"), "body " + first, () => true).State);
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(second, "t", new("agent"))!.State);
+        Assert.DoesNotContain(first.ToString(), f.SentText[1]);
+        Assert.Contains(second.ToString(), f.SentText[1]);
         f.Offer("other"); await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "other"], f.Sent);
+        Assert.Equal(["t", "t", "other"], f.Sent);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(null, true)]
+    [InlineData(true, null)]
+    public async Task An_offer_during_an_unconfirmed_handoff_waits_for_the_next_safe_screen(bool? idle, bool? empty)
+    {
+        await using var f = new Fake();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<ReplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Sending = () => { entered.TrySetResult(); return release.Task; };
+        var first = f.Offer(); await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = f.Offer();
+        f.Idle = idle; f.Empty = empty;
+        release.SetResult(new(AnswerOutcome.Unconfirmed));
+        await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(first, "t", new("agent"))!.State);
+        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Status(second, "t", new("agent"))!.State);
+        f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        f.Idle = true; f.Empty = true; f.Clock.Advance(TimeSpan.FromSeconds(2));
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(["t", "t"], f.Sent);
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(second, "t", new("agent"))!.State);
+        Assert.DoesNotContain(first.ToString(), f.SentText[1]);
+        Assert.Contains(second.ToString(), f.SentText[1]);
+    }
+
+    [Theory]
+    [InlineData("unknown", false)]
+    [InlineData("running", false)]
+    [InlineData("faulted", false)]
+    [InlineData("exited", true)]
+    public async Task A_returned_unconfirmed_result_still_requires_proof_that_the_failed_worker_exited(string worker, bool exited)
+    {
+        await using var f = new Fake();
+        Task? proof = worker switch
+        {
+            "unknown" => null,
+            "running" => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task,
+            "faulted" => Task.FromException(new IOException("fake worker proof")),
+            _ => Task.CompletedTask,
+        };
+        f.Sending = () =>
+        {
+            f.Gate.MarkWorkerUncertain(proof);
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed));
+        };
+        var first = f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        var offered = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(exited ? 2 : 1, f.Sent.Count);
+        Assert.Equal(exited ? DeliveryOfferState.Pending : DeliveryOfferState.Refused, offered.State);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(first, "t", new("agent"))!.State);
+        if (!exited)
+        {
+            Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
+            await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
+            Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
+            Assert.Single(f.Sent);
+        }
+    }
+
+    [Theory]
+    [InlineData("unknown", false)]
+    [InlineData("running", false)]
+    [InlineData("faulted", false)]
+    [InlineData("exited", true)]
+    public async Task A_resumed_target_waiting_to_type_rechecks_another_targets_failed_worker(string worker, bool exited)
+    {
+        await using var f = new Fake { Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)) };
+        var old = f.Offer(); await f.Pump.WhenIdleAsync();
+        Task? proof = worker switch
+        {
+            "unknown" => null,
+            "running" => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task,
+            "faulted" => Task.FromException(new IOException("fake worker proof")),
+            _ => Task.CompletedTask,
+        };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Gate.TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Sending = async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            f.Gate.MarkWorkerUncertain(proof);
+            f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+            return new(AnswerOutcome.Unconfirmed);
+        };
+        Guid fresh;
+        var other = f.Offer("other");
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            fresh = f.Offer();
+            await f.Gate.TypingQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { release.TrySetResult(); }
+        await f.Pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(exited ? new[] { "t", "other", "t" } : new[] { "t", "other" }, f.Sent);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(old, "t", new("agent"))!.State);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(other, "other", new("agent"))!.State);
+        Assert.Equal(exited ? DeliveryOfferState.Delivered : DeliveryOfferState.Pending, f.Lane.Status(fresh, "t", new("agent"))!.State);
+        Assert.DoesNotContain(fresh.ToString(), f.SentText[1]);
+        if (exited) { Assert.Contains(fresh.ToString(), f.SentText[2]); }
+        else { Assert.Equal(DeliveryState.Enqueued, f.Journal!.State("t", fresh.ToString())); }
     }
 
     [Fact]
@@ -195,7 +318,7 @@ public sealed class DeliveryDispatchPumpTests
         try
         {
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true).State);
-            Assert.Equal(writes, f.Writes);
+            Assert.Equal(writes + 1, f.Writes);
             f.Sessions.Change();
             f.Clock.Advance(TimeSpan.FromSeconds(20));
             Assert.Single(f.Sent);
@@ -231,12 +354,14 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(LaneStatus.Ready, f.Lane.Resolve().Status);
         var writes = f.Writes; var offered = 0;
         f.Lane.Offered += _ => offered++;
-        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body",
+        var id = Guid.NewGuid();
+        var status = f.Lane.Offer(id, "t", new("agent"), "body",
             () => { f.Pump.BeginStop(); return true; },
             priority: urgent ? new("urgent", "stop stale work") : null);
         Assert.Equal(DeliveryOfferState.Refused, status.State);
         Assert.Contains("stopped", status.Reason);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
+        Assert.Equal(status.Code, f.Journal!.Terminal(id, "t", new("agent"))!.Code);
         Assert.Equal(0, offered);
         Assert.False(f.Lane.HasPending("t"));
         Assert.Empty(f.Sent);
@@ -264,7 +389,7 @@ public sealed class DeliveryDispatchPumpTests
         var writes = f.Writes;
         f.Flag = false; f.Flag = true;
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
         await f.Pump.DisposeAsync();
         await using var replacement = new Fake(f.Sessions);
         Assert.Equal(DeliveryOfferState.Refused, replacement.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
@@ -290,8 +415,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("other"), "body " + id, () => true).State);
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("agent"), "different", () => true).State);
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "other", new("agent"), "body " + id, () => true).State);
-        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
         Assert.Equal(writes, f.Writes);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
+        Assert.Equal(writes + 1, f.Writes);
         Assert.False(f.Lane.HasPending("other"));
     }
 
@@ -378,7 +504,7 @@ public sealed class DeliveryDispatchPumpTests
         var refused = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
         Assert.Equal(DeliveryOfferState.Refused, refused.State);
         Assert.Contains("stopped", refused.Reason);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
         await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
         Assert.True(f.Lane.HasPending("t"));

@@ -917,9 +917,16 @@ controls consume that same contract; this extraction does not disable or remove 
     a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
-    Each scan has its own two-minute deadline, independent of the two-minute release wait
-    (checks back off to ten seconds). A scan started within that wait may finish afterwards.
-    An unreadable/changing holder list is unknown, never permission to install. A SYSTEM service
+    Confirmed holders retain the two-minute release wait (checks back off to ten seconds).
+    An inconclusive scan (unknown, unreadable or timed out) is retried at most twice per check:
+    the first scan has its existing 120-second deadline, retries have five seconds each,
+    and retries wait one second. Each retry group is bounded to 132 seconds of scan and retry time,
+    using the injected clock. A check begun within the confirmed-holder release wait may finish
+    afterwards, by no more than one retry group. Without a confirmed holder after those attempts, log the inconclusive
+    result and continue with the normal host stop and install, not a file-holder refusal.
+    An inconclusive result invalidates any earlier cached clear scan, so the next gate cannot
+    reuse it even when the locked-file set is unchanged. The fresh gates before stop and handoff still run. A previously
+    confirmed holder remains blocking until a completed clear scan releases it. A SYSTEM service
     is named even when its image is unreadable; refusals include process/service name and PID,
     never the absolute image path. Verify a confirmed external holder's association with one installation file
     before naming that relative path ([holder diagnostics](https://github.com/danswett/agent-bridge/issues/2858));
@@ -927,12 +934,12 @@ controls consume that same contract; this extraction does not disable or remove 
     releases between queries or changes creation time is unknown, never a guessed filename; holders
     already confirmed in the same check stay named beside it.
     Match PID plus creation time throughout. Include non-executable resources such as `.pri`
-    files, not only DLLs and executables. A scan timeout names Restart Manager and 120 s, never
-    claiming a confirmed holder. Quit and the two-minute deadline stop a scan between Restart Manager
+    files, not only DLLs and executables. A scan timeout names Restart Manager and its deadline, never
+    claiming a confirmed holder. Quit and each scan's deadline stop it between Restart Manager
     calls, so it neither bisects further nor names a file (unknown); a call already in flight
     finishes on its own thread holding the scan, so scans never overlap. The first start after an
     update that did not take names holders within the same two-minute budget.
-    Waiting carries no Installing credit; timeout
+    Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
@@ -1206,6 +1213,11 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
+  --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
+  case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
+  refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
+  without activating callers or retiring `build/app-channels.ps1`.
 * **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
   first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
   -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
@@ -1372,6 +1384,26 @@ so a green run publishes its own commit without waiting for the train.
   train and `ci.yml`'s `publish` job can run side by side without publishing twice. Neither
   stands aside for a later app change any more (#4104): the train is to publish the newest verified
   commit, and a later change is the next verified commit's to publish.
+* **Verify before publishing (design).** A `verify` job per architecture is to download the chosen FULL run's
+  release files and installer input, never rebuild them, and use `Assert-AppInstallerInput`
+  ([installer input](../build/app-installer-input.ps1)) to refuse missing, foreign or altered bytes before installing.
+  It is to install per user and self-test the installed app, as `ci.yml`'s `app-installer` does.
+  `publish` is to require both architectures' artifact checks and x64's installed self-test; a failure there
+  publishes nothing. **Arm64's installed-app self-test runs and reports, but does not gate**, under the policy
+  above; its package's presence, hash and manifest remain hard checks. The planned `alert` job is to fail the
+  train run with the chosen commit and CI run named. A red run is the alert; no separate notification is implemented.
+  These train jobs are not on main yet.
+* **CDN refresh after publishing (design).** A `purge` job is to follow a successful train `publish` on main,
+  using the existing `release-purge` environment's `CF_PURGE_TOKEN` (Cache Purge on the zone only) and `CF_ZONE_ID`.
+  It is to purge the relay's `per_page=10` and `per_page=100` list URLs by URL, re-fetch for up to a minute,
+  and fail the run visibly if either lacks the published tag in a fresh copy. It must never unpublish.
+  Today [release-feed-deploy.yml](../.github/workflows/release-feed-deploy.yml) purges and checks freshness
+  after a Worker deployment, not after each release; the train's published-tag check is not implemented.
+* **Dry run (design).** A planned `workflow_dispatch` `dry_run` input is to pick the commit and verify both
+  architectures under the same gates as a real train run, then stop without publishing, a Beta manifest or a purge.
+  A `dry-run-report` job is to summarize what would publish and fail when verification would block publication.
+  Neither input nor job exists on main. Before removing `ci.yml`'s `publish`, prove a green train dry run
+  and then a real train release; CI still owns publishing today.
 * **Signing (design).** The train is to have no sign step. While `APP_SIGNING` is unset it is to publish unsigned,
   as `ci.yml` does. When `APP_SIGNING` is anything but unset or `false` (`true` in any case, spaces ignored, or a value it does not know) it is to refuse and fail the run, never publishing
   unsigned, until it gains the sign step (the selector's `Assert-TrainMayPublish` already does this).
