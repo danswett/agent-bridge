@@ -555,6 +555,8 @@ public sealed partial class HaConnector : IAsyncDisposable
             }
             else
             {
+                // Each card's press waiting on its box goes with the card, arm and all.
+                foreach (var p in published.Values) { p.Reply.DropPress(); }
                 published.Clear();
                 // Sent again to every phone, as the daemon does after a restart: the same tag
                 // replaces what is there, and a question answered meanwhile is withdrawn.

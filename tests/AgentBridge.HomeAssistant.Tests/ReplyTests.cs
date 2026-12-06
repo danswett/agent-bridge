@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentBridge.HomeAssistant;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -29,6 +30,8 @@ public sealed partial class ReplyTests : IDisposable
     readonly List<HaReply> replied = [];
     readonly List<AnswerRequest> answered = [];
     Func<HaReply, Task<ReplyResult>> outcome = _ => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+    // The connector's record of who drives each session, when a test reads it.
+    SessionDrivers? drivers;
     // agent-ha-bridge, as the connector's G5 check finds it: running when set.
     string? daemon;
 
@@ -47,6 +50,7 @@ public sealed partial class ReplyTests : IDisposable
         SelectDelay = TimeSpan.Zero,
         ReplyCommitWait = TimeSpan.Zero,
         ReplyStopWait = TimeSpan.FromMilliseconds(200),
+        Drivers = drivers,
     }, ha, sessions, () => daemon, log: m => { lock (log) { log.Add(m); } }, time: time,
         answer: (r, _) =>
         {
@@ -686,6 +690,50 @@ public sealed partial class ReplyTests : IDisposable
         Idle(turn: 2, message: "Carry on");
         await Pass(c);
         Assert.Equal("agent", Detail.GetProperty("driver").GetString());
+    }
+
+    // #1737: a session too full of agent sends waiting to be seen refuses the next, and sends nothing.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_agents_reply_past_the_attribution_limit_is_refused_and_not_sent(bool box)
+    {
+        drivers = new();
+        await using var c = await Ready("agent-user");
+        if (box) { await Do(c, ha.Type(SessionEntities.Reply(Node), "Carry on")); }
+        for (var i = 0; i < HistoryLimits.Kept; i++) { drivers.For(A).ArmAgent(time.GetUtcNow(), "p", "w" + i, null); }
+
+        await Do(c, box ? ha.Press(SessionEntities.Submit(Node), "agent-user") : ha.SendFromCard(Node, "Carry on", driver: "agent"));
+        Assert.Empty(replied);
+        Assert.Equal("Reply NOT sent", Activity);
+        Assert.Contains("Too many", Detail.GetProperty("error").GetString());
+
+        await Do(c, ha.SendFromCard(Node, "now"));
+        Assert.Equal("now", Assert.Single(replied).Text);
+    }
+
+    // #1737: a press given up on (a pause takes the cards), or one whose box cannot be read, leaves no arm.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_press_given_up_on_or_left_for_later_leaves_no_arm(bool unreadable)
+    {
+        drivers = new();
+        await using var c = await Ready("agent-user");
+        if (unreadable) { ha.GetFailsFor = e => e == SessionEntities.Reply(Node); }
+        await Do(c, ha.Press(SessionEntities.Submit(Node), unreadable ? "agent-user" : "person"));
+        if (!unreadable)
+        {
+            Assert.Equal("Waiting for your text", Activity);
+            Assert.NotNull(drivers.For(A).PendingAt);
+            daemon = "agent-ha-bridge is running";
+            await Pass(c);
+            daemon = null;
+            await Pass(c);
+        }
+        Assert.Null(drivers.For(A).PendingAt);
+        Assert.Equal("human", drivers.For(A).Driver);
+        Assert.Empty(replied);
     }
 
     [Fact]

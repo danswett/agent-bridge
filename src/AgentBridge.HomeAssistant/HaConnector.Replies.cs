@@ -49,6 +49,16 @@ public sealed partial class HaConnector
         // A Send pressed at an empty box, waiting for the box's words (PendingSubmitAt).
         public string? PendingPress;
         public DateTimeOffset PendingSince;
+        // The record and arm that press made: the session's record may be replaced meanwhile.
+        public SessionDriver? PendingDrive;
+        public long PendingGeneration;
+
+        // The press waiting on the box's words is given up, and its arm with it.
+        public void DropPress()
+        {
+            if (PendingPress is not null) { PendingDrive?.CompleteReply(PendingGeneration, null); }
+            (PendingPress, PendingDrive) = (null, null);
+        }
         // The card is read again at once after a delivery, for anything sent meanwhile.
         public bool ReadAgain;
         // When the last reply-card publish went in (LastPayloadDeliveredAt).
@@ -387,7 +397,7 @@ public sealed partial class HaConnector
         if (payload.Kind == "unknown" || submit.Kind == "unknown" || p.Reply.Log.UncertainPayload is not null) { return false; }
         if (payload.Present) { p.Reply.Handle(payload.Value); }
         p.Reply.HandledPress = submit.Present ? submit.Value : null;
-        p.Reply.PendingPress = null;
+        p.Reply.DropPress();
         p.Reply.Waiting.Clear();
         p.Reply.Boundary = boundary;
         p.Reply.Baselined = true;
@@ -527,12 +537,15 @@ public sealed partial class HaConnector
         // Each said before the publish is marked used: if saying it fails, the next pass reads the
         // same publish again rather than finding it used with nothing done.
         var drive = p.Drive;
-        var generation = usable ? drive.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), agentPrincipal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text) : 0;
-        if (!usable || images.Count + files.Count != requested)
+        long generation = 0;
+        string? full = null;
+        try { generation = usable ? drive.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), agentPrincipal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text) : 0; }
+        catch (PromptAttributionsFullException e) { full = e.Message; }
+        if (full is not null || !usable || images.Count + files.Count != requested)
         {
-            if (usable) { drive.CompleteReply(generation, null); }
+            if (usable && full is null) { drive.CompleteReply(generation, null); }
             if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
-            await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = "The attachment metadata is incomplete; no reply was sent." }, ct);
+            await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = full ?? "The attachment metadata is incomplete; no reply was sent." }, ct);
             p.Reply.Handle(stamp);
             return CardRead.Taken;
         }
@@ -600,19 +613,34 @@ public sealed partial class HaConnector
         var press = await ObserveAsync(SessionEntities.Submit(p.Node), ct);
         if (!press.Present || press.Value == p.Reply.HandledPress) { return; }
         var first = press.Value != p.Reply.PendingPress;
+        // A new press replaces one still waiting on the box, and that press's arm.
+        if (first) { p.Reply.DropPress(); }
         // The arm as it was before this press, which arming for it replaces.
         var drive = p.Drive;
         var before = drive.Save();
-        var generation = first ? drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : drive.Generation;
-        var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
-        if (box.Kind == "unknown" && box.Snapshot is null) { return; }
-        // The tap on Send is what commits the box, so the press usually arrives first: give its
-        // words a moment, on the first read of a press only, before saying anything.
-        for (var i = 0; first && i < options.ReplyCommitAttempts && Blank(box); i++)
+        var generation = drive.Generation;
+        try { if (first) { generation = drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true); } }
+        catch (PromptAttributionsFullException e) { await RefusedAsync(e.Message); return; }
+        Observation box;
+        try
         {
-            await Task.Delay(options.ReplyCommitWait, time, ct);
-            var again = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
-            if (again.Snapshot is not null || again.Kind != "unknown") { box = again; }
+            box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
+            var unread = box.Kind == "unknown" && box.Snapshot is null;
+            // The tap on Send is what commits the box, so the press usually arrives first: give its
+            // words a moment, on the first read of a press only, before saying anything.
+            for (var i = 0; first && !unread && i < options.ReplyCommitAttempts && Blank(box); i++)
+            {
+                await Task.Delay(options.ReplyCommitWait, time, ct);
+                var again = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
+                if (again.Snapshot is not null || again.Kind != "unknown") { box = again; }
+            }
+        }
+        catch { if (first) { drive.Restore(before, generation); } throw; }
+        // A box that cannot be read leaves the press for a later pass, which arms it again.
+        if (box.Kind == "unknown" && box.Snapshot is null)
+        {
+            if (first) { drive.Restore(before, generation); }
+            return;
         }
         if (Blank(box))
         {
@@ -637,21 +665,26 @@ public sealed partial class HaConnector
             }
             if (first)
             {
-                await TransientAsync(p, "Waiting for your text", new JsonObject { ["hint"] = "Press Enter in the box, or tap outside it, and this sends on its own." }, ct);
-                p.Reply.PendingPress = press.Value;
-                p.Reply.PendingSince = now;
+                try { await TransientAsync(p, "Waiting for your text", new JsonObject { ["hint"] = "Press Enter in the box, or tap outside it, and this sends on its own." }, ct); }
+                catch { drive.Restore(before, generation); throw; }
+                (p.Reply.PendingPress, p.Reply.PendingSince, p.Reply.PendingDrive, p.Reply.PendingGeneration) = (press.Value, now, drive, generation);
                 return;
             }
             if (now - p.Reply.PendingSince < options.SubmitArm) { return; }
             await TransientAsync(p, "Nothing to send", new JsonObject { ["hint"] = "Type a reply first, then press Send." }, ct);
             p.Reply.HandledPress = press.Value;
-            p.Reply.PendingPress = null;
+            p.Reply.DropPress();
             return;
         }
         var text = box.Value;
         // A press that waited for its words is armed again now: something else (an agent's
         // publish, say) may have armed the next turn meanwhile, and these words are the press's.
-        if (!first) { generation = drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
+        if (!first)
+        {
+            p.Reply.DropPress();
+            try { generation = drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
+            catch (PromptAttributionsFullException e) { await RefusedAsync(e.Message); return; }
+        }
         else if (text is { } words) { drive.Expect(words, generation); }
         try { await TransientAsync(p, "Sending...", [], ct); }
         catch { drive.CompleteReply(generation, null); throw; }
@@ -660,6 +693,14 @@ public sealed partial class HaConnector
         var request = RequestId(sessionId, "reply", "box:" + press.Value);
         Deliver(drive, sessionId, Preview(text, 0), box: true, text, [], async token =>
             (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false), generation);
+
+        // Arming refused (#1737): this press is done, and nothing was sent.
+        async Task RefusedAsync(string error)
+        {
+            await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = error }, ct);
+            p.Reply.HandledPress = press.Value;
+            p.Reply.DropPress();
+        }
     }
 
     DeliverySender EnvelopeSender(string? userId) => new(string.IsNullOrWhiteSpace(userId) ? "unknown" : userId,

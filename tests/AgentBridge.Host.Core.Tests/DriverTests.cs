@@ -493,6 +493,52 @@ public class DriverTests
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
     }
 
+    // #1737: a person's send of the same words competes with an agent's, so neither is guessed;
+    // withdrawn, it gives the words back; and only agent sends are refused at capacity.
+    [Theory]
+    [InlineData("competing")]
+    [InlineData("withdrawn")]
+    [InlineData("person only")]
+    [InlineData("full")]
+    [InlineData("evicted")]
+    [InlineData("evicted others")]
+    public async Task A_persons_send_of_the_same_words_is_competing_evidence(string kind)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("go", 1));
+        await source.RefreshAsync();
+        var driver = drivers.For(Id);
+        var now = f.Time.GetUtcNow();
+        if (kind is "evicted" or "evicted others")
+        {
+            // The person's evidence is the oldest when the queue is full: it goes with the agent's words it could be,
+            // and another person's evidence stays.
+            drivers.ExpectPerson(Id, now, "@README.md continue");
+            if (kind == "evicted") { driver.ArmAgent(now, Principal, "continue", "Agent"); }
+            else { drivers.ExpectPerson(Id, now, "continue"); driver.ArmAgent(now, Principal, "@OTHER.md continue", "Agent"); }
+            for (var i = 0; i < HistoryLimits.Kept - (kind == "evicted" ? 2 : 3); i++) { driver.ArmAgent(now, Principal, "w" + i, null); }
+            drivers.ExpectPerson(Id, now, "other");
+        }
+        if (kind == "full")
+        {
+            for (var i = 0; i < HistoryLimits.Kept; i++) { driver.ArmAgent(now, Principal, "w" + i, null); }
+            Assert.Throws<PromptAttributionsFullException>(() => driver.ArmAgent(now, Principal, "continue", "Agent"));
+        }
+        else if (kind is "competing" or "withdrawn") { driver.ArmAgent(now, Principal, "continue", "Agent"); }
+        var withdraw = kind.StartsWith("evicted", StringComparison.Ordinal) ? null : drivers.ExpectPerson(Id, now, "continue");
+        Assert.Null(drivers.ExpectPerson("unknown", now, "continue"));
+        if (kind == "withdrawn") { withdraw!(); }
+        Fixture.Append(events, Copilot.User(kind switch { "evicted" => "@README.md continue", "evicted others" => "@OTHER.md continue", _ => "continue" }, 2));
+        await source.RefreshAsync();
+        var from = kind == "withdrawn" ? UserMessageFrom.Agent : (UserMessageFrom?)null;
+        Assert.Equal(from, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal(from, (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+    }
+
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
     // is known by the same record as before: the agent's stays the agent's.
     [Fact]
