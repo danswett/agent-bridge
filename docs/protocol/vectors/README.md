@@ -94,6 +94,12 @@ It also covers the dormant remote-config parser results in `manage.json`, not th
 wire arguments: `unset` omits the parsed nullable `value`, while signed arguments require an
 explicit `operation`. No receiver or PWA controls are enabled.
 
+`delivery.json` also covers the local `RelayMessageCorrelation` and typed receipt helpers
+([S1](../../design/relay-store-and-forward-slices.md)). These are parsed results, not
+the `message-result` wire shape. The abstract `RelayMessageReceipt` uses a concrete
+test-only replay carrier; production serialization is unchanged. The PWA does not yet
+consume these helpers and lists that disposition in its replay table.
+
 `knownDifferences` lists each place where an implementation does not yet do what a vector says,
 with the issue that decides which side moves:
 
