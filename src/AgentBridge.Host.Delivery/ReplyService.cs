@@ -757,7 +757,7 @@ public sealed partial class ReplyService : ISessionReplier
         var process = stillCurrent is null ? null : source.ProcessOf(session.Id);
         const string changedReason = "the send is no longer current, so nothing was typed";
         string? Fence() => probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null
-            || source.Get(session.Id) is not { Question: null } live || live.Agent != agent
+            || source.GetForDelivery(session.Id) is not { Question: null } live || live.Agent != agent
             || requireIdle && live.Status != SessionStatus.Idle || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
             || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
             || !processes.GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == process.StartedAt) || stillCurrent!() == false
@@ -788,7 +788,8 @@ public sealed partial class ReplyService : ISessionReplier
         try
         {
             if (probe.Active() is { } active) { return Done(Refused(active)); }
-            var now = source.Get(session.Id);
+            // #5301 review: a lane-parked overlay shows Errored in Get; the lane's own send reads the session as delivery sees it.
+            var now = source.GetForDelivery(session.Id);
             if (now is null) { return Done(Stale("the session has ended")); }
             if (now.Question is { } asking) { return Done(Asking(asking)); }
             if (stillCurrent?.Invoke() == false) { return Done(Stale(changedReason)); }
@@ -834,9 +835,13 @@ public sealed partial class ReplyService : ISessionReplier
             if (handoff is not null)
             {
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
+                // #5301 review: the screen is held to the handoff's checks before anything is reserved, so a turn or dialog still drawn leaves the items queued.
+                var pinned = box.ForHandoff(agent, rows, requireIdle);
+                if (pinned.Checks!.Any(c => !c.Passes(rows)))
+                { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
-                box = box.ForHandoff(agent, rows, requireIdle);
+                box = pinned;
                 var fenced = new List<AgentSend>();
                 var prefix = "";
                 foreach (var part in plan.Sends)

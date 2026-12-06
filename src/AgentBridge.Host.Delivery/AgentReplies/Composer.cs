@@ -22,7 +22,13 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         var checks = Enumerable.Range(Rows[0].Row, rows.Count - Rows[0].Row).Where(r => r < start || r > end)
             .Select(r => new ScreenRowCheck(r, ScreenCheck.WithNoneIgnoreCase, signs)).ToList();
         if (agent == AgentKind.Codex && Empty) { checks.Add(new(Rows.First(r => r.Text.Contains("? for shortcuts", StringComparison.Ordinal)).Row, ScreenCheck.WithAny, ["? for shortcuts"])); }
-        checks.Add(new(rows.Count, ScreenCheck.BlankFrom, []));
+        var last = rows.Count - 1;
+        while (last >= 0 && rows[last].Trim().Length == 0) { last--; }
+        // #5301 review F1: a fixed-height window has nothing below its last row, so a Codex box
+        // with words in it is pinned to its status row and the blank padding under its footer:
+        // a paragraph drawn in above the status pushes it down and stops Enter.
+        if (agent == AgentKind.Codex && !Empty && last >= 1) { checks.Add(new(last - 1, ScreenCheck.WithAny, [" · "])); }
+        checks.Add(new(agent == AgentKind.Codex && !Empty ? last + 1 : rows.Count, ScreenCheck.BlankFrom, []));
         return this with { Rows = agent == AgentKind.Claude ? Rows : ClaudeComposer.Span(rows, start, Math.Min(end + 1, rows.Count - 1)), Checks = checks };
     }
 

@@ -852,14 +852,61 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
     }
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_Codex_paragraph_added_into_the_window_padding_after_the_reserved_text_is_proven_stops_Enter(int paragraphs)
+    {
+        // #5301 review F1: a fixed 13-row window, so the moved status and footer land in existing padding.
+        List<string> Window(string typed) => [.. CodexIdle(typed), .. Enumerable.Repeat("", 5)];
+        console.Rows = [.. CodexIdle(), .. Enumerable.Repeat("", 5)];
+        console.OnInject = plan =>
+        {
+            var rows = Window(Typed(plan));
+            console.BeforeInject = () =>
+            {
+                List<string> added = [.. Enumerable.Range(1, paragraphs).SelectMany(p => new[] { $"foreign paragraph {p}", "" })];
+                rows.InsertRange(6, added);
+                console.Rows = [.. rows.Take(13)];
+            };
+            console.Rows = rows;
+        };
+        var frame = "reserved queued message";
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.All(Assert.Single(console.Plans).Plan.Sends, s => Assert.Equal(SubmitKey.None, s.Submit));
+    }
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_reserves_nothing_while_a_stale_idle_screen_still_shows_a_turn(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(id)!.Status);
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        console.Rows[^1] += " · esc to interrupt";
+        var reserved = 0;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved++; return "next"; } }, Peer);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(0, reserved);
+        Assert.Empty(console.Plans);
+    }
+    [Theory]
     [InlineData(ClaudeId, true)]
     [InlineData(CodexId, true)]
     [InlineData(ClaudeId, false)]
     [InlineData(CodexId, false)]
-    public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record)
+    [InlineData(ClaudeId, true, true)]
+    [InlineData(CodexId, true, true)]
+    public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record, bool parked = false)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        // #5301 review: a lane-parked overlay is presentation only; the lane's own handoff still drains once the box is clear.
+        if (parked) { source.QueueDeferral = _ => new QueueDeferral("draft", Fixture.T0, Fixture.T0, 0, true) { LaneError = "composer-unverified" }; }
         await source.RefreshAsync();
+        Assert.Equal(parked ? SessionStatus.Errored : SessionStatus.Idle, source.Get(id)!.Status);
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
         var reserved = 0; var typed = "";
         var frame = "journal envelope q1" + new string('x', 110);
