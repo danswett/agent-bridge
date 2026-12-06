@@ -28,7 +28,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsAwaitingAnswer = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -39,7 +39,11 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
             if (share && source.Held is not null) { return false; }
-            var usable = snapshot.Select(s => (Session: s, Node: HaContract.NodeId(s.Id))).Where(entry =>
+            var usable = snapshot.Select(s =>
+            {
+                var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
+                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, Since: form?.AskedAt ?? s.StatusSince);
+            }).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
@@ -52,11 +56,11 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                 launch = null;
             }
             else { invalidOffersReported = false; }
-            var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
+            (string Id, object Item) Project((Session Session, string Node, Question? Form, DateTimeOffset Since) entry, string? observedAt)
                 {
-                    var (s, node) = entry;
+                    var (s, node, form, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var displayName = name?.Invoke(s.Id)?.Trim();
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
@@ -66,7 +70,9 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
                         sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
-                        state = s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status, since = s.StatusSince,
+                        state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                            : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString()),
+                        since,
                         error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
