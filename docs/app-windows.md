@@ -1537,8 +1537,9 @@ Codex hooks; the host writes them (`StandaloneHooks`) beside a record of what it
 (`agent-bridge-owner.json`), so a removal takes only that.
 Copilot setup also registers `agent-bridge-host.exe mcp` as `agent-bridge` in
 `mcp-config.json`. Its separate `agent-bridge-mcp.json` record contains only Bridge's
-definition and ownership, never other servers or credentials. Repair is idempotent;
-removal keeps unrelated config bytes, comments and unknown keys. Malformed config,
+definition and ownership, never other servers or credentials. Repair is idempotent and
+leaves a correct entry byte-identical; removal keeps unrelated config bytes, unknown keys and
+comments, including comments added inside Bridge's entry. Malformed config,
 duplicate keys or an edited/foreign Bridge entry fail before setup writes anything.
 The server inherits session credentials; registration stores none and changes no
 fleet allowlist or launch behavior ([beta messaging](design/beta-messaging.md)).

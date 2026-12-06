@@ -68,7 +68,9 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             if (existing is { } old && !JsonElement.DeepEquals(old, entry)) owner = owner with { Previous = old.Clone() };
             ownerAfter = JsonSerializer.SerializeToUtf8Bytes(owner);
             var value = JsonSerializer.SerializeToUtf8Bytes(entry);
-            after = property != null ? Edit(bytes, property.ValueStart, property.End, value)
+            // A correct entry keeps its bytes: rewriting it would drop comments or formatting a person added.
+            after = existing is { } same && JsonElement.DeepEquals(same, entry) ? bytes
+                : property != null ? Edit(bytes, property.ValueStart, property.End, value)
                 : mapProperty != null ? Insert(bytes, mapProperty.ValueStart, Name, value)
                 : Insert(bytes, Bom(bytes), "mcpServers", Encoding.UTF8.GetBytes("{\"" + Name + "\":" + Encoding.UTF8.GetString(value) + "}"));
         }
@@ -164,12 +166,28 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         var index = properties.IndexOf(property);
         var comma = index > 0 ? Comma(bytes, properties[index - 1].End, property.Start)
             : Comma(bytes, property.End, index + 1 < properties.Count ? properties[index + 1].Start : bytes.Length);
-        // Remove punctuation separately so comments and whitespace remain byte-identical.
-        var prefix = bytes.AsSpan(property.PrefixStart, property.ValueStart - property.PrefixStart).ToArray();
+        // Remove punctuation separately so comments and whitespace remain byte-identical,
+        // including comments a person added inside the removed value.
+        byte[] prefix = [.. bytes.AsSpan(property.PrefixStart, property.ValueStart - property.PrefixStart),
+            .. Comments(bytes, property.ValueStart, property.End)];
         var result = Edit(bytes, property.Start, property.End, prefix);
         var removed = property.End - property.Start - prefix.Length;
         if (comma >= 0) result = Edit(result, comma < property.Start ? comma : comma - removed,
             (comma < property.Start ? comma : comma - removed) + 1, []);
+        return result;
+    }
+    static List<byte> Comments(byte[] bytes, int start, int end)
+    {
+        var reader = new Utf8JsonReader(bytes.AsSpan(start, end - start), new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Allow });
+        var result = new List<byte>();
+        while (reader.Read())
+        {
+            if (reader.TokenType != JsonTokenType.Comment) continue;
+            int from = start + (int)reader.TokenStartIndex, to = start + (int)reader.BytesConsumed;
+            // A line comment keeps its line break, or it would swallow the punctuation after it.
+            if (bytes[from + 1] == '/') while (to < end && bytes[to - 1] != '\n' && bytes[to] is (byte)'\r' or (byte)'\n') to++;
+            result.AddRange(bytes.AsSpan(from, to - from));
+        }
         return result;
     }
     static int Comma(byte[] bytes, int start, int end)

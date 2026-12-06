@@ -154,6 +154,30 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("\"agent-bridge\":{", "/*removal-note*/")]
+    [InlineData("\"agent-bridge\":{", "//removal-note\r\n")]
+    [InlineData("[\"mcp\"", "/*nested*/")]
+    public async Task Removal_keeps_comments_added_inside_the_owned_entry(string anchor, string comment)
+    {
+        await Install();
+        var text = File.ReadAllText(Config);
+        var at = text.IndexOf(anchor, StringComparison.Ordinal) + (anchor[0] == '[' ? 1 : anchor.Length);
+        Write(text.Insert(at, comment));
+        await Remove();
+        Assert.Equal("{\"mcpServers\":{" + comment + "}}", File.ReadAllText(Config));
+    }
+
+    [Fact]
+    public async Task Repair_of_a_correct_registration_keeps_its_comments_and_formatting()
+    {
+        await Install();
+        Write(File.ReadAllText(Config).Replace("{\"type\"", "{ /*repair-note*/\r\n  \"type\"", StringComparison.Ordinal));
+        var edited = File.ReadAllBytes(Config);
+        await Install();
+        Assert.Equal(edited, File.ReadAllBytes(Config));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task No_op_cleanup_refuses_a_concurrent_restore_and_retains_ownership(bool existingFile)
