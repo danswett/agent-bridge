@@ -190,6 +190,27 @@ before the replacement gate is reachable from every affected ingress.
 
 ## Placement and verification
 
+### Batch-end fanout foundation
+
+[5585](https://github.com/danswett/agent-bridge/issues/5585) adds internal,
+transport-independent orchestration for the bounded batch described in
+[5511](https://github.com/danswett/agent-bridge/issues/5511). It snapshots 1-200
+distinct 16-hex session IDs with exact lowercase receiving device IDs, dispatches one
+subrequest per machine concurrently, and returns per-machine results plus
+per-session results in original request order. Each subrequest retains the batch
+request ID and its ordered session subset; durable replay belongs to the receiver.
+Offline or untrusted peers refuse only their subset. Lost, cancelled or malformed
+replies leave that subset unproved; no automatic retry or free-text peer error is
+returned. Receipts must bind the exact request, machine and complete session set.
+
+This foundation activates no CLI, pipe or relay ingress and grants no authority.
+The protocol contract in [5582](https://github.com/danswett/agent-bridge/issues/5582)
+and receiving-host gate in [5583](https://github.com/danswett/agent-bridge/issues/5583)
+remain prerequisites for integration. The future authenticated adapter must resolve
+the session-to-device mapping, bind the recorded caller into the signed own-peer
+transport and invoke the receiving machine's unchanged per-session stop gate.
+No sender-side policy judgment replaces receiver authorization or replay fencing.
+
 Receiver admission runs on every receiving host, not a designated VM. A departing
 receiver launches/ends nothing; durable reservations are not transferred or reset.
 Account policy and successor fencing belong in authenticated relay-backed account
