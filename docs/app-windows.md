@@ -681,6 +681,12 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+  The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
+  PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
+  It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
+  non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
+  It neither loads nor executes code nor validates signatures or release admission.
+  Existing PowerShell packaging callers remain unchanged.
 * **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
   what installs unasked, Install between turns and the host's version heal, goes only inside
   the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
