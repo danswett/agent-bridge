@@ -41,11 +41,12 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     // Called under sync. A parked deferral was created at the interruption; its oldest item is the remaining queue's.
+    // Age is whole minutes so repeated reads stay equal and do not republish the session every refresh.
     QueueDeferral Pending(string session, QueueDeferral deferral)
     {
         var pending = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Select(i => i.Header.At).ToArray() : [];
         var oldest = pending.Length > 0 ? pending.Min() : deferral.OldestPendingAt;
-        return deferral with { PendingCount = pending.Length, OldestPendingAt = oldest, OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - oldest).TotalSeconds) };
+        return deferral with { PendingCount = pending.Length, OldestPendingAt = oldest, OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - oldest).TotalMinutes * 60) };
     }
 
     internal QueueDeferral? ReadDeferral(string session)

@@ -32,7 +32,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); current = true;
         fixture.Time.Advance(TimeSpan.FromSeconds(1)); var freshAt = fixture.Time.GetUtcNow();
         var fresh = Guid.NewGuid(); scheduler.Offer(fresh, id, sender, "fresh body", () => true);
-        Assert.Equal(freshAt, scheduler.ReadDeferral(id)!.OldestPendingAt);
+        var read = scheduler.ReadDeferral(id)!; Assert.Equal(freshAt, read.OldestPendingAt); fixture.Time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal(read, scheduler.ReadDeferral(id));
         if (mode == "foreign") console.Text += " other"; if (mode == "revoked") current = false;
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.NeedsYou, scheduler.ReadDeferral(id)!.Since), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
