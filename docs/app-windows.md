@@ -634,6 +634,29 @@ controls consume that same contract; this extraction does not disable or remove 
   `github`) and said in the app's and the host's logs at each ask, with the relay copy's age or
   the plain reason it wasn't used, never an exception's text.
 
+  **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
+  wires the Home Assistant press and Settings' **Check for updates**.
+  Both ask the relay before GitHub and bypass the kept list on that path:
+  `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
+  the fallback after a GitHub refusal, where
+  a background check accepts an hour. The list is judged exactly as a background relay list is
+  (above), and a refusal, a stale copy or no answer goes on to GitHub as before. A press still asks
+  GitHub first once its 6-hour revalidation is due, and the 24-hour relay grace and every other rule
+  above are unchanged; a press while GitHub is held re-asks the relay rather than serving a kept copy.
+  Eligibility is checked again after the relay answers, so a response cannot bypass due revalidation
+  or expired grace. If the GitHub hold expires during that read, the fallback asks GitHub; if the
+  hold remains and the fresh read fails, the press reports the hold without asking the relay twice.
+  A second relay attempt follows only an intervening GitHub refusal.
+  The existing transient-GitHub-failure exception remains: if GitHub can be asked
+  but gives no readable answer other than a rate limit, a still-valid kept list may answer
+  without extending its freshness or starting a backoff.
+  "GitHub is limiting" is said only when no source answered. **Trade-off, accepted by the owner:** a
+  compromised or stale relay can withhold an update from a press for as long as GitHub's revalidation
+  allows (up to six hours); package authenticity is unaffected, since feeds and packages still come
+  from GitHub and are checked against their checksums. Background checks still ask GitHub first when
+  its revalidation is due; making them relay-first, with GitHub's revalidation never blocking one, is
+  the next slice.
+
   **An old relay copy may offer a newer release but never says "up to date"** (`ReleaseDiscovery.CdnFreshFor`, 10 minutes, the check
   interval). A copy up to an hour old (`CdnOldest`) is still used, but once it is older than `CdnFreshFor` it counts only if it names a
   release newer than the one installed: an offer meets the halt and digest checks as any does. A copy that shows nothing newer is "unknown",

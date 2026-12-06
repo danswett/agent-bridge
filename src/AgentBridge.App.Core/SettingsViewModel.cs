@@ -12,6 +12,7 @@ public interface IUpdater
     // Null when this copy was not installed by Velopack (a build folder): no updates then.
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
+    Task<string?> CheckAsync(bool pressed) => CheckAsync();
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -1130,7 +1131,7 @@ public sealed partial class SettingsViewModel : Observable
         var at = sourceAt;
         // GitHub limiting or unreachable is a wait, said as the status with when the next check
         // is (#530), not an error to act on; after a release ready, it follows that offer.
-        try { updateVersion = await updater.CheckAsync(); }
+        try { updateVersion = await updater.CheckAsync(pressed: true); }
         catch (ReleaseDiscoveryException e) { UpdateStatus = e.Message; discoveryNote = e.Message; return; }
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)

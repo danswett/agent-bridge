@@ -407,7 +407,7 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task A_check_pressed_from_Home_Assistant_bypasses_a_fresh_CDN_list_with_the_CDN_switch_on()
+    public async Task A_check_pressed_from_Home_Assistant_re_reads_the_CDN_fresh_and_asks_GitHub_nothing_with_the_CDN_switch_on()
     {
         GitHubAnsweredAt(AMinuteAgo());
         var web = new FakeWeb
@@ -420,13 +420,13 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
         var packages = Path.Combine(root, "packages");
         var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
-        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
+        web.Cdn = () => Relayed($"[{Listed("0.1.602")}]");
+        var feeds = new FakeDownloads(new() { [Downloaded("0.1.602", "releases.win.json")] = ChannelFeed("0.1.602") });
+        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery, downloader: feeds);
 
-        Assert.Null(await updates.CheckAsync(CancellationToken.None, pressed: true));
-        Assert.Equal((1, 1), (web.CdnRequests, web.GitHubRequests));
-        Assert.Equal(ReleaseDiscovery.Sources.GitHub, discovery.Source);
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
-        Assert.Equal((1, 1), (web.CdnRequests, web.GitHubRequests));
+        Assert.Equal("0.1.602", (await updates.CheckAsync(CancellationToken.None, pressed: true))?.Version);
+        Assert.Equal((2, 0), (web.CdnRequests, web.GitHubRequests));
+        Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
     }
 
     [Fact]
