@@ -66,6 +66,28 @@ public sealed class RosterSideReadCensusTests
         Assert.Equal(Read("source.Snapshot();"), Read("source.Snapshot(); /* source.Get(\"ignored\"); */"));
     }
 
+    [Theory]
+    [InlineData("RandomAccess.Read(handle, buffer, 0);", "RandomAccess.Read")]
+    [InlineData("RandomAccess.ReadAsync(handle, buffer, 0);", "RandomAccess.ReadAsync")]
+    [InlineData("RandomAccess.GetLength(handle);", "RandomAccess.GetLength")]
+    [InlineData("File.ResolveLinkTarget(\"session\", true);", "File.ResolveLinkTarget")]
+    [InlineData("Directory.ResolveLinkTarget(\"session\", true);", "Directory.ResolveLinkTarget")]
+    [InlineData("info.ResolveLinkTarget(true);", "FileSystemInfo.ResolveLinkTarget")]
+    [InlineData("request(\"session.get\", null);", "wire:session.get")]
+    [InlineData("request.Invoke(\"session.get\", null);", "wire:session.get")]
+    [InlineData("request?.Invoke(\"session.get\", null);", "wire:session.get")]
+    [InlineData("endpointRequest(1, \"session.get\", null);", "wire:session.get")]
+    [InlineData("channel.CallAsync(\"session.get\", null);", "wire:session.get")]
+    [InlineData("Func<string, object, Task<System.Text.Json.JsonElement>> read = channel.RequestAsync;", "wire:<indirect>")]
+    public void Supplied_handles_link_metadata_and_request_delegates_cannot_hide_an_added_read(string body, string api)
+    {
+        string[] Read(string calls) => Census([("src/Probe.cs",
+            "using System; using System.IO; using System.Threading.Tasks; class Probe { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel) { " + calls +
+            " } } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; }")]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
+    }
+
     [Fact]
     public void Protocol_aliases_and_raw_file_reads_are_recorded_without_executing_them()
     {
@@ -87,7 +109,6 @@ public sealed class RosterSideReadCensusTests
                     _ = new System.Net.Http.HttpClient().GetStringAsync("https://example.invalid");
                     _ = System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<object>(new System.Net.Http.HttpClient(), "https://example.invalid");
                     System.Console.WriteLine("load");
-                    System.Console.WriteLine("hello");
                     Observe(null!);
             #if AGENT_BRIDGE_HOSTW
                     IO.ReadAllText("hostw.json");
@@ -170,18 +191,15 @@ public sealed class RosterSideReadCensusTests
                             if (type is not null && (type.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource" ||
                                 type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource")) &&
                                 SourceReads.Contains(member.Name))
-                            {
                                 Add(node, "ISessionSource." + member.Name);
-                            }
-                            else if (type?.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileInfo" or "System.IO.DirectoryInfo" or "System.IO.FileSystemInfo" or
+                            else if (type?.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileInfo" or "System.IO.DirectoryInfo" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or
                                 "System.IO.Stream" or "System.IO.FileStream" or "System.IO.TextReader" or "System.IO.StreamReader" or "System.IO.BinaryReader" ||
                                 type?.BaseType?.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader")
                             {
                                 if (member.Name.StartsWith("Read", StringComparison.Ordinal) ||
                                     member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
                                     member.Name.StartsWith("Get", StringComparison.Ordinal) ||
-                                    member is IPropertySymbol || member.Name is "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Length" or "Refresh" or
-                                    "LastWriteTime" or "LastWriteTimeUtc" or "LastAccessTime" or "LastAccessTimeUtc" or "CreationTime" or "CreationTimeUtc" or "Attributes" or "LinkTarget")
+                                    member is IPropertySymbol || member.Name is "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
                                     Add(node, type.Name + "." + member.Name);
                             }
                             else if (type is not null && (type.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant" ||
@@ -202,38 +220,32 @@ public sealed class RosterSideReadCensusTests
                                 Add(node, "Path.Exists");
                         }
                     }
-                    if (node is BaseObjectCreationExpressionSyntax creation &&
-                        model.GetTypeInfo(creation).Type?.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader")
-                        Add(node, "file-open");
-                    else if (node is BaseObjectCreationExpressionSyntax process &&
-                        model.GetTypeInfo(process).Type?.ToDisplayString() == "System.Diagnostics.ProcessStartInfo")
-                        Add(node, "open:ProcessStartInfo");
-                    else if (node is BaseObjectCreationExpressionSyntax opaque && model.GetTypeInfo(opaque).Type is { TypeKind: TypeKind.Error } missing)
-                        Add(node, "open:unresolved:" + missing.Name);
-                    if (node is InvocationExpressionSyntax call)
+                    if (node is BaseObjectCreationExpressionSyntax creation && model.GetTypeInfo(creation).Type is { } createdType)
                     {
-                        var name = call.Expression switch { MemberAccessExpressionSyntax access => access.Name, MemberBindingExpressionSyntax access => access.Name, SimpleNameSyntax simple => simple, _ => null };
-                        var binding = model.GetSymbolInfo(call);
+                        if (createdType.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader") { Add(node, "file-open"); }
+                        else if (createdType.ToDisplayString() == "System.Diagnostics.ProcessStartInfo") { Add(node, "open:ProcessStartInfo"); }
+                        else if (createdType.TypeKind == TypeKind.Error) { Add(node, "open:unresolved:" + createdType.Name); }
+                    }
+                    if (node is InvocationExpressionSyntax || node is (MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or SimpleNameSyntax) && model.GetOperation(node) is IMethodReferenceOperation)
+                    {
+                        var call = node as InvocationExpressionSyntax;
+                        var name = (call?.Expression ?? node) switch { MemberAccessExpressionSyntax access => access.Name, MemberBindingExpressionSyntax access => access.Name, SimpleNameSyntax simple => simple, _ => null };
+                        var binding = model.GetSymbolInfo(node);
                         var method = binding.Symbol as IMethodSymbol ?? binding.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
-                        var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op");
+                        var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op") ??
+                            (method is { MethodKind: MethodKind.DelegateInvoke } && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Object)
+                                ? method.Parameters.FirstOrDefault(p => p.Type.SpecialType == SpecialType.System_String) : null);
                         var wireCall = operation is not null || name?.Identifier.ValueText is "CallAsync" or "CallOrderedAsync" or "RequestAsync" or "RequestOrderedAsync" or "ExtraAsync" ||
                             name is GenericNameSyntax { Identifier.ValueText: "ReadAsync" };
-                        if (!wireCall && name?.Identifier.ValueText == "HelloAsync") { Add(call, "wire:hello"); }
+                        if (!wireCall && name?.Identifier.ValueText == "HelloAsync") { Add(node, "wire:hello"); }
                         if (wireCall)
                         {
-                            var mapped = (model.GetOperation(call) as IInvocationOperation)?.Arguments.FirstOrDefault(arg => arg.Parameter?.Name == "op");
-                            SyntaxNode argument = call;
-                            if (mapped is not null) { argument = mapped.Syntax; }
-                            else if ((call.ArgumentList.Arguments.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.ValueText == "op")
-                                ?? (operation is not null ? call.ArgumentList.Arguments.ElementAtOrDefault(operation.Ordinal) : call.ArgumentList.Arguments.FirstOrDefault())) is { } supplied)
-                                argument = supplied;
+                            var mapped = (model.GetOperation(node) as IInvocationOperation)?.Arguments.FirstOrDefault(arg => operation is not null && arg.Parameter?.Name == operation.Name);
+                            SyntaxNode argument = mapped?.Syntax ?? call?.ArgumentList.Arguments.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.ValueText == (operation?.Name ?? "op")) ??
+                                (operation is not null ? call?.ArgumentList.Arguments.ElementAtOrDefault(operation.Ordinal) : call?.ArgumentList.Arguments.FirstOrDefault()) ?? node;
                             var constant = argument is ArgumentSyntax explicitArgument ? model.GetConstantValue(explicitArgument.Expression) : mapped?.Value.ConstantValue ?? default;
-                            if (constant is { HasValue: true, Value: string op })
-                            {
-                                if (op is not ("fleet.list" or "fleet.find")) { Add(argument, "wire:" + op); }
-                            }
-                            else
-                                Add(argument, "wire:<indirect>");
+                            var op = constant is { HasValue: true, Value: string value } ? value : "<indirect>";
+                            if (op is not ("fleet.list" or "fleet.find")) { Add(argument, "wire:" + op); }
                         }
                     }
                 }
