@@ -72,8 +72,8 @@ public sealed class RosterSideReadCensusTests
     [InlineData("request(\"session.get\", null);", "wire:session.get"), InlineData("request.Invoke(\"session.get\", null);", "wire:session.get"), InlineData("request?.Invoke(\"session.get\", null);", "wire:session.get")]
     [InlineData("endpointRequest(1, \"session.get\", null);", "wire:session.get"), InlineData("channel.CallAsync(\"session.get\", null);", "wire:session.get")]
     [InlineData("Func<string, object, Task<System.Text.Json.JsonElement>> read = channel.RequestAsync;", "wire:<indirect>")]
-    [InlineData("ReadSession();", "unresolved:ReadSession"), InlineData("Action read = ReadSession;", "unresolved:ReadSession"), InlineData("Task.Run(ReadSession);", "unresolved:ReadSession"), InlineData("object o = ReadSession;", "unresolved:ReadSession")]
-    [InlineData("System.Text.Json.JsonDocument.ParseAsync(stream);", "JsonDocument.ParseAsync"), InlineData("System.Text.Json.JsonSerializer.Deserialize<object>(stream);", "JsonSerializer.Deserialize")]
+    [InlineData("ReadSession();", "unresolved:ReadSession"), InlineData("Action read = ReadSession;", "unresolved:ReadSession"), InlineData("Task.Run(ReadSession);", "unresolved:ReadSession"), InlineData("object o = ReadSession;", "unresolved:ReadSession"), InlineData("var session = CurrentSession;", "unresolved:CurrentSession"), InlineData("var session = this.CurrentSession;", "unresolved:CurrentSession"), InlineData("var session = (CurrentSession!);", "unresolved:CurrentSession")]
+    [InlineData("System.Text.Json.JsonDocument.ParseAsync(stream);", "JsonDocument.ParseAsync"), InlineData("System.Text.Json.JsonSerializer.Deserialize<object>(stream);", "JsonSerializer.Deserialize"), InlineData("System.Xml.Linq.XDocument.Load(\"session.xml\");", "XDocument.Load"), InlineData("System.Xml.XmlReader.Create(stream);", "XmlReader.Create"), InlineData("System.Xml.Linq.XDocument.Load(default(System.Xml.XmlReader)!);", "XDocument.Load")]
     [InlineData("watcher.Changed += (_, _) => { };", "FileSystemWatcher.Changed"), InlineData("_ = change.FullPath;", "FileSystemEventArgs.FullPath"), InlineData("watcher.WaitForChanged(WatcherChangeTypes.All);", "FileSystemWatcher.WaitForChanged")]
     [InlineData("reader.Peek();", "StreamReader.Peek"), InlineData("stream.BeginRead(buffer, 0, 1, null, null);", "Stream.BeginRead"), InlineData("stream.EndRead(null!);", "Stream.EndRead"), InlineData("new BinaryReader(stream).PeekChar();", "BinaryReader.PeekChar")]
     public void Supplied_handles_link_metadata_and_request_delegates_cannot_hide_an_added_read(string body, string api)
@@ -106,7 +106,7 @@ public sealed class RosterSideReadCensusTests
                     _ = new System.Net.Http.HttpClient().GetStringAsync("https://example.invalid");
                     _ = System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<object>(new System.Net.Http.HttpClient(), "https://example.invalid");
                     System.Console.WriteLine("load");
-                    System.Text.Json.JsonDocument.Parse("{}"); System.Text.Json.JsonSerializer.Serialize(new System.IO.MemoryStream(), 1); // Non-stream parses and writes are not reads.
+                    System.Text.Json.JsonDocument.Parse("{}"); System.Text.Json.JsonSerializer.Serialize(new System.IO.MemoryStream(), 1); System.Xml.Linq.XDocument.Parse("<a/>"); // Non-stream parses and writes are not reads.
                     Observe(null!);
             #if AGENT_BRIDGE_HOSTW
                     IO.ReadAllText("hostw.json");
@@ -172,8 +172,8 @@ public sealed class RosterSideReadCensusTests
                         if (binding.Symbol is null && binding.CandidateSymbols.IsEmpty)
                         {
                             var receiver = node switch { MemberAccessExpressionSyntax access => access.Expression, MemberBindingExpressionSyntax => node.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, _ => null };
-                            // Unbound bare names used as calls, arguments or method groups can be hidden reads too.
-                            var readName = node switch { MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText, MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText, SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" || simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } || model.GetTypeInfo(simple).ConvertedType is { TypeKind: TypeKind.Delegate } or { SpecialType: SpecialType.System_Object or SpecialType.System_Delegate or SpecialType.System_MulticastDelegate } => simple.Identifier.ValueText, _ => "" };
+                            // Unbound bare names used as calls, arguments, values or method groups can be hidden reads too.
+                            var readName = node switch { MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText, MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText, SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" || simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } || simple.Ancestors().First(value => value is not (ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax)) is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax || simple.Ancestors().First(value => value is not (ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax)) is AssignmentExpressionSyntax assignment && !assignment.Left.Span.Contains(simple.Span) || model.GetTypeInfo(simple).ConvertedType is { TypeKind: TypeKind.Delegate } or { SpecialType: SpecialType.System_Object or SpecialType.System_Delegate or SpecialType.System_MulticastDelegate } => simple.Identifier.ValueText, _ => "" };
                             var kind = receiver is null ? TypeKind.Unknown : model.GetTypeInfo(receiver).Type?.TypeKind;
                             if (kind == TypeKind.Dynamic || readName.Length > 0 && readName is not ("GetType" or "GetHashCode" or "Equals" or "ToString"))
                                 Add(node, "unresolved:" + readName);
@@ -195,9 +195,9 @@ public sealed class RosterSideReadCensusTests
                                     member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name is "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
                                     Add(node, type.Name + "." + member.Name);
                             }
-                            else if (member is IMethodSymbol json && !json.Name.StartsWith("Serialize", StringComparison.Ordinal) &&
-                                json.ContainingNamespace.ToDisplayString().StartsWith("System.Text.Json", StringComparison.Ordinal) &&
-                                json.Parameters.Any(parameter => parameter.Type.ToDisplayString() == "System.IO.Stream"))
+                            else if (member is IMethodSymbol parse && !parse.Name.StartsWith("Serialize", StringComparison.Ordinal) && parse.ContainingNamespace.ToDisplayString() is var space &&
+                                (space.StartsWith("System.Text.Json", StringComparison.Ordinal) && parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() == "System.IO.Stream") || space.StartsWith("System.Xml", StringComparison.Ordinal) && parse.Name is "Load" or "LoadAsync" or "Create" or "Deserialize" &&
+                                parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader" or "System.Xml.XmlReader" || parameter.Name is "uri" or "inputUri" or "filename")))
                                 Add(node, type!.Name + "." + member.Name);
                             else if (type is not null && (type.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant" ||
                                 type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant")) &&
