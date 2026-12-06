@@ -38,14 +38,17 @@ public static class InboxReadCommand
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
+        var connected = false;
         try
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, options.Profile));
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
+            connected = true;
             return await ExecuteAsync(args, output, error,
                 async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
         }
-        catch (Exception e) when (Failure(e)) { return Unreachable(error); }
+        // On Linux and macOS a socket path too long for the OS throws ArgumentOutOfRangeException from UnixDomainSocketEndPoint.
+        catch (Exception e) when (Failure(e) || !connected && e is ArgumentException) { return Unreachable(error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,

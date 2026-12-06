@@ -187,4 +187,14 @@ public sealed class InboxReadCommandTests
         Func<string, object?, Task<JsonElement>> commitTooLarge = (op, data) => op == "inbox.commit" ? throw new MessageTooLargeException(66_000) : host(op, data);
         Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Run(commitTooLarge, output, error, "--session-id", Session));
     }
+
+    [Fact]
+    public async Task A_socket_path_too_long_to_connect_is_unavailable_rather_than_a_crash()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var code = await InboxReadCommand.RunAsync(["inbox", "read", "--session-id", Session], Path.GetTempPath(), output, error,
+            _ => throw new ArgumentOutOfRangeException("path", "SECRET-BODY"));
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, code);
+        Assert.DoesNotContain("SECRET-BODY", error.ToString());
+    }
 }
