@@ -45,7 +45,8 @@ internal sealed class MailboxStore
         this.caps = caps ?? new();
         indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
-        // so every retained mailbox blob is journaled and counted against the cap. An uncertain journal cannot tell.
+        // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
+        // blob and refuses admission instead). An uncertain journal cannot tell.
         foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
         { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
         var entries = journal.Mailbox();
@@ -71,8 +72,11 @@ internal sealed class MailboxStore
         lock (sessions.GetOrAdd(item.Target, _ => new()))
         lock (store)
         {
-            if (journal.SameOffer(item, senderClass) is { } same)
-            { return same ? MailboxAdmission.Known : throw new InvalidDataException("Delivery UUID belongs to another offer."); }
+            var same = journal.SameOffer(item, senderClass);
+            if (same == true) { return MailboxAdmission.Known; }
+            // Damaged history may retain payloads no intact entry counts, so the store total is unknown: full.
+            if (same == false && journal.MailboxDamaged) { log("mailbox offer refused: reason=storeFull damaged history"); return MailboxAdmission.StoreFull; }
+            if (same == false) { throw new InvalidDataException("Delivery UUID belongs to another offer."); }
             if (journal.Uncertain) { throw new InvalidOperationException("Delivery journal is uncertain; no mailbox admission."); }
             if (freeDisk() < caps.DiskFloor) { log("mailbox offer refused: reason=lowDisk"); return MailboxAdmission.LowDisk; }
             var size = Charge(item);

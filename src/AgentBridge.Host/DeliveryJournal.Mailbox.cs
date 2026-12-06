@@ -126,6 +126,8 @@ public sealed partial class DeliveryJournal
 
     internal bool Routed(Guid id) { lock (gate) { return Mailed(id.ToString("D")) || Find(id) is not null; } }
 
+    internal bool MailboxDamaged { get { lock (gate) { return mailboxDamaged; } } }
+
     bool Mailed(string id) => mailboxDamaged || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
