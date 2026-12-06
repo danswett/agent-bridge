@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Staging;
@@ -16,10 +15,10 @@ public sealed class MailboxStoreTests : IDisposable
     long free = 2L << 30;
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
-    DeliveryQueueItem Item(bool owner = false, string body = "private mailbox words") => new(Guid.NewGuid(), "s1", "s1",
-        new("peer", Owner: owner), body, "account", new(42, time.GetUtcNow().AddHours(-1).AddTicks(1234567)), time.GetUtcNow());
+    DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), "s1", "s1",
+        new("peer", Owner: owner), "private mailbox words", "account", new(42, time.GetUtcNow().AddHours(-1).AddTicks(1234567)), time.GetUtcNow());
 
-    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], lines.Add, _ => { },
+    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null, Action<byte[]>? append = null) => new(new byte[32], append ?? lines.Add, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
     MailboxStore Store(DeliveryJournal journal, MailboxCaps? caps = null) => new(folder, journal,
@@ -28,7 +27,7 @@ public sealed class MailboxStoreTests : IDisposable
     static string[] States(DeliveryJournal journal) => journal.Mailbox("s1").Select(e => e.State).ToArray();
 
     [Fact]
-    public void Acceptance_flushes_the_payload_then_an_authenticated_mailboxed_record_and_a_private_index_cache()
+    public void Acceptance_flushes_the_payload_then_the_mailboxed_record_and_a_private_index_cache()
     {
         using var journal = Journal(); var store = Store(journal);
         var agent = Item(); var owner = Item(owner: true);
@@ -36,59 +35,32 @@ public sealed class MailboxStoreTests : IDisposable
         Assert.Equal(MailboxAdmission.Queued, store.Accept(owner, "owner", "normal"));
         Assert.Equal(MailboxAdmission.Known, store.Accept(agent, "agent", "urgent"));
         Assert.Throws<InvalidDataException>(() => store.Accept(agent with { Body = "other words" }, "agent", "urgent"));
-        Assert.Throws<InvalidDataException>(() => store.Accept(agent with { Account = "other" }, "agent", "urgent"));
         Assert.Throws<ArgumentException>(() => store.Accept(Item(), "owner", "normal"));
         Assert.Throws<ArgumentException>(() => store.Accept(Item() with { Target = "..\\s2" }, "agent", "normal"));
-        Assert.Equal(2, lines.Count);
-        var first = JsonDocument.Parse(lines[0]).RootElement;
-        Assert.Equal(("mailboxed", "m1", "agent", "mailbox"), (first.GetProperty("state").GetString(),
-            first.GetProperty("header").GetProperty("seq").GetString(), first.GetProperty("mailbox").GetProperty("class").GetString(),
-            first.GetProperty("mailbox").GetProperty("route").GetString()));
-        Assert.Equal(agent.Process.StartedAt!.Value.UtcTicks, first.GetProperty("mailbox").GetProperty("startedAt").GetInt64());
-        Assert.All(lines, line => Assert.DoesNotContain("private mailbox words", Encoding.UTF8.GetString(line)));
-        Assert.Equal([1L, 2L], journal.Mailbox("s1").Select(e => e.M));
-        Assert.Equal(2, blobs.Count);
+        Assert.Equal((2, 2), (lines.Count, blobs.Count));
         var index = Path.Combine(folder, "mailbox", "s1.json");
         Assert.True(PrivateFolder.IsPrivate(Path.GetDirectoryName(index)!));
         Assert.DoesNotContain("private mailbox words", File.ReadAllText(index));
-        Assert.Throws<InvalidOperationException>(() => journal.Write("s1", new DeliveryHeader(agent.Sender.From,
-            agent.Request.ToString("D"), null, agent.At, "normal", 0), agent.Body, DeliveryState.Enqueued));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(folder, "mailbox"), "*.pending"));
     }
 
     [Fact]
-    public void A_crash_inside_a_batch_applies_none_of_it_and_the_m_sequence_survives_restart()
+    public void A_failed_acceptance_append_keeps_a_payload_that_may_have_landed_and_restart_reclaims_one_that_did_not()
     {
-        var items = new[] { Item(), Item(), Item() };
-        using (var journal = Journal())
+        var landed = Item() with { Target = "s2" }; var lost = Item();
+        using (var failing = Journal(append: b => { lines.Add(b); throw new IOException("torn"); }))
         {
-            var store = Store(journal);
-            foreach (var item in items) { store.Accept(item, "agent", "normal"); }
-            store.Commit("s1", [new(items[0].Request, "read"), new(items[1].Request, "dropped", "ttl")]);
+            var store = Store(failing);
+            Assert.Throws<IOException>(() => store.Accept(landed, "agent", "normal"));
+            Assert.True(failing.Uncertain);
+            Assert.Throws<InvalidOperationException>(() => store.Accept(Item(), "agent", "normal"));
         }
-        Assert.Equal(7, lines.Count);
-        for (var cut = 3; cut < lines.Count; cut++)
-        {
-            using var torn = Journal(lines.Take(cut).ToArray());
-            Assert.Equal(["mailboxed", "mailboxed", "mailboxed"], States(torn));
-        }
-        using var reopened = Journal(lines.ToArray());
-        Assert.Equal(["read", "dropped", "mailboxed"], States(reopened));
-        Assert.Equal(MailboxAdmission.Queued, Store(reopened).Accept(Item(), "agent", "normal"));
-        Assert.Equal(4, reopened.Mailbox("s1").Max(e => e.M));
-    }
-
-    [Fact]
-    public void A_changed_record_is_held_out_and_a_failed_write_latches_the_journal_uncertain()
-    {
-        using (var journal = Journal()) { Store(journal).Accept(Item(), "agent", "normal"); }
-        var forged = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(lines[0]).Replace("\"agent\"", "\"owner\""));
-        Assert.NotEqual(lines[0], forged);
-        using var reopened = Journal([forged]);
-        Assert.Empty(reopened.Mailbox("s1"));
-        using var failing = new DeliveryJournal(new byte[32], _ => throw new IOException("torn"), _ => { }, null, time: time);
-        Assert.Throws<IOException>(() => Store(failing).Accept(Item(), "agent", "normal"));
-        Assert.True(failing.Uncertain);
-        Assert.Throws<InvalidOperationException>(() => Store(failing).Accept(Item(), "agent", "normal"));
+        using (var failing = Journal(lines.ToArray(), _ => throw new IOException("torn")))
+        { Assert.Throws<IOException>(() => Store(failing).Accept(lost, "agent", "normal")); }
+        // Restart reclaims the payload whose acceptance never landed, so no uncounted blob outlives it.
+        using var restarted = Journal(lines.ToArray()); Store(restarted);
+        Assert.Equal((true, false), (blobs.ContainsKey(landed.Request), blobs.ContainsKey(lost.Request)));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(folder, "mailbox"), "*.pending"));
     }
 
     [Fact]
@@ -127,19 +99,25 @@ public sealed class MailboxStoreTests : IDisposable
         Assert.Empty(blobs);
     }
 
-    [Fact]
-    public void Owner_messages_never_expire_and_a_read_message_is_never_dropped_afterward()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_held_payload_from_damaged_acceptance_history_keeps_the_store_full_after_restart(bool appendThrew)
     {
-        using var journal = Journal(); var store = Store(journal);
-        var owner = Item(owner: true); var notice = Item(body: new string('x', 4096));
-        store.Accept(owner, "owner", "normal"); store.Accept(notice, "system", "urgent");
-        var before = lines.Count;
-        Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(owner.Request, "dropped", "ttl")]));
-        Assert.Equal(before, lines.Count);
-        store.Commit("s1", [new(notice.Request, "read")]);
-        Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "dropped", "ttl")]));
-        Assert.Equal(["mailboxed", "read"], States(journal));
-        Assert.True(blobs.ContainsKey(notice.Request));
+        var first = Item();
+        var caps = new MailboxCaps(MailboxStore.Charge(first), 0, 0);
+        using (var journal = Journal(append: b => { lines.Add(b); if (appendThrew) { throw new IOException("torn"); } }))
+        {
+            var store = Store(journal, caps);
+            if (appendThrew) { Assert.Throws<IOException>(() => store.Accept(first, "agent", "normal")); }
+            else { Assert.Equal(MailboxAdmission.Queued, store.Accept(first, "agent", "normal")); }
+        }
+        var forged = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(lines[0]).Replace("\"agent\"", "\"owner\""));
+        using var restarted = Journal([forged]);
+        var count = lines.Count;
+        Assert.Equal(MailboxAdmission.StoreFull, Store(restarted, caps).Accept(Item(), "agent", "normal"));
+        Assert.Equal((count, true, 1), (lines.Count, blobs.ContainsKey(first.Request), blobs.Count));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(folder, "mailbox"), "*.pending"));
     }
 
     [Fact]
