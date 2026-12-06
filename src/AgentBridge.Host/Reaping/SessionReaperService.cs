@@ -1,12 +1,23 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBridge.Host.Supervision;
 
 namespace AgentBridge.Host.Reaping;
 
 public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents,
-    IReadOnlyList<string>? ObservedStopIntents = null);
+    IReadOnlyList<string>? ObservedStopIntents = null)
+{
+    // Verified health facts for stale planning; null until a producer proves them.
+    internal IReadOnlyList<SessionReaperHealthFact>? Health { get; init; }
+}
+internal sealed record SessionReaperHealthFact(SessionHealthIdentity Identity, SessionHealthObservation? Observation);
+public sealed record SessionReaperStaleIntent(string Session, string State, long Revision, DateTimeOffset EnteredAt,
+    string Operation, string Reason);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
     IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null,
-    IReadOnlyList<string>? ObservedStopIntents = null);
+    IReadOnlyList<string>? ObservedStopIntents = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<SessionReaperStaleIntent>? Stale = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StaleProblem = null);
 
 public sealed class SessionReaperService : IAsyncDisposable
 {
@@ -17,6 +28,8 @@ public sealed class SessionReaperService : IAsyncDisposable
     readonly TimeProvider clock;
     readonly CancellationTokenSource stop;
     readonly SemaphoreSlim gate = new(1, 1);
+    readonly StaleSessionDryRunPlanner stalePlanner;
+    readonly Dictionary<SessionHealthIdentity, SessionHealthState> staleHealth = [];
     Task<(SessionReaperSettings Config, SessionReaperEvidence Evidence)>? pendingRead;
     Task? loop;
     int started, disposed;
@@ -28,6 +41,8 @@ public sealed class SessionReaperService : IAsyncDisposable
     {
         this.folder = folder; this.machine = machine; this.read = read; this.settings = settings; this.log = log;
         clock = time ?? TimeProvider.System;
+        // One threshold of the reaper's own cadence: no second timer.
+        stalePlanner = new(TimeSpan.FromMinutes(15), clock);
         stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     }
 
@@ -48,6 +63,7 @@ public sealed class SessionReaperService : IAsyncDisposable
             var token = limit.Token;
             var receipt = new SessionReaperReceipt(1, Guid.NewGuid().ToString("N"), machine, clock.GetUtcNow(), "dry-run", [], []);
             SessionReaperSettings? retentionSettings = null;
+            Dictionary<SessionHealthIdentity, SessionHealthState>? nextStale = null;
             try
             {
                 if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read still pending"); }
@@ -86,6 +102,8 @@ public sealed class SessionReaperService : IAsyncDisposable
                     Kept = SessionReaperPolicy.Plan(snapshot, clock.GetUtcNow(), config.ProtectedIds, config.ProtectedNames, evidence.StopIntents)
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
+                if (config.StalePolicy) { (receipt, nextStale) = PlanStale(receipt, evidence.Health); }
+                else { staleHealth.Clear(); }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (NonFatal(e) && e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
@@ -93,6 +111,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
+                staleHealth.Clear();
                 log($"session reaper: {receipt.Problem}");
             }
             ct.ThrowIfCancellationRequested();
@@ -101,7 +120,13 @@ public sealed class SessionReaperService : IAsyncDisposable
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
                 or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
+            if (nextStale is not null)
+            {
+                staleHealth.Clear();
+                foreach (var (identity, health) in nextStale) { staleHealth[identity] = health; }
+            }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
+            if (receipt.Stale is { } stale) { log($"session reaper stale dry-run: intents={stale.Count}; no effects"); }
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }
@@ -110,7 +135,32 @@ public sealed class SessionReaperService : IAsyncDisposable
             }
             return receipt;
         }
+        // A cycle that ends without a written receipt leaves a gap; no state age may cross it.
+        catch { staleHealth.Clear(); throw; }
         finally { gate.Release(); }
+    }
+
+    // Proposals only: the shared planner's intents are recorded, never probed, marked, sent or ended.
+    (SessionReaperReceipt, Dictionary<SessionHealthIdentity, SessionHealthState>) PlanStale(
+        SessionReaperReceipt receipt, IReadOnlyList<SessionReaperHealthFact>? facts)
+    {
+        var next = new Dictionary<SessionHealthIdentity, SessionHealthState>();
+        if (facts is null || facts.Select(fact => fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != facts.Count)
+        {
+            // Unknown or ambiguous evidence cannot carry an age forward.
+            staleHealth.Clear();
+            return (receipt with { Stale = [], StaleProblem = "health evidence unavailable; no stale intents" }, next);
+        }
+        var intents = new List<SessionReaperStaleIntent>();
+        foreach (var (identity, observation) in facts)
+        {
+            var plan = stalePlanner.Plan(identity, staleHealth.GetValueOrDefault(identity), observation, enabled: true);
+            // The reducer keeps a prior entry time through unverified facts; drop it so a gap restarts the age.
+            if (plan.Decision is { Health.Evidence: SessionHealthEvidence.Current } decision) { next[identity] = decision.Health; }
+            intents.AddRange(plan.Intents.Select(intent => new SessionReaperStaleIntent(identity.Session,
+                intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, intent.Reason)));
+        }
+        return (receipt with { Stale = intents }, next);
     }
 
     async Task LoopAsync()
