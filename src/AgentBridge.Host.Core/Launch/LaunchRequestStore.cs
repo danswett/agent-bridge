@@ -51,7 +51,11 @@ public sealed record LaunchIntent(string Principal)
 public sealed class LaunchRequestStore
 {
     public const string FileName = "launch-requests.json";
-    public const int Version = 1;
+    // A file holding intents is version 2: an older host would ignore them and rewrite the file at its start,
+    // deleting pending prompts and the authority kept for live processes, so it must refuse the file instead.
+    // Without intents it stays version 1, which those hosts still read.
+    public const int Version = 2;
+    public const int LegacyVersion = 1;
     public const int MaxIdLength = 64;
     public const int MaxRecords = 1024;
     public static readonly TimeSpan Retention = TimeSpan.FromMinutes(15);
@@ -280,7 +284,7 @@ public sealed class LaunchRequestStore
         {
             using var w = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true });
             w.WriteStartObject();
-            w.WriteNumber("version", Version);
+            w.WriteNumber("version", _intents.Count > 0 ? Version : LegacyVersion);
             w.WriteStartArray("requests");
             foreach (var r in Ordered())
             {
@@ -348,7 +352,8 @@ public sealed class LaunchRequestStore
     {
         using var doc = JsonDocument.Parse(bytes);
         var e = doc.RootElement;
-        if (e.ValueKind != JsonValueKind.Object || Json.Int(e, "version") != Version || Json.Arr(e, "requests") is not { } list) { return null; }
+        var version = Json.Int(e, "version");
+        if (e.ValueKind != JsonValueKind.Object || version is not (Version or LegacyVersion) || Json.Arr(e, "requests") is not { } list) { return null; }
         var records = new Dictionary<string, LaunchRequestRecord>(StringComparer.Ordinal);
         foreach (var item in list.EnumerateArray())
         {
@@ -394,9 +399,11 @@ public sealed class LaunchRequestStore
         var intents = new Dictionary<string, LaunchIntent>(StringComparer.Ordinal);
         if (e.TryGetProperty("intents", out var kept))
         {
-            if (kept.ValueKind != JsonValueKind.Array) { return null; }
+            // A version 1 writer never kept intents.
+            if (version == LegacyVersion || kept.ValueKind != JsonValueKind.Array) { return null; }
             foreach (var item in kept.EnumerateArray())
             {
+                if (item.ValueKind != JsonValueKind.Object) { return null; }
                 var id = Json.Str(item, "id");
                 var hash = id is null ? null : records.TryGetValue(id, out var r) ? r.TextHash : used.TryGetValue(id, out var u) ? u.TextHash : null;
                 if (!Text(item, "principal", out var principal) || !Text(item, "prompt", out var prompt) || !Text(item, "binding", out var binding)
@@ -415,7 +422,8 @@ public sealed class LaunchRequestStore
                         QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline"),
                     };
                 }
-                catch (FormatException) { return null; }
+                // A mistyped copy or an escaped lone surrogate in one cannot be read: damage, not a crash at startup.
+                catch (Exception bad) when (bad is FormatException or InvalidOperationException or JsonException) { return null; }
                 // While its receipt is kept, the intent's copies must be the receipt's own launcher fields.
                 var owner = id is null ? null : records.GetValueOrDefault(id);
                 if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued)
@@ -434,13 +442,15 @@ public sealed class LaunchRequestStore
     public const int MaxBinding = 64 * 1024;
     static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-    // A present intent string must be a string: a mistyped one read as absent would silently drop it.
+    // A present intent string must be a string: a mistyped one read as absent would silently drop it, and one
+    // holding an escaped lone surrogate cannot be read at all.
     static bool Text(JsonElement item, string name, out string? value)
     {
         value = null;
         if (!item.TryGetProperty(name, out var v)) { return true; }
         if (v.ValueKind != JsonValueKind.String) { return false; }
-        value = v.GetString();
+        try { value = v.GetString(); }
+        catch (InvalidOperationException) { return false; }
         return true;
     }
 
@@ -456,7 +466,7 @@ public sealed class LaunchRequestStore
         i.Principal is { Length: > 0 and <= MaxPrincipal } && !i.Principal.Any(char.IsControl) && WellFormed(i.Principal, MaxPrincipal * 4)
         && (i.Prompt is null) == (i.Binding is null) && (i.Binding is not null) == queued
         && (i.Binding is null || i.Binding.Length <= MaxBinding && WellFormed(i.Binding, MaxBinding * 4) && Hash(i.Binding) == hash)
-        && WellFormed(i.Prompt, LaunchProtocol.MaxPrompt)
+        && WellFormed(i.Prompt, LaunchProtocol.MaxPrompt) && WellFormed(i.Claim, int.MaxValue)
         && (i.Grant is null) == (i.Generation is null) && i.Grant != Guid.Empty && i.Generation is null or > 0
         && LaunchProtocol.Check(new LaunchRequest { Request = id, Claim = i.Claim, EndWhenIdle = i.EndWhenIdle, DisplayRole = i.DisplayRole,
             QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }) is null;

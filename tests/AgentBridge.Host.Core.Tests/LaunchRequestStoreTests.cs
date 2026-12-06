@@ -504,6 +504,9 @@ public sealed class LaunchRequestStoreTests : IDisposable
     [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","grant":"00000000-0000-0000-0000-000000000000","generation":1}""")]
     [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":42}""")]
     [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","endWhenIdle":true}""")]
+    [InlineData("null")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/\uD800","binding":"binding with the secret prompt","prompt":"p"}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","claim":"\uDC00"}""")]
     public void A_damaged_intent_refuses_the_store_and_is_left_in_place(string intent)
     {
         QueueWithIntent(metadata: false);
@@ -527,7 +530,29 @@ public sealed class LaunchRequestStoreTests : IDisposable
         var store = Open();
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding \uD800", intent: new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", intent: new LaunchIntent("agent:h/s") { Prompt = "p", Grant = Grant, Generation = 0 }));
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800" },
+            new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Null(store.Get("req-1"));
+    }
+
+    [Fact]
+    public void Only_a_store_holding_intents_is_written_in_the_version_an_older_host_refuses()
+    {
+        var store = QueueWithIntent();
+        Assert.Contains("\"version\": 2", File.ReadAllText(FilePath));
+
+        store.Refuse("req-1", "kill-switch");
+
+        Assert.Contains("\"version\": 1", File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void A_legacy_version_file_holding_intents_is_damage()
+    {
+        QueueWithIntent();
+        File.WriteAllText(FilePath, File.ReadAllText(FilePath).Replace("\"version\": 2", "\"version\": 1", StringComparison.Ordinal));
+
+        Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
     }
 
     [Fact]
