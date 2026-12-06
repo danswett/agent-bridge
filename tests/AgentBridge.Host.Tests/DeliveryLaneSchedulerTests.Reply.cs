@@ -110,7 +110,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
-        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong;
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
@@ -169,6 +169,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                     {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
                         return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
                     Submits++;
+                    // The Enter went but Copilot kept the text and recorded nothing (SRE incident, Dec 6 14:23).
+                    if (SwallowEnter) { SwallowEnter = false; continue; }
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
                             ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;

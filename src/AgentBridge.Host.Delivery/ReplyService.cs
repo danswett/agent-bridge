@@ -471,6 +471,8 @@ public sealed partial class ReplyService : ISessionReplier
             retryChanged = true;
             return retryChangedReason;
         }
+        Func<bool, string?>? finalEffect = null;
+        JsonlMark? boundary = null;
         try
         {
             if (Freshness() is { } stale) { return Done(Stale(stale)); }
@@ -516,7 +518,7 @@ public sealed partial class ReplyService : ISessionReplier
             from = before.ScannedTo;
             // Which file was read to that boundary: a same-length replacement is not a transcript
             // a failed reply's cleanup may still trust (#3153 review).
-            var boundary = JsonlMark.Of(transcript, from);
+            boundary = JsonlMark.Of(transcript, from);
             // Typed only into Copilot's input box, empty and outside shell mode, as the screen
             // shows it now: words left in it would go with the reply, and in shell mode Enter runs
             // what it holds as a shell command. The keys are held to those rows (KeySend.Expect),
@@ -564,7 +566,6 @@ public sealed partial class ReplyService : ISessionReplier
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = mode },
                 new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
-            Func<bool, string?>? finalEffect = null;
             if (stillCurrent is not null)
             {
                 string? FinalEffect(bool readiness = true)
@@ -640,8 +641,20 @@ public sealed partial class ReplyService : ISessionReplier
                 new Attempt(Unconfirmed("reply delivery is uncertain after the input box changed; automatic recovery has ended and will not type further keys"), null, KeysWent: true),
             InjectionStatus.Interrupted => new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true),
             _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => Matches(p.Content), p => p.At),
-                seen => ConfirmAsync(transcript, from, Matches, staged, timeline, seen)),
+                async seen => Resumable(await ConfirmAsync(transcript, from, Matches, staged, timeline, seen), seen)),
         };
+
+        // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null
+            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || !Unrecorded() ? confirmed
+            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, Unrecorded) };
+        // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
+        bool Unrecorded()
+        {
+            if (boundary is null || Jsonl.Length(transcript) != from) { return false; }
+            using var stream = Jsonl.Open(transcript);
+            return stream is not null && boundary.Holds(stream);
+        }
 
         static Attempt Done(ReplyResult r) => new(r, null);
     }
