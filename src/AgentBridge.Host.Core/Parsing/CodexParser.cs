@@ -455,7 +455,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
 
     void Skimmed(string text, DateTimeOffset? at)
     {
-        S.UserMessage = text;
+        S.UserSaid(text);
         S.FirstUserMessage ??= text;
         S.UserMessageKey = Key(at);
         TurnStarts();

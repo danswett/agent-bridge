@@ -51,14 +51,14 @@ public sealed class LiteKill : ILiteMode
     // another process (`agents lite kill`) cancel the sends in flight here. Once any kill is recorded,
     // the default (an absent key) does not count: unsetting the "off" a kill wrote keeps the mode off. Neither does agentMessaging.scope:
     // only an explicit remote "own-account" turns it back on (docs/design/beta-messaging.md section 3).
-    public bool On
+    public bool On => CaptureMode()(HostSettings.CurrentAgentMessaging(folder));
+
+    internal Func<AgentMessagingSettings, bool> CaptureMode()
     {
-        get
-        {
-            var epoch = ReadEpoch();
-            var settings = HostSettings.CurrentAgentMessaging(folder);
-            return !off && !latched && !held && settings.RemoteEnabled && (settings.RemoteKeyOn || epoch == 0);
-        }
+        var checkpoint = ReadEpoch(out var open);
+        var inhibited = open < checkpoint || off || latched || held;
+        return settings => ReadEpoch() == checkpoint && !inhibited && !off && !latched && !held
+            && settings.RemoteEnabled && (settings.RemoteKeyOn || checkpoint == 0);
     }
 
     // The same answer for a one-shot reader (a command at the machine, a post-check) that has none of a running host's state, and no side
@@ -269,9 +269,11 @@ public sealed class LiteKill : ILiteMode
         return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("epoch", out var e) && e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out epoch) && epoch > 0;
     }
 
-    long ReadEpoch(bool baseline = false)
+    long ReadEpoch(bool baseline = false) => ReadEpoch(out _, baseline);
+    long ReadEpoch(out long open, bool baseline = false)
     {
         long n;
+        open = 0; // The epoch of this read's own record if readable and not held; below the result means not to be trusted as open.
         try
         {
             var path = Path.Combine(folder, FileName);
@@ -289,6 +291,7 @@ public sealed class LiteKill : ILiteMode
                 return Interlocked.Read(ref seen);
             }
             held = kept;
+            open = kept ? 0 : n;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
