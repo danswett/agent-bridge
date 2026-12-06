@@ -269,6 +269,7 @@ public sealed partial class AgentAuditLog
                 try
                 {
                     using var doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.TryGetProperty("action", out var action) && action.ValueEquals(FleetEndBatch.Op)) { throw new IOException("unanchored batch history"); }
                     if (doc.RootElement.TryGetProperty("previousTailIncomplete", out var incomplete) && incomplete.GetBoolean())
                     { fault = "audit-incomplete"; }
                 }
@@ -560,7 +561,7 @@ public sealed partial class AgentAuditLog
             var folder = Path.Combine(profile, FolderName);
             var fault = HeadFault(folder, launch);
             if (ReadHead(folder, launch) is null && Files(folder, launch).SelectMany(File.ReadLines).Any(raw =>
-                JsonSerializer.Deserialize<JsonElement>(raw, Json).TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null))
+                JsonSerializer.Deserialize<JsonElement>(raw, Json) is var row && (row.TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null || row.TryGetProperty("action", out var action) && action.ValueEquals(FleetEndBatch.Op))))
             { return "audit-incomplete"; }
             return VerifyProfile(profile, launch, log, chainOnly: true).Intact ? fault
                 : ReadHead(folder, launch) is null ? "audit-incomplete" : "coverage-break";

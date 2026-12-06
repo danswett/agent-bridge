@@ -11,6 +11,8 @@ public sealed class FleetEndBatchTests : IDisposable
     readonly AgentCredential caller = new("credential-id", Guid.NewGuid().ToString("D"), "launch", 100,
         DateTimeOffset.UtcNow, AgentProtocol.ScopeReadReplyLaunch, 0, [], DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1));
     readonly string[] ids = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+    string? denied;
+    long generation = 1;
     string Folder => Path.Combine(fixture.Root, "default");
     FleetEndBatchRequest Request(Guid? request = null) => new(request ?? Guid.NewGuid(), Guid.NewGuid(), ids);
     FleetEndBatch Open(Func<FleetStopInput, Task<FleetStopReceipt>>? end = null, AgentAuditLog? audit = null) =>
@@ -18,7 +20,7 @@ public sealed class FleetEndBatchTests : IDisposable
         {
             calls.Add(input);
             return end?.Invoke(input) ?? Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
-        }, _ => true, _ => "agent:fixture/caller");
+        }, (_, _) => (denied, generation), _ => "agent:fixture/caller");
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
 
@@ -38,13 +40,16 @@ public sealed class FleetEndBatchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_restart_replays_even_refused_results_without_calling_the_single_end_gate_again()
+    public async Task A_restart_replays_even_refused_results_without_the_single_end_gate_but_only_while_standing()
     {
         var request = Request();
         var first = await Open(input => Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "refused", "scope")))
             .HandleAsync(caller, request);
-        var replay = await Open().HandleAsync(caller, request);
-        Assert.Equal(first.Results, replay.Results);
+        Assert.Equal(first.Results, (await Open().HandleAsync(caller, request)).Results);
+        denied = "grant-revoked";
+        Assert.Equal("grant-revoked", (await Open().HandleAsync(caller, request)).Reason);
+        Assert.Equal("grant-revoked", (await Open().HandleAsync(caller, Request())).Reason);
+        Assert.Single(GateAuditProjection.Load(Folder).Rows, r => r.Outcome == "reserved");
         Assert.Equal(ids.Length, calls.Count);
     }
 
@@ -54,6 +59,7 @@ public sealed class FleetEndBatchTests : IDisposable
     [InlineData("grant")]
     [InlineData("target")]
     [InlineData("caller")]
+    [InlineData("generation")]
     public async Task A_request_id_cannot_be_reused_for_a_changed_payload_or_principal(string change)
     {
         var request = Request();
@@ -66,6 +72,7 @@ public sealed class FleetEndBatchTests : IDisposable
             "target" => request with { Target = "another-receiver" },
             _ => request
         };
+        generation = change == "generation" ? 2 : 1;
         var result = await Open().HandleAsync(change == "caller" ? caller with { Id = "another-credential" } : caller, next);
         Assert.Equal("duplicate-id", result.Reason);
         Assert.Empty(result.Results);
@@ -142,14 +149,25 @@ public sealed class FleetEndBatchTests : IDisposable
     }
 
     [Fact]
-    public async Task Duplicates_invalid_ids_and_non_session_callers_are_refused_before_dispatch()
+    public async Task Duplicates_invalid_ids_and_grantless_derived_ids_are_refused_before_dispatch()
     {
         var request = Request();
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Request = Guid.Empty })).Reason);
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Sessions = [ids[0], ids[0]] })).Reason);
         Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Sessions = ["not-a-session"] })).Reason);
-        Assert.Equal("caller", (await Open().HandleAsync(caller with { Kind = "script" }, request)).Reason);
+        Assert.Equal("bad-argument", (await Open().HandleAsync(caller, request with { Grant = Guid.Empty, Sessions = [ids[0][..8] + ids[1][..8]] })).Reason);
         Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task Batch_history_without_its_durable_head_is_never_replayed_or_adopted()
+    {
+        var request = Request();
+        await Open().HandleAsync(caller, request);
+        File.Delete(Path.Combine(Folder, AgentAuditLog.FolderName, "agents.head"));
+        Assert.Equal("audit-unavailable", (await Open().HandleAsync(caller, request)).Reason);
+        Assert.False(new AgentAuditLog(Folder).Bootstrap());
+        Assert.Equal(ids.Length, calls.Count);
     }
 
     [Fact]
@@ -164,11 +182,7 @@ public sealed class FleetEndBatchTests : IDisposable
         Assert.Equal(ids.Length, calls.Count);
     }
 
-    sealed class Clock(DateTimeOffset now) : TimeProvider
-    {
-        public DateTimeOffset Now = now;
-        public override DateTimeOffset GetUtcNow() => Now;
-    }
+    sealed class Clock(DateTimeOffset now) : TimeProvider { public DateTimeOffset Now = now; public override DateTimeOffset GetUtcNow() => Now; }
     [Fact]
     public async Task Retention_and_explicit_archive_cannot_remove_batch_replay_bindings()
     {
@@ -180,8 +194,7 @@ public sealed class FleetEndBatchTests : IDisposable
         Assert.True(audit.Append(new("local", "", "agent:fixture", [], "agent.reply", "", "delivered")));
         clock.Now = DateTimeOffset.UtcNow;
         Assert.True(audit.Append(new("local", "", "agent:fixture", [], "agent.reply", "", "delivered")));
-        var output = new StringWriter();
-        var error = new StringWriter();
+        var (output, error) = (new StringWriter(), new StringWriter());
         Assert.Equal(0, AuditCommands.Run(["audit", "archive", "--profile", "default"], fixture.Root, output, error));
         Assert.Contains("Archived 0", output.ToString());
         Assert.Equal(first.Results, (await Open().HandleAsync(caller, request)).Results);
@@ -216,7 +229,9 @@ public sealed class FleetEndBatchTests : IDisposable
             text.Append(previous).Append('\n');
         }
         File.WriteAllText(Path.Combine(folder, $"agents-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), text.ToString());
-        Assert.True(new AgentAuditLog(Folder).Bootstrap());
+        typeof(AgentAuditLog).GetMethod("WriteHead", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .Invoke(null, [folder, false, null, 0L, "none", false]);
+        AgentAuditLog.Lock(folder).Dispose();
         Assert.Equal("journal-full", (await Open().HandleAsync(caller, Request())).Reason);
         Assert.Empty(calls);
     }
@@ -245,6 +260,26 @@ public sealed partial class FleetStopTests
         Assert.Equal(["person-required", "scope", "scope", null], result.Results.Select(r => r.Reason));
         Assert.Equal(1, injector.Calls);
         Assert.Equal(result.Results, (await handler.HandleBatchAsync(caller, request)).Results);
+        Assert.Equal(1, injector.Calls);
+    }
+
+    [Fact]
+    public async Task A_batch_checks_caller_grant_and_kill_switch_before_reserving_and_again_before_replay()
+    {
+        foreach (var ineligible in new[] { caller with { Depth = 1 }, caller with { Kind = "script" },
+            caller with { Scope = AgentProtocol.ScopeRead }, caller with { LaunchId = AgentCredentials.AdoptedLaunch } })
+        { Assert.Equal("caller", (await Open().HandleBatchAsync(ineligible, new(Guid.NewGuid(), Guid.Empty, [id]))).Reason); }
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
+        Own();
+        var handler = Open();
+        var request = new FleetEndBatchRequest(Guid.NewGuid(), grant.Id, [id]);
+        Assert.Equal("ended", (await handler.HandleBatchAsync(caller, request)).Results.Single().Outcome);
+        File.WriteAllText(Path.Combine(Folder, HostSettings.FileName),
+            JsonSerializer.Serialize(new { agents = new { enabled = false }, launch = new { workspaces = new[] { new { label = "repo", path = f.Root, isolate = true } } } }));
+        Assert.Equal("kill-switch", (await handler.HandleBatchAsync(caller, request)).Reason);
+        Settings();
+        Assert.True(store.Revoke(grant.Id, 1).Usable);
+        Assert.Equal("grant-revoked", (await handler.HandleBatchAsync(caller, request)).Reason);
         Assert.Equal(1, injector.Calls);
     }
 }
