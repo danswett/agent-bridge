@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 public static class SessionsFindCommands
 {
     public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact>) [--machine <device-ID>] [--json] [--profile <name>]";
-    sealed record Match(string Node, string Machine, string State);
+    internal sealed record Match(string Node, string Machine, string State);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
@@ -128,6 +128,20 @@ public static class SessionsFindCommands
 
     static Match Read(JsonElement row, string sessionId, string? pin)
     {
+        var match = ReadMatch(row, sessionId, pin);
+        return row.TryGetProperty("machineName", out var label) && label.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(label.GetString())
+            ? match with { Machine = label.GetString()! } : match;
+    }
+
+    internal static Match ReadRoutingMatch(JsonElement row, string sessionId, string? pin)
+    {
+        var match = ReadMatch(row, sessionId, pin);
+        if (!Wire.IsDeviceId(match.Machine)) { throw new InvalidDataException("candidate has an invalid device ID"); }
+        return match;
+    }
+
+    static Match ReadMatch(JsonElement row, string sessionId, string? pin)
+    {
         var node = Text(row, "node");
         var machine = Text(row, "machine");
         var machineId = machine;
@@ -139,8 +153,6 @@ public static class SessionsFindCommands
         var fullId = row.TryGetProperty("sessionId", out var published) && published.ValueKind == JsonValueKind.String ? published.GetString() : null;
         if (!FleetSessionMatch.MatchesId(node, fullId, sessionId))
         { throw new HostErrorException($"refused: host candidate does not match sessionId {JsonSerializer.Serialize(sessionId)}"); }
-        if (row.TryGetProperty("machineName", out var label) && label.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(label.GetString()))
-        { machine = label.GetString()!; }
         if (pin is not null && pin != machineId)
         { throw new InvalidDataException("host ignored the exact machine pin"); }
         return new(node, machine, state);

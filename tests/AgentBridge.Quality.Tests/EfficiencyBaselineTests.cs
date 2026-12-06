@@ -177,6 +177,77 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
         Assert.Equal(option is "-HostProcessId" ? "--host-process-id needs a value." : "--output-path needs a value.", error.Message);
     }
 
+    public static IEnumerable<object[]> RepeatedOptions()
+    {
+        foreach (var (native, alias) in new[]
+        {
+            ("--output-path", "-OutputPath"), ("--duration-seconds", "-DurationSeconds"),
+            ("--sample-interval-seconds", "-SampleIntervalSeconds"), ("--host-process-id", "-HostProcessId"),
+            ("--desktop-process-id", "-DesktopProcessId")
+        })
+            foreach (var (first, second) in new[] { (native, native), (alias, alias.ToLowerInvariant()), (native, alias) })
+                foreach (var existing in new[] { false, true })
+                    yield return [native, first, second, existing];
+    }
+
+    [Theory]
+    [MemberData(nameof(RepeatedOptions))]
+    public void Repeated_normalized_options_are_refused_without_changing_output(
+        string native, string first, string second, bool existing)
+    {
+        var dir = Directory.CreateTempSubdirectory("efficiency-").FullName;
+        var path = Path.Combine(dir, "first.json");
+        var other = Path.Combine(dir, "second.json");
+        const string sentinel = "Existing baseline must survive.";
+        try
+        {
+            if (existing)
+            {
+                File.WriteAllText(path, sentinel);
+                File.WriteAllText(other, sentinel);
+            }
+            string[] args = native == "--output-path"
+                ? [first, path, second, other]
+                : ["--output-path", path, first, "1", second, "1"];
+            var runs = 0;
+            var error = Assert.Throws<ArgumentException>(() => EfficiencyBaseline.Dispatch(args, _ => { runs++; return 0; }));
+            Assert.Equal($"{native} may only be specified once.", error.Message);
+            Assert.Equal(0, runs);
+            // An unfixed dispatcher must fail validation rather than sample any real process.
+            string[] safeArgs = native == "--duration-seconds" ? args : [.. args, "--duration-seconds", "NaN"];
+            var cliError = Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline", .. safeArgs], TextWriter.Null));
+            Assert.Equal(error.Message, cliError.Message);
+            if (existing)
+            {
+                Assert.Equal(sentinel, File.ReadAllText(path));
+                Assert.Equal(sentinel, File.ReadAllText(other));
+            }
+            Assert.Equal(existing ? 2 : 0, Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData("--output-path", "--output-path")]
+    [InlineData("-OutputPath", "-outputpath")]
+    [InlineData("--output-path", "-OutputPath")]
+    public void Repeating_an_empty_value_still_refuses_the_duplicate(string first, string second)
+    {
+        var error = Assert.Throws<ArgumentException>(() =>
+            EfficiencyBaseline.Dispatch([first, "", second, "unused.json"], _ => throw new InvalidOperationException("Command ran.")));
+        Assert.Equal("--output-path may only be specified once.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("--output-path", "--output-path")]
+    [InlineData("-OutputPath", "-outputpath")]
+    [InlineData("--output-path", "-OutputPath")]
+    public void Repeating_an_option_without_its_value_preserves_the_missing_value_refusal(string first, string second)
+    {
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline", first, "unused.json", second], TextWriter.Null));
+        Assert.Equal("--output-path needs a value.", error.Message);
+    }
+
     [Fact]
     public void A_directory_output_reports_a_cli_error_instead_of_crashing()
     {

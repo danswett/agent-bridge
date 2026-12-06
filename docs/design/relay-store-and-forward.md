@@ -21,7 +21,7 @@ The first storage cut reuses `IRosterStore`'s conditional-write contract, not
 the roster's delayed writer or its container/lifecycle policy.
 
 A logical mailbox holds one account/target-host pair, with session addresses
-inside it. The inert v2 store co-locates an account's mailboxes in one conditional
+inside it. The v2 store co-locates an account's mailboxes in one conditional
 document: storage names hash the account under `messages/v2/`, and each entry
 binds its canonical target host. One CAS atomically checks account-wide capacity
 and accepts a message, so different target mailboxes cannot race past the ceiling.
@@ -204,8 +204,17 @@ relay control handlers and subscription/reconnect reconciliation worker;
 host adapter above the landed durable lane; sender/key discovery and receipt
 lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
 below 400 whole lines.
-The inert `RelayMessageQueue` and per-socket `RelayMessageHandlers` cores are
+The `RelayMessageQueue` and inert per-socket `RelayMessageHandlers` cores are
 implemented, including periodic shared-store reconciliation and bounded retry.
+Defaults-off `Relay:Messages:Enabled` now wires put-only socket ingress: an enforce-mode
+signed roster must currently approve both authenticated sender and target as hosts.
+`Relay:Messages:AccountUrl`, `Container` (default `messages`) and optional
+`ManagedIdentityClientId` configure a dedicated Azure store; enabling without a
+store fails startup, never falls back to memory. Only tests inject shared storage.
+Ingress checks capsule framing, commits before returning a receipt, and refuses
+subscribe/ack. It does not authenticate encrypted sender evidence or advertise
+`agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
+sender status, successor routing and worker lifecycle wiring remain deferred.
 An inert receipt-query handler now reads sender-authorized mailbox receipts,
 including failed-expiry outcomes and permanent `expired-retention` tombstones.
 Responses include target host/request correlation; non-owners see only unknown.
@@ -216,7 +225,7 @@ with their terminal-outcome writers and schema support; seeded records with thos
 states currently return storage `unavailable`, not a receipt. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
-Production socket/admission adapters and worker lifecycle wiring remain deferred.
+Production receipt-query dispatch remains deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

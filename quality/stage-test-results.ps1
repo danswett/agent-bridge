@@ -136,6 +136,8 @@ function Convert-Run([IO.FileInfo]$File) {
     $target
 }
 
+# Cleanup must never inherit a caller's directory before this invocation creates its own.
+$to = $null
 try {
     $base = (Resolve-Path -LiteralPath $Results -ErrorAction SilentlyContinue)?.ProviderPath
     $files = @(if ($base) { Get-ChildItem -LiteralPath $base -Recurse -File -Filter *.trx | Sort-Object FullName })
@@ -148,7 +150,7 @@ try {
     foreach ($file in $files) {
         $number++
         # A retry's results stay told apart (a folder of the runner's own naming is not).
-        $folder = [IO.Path]::GetRelativePath($base, $file.FullName) -match '\Aretry-[^\\/]*[\\/]' ? (Join-Path $to 'retry-results') : $to
+        $folder = [IO.Path]::GetRelativePath($base, $file.FullName) -match '(?:\A|[\\/])retry-[^\\/]*[\\/]' ? (Join-Path $to 'retry-results') : $to
         try {
             for ($item = $file; $item -and $item.FullName -ne $base; $item = $item -is [IO.FileInfo] ? $item.Directory : $item.Parent) {
                 if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-File 'a linked file or folder' }

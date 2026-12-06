@@ -3,6 +3,66 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 3, 2026
+
+**22:45 PT (ask_user to Chief S29): native-launcher answers Q1-Q5.**
+The [owner's recorded answers](https://github.com/danswett/agent-bridge/issues/5292#issuecomment-7403826121)
+resolve section 8 of the
+[native-launcher design](https://github.com/danswett/agent-bridge/pull/5313):
+
+- **Q1:** after a host restart, re-queue launch records that never started,
+  with a full recheck.
+- **Q2:** the host stops a process it started that never showed ready or
+  registered by the deadline, only when no question is pending.
+- **Q3:** claimed launches ship only once the relay's atomic reservation
+  lands; there is no interim single-host mode.
+- **Q4:** the launch grant that started a session with `--end-when-idle`
+  also authorizes ending it, as in design section 4.6.
+- **Q5:** the queue deadline is 10 minutes and the per-host queue limit is
+  32 launches, both settings within the existing caps.
+
+The same record says S4, S5 and S13 are unblocked and records the owner's
+99.999% reliability target for roster, messaging and launches/ends.
+These are decisions and a target, not implementation, rollout, launch/end
+permission or measured reliability evidence.
+
+## Dec 2, 2026
+
+**17:01 PT (as relayed by Chief S25): negotiated roster cap raise.**
+Supersedes today's 16:21 PT "no cap raise" and 16:40 PT "sharding now"
+directions. Records and registry frames get capability-negotiated caps; retain
+32 queued frames and 64 sessions. Full enrichment requires advertising, with
+role-only fallback to older relays, never a trimmed enriched list. Sharding is
+dropped unless measured need returns (more than 64 sessions per machine). R2 owns
+enrichment selection, not this budget slice. This records the decision, not deployment.
+Within that intent, Chief S25's 17:2x PT ruling set the numbers: 96 KiB records,
+128 KiB registry frames and a 4 MiB subscriber outbox, so the
+[R1](https://github.com/danswett/agent-bridge/pull/5212) full-enrichment vector fits
+all 64 rows at maximum signature width (73,417 bytes). A host uses the relay's
+advertised record cap, never above its own 96 KiB, and exactly 16 KiB otherwise.
+R16's 17:20 PT compatibility ruling: readers advertise their frame cap in hello; a
+reader that does not gets an explicit, terminal "update needed" refusal for anything
+past the legacy 65,561-byte frame, never an oversized or trimmed reply and no
+reconnect loop ([negotiated caps](protocol/roster.md#negotiated-registry-caps)).
+
+**16:01 and 16:10 PT (as relayed by Chief S25): public relay fleet stats.**
+For [public fleet stats](https://github.com/danswett/agent-bridge/issues/5139),
+the owner ruled at 16:01 PT that roadmap data must not depend on a worker on one
+machine: the relay public aggregate stats endpoint is the source for "people at
+work" by role, counts only, no names or content, CORS-readable by the roadmap
+page. Cost comes later from the relay through
+[roster R7](https://github.com/danswett/agent-bridge/issues/4975).
+At 16:10 PT the owner ruled: ENABLE after review and deploy; the code default
+stays OFF and it is flipped by configuration at rollout. EXACT counts by role:
+no 0-4 suppression and no rounding to multiples of five; a 30-second cache is
+fine. Exact small counts can reveal individual activity in a small fleet; the
+owner accepted that residual risk on Dec 2. The
+[design](design/public-fleet-stats.md#7-owner-decisions-and-remaining-choices)
+records these rulings; person consent (S2) and completeness (S3) remain open
+owner items. Evidence: Chief S25's relayed Dec 2 rulings in the builder
+assignment; no original owner comment link supplied. This entry records the
+decisions, not a deployed endpoint, completed consent/coverage or enabled rollout.
+
 ## Dec 1, 2026
 
 **18:46 PT (as relayed by Chief S24): single real-time session authority.**
