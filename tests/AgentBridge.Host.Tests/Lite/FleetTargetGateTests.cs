@@ -17,11 +17,15 @@ public sealed class FleetTargetGateTests
     readonly World world = new();
     readonly RosterVerifier signed;
     readonly FleetTargets targets;
-    SessionProcess? current = new(42, At); bool unreadable;
+    SessionProcess? current = new(42, At); bool unreadable; Action? duringOwns;
 
     public FleetTargetGateTests()
     {
-        targets = new(id => id == Target ? current : null, (started, process) => unreadable ? null : process.ProcessId == 42 && process.StartedAt == started.StartedAt);
+        targets = new(id => id == Target ? current : null, (started, process) =>
+        {
+            var during = duringOwns; duringOwns = null; during?.Invoke();
+            return unreadable ? null : process.ProcessId == 42 && process.StartedAt == started.StartedAt;
+        });
         (signed, _) = Serving(world); world.Add("Q", "P", "Q", "H");
         Assert.All(world.Feed(signed, "Q"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
     }
@@ -134,6 +138,16 @@ public sealed class FleetTargetGateTests
         Assert.False(await Allowed());
     }
 
+    // The ownership walk is slow: a removal that lands during it ends that admission, even with the same process back under the id,
+    // while a queued older removal still leaves a launch seen after it.
+    [Theory, InlineData(2, false), InlineData(0, true)]
+    public async Task A_removal_during_the_ownership_check_counts_against_that_check(long removedAt, bool allowed)
+    {
+        Note(At, seen: 1);
+        duringOwns = () => targets.Forget(Target, removedAt);
+        Assert.Equal(allowed, await Allowed());
+        Assert.Equal(allowed, await Allowed());
+    }
     [Theory, InlineData("off", false), InlineData("observe", true), InlineData("enforce", true), InlineData("bogus", false)]
     public void Only_a_host_refreshing_its_roster_supplies_one_to_the_fleet_gate(string mode, bool supplied) =>
         Assert.Equal(supplied ? signed : null, FleetTargetGate.Refreshed(() => mode, () => signed)());

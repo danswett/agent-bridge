@@ -179,7 +179,8 @@ public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Starte
         if (!entries.TryGetValue(session, out var held) || held.Live is not { } launched) { return null; }
         var own = live(session) is { StartedAt: { } at } process ? owns(launched, new(process.Id, at)) : null;
         if (own == false) { entries.TryUpdate(session, held with { Live = null }, held); } // only this entry, never a newer launch's
-        return own == true ? launched : null;
+        // A removal or newer launch during the walk wins: only the entry still holding this launch admits.
+        return own == true && entries.TryGetValue(session, out var now) && now.Generation == held.Generation && now.Live == launched ? launched : null;
     }
 }
 
