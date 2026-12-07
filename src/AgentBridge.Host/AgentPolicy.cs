@@ -24,6 +24,7 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
+    public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
     public string IssueLaunched { get; init; } = ScopeNone;
@@ -57,6 +58,9 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "fleetRoleLaunch":
+                    policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
+                    break;
                 case "fleet":
                     if (!Object(p.Value, "agents.fleet", problems, out var fleet)) { return Denied(problems); }
                     foreach (var f in fleet.EnumerateObject())
@@ -248,7 +252,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: the agents policy is off until this is fixed; agent.send and Home Assistant launches do not read it and carry on");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
         return (Off, problems);
     }
 

@@ -70,6 +70,8 @@ function Get-Command([string]$Name, [string]$CommandType) {
     $applications
     $applications[0]
 }
+# Tee-Object still captures stand-in output; do not emit its fake workflow commands in CI.
+function Out-Host { process {} }
 function dotnet {
     if ($args -contains 'dotnet-test-command') {
         if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
@@ -103,6 +105,13 @@ function dotnet {
                 (Get-Content $path -Raw).Replace($old, $new) | Set-Content $path
             }
             'coverage-error' { Write-Output 'Error: Failed to collect coverage.' }
+            'assertion-annotation' { Write-Output '  Not found: "::error::"' }
+            'assertion-error-label' { Write-Output '  Expected: error: x' }
+            'github-annotation' { Write-Output '::error::A failed test emitted an annotation.' }
+            'compiler-error' { Write-Output 'x.cs(1,2): error CS0001: y' }
+            'msbuild-error' { Write-Output 'MSBUILD : error MSB1009: Project file does not exist.' }
+            'alphanumeric-build-error' { Write-Output 'project.csproj : error A1B2: A custom target failed.' }
+            'uncoded-build-error' { Write-Output 'project.csproj : error : A custom target failed.' }
             'malformed' { Set-Content (Join-Path $script:first 'Other.Tests.trx') '<broken>' }
             'aborted' { Write-Trx $script:first 'Other.Tests' @('Passed') 'Aborted' }
             'run-error' {
@@ -184,6 +193,14 @@ try {
     Assert ($filter -ceq 'FullyQualifiedName=Example.Tests.Theory') 'spaces, quotes and parentheses in theory arguments never enter the retry filter'
     Assert ($r.Summary.Contains([Net.WebUtility]::HtmlEncode($script:cases[0].Name)) -and $r.Summary.Contains('https://github.com/danswett/agent-bridge/issues/3191')) 'the summary names every retry and links its flake ledger'
     Assert (Test-Path (Join-Path $script:first 'Example.Tests.trx')) 'original failure evidence is retained'
+    foreach ($name in 'assertion-annotation', 'assertion-error-label', 'github-annotation') {
+        $r = Run-Case $name
+        Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) "$name does not prevent a single failed test from recovering on its one retry"
+    }
+    foreach ($name in 'compiler-error', 'msbuild-error', 'alphanumeric-build-error', 'uncoded-build-error') {
+        $r = Run-Case $name
+        Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.') "$name refuses recovery even with complete failed-test TRX"
+    }
     $script:cases[0].Method = 'Theory(value: "  unfinished (draft)|a&b  ")'
     $r = Run-Case 'theory-rows'
     $retry = $r.Calls[1]
@@ -197,6 +214,9 @@ try {
     $r = Run-Case 'plain'
     $retry = $r.Calls[1]
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $retry[[array]::IndexOf($retry, '--filter') + 1] -ceq 'FullyQualifiedName=Example.Tests.Plain') 'a plain failed case still retries once by its fully qualified method'
+    $script:cases[0] = @{ Id = 'one'; Class = 'TypedDeliveryContractTests'; Method = 'Contract'; Name = 'TypedDeliveryContractTests.Contract' }
+    $r = Run-Case 'contract'
+    Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'TypedDeliveryContractTests.Contract is a never-retried contract test; the job stays red.') 'a failed typed-delivery contract test is never retried'
     $script:cases[0] = $theoryCase
     $r = Run-Case 'solution' 'all.slnx'
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) 'whole-solution and selected-solution targets both retry'

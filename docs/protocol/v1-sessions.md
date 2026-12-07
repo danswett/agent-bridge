@@ -108,6 +108,7 @@ with the wrong type):
 | `ResumableSession` | `id`, `launcher` | |
 | `RestoreSession`, `RestoreRunSession` | `id` | |
 | `LaunchDefaults`, `LaunchedWith` | | `permissions` |
+| `LaunchRequest`, `LaunchedWith` | | `mcpProfiles` (whole) |
 | `LaunchedTransfer` | `from` | |
 | `TrustQuestion` | | `id`, `agent`, `kind`, `folder`, `root`, `rootNote`, `warning`, `answerable` |
 | `SignedCommand` ([v1-transfer.md](v1-transfer.md)) | | `body`, `by`, `mac` |
@@ -321,9 +322,10 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
+| `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
-| `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. Nothing acts on a `clear` in this cut; the host takes it from slice 3b. |
+| `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. The host acts on a `clear` only through the relay, as the guarded clear of #804. |
 | `push` | `push.subscribe`, `push.unsubscribe`, `push.list`: Web Push notifications of questions, finished turns and sessions that need sign-in ([Notifications](#notifications)). Left out by a host whose `push.enabled` is off ([host-config.md](../host-config.md)): it then fails `push.subscribe` saying it doesn't send notifications, removes nothing on `push.unsubscribe` and lists no devices |
 | `usage` | `usage.get`, `usage.subscribe`: how much of each agent's allowance is gone ([v1-usage.md](v1-usage.md)) |
 | `usage.shared` | `usage.get` and `usage.subscribe` take `{ "shared": true }` and add the readings this host keeps from the account's other machines, each with `readBy` ([v1-usage.md](v1-usage.md#shared-readings)). Without asking, a client gets the host's own report as before |
@@ -355,26 +357,45 @@ Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
 
 With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
-It describes only the host's current in-memory pending lane, not the agent terminal's
-own queue. Agent callers on the local pipe are refused this content-bearing read.
+It describes the host lane's authenticated pending journal records with loaded payloads,
+not the agent terminal's own queue. Agent callers on the local pipe are refused this content-bearing read.
 With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
 request it; `service` (including the HA connector) and `host` roles are refused.
 With enforcement off (legacy mode), every relay peer can request it.
 Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
-`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+`queue` has `available`, `durable`, `count`, `messages`, `truncated` and optional `next`.
+`durable: true` means every pending entry has protected recoverable payload evidence
+and the journal is certain. Memory-only offers or pending journal records without
+loaded authenticated payloads make it false; those unavailable payloads are excluded
+from `count` and `messages`. Normal lane startup
+recovers eligible never-handed-off entries after a host restart; reads do not initiate recovery.
 Unavailable means the lane is disabled or not yet built; its zero count is not
 proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
 identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
-at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
+recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
+Urgent entries use delivery precedence, then queueable FIFO.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
-pending count, and `truncated` says entries were omitted. The host reserves space
+pending count. Send optional `queueCursor` from `next` to continue; `truncated`
+means more entries follow. Cursors are opaque and bound to the session and pending
+order/priority snapshot. Invalid or stale cursors fail the request; restart without
+a cursor when the queue changes. There is no retained paging snapshot. The host reserves space
 for this snapshot before fitting the other session fields to 40 KiB. A handoff
 removes the entry before typing; it is no longer pending, not proof of delivery.
-No full text, actions, push updates or restart survival are offered in this slice.
+For one pending message only, send `queueRequest: "<request UUID>"` together with
+`include: "queue"` and without `queueCursor`. The result has one message with `text`
+(the complete normalized delivery body), no `next`, and `truncated: false`; `count`
+still describes the complete pending list. Missing/nonpending UUIDs and full text
+whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
+`queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
+Text is never included in queue pages, lists, subscriptions or ordinary gets.
+No actions or push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
+Hosts predating paging/full-text ignore those options: clients must not infer completeness
+without `next`/`truncated`, or treat a preview without `text` as the full message.
 The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
@@ -1078,7 +1099,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its idle-only, no-queue/no-retry contract is unchanged.
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
+for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
@@ -1117,14 +1139,15 @@ adds optional `cleared: { text, marks, truncated }`: text that a clear attempt m
 have deleted, escaped with host-only `[start, length]` marks in UTF-16 units.
 It is returned even if the reply is later refused, and is never logged. This cut
 refuses before keys unless the complete single-row draft fits 500 escaped characters;
-it therefore always returns `truncated: false`. Lossless host-only composer evidence
-is mandatory: display-normalized screen text alone cannot authorize deletion.
-Replay requires the original sender, session and still-current host authority callbacks;
-foreign replay receives no escrow or progress. There is no wire confirmation field,
-production clear producer or capability in this cut. Signed person relay confirmation,
-policy and PWA/app presentation follow separately; existing clients are unchanged.
+it therefore always returns `truncated: false`. The wired signed relay path uses the
+screen-derived draft described in [host replies](../host-replies.md#clear-and-send-is-wired-804-slice-3b),
+accepting loss of outer ASCII spaces only; the foundation's host-only path requires lossless evidence.
+Replay binds the original sender, session, signed wire request and person-pin generation, not
+per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
+foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
+are wired; PWA/app presentation follows separately.
 
-A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` always `false` in this cut (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
+A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
 `attachments: [{ "id": "<client attachment UUID>", "ref": "@<staged absolute path>" }]`
 binds each attachment to exactly the reference token in the recorded prompt, in the
@@ -1577,6 +1600,9 @@ A credentialed agent on one host sends a signed own-agent envelope to another ho
 same account. Request `data`: `{ "envelope": "<base64url>", "text": "…", "killEpoch": 0 }`;
 the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 characters. Result:
 `{ "status": "delivered" | "refused", "code": "…", "request": "<uuid>", "killEpoch": 0 }`.
+A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
+to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that exact form, with `yyyy-MM-ddTHH:mm:ssZ`,
+and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |
@@ -2091,7 +2117,7 @@ is for disposable evaluation, not production service enrollment.
 | `model` | string? | The model used for the latest turn, e.g. `claude-opus-5.5` |
 | `effort` | string? | The agent's own effort option id for the running session (as in `v1-launch.md` `efforts`), when the host knows it: at most 64 characters, plain text. Absent rather than empty or too long; older hosts send none, and older clients ignore it (#1327). Absent means unknown, never a guess; a host with nothing to report leaves it out, and a patch changing only `effort` is a normal `session.patch` |
 | `context` | string? | The agent's own context option id (as in `v1-launch.md` `contexts`, e.g. `1000000` or `long_context`), under the same rules as `effort`. Clients show it in Details after Model; a bare number is left out of the row, and a size such as `1M` reads `1M tokens` |
-| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` | `waiting` exactly when `question` is present, unless `ending`. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. A client that does not know `ending` reads it as `idle` |
+| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. `errored` overlays a lane error only without other attention or questions, including unreadable or nonempty composers without ownership proof; its `attention.code` is `lane-parked` and `attention.reason` is the closed `queueDeferral.laneError`. Delivery guards retain the underlying state. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
 | `statusSince` | time | When `status` last changed |
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
@@ -2108,6 +2134,7 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives an empty observation while backlog remains, until drain. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 

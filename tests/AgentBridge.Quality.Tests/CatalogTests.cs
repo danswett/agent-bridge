@@ -48,14 +48,20 @@ public class CatalogTests
     [InlineData("docs/protocol/vectors/signed-command.json", "host")]
     [InlineData(".github/actions/install-trivy/action.yml", "container-scan")]
     [InlineData(".github/actions/playwright-system-packages/download.sh", "playwright-apt")]
+    [InlineData("tools/AgentBridge.Quality/ReleaseManifestCommand.cs", "beta-release-manifest")]
+    [InlineData("tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs", "beta-release-manifest")]
+    [InlineData("build/app-channels.ps1", "beta-release-manifest")]
+    [InlineData("tools/AgentBridge.Quality/StalePwaCommand.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
+    [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]
     // Embedded in App.Core for the demo the app job's self-test runs (#487).
     [InlineData("docs/protocol/examples/sessions-list.json", "app-package")]
-    // The Pages rollback fence and its test file (#4425, #4437): quality/** is a global trigger, so a change to either runs the whole ring, quality-tool (these tests' own suite) included;
-    // they need no triggers line of their own (#4451), and these rows are what would notice if that stopped being true.
-    [InlineData("quality/pages-rollback.ps1", "quality-tool")]
+    // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
+    [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
     [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
     {
@@ -74,6 +80,7 @@ public class CatalogTests
     // catalog runs the whole ring (#487). CI's plan job also forces ring 2 for these, apart from it.
     [Theory]
     [InlineData("tools/AgentBridge.Quality/ChangedFiles.cs")]
+    [InlineData("tools/AgentBridge.QualityBootstrap/Bootstrap.cs")]
     [InlineData("tests/AgentBridge.Quality.Tests/SelectorTests.cs")]
     [InlineData("quality/catalog.yml")]
     [InlineData(".github/workflows/ci.yml")]

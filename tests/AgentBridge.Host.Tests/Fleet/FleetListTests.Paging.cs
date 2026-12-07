@@ -35,11 +35,24 @@ public sealed partial class FleetListTests
     static async Task Refused(FleetList op, Chan chan, string body) =>
         Assert.StartsWith("refused: fleet.list page", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(body)))).Message);
 
-    [Fact]
-    public async Task Every_page_fits_one_message_and_the_pages_together_equal_the_unchanged_unpaged_reply()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Every_page_fits_one_message_and_the_pages_together_equal_the_unchanged_unpaged_reply(bool stamped)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
+        if (stamped)
+        {
+            var stamp = "2026-11-07T12:00:00.0000000Z";
+            var hash = new string('a', 64);
+            var evidence = SessionEvidence.Read(JsonSerializer.SerializeToElement(new
+            {
+                stale = false, attention = new { kind = "permission" }, openAsks = int.MaxValue, unsentLength = int.MaxValue, unsentHash = hash,
+                observedAt = stamp, lastReplyAt = stamp, startedAt = "2026-11-07T12:00:00Z", provenance = new { source = "host-observed", sendMarker = false, unsentHash = hash }, senderVerified = false,
+                owner = new { state = "known", principal = new string('"', 128) }, pr = new { state = "known", number = int.MaxValue }, finished = new { state = "known", value = false },
+            }));
+            roster.Machines = roster.Machines.Select(m => m with { Name = new string('"', 64), Sessions = m.Sessions.Select(s => s with
+            { Name = new string('"', 64), Evidence = evidence, SessionRole = "one-shot", DisplayRole = "reviewer", FieldObservedAt = new(Started, Started, Started, Started) }).ToList() }).ToList();
+        }
         var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
         var whole = await List(op, chan, """{"include":"content"}""");
         Assert.True(MessageBytes(whole) > SecureChannel.MaxMessageBytes);
@@ -61,9 +74,9 @@ public sealed partial class FleetListTests
         });
         Assert.Equal(whole.GetProperty("sessions").EnumerateArray().Select(s => s.GetRawText()),
             pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray()).Select(s => s.GetRawText()));
-        // A machine is never split between pages.
+        // Fitting machines stay whole; maximum stamped machines must split.
         var owners = pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray().Select(s => s.GetProperty("machine").GetString()).Distinct()).ToList();
-        Assert.Equal(4, owners.Count);
+        if (stamped) { Assert.True(owners.Count > 4); } else { Assert.Equal(4, owners.Count); }
         Assert.Equal(4, owners.Distinct().Count());
     }
 
@@ -95,6 +108,66 @@ public sealed partial class FleetListTests
         await List(op, chan, Next(next));
         time.Elapsed = TimeSpan.FromSeconds(15);
         await Refused(op, chan, Next(next));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public void An_expired_snapshot_releases_roster_and_projected_rows_without_another_request()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(15));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Replacing_a_snapshot_releases_it_without_expiring_the_new_snapshot_at_the_old_deadline()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, oldMachines, oldSessions) = TakeHeldSnapshot(op, chan);
+        time.Advance(TimeSpan.FromSeconds(10));
+        var (cursor, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.False(oldMachines.IsAlive);
+        Assert.False(oldSessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await List(op, chan, Next(cursor));
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(10));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        await Refused(op, chan, Next(cursor));
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    (string Cursor, WeakReference Machines, WeakReference Sessions) TakeHeldSnapshot(FleetList op, Chan chan)
+    {
+        roster.Machines = BigFleet();
+        var machines = new WeakReference(roster.Machines);
+        var page = Assert.IsType<FleetList.Page>(op.HandleAsync(chan, Body(First)).GetAwaiter().GetResult());
+        var sessions = new WeakReference(page.Sessions);
+        roster.Machines = [];
+        return (page.Info.Next!, machines, sessions);
+    }
+
+    static void CollectHeldData()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
     }
 
     [Fact]
@@ -142,6 +215,27 @@ public sealed partial class FleetListTests
         Assert.Contains("notSameAccount", refusal.Message);
         open = true;
         await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task Held_pages_recheck_health_record_and_observation_age_without_changing_sessions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        roster.Machines = BigFleet().Select((m, i) => m with
+        {
+            HasRegistryRecord = true, Order = ("0123456789abcdef", 1, i == 0 ? Started : time.GetUtcNow()),
+            Health = new(new("0.1.0", i == 0 ? time.GetUtcNow() : Started), i == 3 ? new("current", Started.AddSeconds(120)) : null),
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.True(m.TryGetProperty("health", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        var before = await List(op, chan, Next(cursor));
+        time.Advance(TimeSpan.FromSeconds(10));
+        var after = await List(op, chan, Next(cursor));
+        Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
+        Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
     }
 
     [Fact]

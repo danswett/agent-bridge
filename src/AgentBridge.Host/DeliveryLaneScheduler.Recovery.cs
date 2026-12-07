@@ -4,7 +4,11 @@ internal sealed partial class DeliveryLaneScheduler
 {
     internal string[] PendingTargets()
     {
-        lock (sync) { return sessions.Keys.Where(id => Head(id) is not null).ToArray(); }
+        lock (sync)
+        {
+            return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id)).Union(Mailbox?.Owing() ?? [])
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? []).ToArray();
+        }
     }
 
     internal void Restore(IEnumerable<DeliveryQueueItem> payloads,
@@ -20,12 +24,18 @@ internal sealed partial class DeliveryLaneScheduler
                     saved.Target != record.Session || saved.Sender.From != record.Header.From ||
                     !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
                 { continue; }
+                if (AgentBridge.Protocol.Invisible.First(AgentBridge.Protocol.DeliveryEnvelope.NormalizeBody(saved.Body)) is null or '/' or '!')
+                {
+                    Record(saved.Target, header, saved.Body, DeliveryState.Dropped, "invalid restored reply body");
+                    continue;
+                }
                 var fence = authority(saved);
                 var revoked = false;
-                fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, () => revoked |= fence.Revoked());
+                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null, null);
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
-                var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
-                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender));
+                var sender = MailboxSenderClass.Of(saved.Sender);
+                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
+                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
                 recoverable.Add(id);
             }
         }

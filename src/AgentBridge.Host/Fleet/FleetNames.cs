@@ -13,6 +13,8 @@ public sealed class FleetNames
     readonly string path;
     readonly object gate = new();
     Dictionary<string, string> names;
+    readonly FleetNameIndex<string> index = new();
+    readonly HashSet<string> edited = new(StringComparer.Ordinal);
     // Signal-only handlers: commits notify under the store gate.
     public event Action? Committed;
 
@@ -20,15 +22,22 @@ public sealed class FleetNames
     {
         path = Path.Combine(folder, FileName);
         names = Load(path);
+        foreach (var (id, name) in names) { index.Add(name, id); }
     }
 
     public string? Get(string id) { lock (gate) { return names.GetValueOrDefault(id); } }
+
+    internal IReadOnlyList<string> Find(ISessionSource source, string name)
+    {
+        // Retain saved labels for resume, but probe only this key's live candidates.
+        lock (gate) { return index.Find(name).Where(id => source.Get(id) is not null).ToArray(); }
+    }
 
     internal bool TryNameNew(ISessionSource source, string id, string name)
     {
         lock (gate)
         {
-            if (names.ContainsKey(id)) { return false; }
+            if (names.ContainsKey(id) || edited.Contains(id)) { return false; }
             Rename(source, JsonSerializer.SerializeToElement(new { id, name }));
             return true;
         }
@@ -44,7 +53,11 @@ public sealed class FleetNames
             else { next[id] = value; }
             // Publish the in-memory change only after the durable replacement succeeds.
             DurableFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(next, ProtocolJson.Options));
+            if (names.TryGetValue(id, out var previous)) { index.Remove(previous, id); }
+            if (value.Length > 0) { index.Add(value, id); }
             names = next;
+            // A clear must also fence any initial label still waiting on registration.
+            edited.Add(id);
             Committed?.Invoke();
         }
         return new { id, name = value };

@@ -32,7 +32,7 @@ public enum BridgeDelegateLabel {
         return id
     }
 
-    private static func clean(_ text: String?, maximum: Int) -> String {
+    static func clean(_ text: String?, maximum: Int) -> String {
         guard let text, !text.isEmpty else { return "" }
         var result = ""
         var space = false

@@ -68,6 +68,37 @@ public sealed class RosterFieldsTests
     }
 
     [Fact]
+    public async Task The_relay_advertises_awaiting_answer_and_another_machine_reads_it_unchanged()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var publisher = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        await using var reader = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "reader", "host");
+        Assert.Contains(AgentBridge.Protocol.RegistrySessionStates.RelayCapability, publisher.Relay.Capabilities);
+        var record = Record(publisher.Id);
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        await publisher.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        var published = Assert.Single(await reader.Relay.RegistryGetAsync());
+        Assert.Equal(publisher.Id, published.GetProperty("machine").GetString());
+        Assert.Equal("awaitingAnswer", published.GetProperty("record").GetProperty("sessions")[0].GetProperty("state").GetString());
+    }
+
+    [Fact]
+    public void Awaiting_answer_is_a_closed_registry_state_and_never_carries_question_text()
+    {
+        var record = Record("publisher");
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        Assert.Null(RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+        foreach (var state in new[] { "AwaitingAnswer", "awaitinganswer", "awaitingAnswer ", "busy" })
+        {
+            record["sessions"]![0]!["state"] = state;
+            Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+        }
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        record["sessions"]![0]!["question"] = "private question";
+        Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(record), "publisher", out _, out _, out _));
+    }
+
+    [Fact]
     public async Task Registry_replies_keep_sixty_four_maximum_plus_names_below_the_actual_reply_byte_budget()
     {
         await using var relay = await TestRelay.StartAsync();
@@ -243,7 +274,7 @@ public sealed class RosterFieldsTests
         var w = new Wirer(host);
 
         Assert.Equal("bad-record", await w.PutAsync(host, Record("bbbbbbbbbbbbbbbb")));
-        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 20_000))));
+        Assert.Equal("too-large", await w.PutAsync(host, Record(host.Id, name: new string('x', 100_000))));
         Assert.Null(await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 5)));
         Assert.Equal("stale", await w.PutAsync(host, Record(host.Id, seq: 2)));
@@ -507,6 +538,8 @@ public sealed class RosterFieldsTests
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
         Assert.Contains(AgentBridge.Protocol.SessionEvidence.RelayCapability, host.Relay.Capabilities);
         Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
+        // Audit item 5: a host sends its lane-stopped health only to a relay that validates it.
+        Assert.Contains(AgentBridge.Protocol.MachineHealth.LaneDeliveryCapability, host.Relay.Capabilities);
     }
 
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on

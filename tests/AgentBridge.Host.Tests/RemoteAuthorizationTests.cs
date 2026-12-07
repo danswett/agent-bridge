@@ -79,7 +79,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         var reads = 0;
         var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"))
         {
-            PendingQueue = _ => { reads++; return new(true, 1, [new("request", "sender", time.GetUtcNow(), 0, "normal", 7, "preview")]); },
+            PendingQueue = (_, _, _) => { reads++; return new(true, 1, [new("request", "sender", time.GetUtcNow(), 0, "normal", 7, "preview")]); },
         };
         using var policy = new RemoteAuthorization(enabled, store, time);
         policy.Attach(host.Hub);
@@ -97,7 +97,10 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             Assert.False(response.GetProperty("ok").GetBoolean());
             Assert.Equal("the peer role does not allow this operation", response.GetProperty("error").GetString());
         }
-        Assert.Equal(allowed ? 1 : 0, reads);
+        var expanded = await channel.RequestAsync(Ops.SessionGet,
+            new { id = SessionId, include = "queue", queueRequest = Guid.NewGuid().ToString("D") }, Patience);
+        Assert.Equal(allowed, expanded.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? 2 : 0, reads);
         if (role == TrustedPeerStore.Service)
         {
             var ordinary = Result(await channel.RequestAsync(Ops.SessionGet, new { id = SessionId }, Patience));
@@ -692,6 +695,62 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.False(evidence.Passed);
     }
 
+    // HA retirement row 5 (approvals), with pin enforcement enabled: only a current person pin can answer. A device with no
+    // current pin (never pinned, pin revoked, pin expired) has its channel closed by the host; a service pin gets
+    // the role refusal. Nothing is typed in either case. The person case is the control: the same request is
+    // delivered, so the refusals are the pin and not a broken fixture.
+    [Theory]
+    [InlineData("person", "delivered")]
+    [InlineData("unpinned", "closed")]
+    [InlineData("revoked", "closed")]
+    [InlineData("expired", "closed")]
+    [InlineData("service", "refused")]
+    public async Task Only_a_current_person_pin_can_answer_a_question_and_any_other_device_types_nothing(string pin, string expected)
+    {
+        Fixture.Append(events, AnswerAuditStub.Ask);
+        await source.RefreshAsync();
+        var answers = new AnswerAuditStub(source);
+        host.Hub.Handler = authorization.Handler(
+            new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), answers: answers),
+            new AgentAuditLog(Path.Combine(fixture.Root, "answer-pins")));
+        var peer = await PeerAsync("pwa");
+        switch (pin)
+        {
+            case "person": Pin(peer, TrustedPeerStore.Person); break;
+            case "service": Pin(peer, TrustedPeerStore.Service); break;
+            case "revoked": Pin(peer, TrustedPeerStore.Person); store.Revoke(peer.Key.Public); break;
+            case "expired": Pin(peer, TrustedPeerStore.Person); time.Advance(TimeSpan.FromHours(2)); break;
+        }
+
+        JsonElement? response = null;
+        try
+        {
+            var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+            response = await channel.RequestAsync(Ops.SessionAnswer, new
+            {
+                id = SessionId, question = "q1", request = Guid.NewGuid().ToString(), text = "yes",
+            }, Patience);
+        }
+        catch (IOException) when (expected == "closed") { }
+
+        switch (expected)
+        {
+            case "delivered":
+                Assert.Equal("delivered", Result(response!.Value).GetProperty("outcome").GetString());
+                Assert.Equal(1, answers.Deliveries);
+                return;
+            case "refused":
+                Assert.False(response!.Value.GetProperty("ok").GetBoolean(), response.Value.GetRawText());
+                Assert.Equal("the peer role does not allow this operation", response.Value.GetProperty("error").GetString());
+                break;
+            default:
+                Assert.Null(response);
+                break;
+        }
+
+        Assert.Equal(0, answers.Deliveries);
+    }
+
     [Theory]
     [InlineData(TrustedPeerStore.Host)]
     [InlineData(TrustedPeerStore.Service)]
@@ -710,6 +769,74 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
 
         Assert.Equal(0, answers.Deliveries);
         Assert.False(Directory.Exists(Path.Combine(profile, AgentAuditLog.FolderName)));
+    }
+
+    [Theory]
+    [InlineData(true, TrustedPeerStore.Person, true)]
+    [InlineData(true, TrustedPeerStore.Service, false)]
+    [InlineData(true, TrustedPeerStore.Host, false)]
+    [InlineData(false, null, false)]
+    public async Task Only_a_current_person_pin_reaches_the_inbox_and_every_call_is_audited(bool pinning, string? role, bool allowed)
+    {
+        var logged = new List<string>();
+        var calls = 0;
+        using var policy = new RemoteAuthorization(pinning, store, time);
+        policy.Attach(host.Hub);
+        host.Hub.Handler = policy.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), line => { lock (logged) { logged.Add(line); } })
+        {
+            Inbox = data => ++calls == 1 ? new InboxPersonReply("m1 sender=secret-sender\n") : new InboxPersonReply(Refused: "no-live-session"),
+        });
+        var peer = await PeerAsync("pwa");
+        if (role is not null) { Pin(peer, role); }
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var hello = Result(await channel.RequestAsync(Ops.Hello, new { }, Patience));
+        Assert.Equal(allowed, hello.GetProperty("capabilities").EnumerateArray().Any(c => c.GetString() == MailboxPersonCommands.Op));
+
+        var show = await channel.RequestAsync(MailboxPersonCommands.Op, new { verb = "show", session = SessionId, text = "m1" }, Patience);
+        var ring = await channel.RequestAsync(MailboxPersonCommands.Op, new { verb = "ring", session = SessionId }, Patience);
+        Assert.Equal(allowed, show.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? 2 : 0, calls);
+        if (allowed)
+        {
+            Assert.Equal("m1 sender=secret-sender\n", Result(show).GetProperty("text").GetString());
+            Assert.Equal("no-live-session", Result(ring).GetProperty("refused").GetString());
+        }
+        else { Assert.False(ring.GetProperty("ok").GetBoolean()); }
+        // One row per call: the device, the verb and the session, never a body, a sender or what was asked for.
+        Assert.Equal(
+            allowed ? [$"relay inbox.person: device={peer.Id} verb=show session={SessionId} ok", $"relay inbox.person: device={peer.Id} verb=ring session={SessionId} refused reason=no-live-session"]
+                : [$"relay inbox.person: device={peer.Id} verb=show session={SessionId} refused reason=no-person-pin", $"relay inbox.person: device={peer.Id} verb=ring session={SessionId} refused reason=no-person-pin"],
+            logged.Where(l => l.StartsWith("relay inbox.person", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_relay_inbox_call_before_the_mailbox_is_active_is_refused_and_audited()
+    {
+        var logged = new List<string>();
+        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), logged.Add));
+        var peer = await PeerAsync("pwa");
+        Pin(peer, TrustedPeerStore.Person);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        Assert.DoesNotContain(MailboxPersonCommands.Op, Result(await channel.RequestAsync(Ops.Hello, new { }, Patience)).GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
+        Assert.False((await channel.RequestAsync(MailboxPersonCommands.Op, new { verb = "purge", session = "../x\nforged" }, Patience)).GetProperty("ok").GetBoolean());
+        Assert.Equal([$"relay inbox.person: device={peer.Id} verb=purge session=invalid refused reason=not-active"], logged);
+    }
+
+    [Fact]
+    public async Task The_audit_row_names_what_the_inbox_reads_and_an_unreadable_request_is_still_audited()
+    {
+        var logged = new List<string>();
+        var asked = new List<string?>();
+        var service = new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), logged.Add)
+        {
+            Inbox = data => { asked.Add(data.Deserialize<InboxPersonRequest>(ProtocolJson.Options)!.Verb); return new InboxPersonReply("ok\n"); },
+        };
+        var (peer, channel) = await OpenAsync();
+        service.InboxFromDevice(channel, JsonDocument.Parse($$"""{"verb":"show","Verb":"purge","session":"{{SessionId}}"}""").RootElement, true);
+        Assert.Equal(["purge"], asked);
+        Assert.Throws<InvalidOperationException>(() => service.InboxFromDevice(channel, JsonDocument.Parse("""{"verb":"ring","session":"\uD800"}""").RootElement, false));
+        Assert.Equal([$"relay inbox.person: device={peer.Id} verb=purge session={SessionId} ok",
+            $"relay inbox.person: device={peer.Id} verb=invalid session=invalid refused reason=no-person-pin"], logged);
     }
 
     [Fact]

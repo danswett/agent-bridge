@@ -82,6 +82,53 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
+value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
+starts. The host types replies and lane messages into that box, and a screen read returns a
+suggestion as words, with no faint mark to tell it from a draft, so a suggestion held delivery
+as `composerNotEmpty`
+([Claude Code docs](https://code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off)).
+The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
+did not start keeps the person's own setting.
+
+## Terminal process isolation
+
+For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
+
+Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+Fake-process launch-flow coverage pins all three routes' pre-start production command planner
+to the dedicated conhost command. Separate planner tests pin visibility and exact native and
+npm/batch client commands for both visibility settings. Neither test runs the Windows process
+creation path or qualifies live process isolation.
+The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback.
+Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
+
+The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
+empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
+Closing the console or terminating its bootstrap kills all members, including detached
+descendants. The existing guarded `session.stop` still targets the agent process alone.
+The session-long bootstrap runs from a content-addressed runtime copy under the user's
+local `AgentBridge/session-console` cache, outside the installed package. The app updater
+neither holds nor ends this copy; existing package-process guards are not bypassed.
+Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
+loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
+The job and its accounting live only in that machine's bootstrap: a host restart leaves
+it running; losing the machine ends it. No machine is a fleet-wide state owner.
+Membership is atomic at process creation, with no breakaway. Per-machine
+`launch.sessionCaps` accepts `cpuPercent` (0-100) and `memoryMiB` (0-2147483647);
+0/omitted means no cap, the default until measured. CPU is a job-wide hard cap and
+memory is the job's total committed-memory limit. Invalid settings turn launching off.
+Settings apply at host startup; no setting is changed automatically. A failed bootstrap
+closes only its own console, never falls back to Windows Terminal
+([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
+Show-window controls and hidden-console injection qualification remain separate work.
+Daemons keep the job/console alive after the agent exits. Until whole-job stop/Show window ships,
+a person must close the console or end its bootstrap at the machine; hidden leftovers require the latter.
+Fixtures cover caps validation, bootstrap publication and simulated handoff, not native job membership,
+limit enforcement or descendant teardown; those still need bounded Windows qualification.
+An unavailable console runtime refuses launch with host-installation repair guidance, not prompt-shortening advice.
+
 ## Fleet launch provenance
 
 The host's fleet launch route persists `grant: "fleet"` in `launch-provenance.json`
@@ -136,8 +183,9 @@ once it is seen running and then gone, the usual 60-second drop applies. The lau
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
 refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
-[agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
-`read+reply+launch` scope it requires.
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
 
 ## Answering `launch.options` without a sessions scan of its own (#1527)
 
@@ -149,15 +197,16 @@ no `resumablePending` and starts no scan. It is not always immediate: where Agen
 profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
 Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
-a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
-the last good list. A resume, a restore and handing a session to another machine wait for a scan
-(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
-list held then, the one `launch.options` answers with (#4104). That is the result of the working
-scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
-result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
-host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
-id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
+background scan at a time, and an event during one asks for one more after it. A scan that times
+out or fails keeps the last good list. A resume, a restore and handing a session to another machine
+wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
+validated against the list held then, the one `launch.options` answers with (#4104).
+Background scans can overlap scans that resumes wait for. The held list is from the successful
+scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
+newer successful result. With `launch.resumeCount` 0 there is no resume list: only a resume the host
+runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by id,
+waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
 scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
 scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
 resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
@@ -287,7 +336,7 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** The host's launches (Windows) open the agent's console in a normal window, shown
+* **Width (historical, before dedicated conhost above).** The host's launches (Windows) opened the agent's console in a normal window, shown
   as any program started from the desktop is. When Windows Terminal is the
   default terminal it takes the console over (tabs, scrollbars, a live title), and the person
   can type into it at the machine; otherwise the console host shows it. The width is whatever
@@ -396,7 +445,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    workspace gets its worktree (below), a resume in one of this host's worktrees reuses it;
    either is locked until the session registers. Attachments are staged. The command line is
    built and checked for length (`refused`). The agent is started (`failed` if Windows will
-   not): a new console in a normal window (Width, above), the workspace as working directory, the host's environment.
+   not): a dedicated conhost with visibility from `launch.hiddenConsole` (hidden by default;
+   see [Terminal process isolation](#terminal-process-isolation)), the workspace as working directory, the host's environment.
 7. The launch is followed: every 500 ms, a discovery pass (during the first 60 s) and a look
    for its session; its window read every second for a startup question; its process checked.
    Registered: `started`, except for Copilot, which registers (its `inuse.<pid>.lock`) before
@@ -712,8 +762,8 @@ Prompts and attachment names are never logged, only their length and count.
 
 ## Fleet script launch grant
 
-A person at the machine may run `agent-bridge-host scripts grant-fleet <name>` or
-`scripts revoke-fleet <name>` (optionally `--profile <name>`); agents and script connections cannot.
+A person at the machine ticks or unticks it in the app (Settings > Script credentials, "Allow launching"); the host command
+line no longer does (`scripts grant-fleet` exits 4). Agents and script connections cannot.
 The separate `launch:fleet` grant is off for each newly minted credential.
 Dispatch also needs the owner's route switch, `agents.fleetLaunch.enabled` (off by default), and is bounded by the fleet caps (see "Fleet launch caps" below);
 enabling a credential's grant alone does not enable dispatch.

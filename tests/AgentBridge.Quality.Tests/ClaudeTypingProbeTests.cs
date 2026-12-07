@@ -20,12 +20,12 @@ public sealed class ClaudeTypingProbeTests
             return screen ? ["size 80 25", "row " + B64("  [0001]-[0002]-["), "row " + B64(new string('\u2500', 10))] : [];
         }, pauses.Add);
         var text = "[0001]-[0002]-[";
-        Assert.Equal("agent-bridge-keys 2\nsend " + B64(text) + " 0 0 0\n", calls[0].Script);
-        Assert.Equal("agent-bridge-keys 2\nsend " + B64(text[..10]) + " 0 0 40\nsend " + B64(text[10..]) + " 0 0 40\n", calls[6].Script);
+        Assert.Equal("agent-bridge-keys 3\nsend " + B64(text) + " 0 0 0\n", calls[0].Script);
+        Assert.Equal("agent-bridge-keys 3\nsend " + B64(text[..10]) + " 0 0 40\nsend " + B64(text[10..]) + " 0 0 40\n", calls[6].Script);
         Assert.Equal([800, 800], pauses);
         Assert.Equal(16, calls.Count);
         Assert.Equal(2, calls.Count(c => c.Screen && c.Script == ""));
-        var clear = "agent-bridge-keys 2\n" + string.Concat(Enumerable.Repeat("send " + B64(new string('\u0015', 4)) + " 0 0 80\n", 40));
+        var clear = "agent-bridge-keys 3\n" + string.Concat(Enumerable.Repeat("send " + B64(new string('\u0015', 4)) + " 0 0 80\n", 40));
         Assert.All(calls.Where(c => c.Script != "" && c != calls[0] && c != calls[6]), c => Assert.Equal(clear, c.Script));
         Assert.Equal("-- 15 characters, last marker [0003]\n"
             + "one burst      placeholder=False first=   1 last=   2 markers=2\n"
@@ -86,7 +86,7 @@ public sealed class ClaudeTypingProbeTests
             error.ToString().ReplaceLineEndings("\n"));
         Assert.Equal(28, calls.Count);
         Assert.Equal(4, calls.Count(call => call.Screen));
-        var clear = "agent-bridge-keys 2\n" + string.Concat(Enumerable.Repeat("send " + B64(new string('\u0015', 4)) + " 0 0 80\n", 40));
+        var clear = "agent-bridge-keys 3\n" + string.Concat(Enumerable.Repeat("send " + B64(new string('\u0015', 4)) + " 0 0 80\n", 40));
         Assert.Equal(20, calls.Count(call => call.Script == clear && !call.Screen));
         Assert.Equal(4, output.ToString().Split('\n').Count(line => line.Contains("markers=0", StringComparison.Ordinal)));
     }

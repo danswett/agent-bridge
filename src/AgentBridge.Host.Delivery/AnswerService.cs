@@ -783,7 +783,8 @@ public sealed class AnswerService : ISessionAnswerer
             // keys to, and they are not typed blind (#510 review).
             if (form.Fields.Count == 0) { return Refused("this question has no form the host can recognise on the session's screen; answer it at the machine"); }
             if (CopilotFormScreen.Ambiguous(form) is { } alike) { return Refused(alike); }
-            if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
+            if (form.VerifiedFor(question) is not { } verified) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
+            form = verified;
             var (planned, problem) = CopilotPlanner.Plan(form, request);
             if (planned is null) { return Refused(problem!); }
             // Other's words go into a box the session draws apart from the form, which no key here

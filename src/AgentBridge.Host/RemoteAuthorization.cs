@@ -10,7 +10,7 @@ public sealed class RemoteAuthorization : IDisposable
     static readonly HashSet<string> Reads = [Ops.Hello, Ops.SessionsList, Ops.SessionGet, Ops.SessionsSubscribe];
     static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get, TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
-        FleetRemoteLaunch.Op];
+        FleetAutoLaunch.Op, FleetRemoteLaunch.Op];
     static readonly HashSet<string> PersonOperations =
     [
         .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show,
@@ -91,6 +91,8 @@ public sealed class RemoteAuthorization : IDisposable
     {
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
+        // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.
+        if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
         if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress); }
@@ -134,7 +136,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
-        Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability || IsPinnedPerson(channel))],
+        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null

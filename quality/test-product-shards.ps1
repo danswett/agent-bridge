@@ -178,6 +178,56 @@ try {
     Check ([bool]$r.Message -and $state.stopped -eq 1) 'a failed child start kills the complete owned worker tree'
     $r = Run-Case 'selected'
     Check ($r.Message -like '*fresh results directory*' -and -not $state.specs.Count) 'previous results cannot satisfy a new shard run'
+
+    # A job timeout ends the shard script with no cleanup. Worker output held until exit never reached the
+    # log, so main's timeout rerun could not see an already-failed contract and reran it green (#4791).
+    $failLine = '[xUnit.net 00:00:01.23]     AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]'
+    $worker, $wrapper, $ready, $stop, $log = 'worker.ps1', 'shard.ps1', 'ready', 'stop', 'job.log' | ForEach-Object { Join-Path $scratch "timeout-$_" }
+    @"
+param([string]`$Ready, [string]`$Stop)
+'$failLine'
+Set-Content -LiteralPath `$Ready `$PID
+`$deadline = (Get-Date).AddSeconds(60)
+while (-not (Test-Path -LiteralPath `$Stop) -and (Get-Date) -lt `$deadline) { Start-Sleep -Milliseconds 100 }
+"@ | Set-Content -LiteralPath $worker
+    @'
+param([string]$Helper, [string]$Worker, [string]$Ready, [string]$Stop)
+$ErrorActionPreference = 'Stop'
+function dotnet { $global:LASTEXITCODE = 0; if ($args -contains '--check') { 'ok: 4 shards' } elseif ($args -contains 'shard-filter') { 'all' } }
+function Start-Process {
+    param($FilePath, $ArgumentList, $WorkingDirectory, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru)
+    $real = Microsoft.PowerShell.Management\Start-Process $FilePath -ArgumentList @('-NoProfile', '-NonInteractive', '-File', "`"$Worker`"", "`"$Ready`"", "`"$Stop`"") `
+        -WorkingDirectory $WorkingDirectory -RedirectStandardOutput $RedirectStandardOutput -RedirectStandardError $RedirectStandardError -PassThru
+    $process = [pscustomobject]@{ Real = $real; Ready = $Ready; Ticks = 0 }
+    $process | Add-Member ScriptProperty HasExited { $this.Real.HasExited }
+    $process | Add-Member ScriptProperty Handle { $this.Real.Handle }
+    # The job timeout: a few polls after the worker printed its failure, end abruptly, running no finally block.
+    $process | Add-Member ScriptMethod WaitForExit {
+        param([int]$Timeout)
+        if ((Test-Path -LiteralPath $this.Ready) -and ++$this.Ticks -ge 3) { [Environment]::Exit(124) }
+        $this.Real.WaitForExit([math]::Max($Timeout, 100))
+    }
+    $process
+}
+& $Helper -Target timeout.slnf -Shard 1 -Of 4 -ResultsDirectory (Join-Path $PWD 'timeout-results') -QualityDll stand-in.dll
+'@ | Set-Content -LiteralPath $wrapper
+    @{ solution = @{ path = 'all.slnx'; projects = @('Whole.Tests.csproj') } } | ConvertTo-Json -Depth 3 | Set-Content 'timeout.slnf'
+    $temp = $env:TEMP, $env:TMP, $env:TMPDIR
+    $env:TEMP = $env:TMP = $env:TMPDIR = $scratch
+    try {
+        $shell = Microsoft.PowerShell.Management\Start-Process (Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })) -ArgumentList @(
+            '-NoProfile', '-NonInteractive', '-File', "`"$wrapper`"", "`"$helper`"", "`"$worker`"", "`"$ready`"", "`"$stop`""
+        ) -WorkingDirectory $scratch -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+    }
+    finally { $env:TEMP, $env:TMP, $env:TMPDIR = $temp }
+    $ended = $shell.WaitForExit(60000)
+    if (-not $ended) { $shell.Kill() }
+    New-Item -ItemType File $stop | Out-Null
+    if (Test-Path -LiteralPath $ready) { Get-Process -Id ([int](Get-Content -LiteralPath $ready)) -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.WaitForExit(10000) } }
+    $text = Get-Content -LiteralPath $log -Raw
+    Check ($ended -and $shell.ExitCode -eq 124 -and "$text".Contains($failLine)) 'a running worker failure line is in the job log before a job timeout ends the shard'
+    $held = & { . (Join-Path $PSScriptRoot 'rerun-known-flakes.ps1'); Get-ContractHold "$text" 'product (windows-latest, 4/4)' }
+    Check ("$held" -like '*typed-delivery contract failure*') 'that timed-out job log then keeps the contract failure red with no rerun'
 }
 finally {
     Pop-Location
@@ -187,4 +237,3 @@ finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($state.Failures) { throw "$($state.Failures) product shard checks failed." }
-& (Join-Path $PSScriptRoot 'test-product-shard-gate.ps1')

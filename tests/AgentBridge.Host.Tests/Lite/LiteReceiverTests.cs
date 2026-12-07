@@ -116,6 +116,58 @@ public class LiteReceiverTests
         Assert.Contains("\"code\":null", JsonSerializer.Serialize(ack));
     }
 
+    sealed class Stopped(LiteDelivery? result) : ILiteDeliver, ILiteAttention
+    {
+        public string? Attention { get; set; } = "lane delivery stopped: journal since 2026-12-01T12:00:00Z";
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
+            result is null ? Task.FromException<LiteDelivery>(new IOException("journal append failed")) : Task.FromResult(result);
+    }
+
+    // A journal write that fails during admission throws; its deliveryFailed receipt still says delivery stopped.
+    [Fact]
+    public async Task A_delivery_that_throws_on_a_stopped_host_is_refused_deliveryFailed_with_attention()
+    {
+        var delivery = new Stopped(null);
+        using var r = new Rig(custom: delivery);
+        var ack = await r.Send(r.Request());
+        Assert.Equal(("refused", LiteReceiver.DeliveryFailed, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
+    }
+
+    // Pending sends can spend the rate budget before the pump stops; the rate refusal must not hide the stop.
+    [Fact]
+    public async Task A_rate_refusal_from_a_stopped_host_still_carries_attention()
+    {
+        var delivery = new Stopped(new LiteDelivery(false, null) { Outcome = LiteKind.Pending });
+        using var r = new Rig(custom: delivery);
+        for (var i = 1; i <= RateCap.PerMinute; i++) { await r.Send(r.Request(id: Id(i.ToString()))); }
+        var ack = await r.Send(r.Request(id: Id("7")));
+        Assert.Equal(("refused", LiteReceiver.Rate, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
+    }
+
+    // Audit item 5: the receipt says the receiving host stopped lane delivery, without changing the outcome or its code.
+    [Theory]
+    [InlineData("delivered", null)]
+    [InlineData("pending", "laneQueued")]
+    [InlineData("refused", "laneStopped")]
+    public async Task A_receipt_from_a_host_that_stopped_lane_delivery_carries_attention_and_its_unchanged_outcome(string status, string? code)
+    {
+        var result = status switch
+        {
+            "delivered" => new LiteDelivery(true, null),
+            "pending" => new LiteDelivery(false, code) { Outcome = LiteKind.Pending },
+            _ => new LiteDelivery(false, code),
+        };
+        var delivery = new Stopped(result);
+        using var r = new Rig(custom: delivery);
+        var ack = await r.Send(r.Request());
+        Assert.Equal((status, code, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
+        Assert.Contains("\"attention\":\"lane delivery stopped: journal since 2026-12-01T12:00:00Z\"", JsonSerializer.Serialize(ack));
+        delivery.Attention = null;
+        ack = await r.Send(r.Request(id: Id("2")));
+        Assert.Equal((status, code, null), (ack.Status, ack.Code, ack.Attention));
+        Assert.DoesNotContain("attention", JsonSerializer.Serialize(ack));
+    }
+
     [Fact]
     public async Task A_signed_envelope_from_another_account_is_refused_even_with_a_matching_present_host_channel_key()
     {
@@ -238,11 +290,13 @@ public class LiteReceiverTests
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("9")))).Status);
     }
 
-    [Fact]
-    public async Task Delivery_that_does_not_type_is_refused_with_its_code()
+    [Theory]
+    [InlineData("notReplyTarget")]
+    [InlineData("laneStopped")]
+    public async Task Delivery_that_does_not_type_is_refused_with_its_code(string code)
     {
-        using var r = new Rig(new LiteDelivery(false, "notReplyTarget"));
-        Refused(await r.Send(r.Request()), "notReplyTarget");
+        using var r = new Rig(new LiteDelivery(false, code));
+        Refused(await r.Send(r.Request()), code);
         Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await new NoLiteDelivery().DeliverAsync(null!, "x", default));
     }
 

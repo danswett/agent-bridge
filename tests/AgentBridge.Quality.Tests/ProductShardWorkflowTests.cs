@@ -81,6 +81,9 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal("always()", record["if"].ToString());
         Assert.Equal("${{ job.status }}", ((YamlMappingNode)record["env"])["PRODUCT_STATUS"].ToString());
         Assert.StartsWith("dotnet build-server shutdown", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("$shutdown = $LASTEXITCODE", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("ConvertTo-Json | Set-Content \"$out/result.json\"", record["run"].ToString(), StringComparison.Ordinal);
         Assert.EndsWith("exit $shutdown\n", record["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 }

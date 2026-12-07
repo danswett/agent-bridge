@@ -532,6 +532,22 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => connection.Sessions.Get(id)?.Status == SessionStatus.Idle, "the session going idle");
     }
 
+    async Task UpsertAndWaitAsync(Session session)
+    {
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Seen(Session current)
+        {
+            if (current.Id == session.Id && current.Status == session.Status) { received.TrySetResult(); }
+        }
+        connection.Sessions.Upserted += Seen;
+        try
+        {
+            await host.SendAsync(Events.SessionUpsert, session);
+            await received.Task.WaitAsync(FakeHost.Patience);
+        }
+        finally { connection.Sessions.Upserted -= Seen; }
+    }
+
     // #238's probe hold, carried into #719's tick: an install going ahead by itself, a device's
     // Install or Install between turns, waits while a usage probe on the host finishes, however
     // long (the backstop's six hours too), says so to the devices, and goes ahead once it is done.
@@ -1150,12 +1166,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         Assert.Null(auto.WaitingOnYou);
-        othersProbe = () =>
+        host.OnAsync(HostOps.Status, async _ =>
         {
-            host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working)).GetAwaiter().GetResult();
-            SpinWait.SpinUntil(() => auto.WaitingOnYou is not null, TimeSpan.FromSeconds(5));
-            return null;
-        };
+            await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
+            return host.Status;
+        });
         string? warned = null;
 
         Assert.Equal(AutoUpdater.NotNow, await auto.RestartToUpdateAsync(warning => { warned = warning; return Task.FromResult(false); }));
@@ -1405,26 +1420,39 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Restart_to_update_pressed_during_a_check_waits_for_it_and_stops_nothing_for_a_release_it_dropped()
     {
+        shared = new ObservedUpdater(updater, time);
         await StartAsync();
         await auto.TickAsync();
         updater.Found = "0.3.0";
         updater.DownloadFails = new IOException("the connection was reset");
-        updater.CheckGate = new TaskCompletionSource();
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         time.Advance(AutoUpdater.CheckEvery);
-        var tick = Task.Run(auto.TickAsync);
+        var tick = auto.TickAsync();
         await Wait.UntilAsync(() => updater.Checks == 2, "the check under way");
 
-        var restart = Task.Run(() => auto.RestartToUpdateAsync());
-        await Task.Delay(500);
-        Assert.False(restart.IsCompleted);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        // The check finds a newer release, dropping the one downloaded (as Velopack's does), whose
-        // download then fails.
-        updater.Ready = null;
-        updater.CheckGate.SetResult();
-        await tick;
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() => changed.TrySetResult();
+        shared.Changed += Changed;
+        var restart = auto.RestartToUpdateAsync();
+        try
+        {
+            // ApplyingAsync raises Changed synchronously before its first await, so even an install
+            // held later by the shared updater would reveal that it bypassed the tick's gate.
+            Assert.False(changed.Task.IsCompleted);
+            Assert.False(restart.IsCompleted);
+            Assert.Empty(host.Sent(HostOps.Stop));
+            // The check finds a newer release, dropping the one downloaded (as Velopack's does), whose
+            // download then fails.
+            updater.Ready = null;
+        }
+        finally
+        {
+            shared.Changed -= Changed;
+            updater.CheckGate.TrySetResult();
+        }
+        await tick.WaitAsync(FakeHost.Patience);
 
-        Assert.NotNull(await restart);
+        Assert.NotNull(await restart.WaitAsync(FakeHost.Patience));
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -4570,6 +4598,27 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(manager.UpdateUnderWay);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Inconclusive_scans_do_not_block_manual_or_committed_updates(bool departing)
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        var scans = 0;
+        preflight = () => { Interlocked.Increment(ref scans); return InstallationFiles.Unknown; };
+        host.On(HostOps.UpdateDepart, _ => Committed);
+
+        var update = departing ? NowAsync() : auto.RestartToUpdateAsync();
+        await time.FinishAsync(update);
+
+        Assert.True(updater.Applied);
+        Assert.True(prefs.UpdateHandedOver);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.InRange(scans, 3, 15);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_expired_whatever_the_host_refuses_it_with()
@@ -4605,16 +4654,15 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         // The next look finds it quiet, then a turn starts while the machine is asked about.
         var turned = false;
-        othersProbe = () =>
+        host.OnAsync(HostOps.Status, async _ =>
         {
             if (!turned)
             {
                 turned = true;
-                host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working)).GetAwaiter().GetResult();
-                SpinWait.SpinUntil(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, TimeSpan.FromSeconds(5));
+                await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
             }
-            return null;
-        };
+            return host.Status;
+        });
         await auto.TickAsync();
 
         Assert.True(turned);
@@ -5453,6 +5501,66 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task Try_again_now_downloads_once_before_the_hold_ends_without_replaying_the_press()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Downloads);
+        Assert.NotNull(shared.RetryAt);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        updater.DownloadFails = null;
+        updater.CheckFails = new IOException("the feed is offline");
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.TickAsync();
+
+        Assert.Equal(2, updater.Downloads);
+        Assert.Equal(1, updater.Checks);
+        Assert.Equal("0.2.0", shared.Ready);
+        Assert.Equal((UpdatePhase.Waiting, Press), (auto.State.Phase, auto.State.Request));
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Try_again_now_that_fails_keeps_background_retries_held_and_the_failure_backoff(bool signed)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(2));
+        if (signed) { await NowAsync(); }
+        else { await auto.Ask(UpdateAskKind.Install, Press); }
+        var counts = new List<int> { updater.Downloads };
+        var retryAt = shared.RetryAt;
+        await auto.Ask(UpdateAskKind.Install, Press);
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(8));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(11));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+
+        Assert.Equal([2, 2, 2, 2, 3], counts);
+        Assert.Equal(Make.T0 + TimeSpan.FromMinutes(22), retryAt);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task A_download_that_failed_in_Settings_is_not_tried_again_for_a_while_by_a_devices_press()
     {
         prefs = prefs with { AutoUpdate = false };
@@ -5512,16 +5620,16 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_download_that_failed_is_not_tried_again_for_a_while_however_often_a_device_presses()
+    public async Task A_download_that_failed_is_not_tried_again_for_a_while_however_often_a_device_checks()
     {
         prefs = prefs with { AutoUpdate = false };
         updater.DownloadFails = new IOException("the connection was reset");
         await StartAsync();
-        await AskedAsync(UpdateAskKind.Install);
+        await AskedAsync(UpdateAskKind.Check);
         Assert.Equal(1, updater.Downloads);
 
         time.Advance(TimeSpan.FromMinutes(2));
-        await AskedAsync(UpdateAskKind.Install, "9b8c7d6e-5f40-4321-8abc-def012345678");
+        await AskedAsync(UpdateAskKind.Check, "9b8c7d6e-5f40-4321-8abc-def012345678");
         Assert.Equal(1, updater.Downloads);
         Assert.Equal(UpdateOutcome.Failed, auto.State.Last!.Outcome);
         Assert.Contains("trying again soon", auto.State.Last.Reason);

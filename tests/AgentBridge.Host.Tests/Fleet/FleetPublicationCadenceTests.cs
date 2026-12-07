@@ -4,6 +4,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
+using AgentBridge.Relay;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -19,10 +20,11 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
 
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
-    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false)
+    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true);
+        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
+            relaySupportsFieldObservedAt: observations);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -31,6 +33,27 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         return Task.CompletedTask;
     }
     Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    [Fact]
+    public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var heartbeat = clock.Expect(20000);
+        Start(observations: true);
+        var first = await Read();
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(74));
+        Assert.False(sent.Reader.TryPeek(out _));
+        clock.Time.Advance(TimeSpan.FromMilliseconds(1));
+        var row = (await Read()).GetProperty("sessions")[0];
+        Assert.Equal("working", row.GetProperty("state").GetString());
+        Assert.Equal(clock.Time.GetUtcNow(), row.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset());
+        Assert.NotEqual(first.GetProperty("sessions")[0].GetProperty("fieldObservedAt").GetRawText(), row.GetProperty("fieldObservedAt").GetRawText());
+    }
     public async Task DisposeAsync()
     {
         await stop.CancelAsync();
@@ -64,21 +87,61 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         clock.Time.Advance(TimeSpan.FromMilliseconds(50));
         source.Sessions.Add(FleetPublisherTests.NewSession(4));
         source.Notify();
-        source.Sessions.RemoveAt(0);
-        source.Notify(Events.SessionRemove);
         Assert.False(sent.Reader.TryPeek(out _));
         clock.Time.Advance(TimeSpan.FromMilliseconds(25));
         var second = await Read();
-        Assert.Equal(3, second.GetProperty("sessions").GetArrayLength());
-        Assert.DoesNotContain(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001");
+        Assert.Equal(4, second.GetProperty("sessions").GetArrayLength());
+        Assert.Contains(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001" && s.GetProperty("state").GetString() == "working");
         Assert.Contains(second.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000004");
         source.Sessions.RemoveAt(0);
-        var next = clock.Expect(75);
         source.Notify(Events.SessionRemove);
         release.SetResult();
-        await next;
-        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
-        Assert.Equal(2, (await Read()).GetProperty("sessions").GetArrayLength());
+        var third = await Read();
+        Assert.Equal(3, third.GetProperty("sessions").GetArrayLength());
+        Assert.DoesNotContain(third.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == "0000000000000001");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ended_sessions_leave_the_next_publication_and_reader_list_without_coalescing_while_idle_sessions_remain(bool coalescing)
+    {
+        var registry = new SessionRegistry(clock);
+        var heartbeat = clock.Expect(20000);
+        Start((record, token) =>
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            return Put(record, token);
+        });
+        await Read();
+        await heartbeat;
+        var ended = source.Sessions[0].Id[..16];
+        var idle = source.Sessions[1].Id[..16];
+        var now = clock.GetUtcNow();
+        if (coalescing)
+        {
+            var waiting = clock.Expect(75);
+            source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+            source.Notify();
+            await waiting;
+        }
+        source.Sessions.RemoveAt(0);
+        source.Notify(Events.SessionRemove);
+        var next = await Read();
+        Assert.Equal(now, clock.GetUtcNow());
+        Assert.Equal(2, next.GetProperty("seq").GetInt64());
+        Assert.Equal(2, next.GetProperty("sessions").GetArrayLength());
+        Assert.DoesNotContain(next.GetProperty("sessions").EnumerateArray(), s => s.GetProperty("id").GetString() == ended);
+        var reader = RelayFleetRoster.Parse(registry.Read("account").Select(r => JsonSerializer.SerializeToElement(new
+        {
+            machine = r.Machine,
+            online = r.Fresh,
+            record = JsonSerializer.Deserialize<JsonElement>(r.Json),
+        })));
+        var rows = Assert.Single(reader).Sessions;
+        Assert.Equal(2, rows.Count);
+        Assert.DoesNotContain(rows, s => s.Node == "agent_bridge_" + ended);
+        Assert.Equal("idle", Assert.Single(rows, s => s.Node == "agent_bridge_" + idle).State);
     }
 
     [Fact]
@@ -135,7 +198,8 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         var retry = clock.Expect(2000);
         Start(Flaky);
         await retry;
-        source.Notify();
+        source.Sessions.RemoveAt(0);
+        source.Notify(Events.SessionRemove);
         clock.Time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(1, calls);
         disconnected.SetResult();
@@ -185,17 +249,27 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         await Read();
         await heartbeat;
         var id = source.Sessions[0].Id;
-        foreach (var name in new[] { "Renamed", "", "Launch name" })
+        foreach (var name in new[] { "Renamed", "" })
         {
             var coalescing = clock.Expect(75);
-            if (name == "Launch name") { Assert.True(names.TryNameNew(source, id, name)); }
-            else { names.Rename(source, JsonSerializer.SerializeToElement(new { id, name })); }
+            names.Rename(source, JsonSerializer.SerializeToElement(new { id, name }));
             await coalescing;
             clock.Time.Advance(TimeSpan.FromMilliseconds(75));
             var row = (await Read()).GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
             Assert.Equal(name.Length > 0, row.TryGetProperty("name", out var value));
             if (name.Length > 0) { Assert.Equal(name, value.GetString()); }
         }
+        Assert.False(names.TryNameNew(source, id, "Must not resurrect"));
+        Assert.Null(names.Get(id));
+        Assert.Equal(2, commits);
+        Assert.False(sent.Reader.TryPeek(out _));
+        id = source.Sessions[1].Id;
+        var capturing = clock.Expect(75);
+        Assert.True(names.TryNameNew(source, id, "Launch name"));
+        await capturing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        var captured = (await Read()).GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
+        Assert.Equal("Launch name", captured.GetProperty("name").GetString());
         Assert.False(names.TryNameNew(source, id, "Must not replace"));
         var path = Path.Combine(fixture.Root, FleetNames.FileName);
         File.Delete(path);
@@ -239,7 +313,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal(3, commits);
     }
 
-    sealed class Clock : TimeProvider
+    internal sealed class Clock : TimeProvider
     {
         public readonly FakeTimeProvider Time = new(new DateTimeOffset(2026, 12, 1, 1, 0, 0, TimeSpan.Zero));
         sealed record Expectation(TimeSpan Due, TaskCompletionSource Ready);

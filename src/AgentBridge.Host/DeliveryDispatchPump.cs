@@ -9,18 +9,22 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     sealed class Run
     {
         public readonly object Sync = new();
-        public readonly HashSet<string> Unconfirmed = new(StringComparer.Ordinal);
         public bool Uncertain;
+        // Why and when this run first stopped uncertain (audit item 5): journal, worker or pump-exception.
+        public string? Reason;
+        public DateTimeOffset? Since;
         public DeliveryDispatchPump? Owner;
     }
     sealed class Slot
     {
         public Task Flight = Task.CompletedTask;
         public ITimer? Timer;
-        public bool Dirty, Removed, Running;
+        public bool Dirty, Running;
         public int Delay = 250, Epoch;
+        public string? Deferral;
+        public DateTimeOffset? At;
     }
-    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear its latches.
+    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear journal/worker uncertainty.
     static readonly ConditionalWeakTable<ISessionSource, Run> runs = new();
     readonly Run run;
     readonly LaneComposition lane;
@@ -38,6 +42,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             if (run.Owner is not null) { throw new InvalidOperationException("The host already owns a lane pump."); }
             run.Owner = this;
         }
+        lane.ObservePump(() => { lock (run.Sync) { return !stopping && !run.Uncertain; } },
+            () => { lock (run.Sync) { return run.Uncertain && run.Reason is { } reason && run.Since is { } since ? (reason, since) : null; } });
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
         if (!startHeld) { Start(); }
     }
@@ -54,22 +60,40 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
 
     bool Available()
     {
-        if (lane.Uncertain || lane.JournalUncertain) { Stop(true); return false; }
+        if (lane.Uncertain || lane.JournalUncertain) { Stop(true, lane.UncertainReason); return false; }
         lock (run.Sync) { return started && !stopping && !run.Uncertain; }
     }
     bool Current(string session, Slot slot)
     {
-        lock (run.Sync) { return !stopping && !run.Uncertain && !slot.Removed && !run.Unconfirmed.Contains(session); }
+        lock (run.Sync) { return !stopping && !run.Uncertain; }
     }
     public void Wake(string session)
     {
         // Pending work first: Enabled() re-reads the settings file, so a session change with nothing to send never pays for it.
-        if (!lane.HasPending(session) || !Available() || !lane.Enabled()) { return; }
+        if (!lane.HasPending(session))
+        {
+            // A wake with nothing pending still keeps a due look (after a restart, say) without refreshing the console.
+            if (lane.WakeAt(session) is { } at)
+            {
+                if (!Available() || !lane.Enabled()) { return; }
+                lock (run.Sync)
+                {
+                    if (stopping || run.Uncertain) { return; }
+                    if (!slots.TryGetValue(session, out var idle)) { slots[session] = idle = new(); }
+                    // A running flight re-reads the deadline as it ends; an armed look moves only earlier (a read resets the backoff).
+                    if (idle.Running) { idle.Dirty = true; }
+                    else if (idle.Timer is null || idle.At > at) { Cancel(idle); Arm(session, idle, at); }
+                }
+                return;
+            }
+            // The deadline can pass between the two reads: look at pending work once more before giving up.
+            if (!lane.HasPending(session)) { return; }
+        }
+        if (!Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
         {
-            if (stopping || run.Uncertain || run.Unconfirmed.Contains(session)) { return; }
+            if (stopping || run.Uncertain) { return; }
             if (!slots.TryGetValue(session, out var slot)) { slots[session] = slot = new(); }
-            if (slot.Removed) { return; }
             Cancel(slot); slot.Dirty = true; slot.Delay = 250;
             if (!slot.Running) { Start(session, slot); }
         }
@@ -79,19 +103,15 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         lock (run.Sync)
         {
             if (!started || stopping) { return; }
-            if (slots.TryGetValue(change.Id, out var slot))
-            {
-                slot.Removed = change.Kind == SessionChangeKind.Removed;
-                if (slot.Removed) { Cancel(slot); slot.Dirty = false; }
-            }
         }
         if (change.Kind != SessionChangeKind.Removed)
         {
             if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
-            Wake(change.Id);
         }
+        // Removal wakes the final journaled refusal; it must not abandon accepted pending work.
+        Wake(change.Id);
     }
-    void Notice(LaneNoticeEvent notice) { if (notice.JournalUncertain) { Stop(true); } }
+    void Notice(LaneNoticeEvent notice) { if (notice.JournalUncertain) { Stop(true, "journal"); } }
     void Start(string session, Slot slot)
     {
         slot.Running = true;
@@ -100,26 +120,27 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
 
     async Task DispatchAsync(string session, Slot slot)
     {
+        var drained = false;
         try
         {
             lock (run.Sync) { slot.Dirty = false; }
-            while (Current(session, slot) && Available() && lane.Enabled() && lane.HasPending(session))
+            while (Current(session, slot) && Available() && lane.Enabled())
             {
+                if (!lane.HasPending(session)) { drained = true; break; }
                 lock (run.Sync) { slot.Dirty = false; }
                 if (lane.Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } scheduler }) { return; }
                 await lane.Screens.RefreshAsync(session);
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
-                if (result == LaneResult.Unconfirmed)
-                {
-                    lock (run.Sync) { run.Unconfirmed.Add(session); slot.Dirty = false; }
-                    _ = Available();
-                    return;
-                }
-                if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
+                // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
+                var reason = scheduler.ReadDeferral(session)?.LaneError;
+                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}; retry at safe point");
+                slot.Deferral = reason;
+                if (!Current(session, slot) || !Available()) { return; }
+                if (!lane.HasPending(session)) { drained = true; return; }
                 lock (run.Sync)
                 {
-                    if (result == LaneResult.HandedOff) { slot.Delay = 250; }
+                    if (result is LaneResult.HandedOff or LaneResult.Unconfirmed) { slot.Delay = 250; }
                     else if (!slot.Dirty && Current(session, slot))
                     {
                         var epoch = ++slot.Epoch;
@@ -133,17 +154,23 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            Stop(true);
+            // A failed journal write throws after the lane records the doubt; name that cause, not the throw.
+            Stop(true, lane.Uncertain || lane.JournalUncertain ? lane.UncertainReason : "pump-exception");
             log($"lane pump failed ({e.GetType().Name}); stopped for this host run, no retry");
         }
         finally
         {
+            // #5979 F4: a ring awaiting its proof or a re-ring in backoff is not pending, but no event will say when it is.
+            var wake = Current(session, slot) ? lane.WakeAt(session) : null;
+            // The deadline can pass between the last HasPending and WakeAt; look once more rather than drop due mail.
+            var again = drained && wake is null && Current(session, slot) && lane.HasPending(session);
             lock (run.Sync)
             {
-                if (slot.Dirty && Current(session, slot)) { Start(session, slot); }
+                if ((slot.Dirty || again) && Current(session, slot)) { Start(session, slot); }
                 else
                 {
                     slot.Running = false;
+                    if (slot.Timer is null && wake is { } at && Current(session, slot)) { Arm(session, slot, at); }
                     if (slot.Timer is null) { Cancel(slot); slots.Remove(session); }
                 }
             }
@@ -158,11 +185,22 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             if (!slot.Running) { Start(session, slot); }
         }
     }
-    static void Cancel(Slot slot) { slot.Epoch++; slot.Timer?.Dispose(); slot.Timer = null; }
-    void Stop(bool uncertain)
+    static void Cancel(Slot slot) { slot.Epoch++; slot.Timer?.Dispose(); slot.Timer = null; slot.At = null; }
+    // Under run.Sync: one bounded look at `at`, between 250 ms and an hour away.
+    void Arm(string session, Slot slot, DateTimeOffset at)
     {
+        var (epoch, delay) = (++slot.Epoch, (at - lane.Time.GetUtcNow()).Ticks);
+        slot.At = at;
+        slot.Timer = lane.Time.CreateTimer(_ => Retry(session, slot, epoch), null,
+            TimeSpan.FromTicks(Math.Clamp(delay, TimeSpan.TicksPerMillisecond * 250, TimeSpan.TicksPerHour)), Timeout.InfiniteTimeSpan);
+    }
+    void Stop(bool uncertain, string? reason = null)
+    {
+        // Read the lane first: its lock is taken before run.Sync elsewhere. Keep the lane's own failure time only while that doubt is current.
+        var since = uncertain ? (lane.Uncertain ? lane.StoppedSince : null) ?? lane.Time.GetUtcNow() : default;
         lock (run.Sync)
         {
+            if (uncertain && !run.Uncertain) { (run.Reason, run.Since) = (reason ?? "worker", since); }
             run.Uncertain |= uncertain;
             if (stopping) { return; }
             stopping = true;
