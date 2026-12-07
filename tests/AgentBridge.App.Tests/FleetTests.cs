@@ -457,6 +457,27 @@ public sealed class FleetTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_filter_admits_a_returned_machines_question_when_its_snapshot_finished_while_presence_was_offline()
+    {
+        await BothMachinesAsync();
+        await GoneAsync();
+        TestUi.Read(() =>
+        {
+            main.NeedsYouFilter = true;
+            var remote = Remote();
+            remote.Host.Sessions.BeginSnapshot();
+            remote.Host.Sessions.Upsert(remote.Host.Sessions.All.Single());
+            remote.Host.Sessions.EndSnapshot();
+            Assert.False(remote.Current);
+            Assert.Empty(main.Sessions);
+            return true;
+        });
+        Return();
+        await Wait.UntilAsync(() => Remote().Current, "the confirmed machine returning to presence");
+        Assert.Equal(["there"], TestUi.Read(() => main.Sessions.Select(c => c.Id).ToArray()));
+    }
+
+    [Fact]
     public async Task Nothing_on_an_offline_machines_rows_can_be_answered_replied_to_ended_or_counted_as_waiting_on_you()
     {
         remoteHost.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
