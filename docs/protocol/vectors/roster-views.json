@@ -31,7 +31,8 @@
     { "name": "oversized-utf8", "groups": 1, "text": "\u00e9", "repeat": 9000, "partBytes": 8191, "perPage": 1, "pages": 3 },
     { "name": "past-64-groups", "groups": 130, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 1, "pages": 130 },
     { "name": "257-page-group", "groups": 1, "text": "x", "repeat": 245, "partBytes": 1, "perPage": 1, "pages": 257 },
-    { "name": "four-shards-per-page", "groups": 9, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 4, "pages": 3 }
+    { "name": "four-shards-per-page", "groups": 9, "text": "x", "repeat": 1, "partBytes": 8192, "perPage": 4, "pages": 3 },
+    { "name": "four-full-shards", "groups": 4, "text": "x", "repeat": 8180, "partBytes": 8192, "perPage": 4, "pages": 1 }
   ],
   "refused": [
     { "mutation": "scope", "reason": "mixed-view" },
@@ -50,6 +51,20 @@
     { "mutation": "hash", "reason": "hash" },
     { "mutation": "bytes", "reason": "bytes" },
     { "mutation": "group-count", "reason": "group-count" },
-    { "mutation": "shard-view", "reason": "mixed-shard" }
+    { "mutation": "shard-view", "reason": "mixed-shard" },
+    { "mutation": "invalid-id", "reason": "id" },
+    { "mutation": "long-id", "reason": "id" },
+    { "mutation": "id-character", "reason": "id" },
+    { "mutation": "empty-pages", "reason": "empty-pages" },
+    { "mutation": "descriptor-bound", "reason": "coverage" },
+    { "mutation": "part-range", "reason": "part" },
+    { "mutation": "base64", "reason": "base64" },
+    { "mutation": "base64-whitespace", "reason": "base64" },
+    { "mutation": "base64-trailing-bits", "reason": "base64" },
+    { "mutation": "wide-group-count", "reason": "group-count" },
+    { "mutation": "negative-group-count", "reason": "group-count" },
+    { "mutation": "fractional-group-count", "reason": "group-count" },
+    { "mutation": "group-utf8", "reason": "group-utf8" },
+    { "mutation": "group-json", "reason": "group-json" }
   ]
 }

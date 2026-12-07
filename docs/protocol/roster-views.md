@@ -12,11 +12,16 @@ Every manifest page and shard carries `view` (the design's `V`):
 
 | Member | Required meaning |
 |---|---|
-| `scope` | Opaque server-bound account and authorized projection ID, 1..128 printable ASCII characters; never a raw account ID, path or caller-chosen authority. |
+| `scope` | Opaque server-bound account and authorized projection ID, `[A-Za-z0-9_-]{1,128}` as in cut 1; never a raw account ID, path or caller-chosen authority. |
 | `generation` | Opaque stream generation ID with the same bound; distinct from signed-device-roster generation and role-holder epoch. |
-| `revision` | Nonnegative signed 64-bit integer, decoded losslessly, never rounded through a JavaScript Number. |
+| `revision` | Nonnegative signed 64-bit integer, decoded losslessly before canonical signature verification, never rounded through a JavaScript Number. |
 | `complete` | Producer coverage of the exact requested scope at this revision, not every machine/account. False or absent cannot prove absence or capacity. |
-| `page` | Closed `{snapshot,index,next?,complete}`: opaque snapshot ID, nonnegative signed 32-bit index, optional opaque continuation, and verified page coverage. IDs have the scope ID's bound. |
+| `page` | Closed `{snapshot,index,next?,complete}`: opaque snapshot ID, nonnegative signed 32-bit index, optional opaque continuation, and verified page coverage. Every ID, including `group`, has the scope ID's grammar/bound. |
+
+These are NEW view-level counters, not cut 1's producer observation revisions or
+group counts/amounts, whose 2^53-1 bounds remain unchanged. A future JS reader of
+this projection requires lossless integer parsing before signature verification;
+ordinary `JSON.parse` is insufficient. No legacy numeric range is widened.
 
 Page indices start at zero and are contiguous. `next` is absent/null only on the
 last page; it binds the same snapshot, scope, generation, revision and projection.
@@ -41,9 +46,10 @@ The worked payload `{"value":"x"}` is synthetic, not an admitted roster row.
 signed 32-bit; `bytes` is 1..8192 decoded bytes and `sha256` is 64 lowercase hex
 over exactly those bytes. `shards` contains the corresponding closed
 `{view,group,part,data}` objects in manifest order; `data` is standard padded
-base64. Each shard repeats the containing page's exact view fence.
+base64 (canonical padding/bits, no whitespace). Each shard repeats the containing page's exact view fence.
 The manifest envelope `{view,groups,manifest}` is independently record-sized.
 Signing/admission and authenticated ordering remain cut 3, not hash authority.
+Existing flat record `sig` is framing metadata, outside these closed payloads.
 
 Split raw bytes, not JSON members or characters. A UTF-8 code point may cross a
 boundary: concatenate all parts in ordinal order before strict UTF-8/JSON decoding.
@@ -66,6 +72,9 @@ Four descriptors/shards per page is a bound, not a minimum or a total roster cap
 literal wire page, deterministic UTF-8 expansion recipes, and exact refusal reasons.
 `RosterViewVectorTests` materializes bounded pages and checks byte-for-byte recovery,
 oversized multibyte groups, 130 groups and a 257-page single group, empty coverage,
-64-bit revisions, representative record/frame/reply sizes, and false completeness.
+64-bit revisions, strict UTF-8/JSON and base64, ID/part bounds and false completeness.
+The size oracle fills all ID/counter widths, reserves a flat 96-character signature,
+and measures the established registry envelope plus reply and manifest overhead.
+A four-full-shard recipe exercises the maximum page payload, not just small rows.
 Its assembler is test-only: C# contract replay, not production admission proof.
 PWA/Swift replay and worst-case signed-envelope admission remain later work.
