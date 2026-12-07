@@ -71,10 +71,35 @@ public class CiRunnerPoolTests
     {
         var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
         var pages = new[] {
-            new { runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
-            new { runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
+            new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
+            new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
         };
         Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)).Shards);
+    }
+
+    // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
+    // page, and a read that stopped early must not pass as the whole inventory.
+    [Theory]
+    [InlineData(2, false, "[1,2,3]")]
+    [InlineData(1, false, "[]")]
+    [InlineData(1, true, "[]")]
+    public void Eligible_runners_are_counted_across_every_page_and_a_missing_or_failed_page_stays_hosted(int pagesRead, bool fail, string expected)
+    {
+        var runners = Enumerable.Range(0, 101).Select(i => i is 0 or 50 or 100
+            ? Runner("ab-ci-main")
+            : Runner("ab-ci-main", status: i % 2 == 0 ? "offline" : "online", busy: i % 2 == 1)).ToArray();
+        var pages = runners.Chunk(100).Take(pagesRead).Select(page => new { total_count = 101, runners = page });
+        Assert.Equal(expected, RunPool("push", JsonSerializer.Serialize(pages), fail).Shards);
+    }
+
+    [Theory]
+    [InlineData("push")]
+    [InlineData("pull_request")]
+    public void A_complete_empty_inventory_reports_known_zero_counts_and_no_eligible_runners(string eventName)
+    {
+        var result = RunPool(eventName, """[{"total_count":0,"runners":[]}]""");
+        Assert.Equal("[]", result.Shards);
+        Assert.Equal("Runner pool: ab-ci-main=0; ab-ci-pr=0; hosted fallback reason: no eligible runners", result.Summary);
     }
 
     [Theory]
@@ -88,7 +113,7 @@ public class CiRunnerPoolTests
     public void A_runner_labelled_for_both_pools_disables_self_hosting_even_with_other_idle_capacity()
     {
         var labels = new[] { "self-hosted", "windows", "x64", "ab-ci", "ab-ci-main", "ab-ci-pr" }.Select(name => new { name });
-        var pages = JsonSerializer.Serialize(new[] { new { runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 2, runners = new object[] { new { status = "online", busy = false, labels }, Runner("ab-ci-pr") } } });
         var result = RunPool("pull_request", pages);
         Assert.Equal("[]", result.Shards);
         Assert.Equal("Runner pool: ab-ci-main=0; ab-ci-pr=1; hosted fallback reason: overlapping runner pools", result.Summary);
@@ -104,7 +129,7 @@ public class CiRunnerPoolTests
     public void The_summary_counts_both_disjoint_idle_pools_and_explains_overflow(string eventName, int count, string reason)
     {
         var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
-        var pages = JsonSerializer.Serialize(new[] { new { runners = new[] {
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 4 + count, runners = new[] {
             Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true),
             Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main"),
         }.Concat(Enumerable.Range(0, count).Select(_ => Runner(pool))).ToArray() } });
@@ -156,9 +181,10 @@ public class CiRunnerPoolTests
             if (scenario is not null)
                 foreach (var pair in scenario) start.Environment[pair.Key] = pair.Value;
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                // Like gh, all pages come back as one JSON array only with --paginate --slurp.
                 """
                 $ErrorActionPreference = 'Stop'
-                function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; $env:POOL_PAGES }
+                function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; if ('--paginate' -in $args -and '--slurp' -in $args) { $env:POOL_PAGES } }
                 & ([scriptblock]::Create($env:POOL_SCRIPT))
                 $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
                 $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
