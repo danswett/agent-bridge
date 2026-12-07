@@ -113,9 +113,11 @@ public static class Limits
     // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
     // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
     public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
-    // Free text in an answer (session.answer's text, or a field's other), and the request.
-    public const int AnswerText = 4 * 1024;
-    public const int AnswerRequest = 16 * 1024;
+    // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
+    // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
+    public const int AnswerText = ReplyText;
+    public const int AnswerEnvelope = 1024;
+    public const int AnswerRequest = AnswerText + AnswerEnvelope;
     // The client-reported card target (AnswerRequest.CardTarget): its own cap, outside the AnswerRequest budget above.
     public const int CardTarget = 64;
     // The text of a session.reply.
@@ -473,10 +475,16 @@ public sealed record Session
     // Restored by the host after a reboot or a crash (#780, RestoreProtocol). Absent otherwise,
     // and from a host that does not restore.
     public SessionRestored? Restored { get; init; }
+    // Opt-in session.get only: not part of list pages or subscriptions.
+    public SessionQueue? Queue { get; init; }
+    public QueueDeferral? QueueDeferral { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
+    long OldestAgeSeconds, bool DraftBlocked);
 
 // session.attention (#800, v1-sessions.md "Attention"). Which fields a kind uses is the spec's;
 // a reader takes whatever is there. Nothing in it is a credential, a sign-in code or a link:
@@ -500,6 +508,8 @@ public sealed record Attention
     public DateTimeOffset? RetryAt { get; init; }
     public SignInWhere? SignIn { get; init; }
     public RecoveryState? Recovery { get; init; }
+    public AgentFailure? Failure { get; init; }
+    public AutoRecovery? AutoRecovery { get; init; }
     // The transcript's last event, also while showing a turn's error.
     public DateTimeOffset? LastEventAt { get; init; }
 }
@@ -876,9 +886,15 @@ public sealed record ReplyRequest
     // Host-only condition for Lite's Copilot delivery, never accepted from session.reply.
     [JsonIgnore]
     public bool RequireIdle { get; init; }
+    // Host-only narrow Copilot background-wait exception; the screen and transcript still fence every key.
+    [JsonIgnore]
+    public bool AllowBackgroundWait { get; init; }
     // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
     [JsonIgnore]
     public bool RequireEmptyBox { get; init; }
+    // Clear and send (#804): the command a person's device signed to clear the box it was shown (ReplyClear). Only a host's relay channel acts on one;
+    // anything else ignores it and the reply is refused as before.
+    public SignedCommand? Clear { get; init; }
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
@@ -887,6 +903,9 @@ public sealed record ReplyRequest
     public Action? KeysGoing { get; init; }
     [JsonIgnore]
     public Func<string>? HandoffText { get; init; }
+    // Host-only: trim to the visible composer's byte budget; false holds an oversized head before reservation.
+    [JsonIgnore]
+    public Func<int, bool>? LimitHandoff { get; init; }
     [JsonIgnore]
     public bool QueueSubmit { get; init; }
     // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
@@ -901,10 +920,24 @@ public sealed record ReplyRequest
     // No production producer until the signed relay ingress and policy land (#804).
     [JsonIgnore]
     public Func<string, string?>? ClearConfirmation { get; init; }
+    // Host-only stable signed-request/pin-generation identity, with live disclosure authority.
+    [JsonIgnore]
+    public ReplyClearAuthorization? ClearAuthorization { get; init; }
     // Host-only lossless composer evidence, never reconstructed from normalized screen rows.
     // No production producer until a trustworthy source of the original draft lands.
     [JsonIgnore]
     public Func<string?>? ClearDraftSource { get; init; }
+    // Host-only, with no ClearDraftSource (#804, owner's option A): the draft is the box as the screen read shows it in the typing slot.
+    // The one loss is outer whitespace (trailing spaces cannot be told from the row's padding); the digest, the confirm sheet and
+    // the returned cleared text are all that same text. Never from a protocol caller.
+    [JsonIgnore]
+    public bool ClearDraftFromScreen { get; init; }
+}
+
+public sealed class ReplyClearAuthorization(object owner, Func<bool> current)
+{
+    public object Owner { get; } = owner;
+    public Func<bool> Current { get; } = current;
 }
 
 public sealed record ClearedComposer(string Text, IReadOnlyList<IReadOnlyList<int>> Marks, bool Truncated = false);

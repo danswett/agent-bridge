@@ -59,7 +59,7 @@ public sealed class BusyQueueStore(TimeProvider time)
     // The keys went: from now the prompt may sit in Claude's own queue.
     public void KeysWent(string request, string? principal = null)
     {
-        lock (gate) { if (Find(request, principal) is { } key) { records[key] = records[key] with { Held = true }; } }
+        lock (gate) { if (Find(request, principal) is { } key && records[key].State == InFlight) { records[key] = records[key] with { Held = true }; } }
     }
 
     // A later state. held false frees the slot; queued sets until to the watch after now.

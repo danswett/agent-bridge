@@ -21,6 +21,38 @@ public sealed class LaunchRequestStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_watch_ignores_unrelated_changes_and_cancellation_does_not_change_the_record()
+    {
+        var store = Open();
+        store.Enqueue("one", "prompt");
+        using var stop = new CancellationTokenSource();
+        var canceled = store.WatchAsync("one", _time.GetUtcNow().AddMinutes(1), stop.Token);
+        var watched = store.WatchAsync("one", _time.GetUtcNow().AddMinutes(1));
+        store.Enqueue("two", "other");
+        Assert.False(watched.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.Equal(LaunchRequestState.Queued, store.Get("one")!.State);
+        store.Refuse("one", "fixture");
+        await watched.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LaunchRequestState.Refused, store.Get("one")!.State);
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("null")]
+    [InlineData("\"text\"")]
+    public void A_non_object_request_is_damage_not_a_startup_exception(string value)
+    {
+        var damaged = "{\"version\":1,\"requests\":[" + value + "]}";
+        File.WriteAllText(FilePath, damaged);
+        var opened = LaunchRequestStore.Open(_folder, _time);
+        Assert.Null(opened.Store);
+        Assert.Contains("damaged", opened.Problem);
+        Assert.Equal(damaged, File.ReadAllText(FilePath));
+    }
+
+    [Fact]
     public void The_same_id_twice_returns_one_record_and_is_not_queued_again()
     {
         var store = Open();
@@ -129,6 +161,91 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Contains(LaunchRequestStore.FileName, problem);
         Assert.Equal(before, File.ReadAllBytes(FilePath));
     }
+
+    public static TheoryData<string, string> DamagedTimestamps()
+    {
+        var cases = new TheoryData<string, string>();
+        foreach (var field in new[] { "queuedAt", "changedAt", "finishedAt" })
+        {
+            foreach (var timestamp in new[]
+            {
+                "2026-11-20", "2026-11-20T16:00", "2026-11-20T16:00Z",
+                "2026-11-20T16:00:00", "2026-11-20T16:00:00.1234567",
+                "2026-11-20T16:00:00.Z", "2026-11-20T16:00:00+00",
+                "2026-02-30T16:00:00Z", "2026-11-20T16:00:00+15:00", "not-a-timestamp"
+            })
+            {
+                cases.Add(field, timestamp);
+            }
+        }
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(DamagedTimestamps))]
+    public void A_damaged_timestamp_refuses_the_whole_store_and_preserves_its_exact_bytes(string field, string timestamp)
+    {
+        WriteTimestampFixture(
+            field == "queuedAt" ? timestamp : "2026-11-20T00:00:00Z",
+            field == "changedAt" ? timestamp : "2026-11-20T16:00:00Z",
+            field == "finishedAt" ? timestamp : "2026-11-20T00:00:00Z");
+        var before = File.ReadAllBytes(FilePath);
+
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(store);
+        Assert.Contains("is damaged", problem);
+        Assert.Contains("no launch request is accepted", problem);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    [Theory]
+    [InlineData("2026-11-20T16:00:00Z", 0)]
+    [InlineData("2026-11-20T08:00:00-08:00", 0)]
+    [InlineData("2026-11-20T21:30:00+05:30", 0)]
+    [InlineData("2026-11-20T16:00:00.1234567+00:00", 1234567)]
+    [InlineData("2026-11-20T16:00:00.1234567Z", 1234567)]
+    [InlineData("2026-11-20T08:00:00.1234567-08:00", 1234567)]
+    public void Complete_timestamp_forms_reopen_as_the_same_instant_and_keep_ids_protected(string timestamp, int ticks)
+    {
+        // Hand-built Z/offset fixtures supplement the writer's invariant round-trip form.
+        WriteTimestampFixture(timestamp, timestamp, timestamp);
+        var expected = _time.GetUtcNow().AddTicks(ticks);
+
+        var store = Open();
+        var record = store.Get("waiting")!;
+        Assert.Equal(expected, record.QueuedAt);
+        Assert.Equal(expected, record.ChangedAt);
+        Assert.Equal(EnqueueStatus.Existing, store.Enqueue("waiting", "one").Status);
+        Assert.Equal(EnqueueStatus.Used, store.Enqueue("used", "two").Status);
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("used", "other").Status);
+        Assert.False(store.Begin("used"));
+
+        _time.SetUtcNow(expected + LaunchRequestStore.UsedKept - TimeSpan.FromTicks(1));
+        Assert.Equal(EnqueueStatus.Used, Open().Enqueue("used", "two").Status);
+        _time.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(EnqueueStatus.Added, Open().Enqueue("used", "two").Status);
+    }
+
+    [Fact]
+    public void A_changed_time_before_queued_time_refuses_the_store_without_erasing_evidence()
+    {
+        WriteTimestampFixture("2026-11-20T16:00:00Z", "2026-11-20T00:00:00Z", "2026-11-20T00:00:00Z");
+        var before = File.ReadAllBytes(FilePath);
+
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(store);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    void WriteTimestampFixture(string queuedAt, string changedAt, string finishedAt) =>
+        File.WriteAllText(FilePath, $$"""
+            {"version":1,"requests":[
+            {"id":"waiting","state":"queued","textHash":"{{Hash("one")}}","queuedAt":"{{queuedAt}}","changedAt":"{{changedAt}}"}],
+            "used":[{"id":"used","textHash":"{{Hash("two")}}","finishedAt":"{{finishedAt}}"}]}
+            """);
 
     [Fact]
     public void A_full_queue_refuses_a_new_id_until_one_finishes()

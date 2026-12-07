@@ -20,6 +20,8 @@ name: Merge rule
 #    (independent-review, independent-review-2, Copilot's, CodeQL's). The accepted residual (#4104):
 #    an unlisted status going pending to success waits for the next event or sweep, a slower merge,
 #    never a wrong verdict.
+#    The sweep marker the evaluator posts on main's head (merge-rule-sweep) is skipped the same way:
+#    it starts no run and takes no slot.
 #  - workflow_run: any other workflow started (in_progress) or finished on a pull request.
 #    New runs and re-runs trigger re-judgement at start; completion picks up a late red.
 #    GitHub documents: "The requested activity type does not occur when a workflow is re-run."
@@ -69,9 +71,8 @@ permissions: {}
 # Skipped events must never displace either;
 # the event-table test keeps this eligibility condition identical to evaluate's if below.
 # PR actions share a slot: --pr reads current labels, draft, base and head, not event snapshots.
-# Only the newest run per pull request or head survives (#4104: up to 30 runs queued on one head): a
-# newer run of the same key cancels an older one, waiting or judging, and judges that key itself.
-# The evaluator posts only verdicts, so a cancelled run leaves the last verdict until the newer one posts.
+# Keep one admitted run plus the newest waiting run per key. A scoped writer may promote itself
+# to recovery, so admission must not cancel it; replaced pending events are the dirty wakeup.
 # A sweep (cron, dispatch, main's CI finishing) never cancels: one runs and the newest waits, as before;
 # the shared writer lock below never cancels either.
 concurrency:
@@ -80,7 +81,7 @@ concurrency:
       ((github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql'))))
       && (github.event_name == 'schedule' && 'backstop'
       || github.event_name == 'workflow_dispatch' && 'dispatch'
@@ -88,12 +89,9 @@ concurrency:
       || github.event_name == 'pull_request_target' && github.event.pull_request.number
       || github.event.pull_request.head.sha || github.event.sha
       || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-      || github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha
       || 'sweep') || github.run_id }}
-  cancel-in-progress: >-
-    ${{ vars.FLEET_MERGERULE != 'off' && (github.event_name == 'pull_request_target' || github.event_name == 'status' && github.event.sha != ''
-    || github.event_name == 'check_suite' && github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha != ''
-    || github.event_name == 'workflow_run' && github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha != '') }}
+  cancel-in-progress: false
 
 jobs:
   backstop:
@@ -127,7 +125,7 @@ jobs:
       ${{ vars.FLEET_MERGERULE != 'off'
       && (github.event.pull_request.head.sha || github.event.sha
       || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-      || github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha)
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
       && 'merge-rule-scoped-v1' || 'merge-rule-sweep-v1' }}
     # Main's own runs and check suites (pushes, the weekly CodeQL, a dispatch on main) start no
     # evaluation: no pull request's head is on main. But a push run of CI finishing (not starting) on main does:
@@ -141,7 +139,7 @@ jobs:
       && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -196,14 +194,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tools/AgentBridge.Quality/bin/Release/net10.0
-          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'nuget.config', 'global.json') }}
+          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'nuget.config', 'global.json') }}
       - name: Build main's evaluator
         if: vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true'
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       # Minted after the build, so nothing the build runs holds it, and limited to posting statuses.
       - name: Mint the merge-rule App's token
         id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
@@ -222,19 +220,23 @@ jobs:
           SUITE_BRANCH: ${{ github.event.check_suite.head_branch }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           # Fast path: an event about one pull request or head judges only that (the evaluator
           # reads every open pull request on the head, so a shared head is still judged whole);
           # everything else sweeps. A kill-switched run always sweeps, as before.
           scope=(--all)
+          coalescing=()
           if [ "$FAST" = true ]; then
+            coalescing=(--coalesce)
+            if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then coalescing+=(--force-sweep); fi
             case "$EVENT" in
               pull_request_target) [ -n "$PR_NUMBER" ] && scope=(--pr "$PR_NUMBER") ;;
               status) [ -n "$STATUS_SHA" ] && scope=(--sha "$STATUS_SHA") ;;
               check_suite) [ -n "$SUITE_SHA" ] && [ "$SUITE_BRANCH" != main ] && scope=(--sha "$SUITE_SHA") ;;
-              workflow_run) [ -n "$RUN_SHA" ] && [ "$RUN_BRANCH" != main ] && scope=(--sha "$RUN_SHA") ;;
+              workflow_run) [ -n "$RUN_SHA" ] && { [ "$RUN_BRANCH" != main ] || [ "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" ]; } && scope=(--sha "$RUN_SHA") ;;
             esac
           fi
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
-            --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
+            "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"

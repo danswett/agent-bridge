@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.App.Core;
@@ -283,6 +284,7 @@ public sealed class HostManager
             await ch.HelloAsync(ct);
             return true;
         }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { return true; }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -298,6 +300,7 @@ public sealed class HostManager
             return true;
         }
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -557,7 +560,8 @@ public sealed class HostManager
         }
     }
 
-    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null)
+    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
+    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
     {
         fileBudget ??= new InstallationFiles.Budget(Time);
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
@@ -575,11 +579,11 @@ public sealed class HostManager
             updateStop = stop = Task.Run(async () =>
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
-                await OthersDoneAsync(own, giveUp);
-                await StopAsync(ProbeWait, CancellationToken.None, giveUp, own);
+                await OthersDoneAsync(own, giveUp, abandonUsageProbes);
+                await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
                 // let a probe start while this host was waited for is waited for too.
-                return await OthersDoneAsync(own, giveUp);
+                return await OthersDoneAsync(own, giveUp, abandonUsageProbes);
             });
         }
         try
@@ -588,7 +592,7 @@ public sealed class HostManager
             // The stop waits for probes and other profiles, minutes at most, after the last scan;
             // a process taking an image meanwhile refuses here and the host comes back (#2884 review).
             await CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
-            // A host started from the package during that scan (up to 120 s) was never held, and the
+            // A host started from the package during that bounded file check was never held, and the
             // scan passes the package's own processes: the update would end it mid-probe. One not
             // held with a known start time, or since restarted under its pid, refuses (#2884 review);
             // settled carries each start time as held, not as read once the holds were done (#3241).
@@ -628,13 +632,7 @@ public sealed class HostManager
     public async Task CheckInstallationFilesAsync(Func<CancellationToken, string?>? preflight, InstallationFiles.Budget budget, bool fresh = false)
     {
         budget.LockedFiles ??= () => InstallationFiles.LockedImages(layout.AppFolder);
-        string? blockers;
-        try { blockers = await budget.ProbeOnceAsync(preflight, quit.Token, fresh); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            Log($"installation file holders could not be checked: {e.Message}");
-            blockers = InstallationFiles.Unknown;
-        }
+        var blockers = await budget.ProbeForInstallAsync(preflight, quit.Token, fresh, Log);
         if (blockers is not null) { throw new UpdateBlockedException(blockers); }
     }
 
@@ -688,7 +686,7 @@ public sealed class HostManager
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
     // that never reached it.
-    async Task StopAsync(TimeSpan probeWait, CancellationToken ct, CancellationToken hold = default, (int Pid, DateTimeOffset? Started)? host = null)
+    async Task StopAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, (int Pid, DateTimeOffset? Started)? host = null)
     {
         CancellationTokenSource starts;
         CancellationTokenSource waiting;
@@ -715,7 +713,7 @@ public sealed class HostManager
     // only then. Nothing in the app sets it.
     internal Action? StopQueued { get; set; }
 
-    async Task StopNowAsync(TimeSpan probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host)
+    async Task StopNowAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host)
     {
         try
         {
@@ -779,7 +777,7 @@ public sealed class HostManager
 
     // Through the host's pipe, as above, once its usage probes are done (#238). Whether it reached a
     // host and told it to stop: false when nothing answered, which is taken as no host running.
-    async Task<bool> StopHostAsync(TimeSpan probeWait, CancellationToken ct, CancellationToken hold = default)
+    async Task<bool> StopHostAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
     {
         int? pid = null;
         var reached = false;
@@ -790,7 +788,7 @@ public sealed class HostManager
             pid = (await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct)).ProcessId;
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
-                try { await ProbesDoneAsync(ch, probeWait, "the host", holding.Token); }
+                try { if (probeWait is { } wait) { await ProbesDoneAsync(ch, wait, "the host", holding.Token); } }
                 // Its pipe went mid-wait because the host ended: "nothing was stopped" would read as
                 // though it still ran (#238 review). Said only when its process has gone and nothing
                 // answers on its pipe: a hung host does not answer either, but its process is there.
@@ -801,14 +799,14 @@ public sealed class HostManager
                 }
             }
             // A stop on purpose: the launcher must not start the host again after it (#106). Only
-            // once its probes are done, though: the wait for them may last minutes with the host
+            // once its probes are done, unless abandoned: their wait may last minutes with the host
             // running, and a marker left then (the app ending, or the host crashing meanwhile) kept
             // a crashed host down (#238 review). Still before the stop, so a host that crashes while
             // stopping is not started again.
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null), timeout: TimeSpan.FromSeconds(25), ct: ct);
                 stopPossiblyAccepted = true;
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
@@ -823,6 +821,7 @@ public sealed class HostManager
         // Refused at the connection (one of the host and this app elevated, the other not): the
         // host is there and said no, as a refused stop does (#106 review).
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         // No host answering (none running, a launcher between crash restarts, or one not responding):
         // stopped on purpose all the same, so the launcher starts none (#106).
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)
@@ -857,7 +856,7 @@ public sealed class HostManager
     // marker once its pipe is open (HostHandover.StoppedFromTheApp). One still there after the
     // start timeout is ended, and the host with it, which is in the launcher's kill-on-close job
     // (#420). A launcher an earlier run of the app started is found by its record.
-    async Task EndLauncherAsync(TimeSpan probeWait, CancellationToken ct, CancellationToken hold = default)
+    async Task EndLauncherAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
     {
         var deadline = Time.GetUtcNow() + StartTimeout;
         while (LauncherRunning())
@@ -984,12 +983,12 @@ public sealed class HostManager
     // was never held. own: this profile's host and its start time, which its own stop holds. The
     // package as settled, each host with the start time it was held under (this profile's as read
     // before its stop, none if unread, so one under its pid refuses).
-    async Task<Dictionary<int, DateTimeOffset?>> OthersDoneAsync((int Pid, DateTimeOffset? Started)? own, CancellationToken ct)
+    async Task<Dictionary<int, DateTimeOffset?>> OthersDoneAsync((int Pid, DateTimeOffset? Started)? own, CancellationToken ct, bool abandonUsageProbes = false)
     {
         var deadline = Time.GetUtcNow() + ProbeWait;
         while (true)
         {
-            var seen = await OthersHeldAsync(own?.Pid, deadline, ct);
+            var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes);
             var package = PackageHosts();
             // A held host can end while another is held and its pid go to a host never held, which
             // the pid alone took for it (#3241): the start time it was held under tells them apart.
@@ -1008,7 +1007,7 @@ public sealed class HostManager
 
     // One look at the package: every other host of it held until none is busy. The hosts held, each
     // with its start time.
-    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct)
+    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct, bool abandonUsageProbes)
     {
         var package = PackageHosts();
         var seen = new Dictionary<int, DateTimeOffset?>();
@@ -1045,6 +1044,7 @@ public sealed class HostManager
             {
                 throw new HostBusyException($"a host running from this installation (pid {missed}) could not be reached to hold its usage probes, so nothing was stopped");
             }
+            if (abandonUsageProbes) { return seen; }
             while (true)
             {
                 string? busy = null;
