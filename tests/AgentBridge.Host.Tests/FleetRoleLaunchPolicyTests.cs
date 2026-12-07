@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet.Grants;
@@ -59,6 +60,9 @@ public sealed class FleetRoleLaunchPolicyTests
     [InlineData("missing", "authority-unavailable")]
     [InlineData("no-record", "authority-unavailable")]
     [InlineData("read-fails", "authority-unavailable")]
+    [InlineData("read-json-fails", "authority-unavailable")]
+    [InlineData("read-http-fails", "authority-unavailable")]
+    [InlineData("read-websocket-fails", "authority-unavailable")]
     [InlineData("stale", "authority-unavailable")]
     [InlineData("clock-rollback", "authority-unavailable")]
     [InlineData("no-roster", "authority-unavailable")]
@@ -87,6 +91,9 @@ public sealed class FleetRoleLaunchPolicyTests
             case "missing": fresh = null; break;
             case "no-record": fresh = new(null, Now); break;
             case "read-fails": read = () => throw new IOException("account store offline"); break;
+            case "read-json-fails": read = () => throw new JsonException("malformed account policy"); break;
+            case "read-http-fails": read = () => throw new HttpRequestException("account store offline"); break;
+            case "read-websocket-fails": read = () => throw new WebSocketException("account store disconnected"); break;
             case "stale": fresh = new(record, Now - FleetRoleAuthorization.MaxAccountReadAge - TimeSpan.FromSeconds(1)); break;
             case "clock-rollback": fresh = new(record, Now.AddSeconds(1)); break;
             case "no-roster": roster = null; break;
@@ -102,6 +109,7 @@ public sealed class FleetRoleLaunchPolicyTests
         Assert.Equal(new(false, reason), Dispatch(read, roster, new(), local, hostAllowed, audit, auditable));
         Assert.Equal("fleet.role.dispatch", Assert.Single(audit).Action);
         Assert.Equal(change == "audit-unwritable" ? "allowed" : "refused", audit[0].Outcome);
+        Assert.Equal(change == "audit-unwritable" ? "none" : reason, audit[0].Reason);
     }
 
     static (AgentPolicy Policy, IReadOnlyList<string> Problems) Read(string json)

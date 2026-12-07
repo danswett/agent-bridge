@@ -1,3 +1,5 @@
+using System.Net.WebSockets;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Delivery.Launch;
@@ -136,7 +138,8 @@ internal static class FleetRoleAuthorization
             FleetRoleAccountRead? fresh;
             try { fresh = read(); }
             catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException
-                or TimeoutException or UnauthorizedAccessException or OperationCanceledException)
+                or TimeoutException or UnauthorizedAccessException or OperationCanceledException
+                or JsonException or HttpRequestException or WebSocketException)
             { return "authority-unavailable"; }
             // The clock is read after the store answers, so a read confirmed during this call is never "from the future".
             if (ReadAccount(fresh, roster, fence, clock(), out current) is { } problem) { return problem; }
