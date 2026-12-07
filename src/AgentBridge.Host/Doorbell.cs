@@ -114,12 +114,15 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // #5968: a pending ring whose Enter this process never confirmed (refused, thrown, or recovered after a restart) stays parked
     // and observed until it settles or retires. So does a Submitted ring the CLI never took: the composer's word is not proof,
     // so one still unsighted SubmitProof after its last key parks too. Null while its own keys are in flight or inside that window.
-    internal string? ParkedRing(string session)
+    // Since is when it parked, whenever it is first read: a Submitted ring at its window's close, an unconfirmed one at its last
+    // key, and one recovered after a restart (no key in this process) at its record.
+    internal (string Id, DateTimeOffset Since)? ParkedRing(string session)
     {
         lock (store.SessionLock(session))
         {
-            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && lastKey.GetValueOrDefault(ring.Id) is var key &&
-                key != DateTimeOffset.MaxValue && (!submitted.ContainsKey(ring.Id) || time.GetUtcNow() - key >= SubmitProof) ? ring.Id : null;
+            if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring || lastKey.GetValueOrDefault(ring.Id) is var key && key == DateTimeOffset.MaxValue) { return null; }
+            if (!submitted.ContainsKey(ring.Id)) { return (ring.Id, key > ring.At ? key : ring.At); }
+            return time.GetUtcNow() - key >= SubmitProof ? (ring.Id, key + SubmitProof) : null;
         }
     }
 

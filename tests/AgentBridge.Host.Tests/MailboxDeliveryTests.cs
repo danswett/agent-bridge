@@ -456,7 +456,10 @@ public sealed class MailboxDeliveryTests : IDisposable
         Offer(rig);
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        var keyed = time.GetUtcNow();
+        time.Advance(TimeSpan.FromSeconds(5));
         Parked(rig);
+        Assert.Equal(keyed, rig.Lane.ReadDeferral(S)!.Since);
         Assert.True(rig.Lane.HasPending(S));
         Assert.Contains(S, rig.Lane.PendingTargets());
         (composer.RefuseEnter, composer.Holding) = (false, false);
@@ -572,13 +575,14 @@ public sealed class MailboxDeliveryTests : IDisposable
         var id = Guid.NewGuid();
         Offer(rig, id: id);
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
-        time.Advance(TimeSpan.FromSeconds(10));
-        Parked(rig);
-        var parkedAt = rig.Lane.ReadDeferral(S)!.Since;
-        time.Advance(TimeSpan.FromSeconds(21));
+        // Its proof window closed at +10 s; nothing looks until +31 s, and the status still names when it parked.
+        var parkedAt = time.GetUtcNow().AddSeconds(10);
+        time.Advance(TimeSpan.FromSeconds(31));
         var status = rig.Lane.Query(id, S, new("peer"));
         Assert.True(status.Overdue);
         Assert.Equal(new DeliveryDeferral("lane-parked", parkedAt), status.Deferral);
+        Parked(rig);
+        Assert.Equal(parkedAt, rig.Lane.ReadDeferral(S)!.Since);
         Assert.Empty(typed);
     }
 

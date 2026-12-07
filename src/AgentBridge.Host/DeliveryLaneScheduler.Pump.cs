@@ -72,14 +72,14 @@ internal sealed partial class DeliveryLaneScheduler
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
-    readonly Dictionary<string, (string Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
+    // Since is the ringer's park time, not this first read's: a late first look must not understate the stall.
+    readonly Dictionary<string, ((string Id, DateTimeOffset Since) Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
     QueueDeferral? RingParked(string session)
     {
         if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
         if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
-        var now = time.GetUtcNow();
         // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
-        ringParked[session] = (ring, new("doorbell-parked", now, now, 0, false) { LaneError = "composer-unverified" });
+        ringParked[session] = (ring, new("doorbell-parked", ring.Since, ring.Since, 0, false) { LaneError = "composer-unverified" });
         return ringParked[session].Deferral;
     }
 

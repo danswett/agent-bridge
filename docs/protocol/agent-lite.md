@@ -183,7 +183,8 @@ A durable `queued` acknowledgement's `code` is `accepted; typing at next safe po
 (messaging audit item 6): admission, not a stall. Once the item is more than 30 s old,
 an authenticated same-ID reoffer's acknowledgement adds `; deferred: <reason> since <UTC time>`
 (`yyyy-MM-ddTHH:mm:ssZ`) when the lane knows why it waits: `busy`, `composerNotEmpty` or
-`screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the lane or a doorbell ahead of it parked), or
+`screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the lane or a doorbell ahead of it parked;
+a Submitted doorbell parks when its 10 s proof window closes, and one recovered after a restart counts from its ring record), or
 `lane-stopped` (the host stopped lane delivery; it outranks the others). A memory-only `pending` acknowledgement gets the same suffix
 after its own code. The outcome is unchanged;
 mailbox-filed mail keeps its own `Mailbox: …` code, and a receipt probe still answers the state alone.
