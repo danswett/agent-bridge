@@ -148,6 +148,7 @@ jobs:
     # merge-rule the ruleset accepts. With GITHUB_TOKEN it could, since every workflow posts as
     # GitHub Actions and the ruleset couldn't tell them apart.
     environment: merge-rule
+    # GITHUB_TOKEN only checks out main now; the evaluator reads and posts with the App's token (below).
     permissions:
       contents: read # check out main
       pull-requests: read # the pull requests, their files, labels and reviews
@@ -171,8 +172,8 @@ jobs:
       # earlier path in full: wait, build main's evaluator, judge every pull request.
       # A push sets off a burst of events (workflow starts, completions and statuses). On that path,
       # waiting a little lets the rest of the burst fold into the one run that waits behind this
-      # one, which keeps the GraphQL budget (GITHUB_TOKEN: 1,000 points an hour for the
-      # repository) well clear: quality/README.md §4.9 has the numbers.
+      # one, which keeps the GraphQL budget (the merge-rule App's installation, which the evaluator
+      # reads through) well clear: quality/README.md §4.9 has the numbers.
       - name: Let a burst of events settle
         if: vars.FLEET_MERGERULE == 'off' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         run: sleep 45
@@ -198,17 +199,25 @@ jobs:
       - name: Build main's evaluator
         if: vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true'
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
-      # Minted after the build, so nothing the build runs holds it, and limited to posting statuses.
+      # Minted after the build, so nothing the build runs holds it. It reads as well as posts: the
+      # evaluator's reads on GITHUB_TOKEN drew on the repository's small Actions bucket and ran it out
+      # ("rate limit exceeded for installation", run 47743144237); the App's installation has its own.
+      # It asks for the evaluator's reads and the one write, statuses, and the App must hold each
+      # (docs/merge-rule-app.md), or minting fails and nothing posts.
       - name: Mint the merge-rule App's token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: read
+          permission-pull-requests: read
           permission-statuses: write
       - name: Judge and post merge-rule
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           MERGE_RULE_POST_TOKEN: ${{ steps.app.outputs.token }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FAST: ${{ vars.FLEET_MERGERULE != 'off' }}
