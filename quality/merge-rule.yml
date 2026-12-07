@@ -181,6 +181,7 @@ sensitive_paths:
   - .github/**
   - quality/**
   - tools/AgentBridge.Quality/**
+  - tools/AgentBridge.QualityBootstrap/**
   - tests/AgentBridge.Quality.Tests/**
   - build/**
   - infra/**
