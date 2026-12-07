@@ -18,8 +18,8 @@ public sealed class FeedbackDialogTests
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
         return dir!.FullName;
     }
-    static object Make(Source? source = null, Sender? sender = null) => Activator.CreateInstance(Dialog.Value,
-        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException()))], null)!;
+    static object Make(Source? source = null, Sender? sender = null, PreviousRun? recovery = null) => Activator.CreateInstance(Dialog.Value,
+        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException())), recovery], null)!;
     static object? Read(object view, string name) => Dialog.Value.GetProperty(name)!.GetValue(view);
     static void Act(object view, string name) => Dialog.Value.GetMethod(name)!.Invoke(view, null);
 
@@ -50,6 +50,38 @@ public sealed class FeedbackDialogTests
         Act(view, "Open");
         Assert.Equal(FeedbackSenderFactory.UnavailableText, Read(view, "Availability"));
         Assert.False((bool)Read(view, "SendVisible")!);
+        Assert.Empty(source.Requests);
+    }
+
+    [Fact]
+    public void Recovery_dialog_previews_only_the_previous_run_and_requires_an_explicit_send()
+    {
+        var source = new Source();
+        var sender = new Sender("sent");
+        var previous = new PreviousRun(true, "1.2.3");
+        var view = Make(source, sender, previous);
+        Act(view, "Open");
+        Assert.Same(previous, Assert.IsType<FeedbackRecovery>(Assert.Single(source.Requests).Recovery).Run);
+        Assert.False((bool)Read(view, "OptionalVisible")!);
+        Assert.False((bool)Read(view, "Editable")!);
+        Assert.True((bool)Read(view, "RecoveryExpanded")!);
+        Assert.Equal(source.Bundle.Text, Read(view, "PreviewText"));
+        Assert.Empty(sender.Bundles);
+        Act(view, "SendReport");
+        Act(view, "SendReport");
+        Assert.Single(sender.Bundles);
+    }
+
+    [Fact]
+    public void Recovery_without_a_sender_reports_unavailability_and_closing_never_sends()
+    {
+        var source = new Source();
+        var view = Make(source, recovery: new PreviousRun(true));
+        Act(view, "Open");
+        Assert.Contains("No report was collected or sent.", (string)Read(view, "RecoveryText")!);
+        Assert.Equal(FeedbackSenderFactory.UnavailableText, Read(view, "Availability"));
+        Assert.False((bool)Read(view, "SendVisible")!);
+        Act(view, "CloseReport");
         Assert.Empty(source.Requests);
     }
 
@@ -151,7 +183,7 @@ public sealed class FeedbackDialogTests
         }
         namespace Microsoft.UI.Xaml.Controls {
             public class Control { public Microsoft.UI.Xaml.Visibility Visibility { get; set; } public bool IsEnabled { get; set; } public object? Content { get; set; } public object? DataContext { get; set; } public bool Focus(Microsoft.UI.Xaml.FocusState state) => true; }
-            public class ContentDialog : Control { public object DispatcherQueue => this; public event Action<object, object>? Opened, Closed; protected object GetTemplateChild(string name) => new Button(); public void Open() => Opened?.Invoke(this, this); public void Hide() => Closed?.Invoke(this, this); }
+            public class ContentDialog : Control { public object? Title { get; set; } public object DispatcherQueue => this; public event Action<object, object>? Opened, Closed; protected object GetTemplateChild(string name) => new Button(); public void Open() => Opened?.Invoke(this, this); public void Hide() => Closed?.Invoke(this, this); }
             public class Button : Control { } public class CheckBox : Control { public bool? IsChecked { get; set; } }
             public class TextBox : Control { public string Text { get; set; } = ""; }
             public class TextBlock : TextBox { } public class TextChangedEventArgs { }
@@ -163,7 +195,7 @@ public sealed class FeedbackDialogTests
             class QueueDispatcher(object queue) : AgentBridge.App.Core.IUiDispatcher { public void Post(Action action) => action(); }
             static class Ui { public static Microsoft.UI.Xaml.Visibility Show(bool value) => value ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed; }
             public sealed partial class FeedbackDialog {
-                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new();
+                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new(), RecoveryNotice = new();
                 readonly Microsoft.UI.Xaml.Controls.TextBox Note = new(), Preview = new();
                 readonly Microsoft.UI.Xaml.Controls.Button ReviewControls = new(), Send = new(), Retry = new(), Screenshot = new(), RemoveScreenshot = new();
                 readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new();
@@ -171,6 +203,8 @@ public sealed class FeedbackDialogTests
                 public string Availability => Unavailable.Text; public string PreviewText => Preview.Text; public object? TurnsLabel => Turns.Content; public string ResultText => Result.Text; public string ScreenshotError => ScreenshotProblem.Text;
                 public bool SendVisible => Send.Visibility == Microsoft.UI.Xaml.Visibility.Visible; public bool SendEnabled => Send.IsEnabled; public bool RetryEnabled => Retry.IsEnabled;
                 public bool Editable => Note.IsEnabled && Turns.IsEnabled;
+                public bool OptionalVisible => Note.Visibility == Microsoft.UI.Xaml.Visibility.Visible || Screenshot.Visibility == Microsoft.UI.Xaml.Visibility.Visible || Turns.Visibility == Microsoft.UI.Xaml.Visibility.Visible;
+                public bool RecoveryExpanded => review?.RowsExpanded == true; public string RecoveryText => RecoveryNotice.Text;
                 public void SendReport() => OnSend(this, new()); public void RetryReport() => OnRetry(this, new()); public void CloseReport() { Hide(); Draw(); } public void AttachScreenshot() => OnScreenshot(this, new());
             }
         }

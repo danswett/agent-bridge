@@ -99,7 +99,17 @@ slice; recovery UI and the existing feedback submission remain separate work.
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No recovery production caller or recovery consent/send UI is added.
+After an unclean previous run, the real app offers the existing feedback dialog once
+the window is ready and brought to the foreground (a background start stays hidden).
+It waits while the configured sender's relay is not ready or another popup is open;
+if the dialog cannot open, the offer stays pending for the next ready foreground check.
+The recovery review starts expanded and shows the exact structured report; optional
+notes, screenshots and session turns are hidden. Send is an explicit press, never automatic;
+Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
+The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
+the prompt explains this and offers Close only, without collecting other feedback sources.
+Raw diagnostic text and machine/session identifiers remain excluded; the run marker's
+hang wiring and production feedback recipient provisioning are separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
