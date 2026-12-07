@@ -245,18 +245,25 @@ public sealed class MailboxExpiryTests : IDisposable
             store.Accept(notice, "system", "normal"); store.Accept(fresh, "agent", "normal");
             Assert.Equal([notice.Request], store.Hold("s1", "p1", [notice.Request]));
             // The split is fixed durably before the first part is served (design section 3, Parts).
-            store.Commit("s1", [new(notice.Request, "parts")]);
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "parts", Ends: [30_000, 30_000])]));
+            store.Commit("s1", [new(notice.Request, "parts", Ends: [30_000, 60_000])]);
             store.Release("s1", "p1");
+            // A non-final part commits read-part with its own end; read waits for the last part, and no part is read twice.
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "read")]));
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "read-part", Part: 1, End: 29_999)]));
+            store.Commit("s1", [new(notice.Request, "read-part", Part: 1, End: 30_000)]);
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "read-part", Part: 1, End: 30_000)]));
             time.Advance(TimeSpan.FromMinutes(61));
             foreach (var why in new[] { "ttl", "purged" })
             { Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(notice.Request, "dropped", why)])); }
             Assert.Equal([notice.Request], store.Hold("s1", "p2", [notice.Request, fresh.Request]));
-            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(fresh.Request, "parts")]));
+            Assert.Throws<InvalidOperationException>(() => store.Commit("s1", [new(fresh.Request, "parts", Ends: [1])]));
         }
         // A restart drops every hold; the durable parts record still protects and resumes the unfinished message.
         using var reopened = Journal(lines.ToArray()); var again = Store(reopened);
         Assert.Equal(1, again.Sweep());
         Assert.Equal([notice.Request], again.Hold("s1", "p3", [notice.Request, fresh.Request]));
+        Assert.Equal(1, reopened.Mailbox("s1")[0].ReadParts);
         again.Commit("s1", [new(notice.Request, "read")]);
         Assert.Equal(["read/", "dropped/ttl"], States(reopened));
     }
