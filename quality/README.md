@@ -27,6 +27,27 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### Offline complete product-shard evidence
+
+`agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
+reuses the existing product gate with explicit input, no environment reads, network or
+child processes. The context is a JSON object with exactly eight case-sensitive string
+fields (including the JSON-encoded OS plan):
+
+```json
+{"GITHUB_SHA":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","GITHUB_RUN_ID":"123",
+ "GITHUB_RUN_ATTEMPT":"2","PLAN_RESULT":"success","PRODUCT_SELECTED":"true",
+ "WHOLE_RING":"false","PRODUCT_OS":"[\"ubuntu-latest\"]","PRODUCT_RESULT":"success"}
+```
+
+The command preserves complete-plan, exact SHA/run, positive older-or-current attempts,
+ARM-only failures and aggregate-result agreement. Exit 0 accepts, 1 refuses unreadable
+or invalid input/evidence (including malformed Unicode in the nested OS plan or shard
+fields), and 2 rejects arguments. Refusals do not echo malformed Unicode input. This
+validates supplied claims, not their provenance. The environment-driven
+`product-shard-gate` and all active callers, workflow gates, selection and test execution
+remain unchanged.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
@@ -987,6 +1008,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
+     Checkpoint histories count all posters and context casing variants against GitHub's 1,000-status limit per SHA/context.
+     At 999, generation and sweep checkpoints reserve the final slot for pending and stop recording
+     success. An authorized pending checkpoint is retained permanently; retired generations cannot
+     suppress full drains, which keep their fresh probes without consuming further checkpoint slots.
+     Already-exhausted invalidation fails visibly and withholds head successes, never revocations.
+     Each writer pass reads one paginated SHA snapshot and extends it only after confirmed posts;
+     failed reads/posts are not treated as durable invalidation. A new SHA has a fresh budget.
      Legacy marker-producing full drains also checkpoint completion. Probe reads count in `API`.
      Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
      duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
@@ -1456,14 +1484,28 @@ app or scanner. The self-test/desktop/crash-diagnostics port remains a separate 
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the
 A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
 version counter before checkout; its artifacts have separate `full-` names.
-It snapshots the published bytes before running the app and grants no signing
-or release writes. Its caller must grant `actions: read` and `contents: read`.
-Both preparatory jobs are cataloged alongside the existing FAST app entries;
-FAST, `full-gate`, release and Pages contracts are unchanged.
-Installer/signing/provenance (A3b), publication and
+It snapshots the published bytes before running the app. Its caller must grant
+`actions: read`, `contents: read` and `id-token: write`, because a reusable workflow
+cannot elevate its caller's permissions, even for an opt-in job.
+Only the separate signing job requests OIDC; the app job grants no signing or release writes.
+The preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged. Publication and
 attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
 the existing three-stage self-test/join activation is not implemented by A3a.
 `pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
+**A3b: additive x64 installer/signing preparation.** The same uncalled workflow
+now binds installer hashes/notices to the verified SHA, FAST version and producing
+FULL run before installation. Channel, architecture, installed distribution and
+strict startup checks are preserved; the shared sanitizer rebuilds only failure/exit
+status, failed-check count and result-presence evidence for hosted diagnostic uploads.
+Only the separate opt-in `APP_SIGNING` job enters the signing environment and gets
+OIDC authority; it repacks the same-run published folder without building/running
+the app, requires timestamped publisher signatures and uploads a separate artifact.
+It cannot publish a release or attest one. Arm64/both-architecture integration
+remains pending before activation; existing FAST checks and waivers are untouched.
+`pwsh build/test-app-full-release.ps1` checks these boundaries without executing
+an installer or signer; `build/test-app-installer-input.ps1` tests altered identities
+and bytes offline. This preparation is not a completed release gate.
 
 ### Independent review depth
 
