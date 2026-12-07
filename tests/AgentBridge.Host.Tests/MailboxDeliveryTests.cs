@@ -1,0 +1,652 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery
+// behind messageDelivery.mailbox, one doorbell per idle safe point for every unread message, and the re-ring.
+public sealed class MailboxDeliveryTests : IDisposable
+{
+    const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-delivery-" + Guid.NewGuid().ToString("N"));
+    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 5, 20, 0, 0, TimeSpan.Zero));
+    readonly DoorbellTarget target;
+    readonly FakeDoors doors = new();
+    readonly ProvenReaderGate readers;
+    readonly FakeComposer composer = new();
+    readonly List<string> typed = [];
+    readonly List<DeliveryJournal> journals = [];
+    string mode = MessageDeliverySettings.All;
+    Action? onMode, onAdapter; // onAdapter: inside the lane's own fence, as it reads the target's adapter
+    AgentKind agent = AgentKind.Copilot;
+    (bool? Idle, bool? Empty) box = (true, true);
+    long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
+    int fenced, unfenced; // settings fences open now, and composer reads made outside one
+
+    public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
+
+    public void Dispose() { journals.ForEach(j => j.Dispose()); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+
+    sealed class FakeDoors : IInboxReaderAdverts
+    {
+        public event Action<InboxReaderAdvert>? Advertised;
+        public event Action<DoorbellTarget>? Closed;
+        public void Advertise(DoorbellTarget t) => Advertised?.Invoke(new(t, ProvenReaderGate.Capability, ["read"]));
+        public void Close(DoorbellTarget t) => Closed?.Invoke(t);
+    }
+
+    sealed class FakeComposer : IDoorbellComposer
+    {
+        public readonly List<string> Typed = [];
+        public Action? OnType, OnPaste; // OnType: after the ring record, before the fence at paste; OnPaste: after paste, before the Enter fence
+        public bool Holding, RefuseEnter; // Holding: its own pasted line sits in the composer, so a fresh read is not empty
+        public string? Foreign; // someone else's draft: as the real composer, Enter is never pressed unless the line is only its own
+        public int Prefixed, Entered;
+        public bool Proof; // the own-prefix proof holds; OnProof runs during its fresh read, before the final `enter` check
+        public Action? OnProof;
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
+        {
+            OnType?.Invoke();
+            if (!paste()) { return DoorbellKeys.NotTyped; }
+            Holding = true;
+            Typed.Add(text);
+            OnPaste?.Invoke();
+            if (RefuseEnter || Foreign is not null || !enter()) { return DoorbellKeys.Interrupted; }
+            Holding = false;
+            return DoorbellKeys.Submitted;
+        }
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter)
+        {
+            Prefixed++;
+            OnProof?.Invoke();
+            if (!Proof || !enter()) { return false; }
+            (Entered, Holding) = (Entered + 1, false);
+            return true;
+        }
+    }
+
+    // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
+    static void Parked(Rig rig)
+    {
+        var deferral = rig.Lane.ReadDeferral(S);
+        Assert.Equal("doorbell-parked", deferral?.Reason);
+        Assert.True(LaneErrors.Valid(System.Text.Json.JsonSerializer.SerializeToElement(
+            new { kind = "not-responding", code = "lane-parked", reason = deferral!.LaneError })));
+    }
+
+    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate);
+    sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
+
+    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
+    {
+        var lines = from?.Lines ?? new List<byte[]>();
+        var blobs = from?.Blobs ?? new Dictionary<Guid, DeliveryQueueItem>();
+        var journal = new DeliveryJournal(new byte[32], l => { if (failAppend) { throw new IOException("disk full"); } lines.Add(l); }, _ => { },
+            from?.Lines.Select(l => System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
+        journals.Add(journal);
+        var store = new MailboxStore(Path.Combine(folder, sub ?? "a"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+            blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
+        var gate = new DeliveryGate(time);
+        var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
+        var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
+            _ => { onRing?.Invoke(); return ++position; }, _ => recoverable ? (() => current, () => revoked) : null, _ => new HashSet<Guid>()) : null;
+        var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
+            (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
+        {
+            BeginFence = () => { fenced++; return new Fence(() => fenced--); },
+            Adapter = _ => { onAdapter?.Invoke(); return agent; },
+            TargetFailure = _ => failure,
+            Mailbox = mail,
+            Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
+                typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
+        };
+        return new(journal, lane, lines, blobs, ringer, gate);
+    }
+
+    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, int? budget = null, bool keep = true)
+    {
+        var request = id ?? Guid.NewGuid();
+        var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
+        var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
+            new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerBudget: budget);
+    }
+
+    [Fact]
+    public async Task With_the_setting_off_the_lane_journals_and_types_byte_for_byte_what_it_does_without_a_mailbox()
+    {
+        mode = MessageDeliverySettings.Off;
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        async Task<string[]> Run(Rig rig)
+        {
+            var statuses = ids.Select((id, i) => Offer(rig, "words " + i, owner: i == 0, id: id).ToString()).ToArray();
+            Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+            return [.. statuses, .. rig.Lines.Select(Convert.ToBase64String)];
+        }
+        var without = await Run(Open(withMailbox: false, sub: "without"));
+        var typedWithout = typed.ToArray();
+        typed.Clear();
+        var with = Open(sub: "with");
+        Assert.Equal(without, await Run(with));
+        Assert.Equal(typedWithout, typed);
+        Assert.Empty(with.Blobs);
+        Assert.Empty(with.Journal.Mailbox(S));
+        Assert.Empty(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_proven_reader_gets_mail_not_keys_and_one_doorbell_with_n_and_range_covers_every_message_queued_before_its_safe_point()
+    {
+        var rig = Open();
+        var statuses = new[] { Offer(rig), Offer(rig, owner: true), Offer(rig) };
+        Assert.All(statuses, s => Assert.Equal(DeliveryOfferState.Queued, s.State));
+        Assert.Equal([1L, 2, 3], rig.Journal.Mailbox(S).Select(e => e.M));
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.True(rig.Lane.HasPending(S));
+        box = (false, true);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        onRing = () => box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (box, onRing) = ((true, true), () => current = false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        // #5968: the fence runs again at paste and Enter, after the ring record; a flip there types no key and retires the ring.
+        (current, onRing, composer.OnType) = (true, null, () => box = (true, false));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (box, composer.OnType) = ((true, true), () => current = false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(["not-typed", "not-typed"], rig.Journal.Rings(S).Select(r => r.Reason));
+        (current, composer.OnType) = (true, null);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(Doorbell.Format(new(2, 3, 1, 3, S)), Assert.Single(composer.Typed));
+        Assert.Contains("--session-id " + S, composer.Typed[0]);
+        Assert.Empty(typed);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+        Assert.All(rig.Lines, l => Assert.DoesNotContain("private words", System.Text.Encoding.UTF8.GetString(l)));
+        Assert.Equal(0, unfenced); // #5979: the fences at paste and Enter each read under their own settings fence
+    }
+
+    public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
+
+    [Theory]
+    [MemberData(nameof(Fallbacks))]
+    public async Task Anything_but_a_covered_proven_Copilot_reader_stays_on_the_typed_route(string why)
+    {
+        var pid = 42;
+        switch (why)
+        {
+            case "unproven": doors.Close(target); break;
+            case "claude": agent = AgentKind.Claude; break;
+            case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
+            default: pid = 43; break;
+        }
+        var rig = Open();
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig, pid: pid).State);
+        Assert.Empty(rig.Journal.Mailbox(S));
+        Assert.Empty(rig.Blobs);
+        Assert.Single(rig.Journal.PendingRecords(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed);
+        Assert.Empty(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_settled_unanswered_doorbell_re_rings_after_10_minutes_and_a_lost_proof_stops_ringing()
+    {
+        var rig = Open();
+        Offer(rig);
+        await rig.Lane.DeliverNextAsync(S);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Offer(rig);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+        for (var minute = 1; minute < 10; minute++)
+        { time.Advance(TimeSpan.FromMinutes(1)); Assert.False(rig.Lane.HasPending(S)); await rig.Lane.DeliverNextAsync(S); Assert.Single(composer.Typed); }
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[^1], ++position));
+        doors.Close(target);
+        time.Advance(TimeSpan.FromHours(2));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.False(rig.Lane.HasPending(S));
+    }
+
+    sealed class NoSessions : AgentBridge.Host.Core.ISessionSource
+    {
+        public long Revision => 0;
+        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => [];
+        public Session? Get(string id) => null;
+        public SessionList List(string? cursor = null) => throw new NotSupportedException();
+        public AgentBridge.Host.Core.SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    sealed class NoReplies : ISessionReplier
+    {
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default,
+            DeliveryWatch? watch = null) => throw new InvalidOperationException("typed");
+    }
+
+    // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
+    // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
+    // #5984: a pump replaced inside either window recovers that look.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff(bool replace)
+    {
+        var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
+        DoorbellRinger? ringer = null;
+        using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, new NoReplies(),
+            new((_, _) => { Interlocked.Increment(ref reads); return Task.FromResult(composer.Holding ? (true, false) : box); }, time),
+            folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
+            recovery: _ => (() => current, () => revoked))
+        {
+            OpenMailbox = journal =>
+            {
+                var store = new MailboxStore(Path.Combine(folder, "pump"), journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey,
+                    id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+                ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, ringer, journal, _ => ++position,
+                    _ => (() => current, () => revoked), _ => new HashSet<Guid>());
+            },
+        };
+        var sessions = new NoSessions();
+        var pump = new DeliveryDispatchPump(lane, sessions, _ => { });
+        async Task Replace() { if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); } }
+        DeliveryOfferState Mail()
+        {
+            var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
+            var item = new DeliveryQueueItem(request, S, S, sender, "private words", "account",
+                new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+            return lane.Offer(request, S, sender, "private words", () => current, durable: item).State;
+        }
+        try
+        {
+            Assert.Equal(DeliveryOfferState.Queued, Mail());
+            await pump.WhenIdleAsync();
+            Assert.Single(composer.Typed);
+            await Replace();
+            var seen = reads;
+            time.Advance(TimeSpan.FromSeconds(10)); await pump.WhenIdleAsync();
+            Assert.True(reads > seen); // unsighted at the deadline: the pump observes it as parked
+            Assert.True(ringer!.Sighted(target, composer.Typed[0], ++position));
+            time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+            seen = reads;
+            Assert.Equal(DeliveryOfferState.Queued, Mail());
+            await Replace();
+            for (var minute = 1; minute < 10; minute++) { time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
+            Assert.Equal(seen, reads);
+            Assert.Single(composer.Typed);
+            time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
+            Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        }
+        finally { await pump.DisposeAsync(); }
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_full_store_refuses_both_routes_with_a_named_code_and_types_nothing(bool proven)
+    {
+        if (!proven) { doors.Close(target); }
+        var rig = Open(caps: new MailboxCaps(64, 0, 0));
+        var status = Offer(rig);
+        Assert.Equal(DeliveryOfferState.Refused, status.State);
+        Assert.Equal("storeFull", status.Code);
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Empty(typed);
+        Assert.Empty(composer.Typed);
+    }
+
+    [Fact]
+    public void A_retry_of_filed_mail_is_answered_from_the_mailbox_after_the_proof_closes_and_a_changed_body_is_refused()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        doors.Close(target);
+        Assert.Equal(S, rig.Lane.BoundTarget(id, new("peer")));
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        Assert.Equal(DeliveryOfferState.Refused, Offer(rig, "other words", id: id).State);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id, keep: false).State);
+        Assert.Equal(DeliveryOfferState.Refused, Offer(rig, "other words", id: id, keep: false).State);
+        Assert.False(rig.Lane.Uncertain);
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.Single(rig.Journal.Mailbox(S));
+    }
+
+    // #5979 F3: filed mail whose outcome is unproven (an uncertain journal) or held (damaged replay) waits, for a query and an
+    // unchanged retry alike; another sender, target or body is still refused. F5: damaged history refuses a fresh offer with a
+    // named code before any journal write, so nothing is typed and no uncertainty is latched.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Filed_mail_with_an_unavailable_outcome_waits_and_damaged_history_refuses_new_offers_without_a_write(bool damaged)
+    {
+        var before = Open();
+        var (id, other) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _) = (Offer(before, id: id), Offer(before, id: other));
+        var forged = before.Lines.FindIndex(l => System.Text.Encoding.UTF8.GetString(l).Contains(other.ToString("D")));
+        if (damaged) { before.Lines[forged] = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(before.Lines[forged]).Replace(other.ToString("D"), Guid.NewGuid().ToString("D"))); }
+        var rig = Open(from: before);
+        if (!damaged)
+        {
+            (revoked, failAppend) = (true, true);
+            await rig.Lane.DeliverNextAsync(S);
+            (revoked, failAppend) = (false, false);
+            Assert.True(rig.Journal.Uncertain);
+        }
+        Assert.Equal(DeliveryOfferState.Pending, rig.Lane.Query(id, S, new("peer")).State);
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig, id: id).State);
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig, id: id, keep: false).State);
+        Assert.Equal(DeliveryOfferState.Refused, Offer(rig, "other words", id: id).State);
+        Assert.Equal(DeliveryOfferState.Refused, rig.Lane.Query(id, S, new("other")).State);
+        Assert.Equal(DeliveryOfferState.Refused, rig.Lane.Query(id, S, new("peer", Owner: true)).State);
+        if (!damaged) { return; }
+        var lines = rig.Lines.Count;
+        var fresh = Offer(rig);
+        Assert.Equal((DeliveryOfferState.Refused, "mailboxUnavailable"), (fresh.State, fresh.Code));
+        Assert.Equal("mailboxUnavailable", Offer(rig, keep: false).Code);
+        Assert.False(rig.Lane.Uncertain);
+        Assert.Equal(lines, rig.Lines.Count);
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.Empty(typed);
+    }
+
+    [Fact]
+    public async Task Filed_mail_rings_once_after_a_restart_but_never_past_its_ttl()
+    {
+        var before = Open();
+        (_, _) = (Offer(before), Offer(before, owner: true));
+        time.Advance(TimeSpan.FromMinutes(61));
+        var rig = Open(from: before);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        recoverable = false; // #5968: recovered mail whose authority is unknown holds
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (recoverable, onRing) = (true, () => doors.Close(target));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        doors.Advertise(target); onRing = null;
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(Doorbell.Format(new(0, 1, 2, 2, S)), Assert.Single(composer.Typed));
+        Assert.Equal("ttl", rig.Journal.Mailbox(S)[0].Reason);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        revoked = true; // revoked mail is dropped as the typed route drops it, never announced
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal("revoked", rig.Journal.Mailbox(S)[1].Reason);
+        Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public void Filed_mail_is_not_bounded_by_the_visible_composer_even_if_the_proof_is_lost_mid_offer_but_typed_mail_still_is()
+    {
+        var rig = Open();
+        var reads = 0;
+        onMode = () => { if (++reads == 2) { doors.Close(target); } };
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, budget: 8).State);
+        Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.Equal("tooLargeToVerify", Offer(rig, budget: 8).Code);
+    }
+
+    [Fact]
+    public async Task An_unsettled_doorbell_fences_typed_handoffs_and_no_doorbell_is_typed_past_an_uncertain_worker()
+    {
+        var rig = Open();
+        rig.Gate.MarkWorkerUncertain(new TaskCompletionSource().Task);
+        Offer(rig);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        rig = Open(sub: "b");
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        doors.Close(target);
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed);
+    }
+
+    // #5968 P1: the Enter fence never asks for an empty composer (its own pasted line is there); a refused Enter parks visibly.
+    [Fact]
+    public async Task A_refused_enter_parks_the_doorbell_visibly_and_keeps_its_target_observed_without_typing_again()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Parked(rig);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        (composer.RefuseEnter, composer.Holding) = (false, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Null(rig.Lane.ReadDeferral(S));
+    }
+
+    [Fact]
+    public async Task A_doorbell_takes_the_shared_claim_and_typing_slot_so_no_reply_interleaves_with_it()
+    {
+        var rig = Open();
+        Offer(rig);
+        var reply = Guid.NewGuid();
+        Assert.True(rig.Gate.TryClaim(S, reply));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        rig.Gate.Release(S, reply);
+        await rig.Gate.WaitToTypeAsync();
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        rig.Gate.DoneTyping();
+        Assert.Empty(composer.Typed);
+        Assert.Empty(rig.Journal.Rings(S));
+        Assert.True(rig.Lane.HasPending(S));
+        composer.OnType = () => Assert.False(rig.Gate.TryClaim(S, reply));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.True(rig.Gate.TryClaim(S, reply));
+    }
+
+    [Fact]
+    public async Task A_failed_revoked_drop_before_the_ring_latches_the_shared_gate()
+    {
+        var before = Open();
+        Offer(before);
+        var rig = Open(from: before);
+        (revoked, failAppend) = (true, true);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.True(rig.Lane.Uncertain);
+        Assert.Null(rig.Gate.TryExclude(TimeSpan.FromSeconds(30), out var why));
+        Assert.Equal(DeliveryGate.Blocker.JournalUncertain, why);
+        Assert.Empty(composer.Typed);
+    }
+
+    // #5968: parked visibility follows the pending ring itself: one recovered after a restart (its keys unknown) stays parked and
+    // observed, and a retired parked ring's state never attaches to its replacement.
+    [Fact]
+    public async Task Parked_visibility_follows_the_ring_across_a_restart_and_never_attaches_to_its_replacement()
+    {
+        var before = Open();
+        Offer(before);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await before.Lane.DeliverNextAsync(S));
+        var rig = Open(from: before);
+        Parked(rig);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        (composer.RefuseEnter, composer.Holding) = (false, false);
+        time.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal("lane-clear", rig.Ringer.Check(target, new(false, true, true, true, rig.Journal.Rings(S)[^1].At)));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.Null(rig.Lane.ReadDeferral(S));
+        Assert.False(rig.Lane.HasPending(S));
+    }
+
+    [Fact]
+    public async Task A_composer_that_throws_after_the_ring_record_leaves_the_ring_parked_and_observed()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.OnType = () => throw new InvalidOperationException("composer");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => rig.Lane.DeliverNextAsync(S));
+        Parked(rig);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        composer.OnType = null;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+    }
+
+    // #5968 P1: the composer's Submitted is not proof the CLI took the line. Unsighted past the window, the ring parks,
+    // typed work behind it says why, and the sender's receipt says the mail waits on a parked doorbell.
+    [Fact]
+    public async Task A_submitted_doorbell_never_sighted_parks_after_the_proof_window_for_typed_work_and_mail_receipts()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+        doors.Close(target);
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromSeconds(10));
+        Parked(rig);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        Assert.Equal("Mailbox: queued; doorbell parked.", rig.Lane.Query(id, S, new("peer")).Reason);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed);
+    }
+
+    // #5968 P1: a doorbell runs outside delivery admission, so a prepared stop must fence its keys and its own-prefix Enter.
+    [Fact]
+    public async Task A_prepared_stop_types_no_doorbell_and_presses_no_own_prefix_enter_until_its_lease_ends()
+    {
+        var fresh = Open(sub: "b");
+        Offer(fresh);
+        using (var lease = await fresh.Gate.PrepareStopAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.NotNull(lease);
+            Assert.Equal("composer-busy", fresh.Ringer.Ring(target, ++position));
+        }
+        Assert.Empty(composer.Typed);
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Parked(rig);
+        composer.Foreign = null;
+        using (var lease = await rig.Gate.PrepareStopAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.NotNull(lease);
+            Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+            Assert.Equal(0, composer.Prefixed);
+        }
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
+    }
+
+    // #5979 P1: a failed injector's worker may still be sending keys once it lets go of the typing slot, so the doorbell's own-prefix
+    // Enter waits until that worker is proven gone, and never runs while the shared gate's journal is uncertain.
+    [Fact]
+    public async Task No_own_prefix_enter_is_pressed_while_a_failed_injector_worker_may_still_type_or_the_journal_is_uncertain()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        composer.Foreign = null;
+        var worker = new TaskCompletionSource();
+        rig.Gate.MarkWorkerUncertain(worker.Task);
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(0, composer.Prefixed);
+        worker.SetResult();
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
+        rig.Gate.MarkJournalUncertain();
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
+    }
+
+    // #5979: the Enter fence itself, failing after the doorbell's own paste, refuses Enter and parks the ring.
+    [Theory]
+    [InlineData("cancelled")]
+    [InlineData("worker")]
+    [InlineData("target")]
+    [InlineData("journal")]
+    public async Task A_fence_that_fails_after_the_doorbells_own_paste_refuses_enter_and_parks_the_ring(string cause)
+    {
+        var rig = Open();
+        Offer(rig);
+        using var cancel = new CancellationTokenSource();
+        composer.OnPaste = () =>
+        {
+            if (cause == "cancelled") { cancel.Cancel(); }
+            else if (cause == "worker") { rig.Gate.MarkWorkerUncertain(new TaskCompletionSource().Task); }
+            else if (cause == "journal") { rig.Gate.MarkJournalUncertain(); } // another lane's journal (the priority journal) failed
+            else { failure = "target-ended"; }
+        };
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S, cancel.Token));
+        Assert.Single(composer.Typed);
+        Assert.True(composer.Holding);
+        failure = null;
+        Parked(rig);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+    }
+
+    // #5979 P1: a person's ring has no scheduler fence, so the ringer itself refuses Enter on shared journal doubt after its paste,
+    // and a ring flush that fails latches the shared gate before the ringer lets go of it.
+    [Fact]
+    public void A_manual_ring_refuses_enter_on_shared_journal_doubt_and_a_failed_ring_flush_latches_the_gate()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.OnPaste = rig.Gate.MarkJournalUncertain;
+        Assert.Equal("doorbell-parked", rig.Ringer.Ring(target, ++position, manual: () => new HashSet<Guid>()));
+        (composer.OnPaste, composer.Holding) = (null, false);
+        rig = Open(sub: "b");
+        Offer(rig);
+        failAppend = true;
+        Assert.Throws<IOException>(() => rig.Ringer.Ring(target, ++position, manual: () => new HashSet<Guid>()));
+        Assert.Null(rig.Gate.TryExclude(TimeSpan.FromSeconds(30), out var why));
+        Assert.Equal(DeliveryGate.Blocker.JournalUncertain, why);
+    }
+
+    // #5984 D1: doubt latched while the lane's own fence reads is still seen, since the ringer checks soundness after that fence,
+    // right before the key: no paste, or no Enter with the ring parked.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Doubt_raised_inside_the_lanes_own_fence_refuses_the_paste_or_enter_it_guards(bool paste)
+    {
+        var rig = Open();
+        Offer(rig);
+        Action raise = () => onAdapter = rig.Gate.MarkJournalUncertain;
+        if (paste) { composer.OnType = raise; } else { composer.OnPaste = raise; }
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        onAdapter = null;
+        if (paste) { Assert.Empty(composer.Typed); Assert.Equal("not-typed", Assert.Single(rig.Journal.Rings(S)).Reason); return; }
+        Assert.True(composer.Holding);
+        Parked(rig);
+    }
+
+    // #5984 D2: the own-prefix Enter takes the same last check after its fresh proof read, so doubt raised during that read refuses
+    // it and the ring stays parked with its one retry.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Doubt_raised_during_the_own_prefix_proof_refuses_its_enter(bool doubt)
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (composer.Foreign, composer.Proof) = (null, true);
+        if (doubt) { composer.OnProof = rig.Gate.MarkJournalUncertain; }
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal((1, doubt ? 0 : 1), (composer.Prefixed, composer.Entered));
+        Assert.Equal(doubt, rig.Ringer.ParkedRing(S) is not null);
+    }
+}

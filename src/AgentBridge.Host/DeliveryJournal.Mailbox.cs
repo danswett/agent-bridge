@@ -44,17 +44,28 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
     {
         lock (gate)
         {
             var id = item.Request.ToString("D");
-            if (held.Contains(id)) { return false; }
+            if (!evenHeld && held.Contains(id)) { return false; }
             if (!mailbox.TryGetValue(id, out var e)) { return mailboxDamaged || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
                 f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
+        }
+    }
+
+    // A retry's body against its authentic mailbox record, held or not (#5979 F3); an unknown UUID never matches.
+    internal bool MailboxBody(Guid request, string body)
+    {
+        lock (gate)
+        {
+            return mailbox.TryGetValue(request.ToString("D"), out var e) &&
+                Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, DeliveryEnvelope.NormalizeBody(body)).Body);
         }
     }
 
@@ -192,7 +203,7 @@ public sealed partial class DeliveryJournal
         // and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)
