@@ -152,21 +152,19 @@ public sealed partial class ReleaseDiscovery
                     var floor = index >= 0 ? floors![index].Seq : 0;
                     var known = policy.Policy is { Sequence: > 0 } signed && signed.Kid == offered.Kid && signed.Sequence == offered.Sequence ? signed : null;
                     // A key is retired once any later pinned slot was accepted here, even if this machine never saw it, never by delivery
-                    // order (#3326 R3js): its unexpired copies would undo the successor's halts. Unpinned floor keys rank nothing.
+                    // order (#3326 R3js): its unexpired copies would undo the successor's halts. Unpinned floor keys rank nothing; a long.MaxValue floor is retired for every build.
                     var slot = Array.IndexOf(slots, offered.Kid);
                     why = offered.Sequence < 1 || offered.Kid is not { Length: > 0 } ? "unsigned" : floors is null ? "floor unreadable"
                         : slot < 0 || slots.Distinct(StringComparer.Ordinal).Count() != slots.Length ? "key slot unknown"
-                        : floors.Exists(f => Array.IndexOf(slots, f.Kid) > slot) ? "retired key" : offered.Sequence < floor ? "older sequence"
+                        : floor == long.MaxValue || floors.Exists(f => Array.IndexOf(slots, f.Kid) > slot) ? "retired key" : offered.Sequence < floor ? "older sequence"
                         : offered.Sequence - floor > MaxSequenceJump ? "sequence jump too large"
                         : known is not null && (offered.Body != known.Body || offered.Expires != known.Expires) ? "sequence reused" : "";
                     if (why.Length == 0)
                     {
-                        if (offered.Sequence > floor)
-                        {
-                            if (index >= 0) { floors![index] = (offered.Kid!, offered.Sequence); } else { floors!.Add((offered.Kid!, offered.Sequence)); }
-                            // The floor is written first: if the cache write then fails, the floor is only ever ahead (fail closed).
-                            WriteFloors(floors);
-                        }
+                        // The floor is written first, earlier pinned slots raised to long.MaxValue (retired) so a predecessor's cache, older or newer copy matches none: if the cache write then fails, the floor is only ever ahead (fail closed, #3326 R3jw).
+                        var next = floors!.ConvertAll<(string Kid, long Seq)>(f => f.Kid == offered.Kid ? (f.Kid, offered.Sequence) : Array.IndexOf(slots, f.Kid) is var s && s >= 0 && s < slot ? (f.Kid, long.MaxValue) : f);
+                        if (index < 0) { next.Add((offered.Kid!, offered.Sequence)); }
+                        if (!next.SequenceEqual(floors!)) { WriteFloors(next); }
                         var generation = NextAttempt(policy);
                         Write(state with { HaltPolicy = policy = policy with { Policy = offered, At = now, ETag = null, Attempt = generation, Verified = generation } });
                         return PolicyView(policy);

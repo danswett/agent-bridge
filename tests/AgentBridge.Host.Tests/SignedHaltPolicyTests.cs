@@ -168,6 +168,7 @@ public sealed class SignedHaltPolicyTests : IDisposable
         var replay = await Trust.OfferAsync(discovery, "relay", lastOfA);
         Assert.Equal((1L, "0.1.7"), (replay.Policy!.Sequence, Assert.Single(replay.Policy.Halted)));
         Assert.EndsWith("(retired key); stored policy kept", logs[^1], StringComparison.Ordinal);
+        if (predecessorFirst) { foreach (var seq in new[] { 1L, 6L }) { Assert.Equal(1, (await new SignedHaltPolicy([Pub(TestOnlyKeyA)]).OfferAsync(discovery, "relay", Envelope(TestOnlyKeyA, Payload(seq)))).Policy!.Sequence); } } // nor in an A-only build
         Assert.Equal(2, (await Trust.OfferAsync(discovery, "cdn", Envelope(TestOnlyKeyB, Payload(2, "")))).Policy!.Sequence);
     }
 
@@ -196,18 +197,19 @@ public sealed class SignedHaltPolicyTests : IDisposable
         Assert.Equal((true, SignedHaltPolicy.KeyId(Point(TestOnlyKeyB)), 0), (observed.Fresh, observed.Policy!.Kid, observed.Policy.Halted.Length));
     }
 
-    [Fact]
-    public async Task A_cache_behind_its_floor_after_a_failed_write_is_not_fresh_in_a_running_process_or_after_a_restart()
+    [Theory, InlineData(false), InlineData(true)] // successor: B/1 halts while the cache keeps retired A/5, served fresh after a restart (#3326 R3jw/R3jx)
+    public async Task A_cache_behind_its_floor_after_a_failed_write_is_not_fresh_in_a_running_process_or_after_a_restart(bool successor)
     {
         using var running = Discovery();
         await Trust.OfferAsync(running, "cdn", Envelope(TestOnlyKeyA, Payload(5, "")));
         var first = Discovery();
         var blocked = Directory.CreateDirectory(Path.Combine(folder, ReleaseDiscovery.FileName + ".tmp"));
-        Assert.Equal((false, false), ((await Trust.OfferAsync(first, "cdn", Envelope(TestOnlyKeyA, Payload(6)))).Fresh, running.HaltPolicy.Fresh));
+        Assert.Equal((false, false), ((await Trust.OfferAsync(first, "cdn", successor ? Envelope(TestOnlyKeyB, Payload(1)) : Envelope(TestOnlyKeyA, Payload(6)))).Fresh, running.HaltPolicy.Fresh));
         blocked.Delete();
         first.Dispose();
         using var client = new HttpClient(http);
-        Assert.False((await new GitHubHaltListSource(client, Discovery()).ReadSnapshotAsync(default)).Fresh);
+        // Not fresh, so neither a batch nor an ordinary single press installs the halted release (UpdateService.PolicyCode).
+        Assert.Equal(new HaltCheck(null, ReleaseBlockedReason.HaltListUnavailable), await new ReleaseEligibility(new GitHubHaltListSource(client, Discovery())).IsHalted("0.1.7"));
     }
 
     [Fact]
