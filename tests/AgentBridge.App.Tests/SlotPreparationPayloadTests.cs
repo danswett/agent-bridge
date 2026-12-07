@@ -81,5 +81,30 @@ public sealed partial class SlotPreparationTests : IDisposable
     }
     public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
 
+    [Theory]
+    [InlineData("AgentBridge", false)]
+    [InlineData("agent-bridge-host", false)]
+    [InlineData("agent-bridge-hostw", false)]
+    [InlineData("AgentBridge", true)]
+    [InlineData("agent-bridge-host", true)]
+    [InlineData("agent-bridge-hostw", true)]
+    public void Missing_or_cyclic_runtime_dependencies_are_refused(string executable, bool cyclic)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("lib/app/" + executable + ".deps.json")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + executable + ".deps.json").Open());
+            writer.Write(cyclic
+                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"other":"1.0"}},"other/1.0":{"dependencies":{"app":"1.0"}}}}}"""
+                : """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"Missing":"1.0"}}}}}""");
+        }
+
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+
+        Assert.Contains(cyclic ? "Cyclic runtime dependency" : "Missing runtime dependency: Missing", failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Slot));
+    }
+
     public void Dispose() => Directory.Delete(temp, recursive: true);
 }

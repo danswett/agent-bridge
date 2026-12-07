@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
 using AgentBridge.App.Core;
@@ -20,6 +21,21 @@ public sealed partial class SlotPreparationTests
         // Check before extraction: a failed guard must not open a console device.
         var safe = typeof(SlotPreparation).GetMethod("SafeRelative", BindingFlags.Static | BindingFlags.NonPublic)!;
         Assert.Equal(false, safe.Invoke(null, ["lib/app/" + name]));
+    }
+
+    [Theory]
+    [InlineData("conin$")]
+    [InlineData("conin$.txt")]
+    public void Console_devices_are_refused_under_the_Turkish_culture(string name)
+    {
+        MakePackage(extra: "lib/app/" + name);
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+            Assert.Throws<InvalidDataException>(ReadPayload);
+        }
+        finally { CultureInfo.CurrentCulture = previous; }
     }
 
     [Theory]
