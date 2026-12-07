@@ -181,14 +181,16 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    Prefer a fresh app launch for MCP verification. Adoption grants no receiving/launch authority.
 
    Default **Ask permission** launches currently lack the isolation proof required to receive
-   lite text and refuse as `notReplyTarget`. If you deliberately choose an **Allow all**
-   host launch, receiving still needs an explicit opt-in in that receiving PC's
-   `%LOCALAPPDATA%\AgentBridge\default\config.json`. For the narrow exact-list path, merge:
+   lite text and refuse as `notReplyTarget`. An **Allow all** host launch receives by default
+   once messaging is explicitly on (a fresh install seeds `"scope": "same-person"`), because
+   `allowAllLaunchedTargets` is on when absent (#5884). To admit only exact sessions instead,
+   merge this into the receiving PC's `%LOCALAPPDATA%\AgentBridge\default\config.json`:
 
    ```json
    {
      "agentMessaging": {
        "scope": "same-person",
+       "allowAllLaunchedTargets": false,
        "allowAllTargets": true,
        "allowAllTargetSessions": ["<exact receiving session UUID>"]
      }
@@ -196,11 +198,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    ```
 
    Replace the placeholder with the actual session ID; do not replace unrelated settings.
-   `allowAllTargets` is false and the list empty by default. The separate
-   `allowAllLaunchedTargets` also defaults false; explicitly setting it true opens every
-   live Allow-all session this host launched, without a list. Neither path admits hand-started
-   or adopted sessions, changes CLI trust, or overrides off/kill. Prefer the narrow list;
-   remove the ID or turn its switch off to withdraw it. **Allow all is never opened by default.**
+   `allowAllTargets` is false and the list empty by default. Without the explicit `false`,
+   every live Allow-all session this host launched receives without a list. Neither path admits hand-started
+   or adopted sessions, changes CLI trust, or overrides off/kill. Remove the ID or turn its switch off to withdraw it.
 
    In its original credential-bearing session, an agent can run the installed host's
    `agent-bridge-host send --session-id <ID> --machine <device-ID> --text-file -`, supplying text on

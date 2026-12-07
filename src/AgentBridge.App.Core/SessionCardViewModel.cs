@@ -17,6 +17,7 @@ public sealed class CardContext
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
     public HostConnection? Host { get; init; }
+    internal EnrollmentOrigin EnrollmentOrigin { get; set; }
     public IImageShrinker? Shrinker { get; init; }
     // Another machine's: the relay's blob store, and that machine's relay device id, for files over
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
@@ -63,6 +64,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
     string? receiptKey;
@@ -253,6 +255,7 @@ public sealed partial class SessionCardViewModel : Observable
     readonly PromptMemory prompts = new();
     PromptMemory.Seen promptSeen;
     bool promptOpen;
+    string? promptTurn;
     // Worked out once an update, not on every binding: it reveals and trims the whole prompt.
     PromptOrigin? prompt;
     public PromptOrigin? Prompt => prompt;
@@ -265,7 +268,8 @@ public sealed partial class SessionCardViewModel : Observable
     public bool HasPromptBy => Prompt?.By is not null;
     // A repeat says so instead of a preview: its words are the last's, which the person has seen.
     public string PromptPreview => Prompt is { Repeat: false } p ? p.Preview : "";
-    public bool HasPromptPreview => Prompt is { Repeat: false } && !promptOpen;
+    public bool HasPromptPreview => Prompt is { Repeat: false, HasText: true } && !promptOpen;
+    public bool HasPromptText => Prompt?.HasText == true;
     public string PromptText => Prompt?.Text ?? "";
     public string PromptAgeText => promptSeen.At is { } at ? Words.Age(at, ctx.Time.GetUtcNow()) : "";
     public bool HasPromptAge => promptSeen.At is not null;
@@ -315,6 +319,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
@@ -410,7 +415,8 @@ public sealed partial class SessionCardViewModel : Observable
         }
         promptSeen = prompts.Observe(shown);
         prompt = PromptOrigin.Of(shown, promptSeen.Repeat);
-        if (promptSeen.Fresh) { promptOpen = false; }
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
@@ -424,7 +430,7 @@ public sealed partial class SessionCardViewModel : Observable
         nameof(Response), nameof(HasResponse), nameof(ResponseTruncated), nameof(ResponseDropped), nameof(HasVoice),
         nameof(UserMessage), nameof(HasUserMessage), nameof(UserMessageAbove), nameof(UserMessageBelow),
         nameof(Prompt), nameof(HasPrompt), nameof(PromptIsSchedule), nameof(PromptIsDriven), nameof(PromptIsUnverified), nameof(PromptLabel),
-        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(PromptText),
+        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(HasPromptText), nameof(PromptText),
         nameof(PromptAgeText), nameof(HasPromptAge), nameof(PromptToggleName), nameof(PromptToggleText), nameof(PromptOpen),
     ];
 
@@ -445,6 +451,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        fleetName?.Refresh();
         RaiseAll();
     }
 
@@ -540,6 +547,17 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
+        if (enrollment && fleetName is null && ctx.Host is { } localHost)
+        {
+            FleetName = new(name => localHost.RenameSessionAsync(session.Id, name), () =>
+                ctx.Current() && ctx.SnapshotCurrent() && localHost.State == LinkState.Connected
+                && LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App,
+                    ReadOnlyWhy is { Length: > 0 } || localHost.Hello?.Machine.ReadOnly is { Length: > 0 }
+                    || localHost.Status?.ReadOnly is { Length: > 0 } || localHost.Status?.AgentHaBridge is { Length: > 0 }));
+        }
+        else if (!enrollment && fleetName is not null) { fleetName.Dispose(); FleetName = null; }
+        fleetName?.Refresh();
     }
 
     void UpdateReceipt()
@@ -686,6 +704,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();
     }

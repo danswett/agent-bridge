@@ -11,7 +11,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
-public sealed class FleetStopTests : IDisposable
+public sealed partial class FleetStopTests : IDisposable
 {
     readonly Fixture f = new();
     readonly P256KeyPair key = P256KeyPair.Generate();
@@ -1018,6 +1018,19 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(outcome, (await End(Recorded(kind))).Outcome);
         Assert.Equal(outcome == "ended" ? 1 : 0, injector.Calls);
     }
+    [Theory]
+    [InlineData(AttentionKind.Error)]
+    [InlineData(AttentionKind.NotResponding)]
+    public async Task A_person_resumed_without_a_record_is_not_agent_origin_even_with_an_exact_stop_grant(AttentionKind kind)
+    {
+        grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        Hung(kind);
+        var handler = Recorded("person-resumed");
+        Assert.Equal(1, new LaunchProvenance(ProvenancePath, _ => { }).DepthKept(id));
+        var receipt = await End(handler);
+        Assert.Equal(("refused", "scope", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
+    }
     [Fact]
     public async Task Graceful_root_exit_with_a_surviving_child_is_unconfirmed()
     {
@@ -1025,6 +1038,32 @@ public sealed class FleetStopTests : IDisposable
         control.TreeExited = false;
         var receipt = await End(Provenance((_, _) => true));
         Assert.Equal(("unconfirmed", 1), (receipt.Outcome, counters.Read(grant.Id, 1).Usage!.Live));
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Unbound_recovery_reservations_keep_admission_closed_after_restart_and_late_registration(bool abandoned, bool commit)
+    {
+        grant = grant with { Id = Guid.NewGuid(), Caps = new(3, 3, 1), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        Assert.True(counters.Reserve(grant.Id, 1, launch, grant.Subjects[0], new('b', 64)).Accepted);
+        if (abandoned) { Assert.True(counters.Abandon(launch, false).Accepted); }
+        Hung();
+        control.TreeExited = false;
+        var receipt = await End(Recorded("grant"));
+        Assert.Equal(("unconfirmed", "still-running", true), (receipt.Outcome, receipt.Reason, control.Exited));
+        var restarted = new GrantCounters(new(Folder, key, new(Folder), grant.Scope));
+        Assert.True(restarted.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, restarted.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64)).Problem);
+        if (commit) { Assert.True(restarted.Commit(launch, Target, "ask").Accepted); }
+        var ended = false;
+        Assert.True(restarted.Reconcile(grant.Id, _ => new(Target, Permissions: "ask"), _ => new(GrantProcessStatus.Exited),
+            _ => ended = true).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, new GrantCounters(new(Folder, key, new(Folder), grant.Scope))
+            .Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('d', 64)).Problem);
+        Assert.False(ended);
     }
     [Theory]
     [InlineData("ended")]
@@ -1056,6 +1095,30 @@ public sealed class FleetStopTests : IDisposable
             (receipt.Outcome, receipt.Reason));
         Assert.Equal((1, change is "ended" or "child" ? 1 : 0), (injector.Calls, control.Trees));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Request == request.ToString() && r.Gate?.Phase == "terminal" && r.Outcome == receipt.Outcome);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unproven_root_disappearing_with_a_surviving_child_is_audited_unconfirmed_without_termination(bool duringTreeCheck)
+    {
+        Own(); Hung();
+        control.TreeExited = false;
+        control.ProvesRootExit = false;
+        void Disappear()
+        {
+            source.Sessions.Clear();
+            source.Binding = _ => null;
+            f.Processes.Exit(AgentKind.Copilot, 700);
+        }
+        if (duringTreeCheck) { control.BeforeTree = Disappear; }
+        else { control.BeforeWait = Disappear; }
+        var receipt = await End(Recorded());
+        Assert.Equal(("unconfirmed", "still-running", 1, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
+        Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Action == Ops.SessionStop
+            && r.Gate?.Phase == "terminal" && r.Outcome == "unconfirmed");
+        Assert.Equal(GrantCounterProblem.Live, counters.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64), new(3, 3, 1)).Problem);
+        Assert.Contains("1 live", new LaunchProvenance(ProvenancePath, _ => { }).ReserveFleet(Guid.NewGuid(), "next", null,
+            new(60, 1), DateTimeOffset.UtcNow, _ => null));
     }
     [Theory]
     [InlineData(false)]

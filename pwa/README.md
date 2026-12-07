@@ -19,6 +19,11 @@ The Sessions header's New session action is a filled plus-only button at every w
 pointer. Its accessible name and tooltip remain "New session"; removing the visible
 label leaves room for the sort menu in the iPad's wide layout.
 
+Session list rows add a line for the host-reported queued count and oldest diagnostic age,
+using the same wording as the session header. Errored and lane-parked sessions have
+a badge; pending questions keep their existing status. Missing ages stay absent,
+and stale rows show connection state instead of live lane figures.
+
 It shows sessions, their activity and their pending questions, answers those questions
 (`session.answer`), replies to sessions (`session.reply`) with files and images
 (`attachment.*`), ends them (`session.stop`), starts and resumes them (`session.launch`),
@@ -82,6 +87,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/answer-service.js` | Sending answers, one outcome each: a fresh request UUID per answer, resent with the **same** request after a lost response or a reconnect; how far each has got where the machine says (`sessions.progress`: received, typed, queued) |
 | `js/ui/receipt.js` | The receipt of a reply or an answer (#600, #617): its words at each stage, the quiet window, the dwell, the stalls and what a screen reader hears. The timing is tested on a mocked clock in `test/unit/receipt.test.mjs` |
 | `js/ui/copy-feedback.js` | What a Copy button says after a press (#1279): "Copied" or "Couldn't copy" for the standard linger, then nothing; used by the ID row in Details. Tested in `test/unit/copy-feedback.test.mjs` and `test/details-copy.spec.mjs` |
+| `js/ui/history-view.js`, `app.css` | Scheduled and Notification prompts use a compact label/Show prompt header, with a two-line preview and full text collapsed by default. Every assistant reply stays visible at normal reading size under its own prompt, in turn order. Reply updates retain an unchanged history prompt's disclosure and keyboard focus; changed prompts start collapsed. Follows [Conversation](../docs/design/ui.md#64-conversation) and [Creative's prompt-only collapse rule](https://github.com/danswett/agent-bridge/issues/2144#issuecomment-6808616382), unchanged. Replay, keyboard and light/dark accessibility coverage lives in `test/history.spec.mjs`. |
 | `js/timing.js` | Timing marks for each answer and reply (#600), kept on this device only: tap, each send, each progress stage and the outcome as `performance` marks and measures, with the machine's own `timings` beside them |
 | `js/replies.js` | A reply checked before it goes: `checkReply` mirrors the C# `Replies.Check`, with its wording |
 | `js/reply-service.js` | Sending replies: `answer-service.js` with `session.reply`, one reply on its way per session, its files sent first |
@@ -89,6 +95,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/sent-attachments.js`, `js/ui/sent-message.js` | Sent bubbles, latest and earlier: staged attachment references become name-only chips above the words (#1785 slice 1). Names come from the staged basename without its random prefix; unnamed pastes say Pasted image. No path, thumbnail, open action, file read or new delivery |
 | `js/stop-service.js` | Ending sessions: `answer-service.js` with `session.stop`, one press on its way per session, the second press carrying the first's token |
 | `js/launch.js` | Launching: the tolerant readers of `launch.options` and a launch's result (an unknown outcome is `unconfirmed`), and `checkLaunch`, which mirrors the C# `LaunchProtocol.Check` with its wording; folder-trust questions and their answers (`launch.trust`) |
+| `js/inbox.js`, `js/ui/inbox-view.js` | A session's inbox in Details (#5891, the person verbs of #5868), shown only where the machine offers `inbox.person` (`?demo=1&inbox=1`): Show inbox lists each queued message's sender, state, class and age, never a body; Spill to a file and Purge each wait for a confirmation and say what the machine did, or why it did not. The host offers it on its local pipe only, so no machine offers it here yet |
 | `js/move.js`, `js/ui/move-view.js` | A session moving to another machine (#1715, ui.md 6.6.2): the move contract's five steps (`MoveTelemetry`, [v1-machine-load.md](../docs/protocol/v1-machine-load.md)) as done, in progress, failed or not reached, in words and icons; "Moving from X to Y" under the header, "Moving to Y" on the row, a failure with its reason and the original still answerable, and "Moved to Y" with Go to it (no target until the new session's id is known). Machine names come from the data and no session content is shown. Fed by a fake step stream (`?demo=1&move=ok` or `move=fail`) until the host sends the real events |
 | `js/transfer.js` | Signed commands: bringing a session from another machine (the account's other machines' sessions, `sessions.transfer.serve`, and the command this device signs for the one a session is on, [v1-transfer.md](../docs/protocol/v1-transfer.md)), and answering a folder-trust question (`launch.trust:trust` or `:quit`, for the machine asking it), held to the host's by shared test vectors |
 | `js/launch-options-cache.js` | The last `launch.options` each machine gave, kept in memory with when it came and why the last ask failed. Online machines are asked one at a time in the background, so the Start a session form opens at once with its choices and their age. A machine is asked again only on a data event (it reconnects, the panel is opened, or a launch is refused or fails), never on a timer (#1511). The host still checks every launch itself (#1527) |
@@ -485,6 +492,10 @@ not sent, the files stay, and Send starts over); a blob already sealed for a rep
 not go is reused, so only what is missing is sent again. A relay refusal (over the daily
 allowance, too many at once, too large) says so in words and keeps the file in the box.
 Small files keep to the channel even then: nothing is stored, and nothing extra can fail.
+The host's 100 MiB limit also caps an advertised larger limit. If the relay's limit falls
+after a file was picked, Send reports the new limit before requesting a new upload.
+A retry with a reusable blob still asks the machine to acknowledge the attachment,
+even if the relay's limit has since fallen.
 
 Without the blob store, each file is at most 256 KiB. An image over that, as most phone
 photos and screenshots are, is redrawn as a JPEG at most 2048 px on a side, then smaller,
