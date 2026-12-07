@@ -1,0 +1,17 @@
+{"Order":7,"Args":[],"Code":null,"Text":"merge-rule needs exactly one of --pr N, --sha SHA or --all.","Usage":[
+  "  merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]",
+  "             [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]",
+  "      Judges open pull requests into main against quality/merge-rule.yml: those on the",
+  "      numbered one's head, those whose head is SHA, or all of them. Main's CI comes",
+  "      first: while the newest product evidence isn't green, or a newer finished run without it",
+  "      holds something, every pull request fails but one with an exempt label (main_green). Prints each verdict;",
+  "      with --post, also sets each head's merge-rule status to the worst verdict on it",
+  "      (unless the workflow already posted the same), and with --summary, appends a",
+  "      Markdown table to FILE. A dry run (no --post) changes nothing.",
+  "      The evaluator and its rules are this checkout's, so it refuses unless HEAD is",
+  "      origin/main's commit with no local changes to them: run it from a freshly",
+  "      fetched origin/main checkout, never a pull request's worktree, which would judge",
+  "      itself. --allow-non-main judges anyway, with a warning.",
+  "      --if-changed requires --all: skips a completed sweep while main and open PRs match",
+  "      its authorized marker, under an hour old. --force-sweep always judges."
+]}

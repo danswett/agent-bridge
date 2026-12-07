@@ -58,6 +58,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         Marker("\"user\""),
         Marker("\"compact_boundary\""),
         Marker("\"ai-title\""),
+        Marker("\"custom-title\""),
         Marker("\"summary\""),
         // A delegate's or a background command's end, and a message waking a delegate: an
         // agent started long before the window is still listed as it is now.
@@ -81,6 +82,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     // The tool calls and questions of the turn, as history counts their parts.
     readonly HashSet<string> _replyTools = new(StringComparer.Ordinal);
     readonly HashSet<string> _replyQuestions = new(StringComparer.Ordinal);
+    // The ids of the last results read. Claude Code can write a result before the entry holding its
+    // call (parallel calls): a question read after its own result is over, not asked.
+    readonly HashSet<string> _resulted = new(StringComparer.Ordinal);
+    readonly Queue<string> _resultedOrder = new();
+    const int MaxResulted = 64;
     // Notices queued and not yet delivered, by task id, oldest first, each by its content's hash.
     // The queue carries no mark of who wrote to it, and a prompt the person types while the agent
     // works is queued the same way, so a queued notice is not an end until its delivery is (see
@@ -106,6 +112,8 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         _wokenAt.Clear();
         _unclaimed.Clear();
         _unclaimedDropped = false;
+        _resulted.Clear();
+        _resultedOrder.Clear();
     }
 
     // A command or delegate the skim saw start may have ended in bytes never read; counted, it
@@ -148,7 +156,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     protected override void Unreadable(ReadOnlySpan<byte> line)
     {
         base.Unreadable(line);
-        _replyIdentityKnown = false;
+        // The record may have held text of a message that continues after it, or tool calls a later record repeats:
+        // the same doubt as a window that opens mid-turn, so it opens the same gap (every message seen up to the next
+        // record with text or thinking has no id) instead of leaving the rest of the turn without ids, which made a
+        // client rewrite the last reply's part (#3649). A record that may start a turn (UnreadableTurn) still leaves
+        // the turn unknown until a readable prompt.
+        _replyGap = true;
+        _edgeOpen = true;
         _responseContiguous = false;
     }
 
@@ -185,6 +199,9 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             case "system" when Json.Str(e, "subtype") == "compact_boundary":
                 S.Compactions++;
                 break;
+            case "custom-title":
+                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                break;
             case "ai-title":
                 S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
@@ -197,7 +214,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     protected override bool Apply(JsonElement e, DateTimeOffset? at)
     {
         var type = Json.Str(e, "type");
-        if (type is "ai-title" or "summary") { Count(e); return true; }
+        if (type is "custom-title" or "ai-title" or "summary") { Count(e); return true; }
         if (Json.Bool(e, "isSidechain") == true || Json.Bool(e, "isMeta") == true) { return false; }
         var before = S.Background.Version;
         Delegation(e, at);
@@ -453,6 +470,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 var id = Json.Str(r, "tool_use_id");
                 S.Tools.End(id, Json.Bool(r, "is_error") != true, at);
                 S.Answer(id);
+                if (id is not null && _resulted.Add(id))
+                {
+                    _resultedOrder.Enqueue(id);
+                    if (_resultedOrder.Count > MaxResulted) { _resulted.Remove(_resultedOrder.Dequeue()); }
+                }
             }
             S.SetStatus(SessionStatus.Working);
             S.Activity(at);
@@ -535,6 +557,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         part++;
                     }
                     S.Response = append ? S.Response + "\n\n" + text : text;
+                    if (Json.Str(message, "model")?.StartsWith('<') != true) { PublishMainText(S.Response); }
                     S.ResponseTurn = S.TurnId;
                     _responseMessage = key;
                     _responseContiguous = messageId is not null;
@@ -558,6 +581,8 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         if (name == "AskUserQuestion" && input is { } i)
                         {
                             S.Ask(QuestionMapper.FromClaudeAskUserQuestion(id, i, Now(at)));
+                            // Its result was read first: the call is over as it is read.
+                            if (_resulted.Contains(id)) { S.Answer(id); }
                         }
                         break;
                     }
