@@ -215,6 +215,18 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
 
+**Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
+UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
+`agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a
+held UUID. Owner words are still admitted, within the caps. The person's repair of one session
+journals a `repaired` record bound to a fingerprint chained over all mailbox history up to the last
+rejection (so it binds batch members, positions and order, and a repair moved before that rejection
+cannot match); that session's new routes resume, its held entries stay held, and any other damage
+(even a restored or moved line, whose stamp then names other history) voids every repair. A damage refusal is an admission refusal, never a
+journal fault: an offer is refused before its payload is saved, the lane is not latched uncertain and owner words still deliver. Accepted risks: a UUID hidden by damage may be admitted again (a duplicate), and a blob only a
+rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
+verb is wired with the person gate.
+
 ## 3. The read path
 
 Two doors, one host operation:
@@ -379,8 +391,8 @@ included. It has no TTL or per-sender
 backlog merge yet: those are the separate "4791 backlog policy" follow-up named in PR #5527 and
 #3574 rules 1-2, a prerequisite for fallback-heavy fleets, not delivered by these leaves. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
-Damaged mailbox history refuses a new UUID with `mailboxUnavailable` and writes nothing, rather than
-choosing either route. A query or unchanged retry of an authentic accepted mail UUID whose outcome
+Damaged mailbox history refuses a new agent or system UUID to an unrepaired session with
+`mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
 is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
