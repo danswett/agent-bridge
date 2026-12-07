@@ -63,6 +63,23 @@ public sealed class CiAppJobTests
     }
 
     [Fact]
+    public void Signing_builds_only_the_native_reader_before_Azure_sign_in_and_pack_only()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var signing = (YamlMappingNode)jobs.Children[new YamlScalarNode("sign")];
+        var steps = ((YamlSequenceNode)signing.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var login = steps.FindIndex(s => Field(s, "uses")?.StartsWith("azure/login@", StringComparison.Ordinal) == true);
+        var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -PackOnly ", StringComparison.Ordinal) == true);
+        Assert.True(build >= 0 && login > build && pack > login);
+        Assert.Equal("env.APP_SIGNING == 'true'", Field(steps[build], "if"));
+        Assert.Null(Field(steps[build], "continue-on-error"));
+        Assert.DoesNotContain(steps, s => Field(s, "run")?.Contains("dotnet publish", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
     public void Installer_builds_the_native_evidence_judge_before_using_it_even_after_a_failed_self_test()
     {
         var stream = new YamlStream();

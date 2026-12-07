@@ -293,6 +293,7 @@ function global:vpk {
 function global:dotnet {
     $a = @($args)
     $global:LASTEXITCODE = 0
+    if ($a -contains 'host-build-identity') { return & (Join-Path $PSScriptRoot 'host-identity.ps1') $a[-1] }
     if ($a[0] -like '*agent-bridge-quality.dll') {
         $global:PpCalls.Add("selector $($a[1..($a.Count - 1)] -join ' ')")
         if ($global:PpSelect -eq 'fail') { $global:LASTEXITCODE = 1; return }

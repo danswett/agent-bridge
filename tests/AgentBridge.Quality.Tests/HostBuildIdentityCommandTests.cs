@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
@@ -171,6 +172,76 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         using var global = new StringWriter();
         Assert.Equal(0, Program.Run(["--help"], global));
         Assert.Contains("host-build-identity --path FILE", global.ToString());
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    public async Task Packaging_consumes_the_native_identity_and_rejects_the_other_build_flavor(
+        bool releaseMetadata, bool requestedRelease, bool accepted)
+    {
+        var publish = Path.Combine(root, "publish with spaces");
+        Directory.CreateDirectory(publish);
+        var dll = Path.Combine(publish, "agent-bridge-host.dll");
+        File.WriteAllBytes(dll, Assembly("AgentBridgeRelease", releaseMetadata ? "true" : "false"));
+        using var native = new StringWriter();
+        Assert.Equal(0, Program.Run(["host-build-identity", "--path", dll], native));
+
+        var (code, output) = await PackagingIdentity(publish, requestedRelease);
+        Assert.Equal(accepted ? 0 : 1, code);
+        if (accepted)
+            Assert.Equal("IDENTITY:" + native.ToString().TrimEnd(), output.Trim());
+        else
+            Assert.Contains("not a " + (requestedRelease ? "release" : "dev") + " build", output);
+    }
+
+    [Fact]
+    public async Task Packaging_stops_on_a_native_reader_failure_even_if_its_output_matches_the_requested_flavor()
+    {
+        var (code, output) = await PackagingIdentity(root, false,
+            "function dotnet { $global:LASTEXITCODE = 2; 'dev' }; ");
+        Assert.Equal(1, code);
+        Assert.Contains("cannot read the host build identity", output);
+        Assert.DoesNotContain("IDENTITY:", output);
+    }
+
+    [Fact]
+    public async Task Packaging_rejects_unreadable_metadata_without_claiming_a_build_flavor()
+    {
+        File.WriteAllText(Path.Combine(root, "agent-bridge-host.dll"), "not a PE");
+        var (code, output) = await PackagingIdentity(root, false);
+        Assert.Equal(1, code);
+        Assert.Contains("cannot read the host build identity", output);
+        Assert.DoesNotContain("IDENTITY:", output);
+    }
+
+    static async Task<(int Code, string Output)> PackagingIdentity(string publish, bool release, string setup = "")
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var script = File.ReadAllText(Path.Combine(repo, "build", "pack-app.ps1"));
+        var start = script.IndexOf("$identity = ", StringComparison.Ordinal);
+        var end = script.IndexOf("$null = Get-AppNotices", start, StringComparison.Ordinal);
+        var identity = script[start..end];
+        Assert.Contains("host-build-identity --path", identity);
+        Assert.DoesNotContain("host-identity.ps1", identity);
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
+        var command = "$ErrorActionPreference = 'Stop'; $root = " + Quote(repo) +
+            "; $publish = " + Quote(publish) + "; $Release = $" + (release ? "true" : "false") +
+            "; " + setup + identity + "; 'IDENTITY:' + $identity";
+        var info = new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command])
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = repo,
+        };
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("pwsh did not start.");
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        await process.WaitForExitAsync(timeout.Token);
+        return (process.ExitCode, await output + await error);
     }
 
     static byte[] Assembly(string? key, string? value, bool malformed = false,
