@@ -301,29 +301,31 @@ jobs:
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
-          # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
+          # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
           JOBS: product ha-integration app app-installer light
         run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
+          $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
+          $compare = @(if ($ring -gt 1) { '--compare-ring1' })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            dotnet $tool plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -MainPush -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -Jobs $jobs
+            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
+            dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
+          if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
   runner-pool:
     name: runner pool
@@ -368,21 +370,54 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           $shards = @()
+          $counts = @{}
+          $reason = 'runner inventory unavailable'
           try {
             $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
-            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
-            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
-            $idle = @($pages.runners | Where-Object {
-              $labels = @($_.labels.name)
-              $_.status -eq 'online' -and $_.busy -eq $false -and
-                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
-            })
+            foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
+              $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
+              $counts[$pool] = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and $_.busy -eq $false -and
+                  @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+              }).Count
+            }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+            $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
-            $shards = @($eligible | Select-Object -First $idle.Count)
+            $shards = @($eligible | Select-Object -First $counts[$pool])
+            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "reason=$reason" >> $env:GITHUB_OUTPUT
           $global:LASTEXITCODE = 0
+      - name: Runner pool summary
+        id: pool-summary
+        if: always()
+        shell: pwsh
+        env:
+          POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
+          SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+          CREDENTIALS: ${{ steps.pool-credentials.outcome }}
+          KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
+          TOKEN: ${{ steps.pool-token.outcome }}
+          INVENTORY: ${{ steps.runner-pool.outcome }}
+          MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
+          PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+          REASON: ${{ steps.runner-pool.outputs.reason }}
+        run: |
+          $main = $pr = 'unknown'
+          $reason = if ($env:POOLS_ENABLED -ne 'true') { 'runner pools disabled (legacy routing)' }
+            elseif ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+            elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for reserved pools' }
+            elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+            elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+            elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
+            else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
+          "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
 
   product:
     name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
@@ -410,7 +445,8 @@ jobs:
     runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
-    timeout-minutes: 30
+    # Keep Windows shard 4's job cap from cancelling its longer test step.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 30 }}
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -470,6 +506,20 @@ jobs:
             Write-Host "selected.slnf: $($projects -join ', ')"
           }
           "DOTNET_TARGET=$target" | Add-Content $env:GITHUB_ENV
+      - name: Report the bounded Restart Manager test quarantine
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        # Single-test main-red mitigation; Quality owns expiry Dec 6 02:25 PT. No Skip: flake-hunt still executes it.
+        run: |
+          if ([DateTimeOffset]::UtcNow -lt [DateTimeOffset]::Parse('2026-12-06T10:25:00Z')) {
+            $test = 'DiscoveryTests.Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed'
+            $exclude = "FullyQualifiedName!=$test"
+            $filter = if ($env:TEST_FILTER) { "($env:TEST_FILTER)&($exclude)" } else { $exclude }
+            "TEST_FILTER=$filter" | Add-Content $env:GITHUB_ENV
+            $notice = "Quarantined only $test in Windows x64 product until Dec 6 02:25 PT; owner Quality; https://github.com/danswett/agent-bridge/issues/5218. The unchanged native test still runs and reports in flake-hunt; closed-file false-positive coverage remains in product."
+            Write-Host "::warning title=Restart Manager quarantine::$notice"
+            $notice >> $env:GITHUB_STEP_SUMMARY
+          }
       # NuGet's packages, and the local dotnet tools that restore into the same folder, come from a
       # cache only main writes (#459): a pull request restores main's, never saves, and GitHub keeps
       # a pull request's caches out of main's reach anyway. On a pull request whose project files
@@ -538,7 +588,11 @@ jobs:
           }
           . ./quality/product-test-retry.ps1
           exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
-        timeout-minutes: 20
+        # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
+        # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
+        # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
+        # Follow up by rebalancing Host.Tests; keep the per-test 5m hang timeout.
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
       - name: Coverage and timing report

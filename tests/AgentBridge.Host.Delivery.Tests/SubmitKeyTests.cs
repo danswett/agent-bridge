@@ -6,6 +6,30 @@ using Xunit;
 public sealed class SubmitKeyTests
 {
     [Theory]
+    [InlineData("Enter to confirm", false, false)]
+    [InlineData("eNtEr To CoNfIrM", false, true)]
+    [InlineData("ENTER TO CONFIRM", false, true)]
+    [InlineData("spinner changed", true, true)]
+    public void Dialog_checks_round_trip_through_the_worker_ignoring_case_without_changing_legacy_checks(string text, bool safe, bool legacySafe)
+    {
+        var check = new ScreenRowCheck(0, ScreenCheck.WithNoneIgnoreCase, ["Enter to confirm"]);
+        Assert.Equal(safe, check.Passes([text]));
+        Assert.False(check.Passes([]));
+        var plan = new KeyPlan([new("", SubmitKey.Enter, 0, 0, Checks: [check])]);
+        var worker = System.Reflection.Assembly.Load("agent-bridge-injector").GetType("AgentBridge.Injector.Program")!;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(plan.ToWorkerScript()));
+        var sends = Assert.IsAssignableFrom<System.Collections.IList>(worker.GetMethod("Read", flags)!.Invoke(null, [input]));
+        var send = Assert.Single(sends.Cast<object>());
+        var decoded = Assert.Single(Assert.IsType<List<(char Kind, int Row, string[] Values)>>(send.GetType().GetProperty("Checks")!.GetValue(send)));
+        Assert.Equal('!', decoded.Kind);
+        var passes = worker.GetMethod("Passes", flags)!;
+        Assert.Equal(safe, passes.Invoke(null, [new List<string> { text }, decoded.Kind, decoded.Row, decoded.Values]));
+        Assert.Equal(false, passes.Invoke(null, [new List<string>(), decoded.Kind, decoded.Row, decoded.Values]));
+        Assert.Equal(legacySafe, passes.Invoke(null, [new List<string> { text }, '-', decoded.Row, decoded.Values]));
+    }
+
+    [Theory]
     [InlineData(SubmitKey.Queue)]
     [InlineData(SubmitKey.Tab)]
     public void Compat_false_preserves_native_enqueue_and_explicit_None_removes_it(SubmitKey key)

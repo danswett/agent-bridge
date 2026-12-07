@@ -1,0 +1,210 @@
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Transport;
+using Xunit;
+
+// #5919: the `agent-bridge-host inbox read` door over the inbox.read and inbox.commit pipe ops (docs/protocol/local-pipe.md).
+public sealed class InboxReadCommandTests
+{
+    const string Session = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b", Token = "p0123456789abcdef";
+    const string Page = "[ab:section=owner]\nMessages from your user.\n\n[ab:from=owner|id=x|seq=m1|at=t|pri=normal|n=1] hi\n\n" +
+        "[ab:section=agent]\nMessages from other agents.\n\n[ab:from=a|id=y|seq=m2|at=t|pri=normal|n=1] SECRET-BODY\n\n" +
+        "end page=" + Token + " through=m2 more=false";
+    readonly List<string> events = [];
+    readonly List<JsonElement> sent = [];
+
+    static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value);
+    static JsonElement Served(string text) => Json(new { text, page = Token, through = "m2", more = false });
+
+    Func<string, object?, Task<JsonElement>> Host(JsonElement read, JsonElement? commit = null) => (op, data) =>
+    {
+        events.Add(op);
+        if (data is not null) { sent.Add(Json(data)); }
+        return Task.FromResult(op switch { "inbox.read" => read, "inbox.commit" => commit ?? Json(new { page = Token }), _ => Json(new { }) });
+    };
+
+    Task<int> Run(Func<string, object?, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
+        InboxReadCommand.ExecuteAsync(["inbox", "read", .. options], output, error, host);
+
+    // Records the moment the page reaches stdout, so the test can see the commit follows it.
+    sealed class Recorder(List<string> events, bool fail = false) : StringWriter
+    {
+        public override void Write(string? value) { if (fail) { throw new IOException("stdout closed"); } base.Write(value); }
+        public override void Flush() { events.Add("flushed"); base.Flush(); }
+    }
+
+    [Fact]
+    public async Task A_read_prints_the_host_sections_then_commits_that_page()
+    {
+        var output = new Recorder(events); using var error = new StringWriter();
+        var code = await Run(Host(Served(Page)), output, error, "--session-id", Session, "--through", "m2");
+        Assert.Equal(InboxReadCommand.Exit.Ok, code);
+        Assert.Equal(Page + Environment.NewLine, output.ToString());
+        Assert.Empty(error.ToString());
+        Assert.Equal(["hello", "inbox.read", "flushed", "inbox.commit"], events);
+        Assert.Equal(Json(new { session = Session, through = "m2" }).GetRawText(), sent[0].GetRawText());
+        Assert.Equal(Json(new { session = Session, page = Token }).GetRawText(), sent[1].GetRawText());
+    }
+
+    [Fact]
+    public async Task A_failed_print_commits_nothing()
+    {
+        var output = new Recorder(events, fail: true); using var error = new StringWriter();
+        var code = await Run(Host(Served(Page)), output, error, "--session-id", Session);
+        Assert.Equal(InboxReadCommand.Exit.PrintFailed, code);
+        Assert.DoesNotContain("inbox.commit", events);
+        Assert.DoesNotContain("SECRET-BODY", error.ToString());
+    }
+
+    // The runtime's console stream reports a write to a closed pipe as success (EPIPE, ERROR_NO_DATA), so a page
+    // nobody received would be committed. The redirected writer must surface it.
+    [Fact, Trait("Category", "Network")]
+    public async Task A_page_written_to_a_pipe_whose_reader_closed_is_a_print_failure_and_commits_nothing()
+    {
+        using var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
+        pipe.DisposeLocalCopyOfClientHandle();
+        using var output = InboxReadCommand.Redirected(pipe.SafePipeHandle.DangerousGetHandle()); using var error = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+        Assert.DoesNotContain("inbox.commit", events);
+    }
+
+    [Fact, Trait("Category", "Network")]
+    public async Task A_page_written_to_an_open_pipe_arrives_exactly_then_is_committed()
+    {
+        var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var reader = new AnonymousPipeClientStream(PipeDirection.In, pipe.ClientSafePipeHandle);
+        using var error = new StringWriter();
+        using (pipe)
+        {
+            using var output = InboxReadCommand.Redirected(pipe.SafePipeHandle.DangerousGetHandle());
+            var read = new StreamReader(reader, new UTF8Encoding(false), false).ReadToEndAsync();
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+            pipe.Dispose();
+            Assert.Equal(Page + Environment.NewLine, await read);
+        }
+        Assert.Contains("inbox.commit", events);
+    }
+
+    // Without a usable stdout handle Console.Out is a null writer that reports success, so a page nobody saw was committed.
+    [Theory, InlineData(0), InlineData(-1)]
+    public async Task A_redirected_stdout_without_a_usable_handle_is_a_print_failure_and_commits_nothing(int handle)
+    {
+        using var error = new StringWriter();
+        var output = InboxReadCommand.Stdout(redirected: true, handle);
+        Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Run(Host(Served(Page)), output, error, "--session-id", Session));
+        Assert.DoesNotContain("inbox.commit", events);
+    }
+
+    [Theory]
+    [InlineData("No unread messages.\n\nend page=" + Token + " through=m0 more=false", InboxReadCommand.Exit.Empty)]
+    [InlineData("No unread messages.\n\nexpired from=agent-a count=3\nend page=" + Token + " through=m4 more=false", InboxReadCommand.Exit.Expired)]
+    public async Task An_empty_or_expired_only_page_has_its_own_exit_code_and_is_still_committed(string text, int expected)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(expected, await Run(Host(Served(text)), output, error, "--session-id", Session));
+        Assert.Contains("inbox.commit", events);
+    }
+
+    [Theory]
+    [InlineData("unavailable", InboxReadCommand.Exit.Unavailable)]
+    [InlineData("request", InboxReadCommand.Exit.Request)]
+    [InlineData("session-mismatch", InboxReadCommand.Exit.SessionMismatch)]
+    [InlineData("ancestry-unreadable", InboxReadCommand.Exit.AncestryUnreadable)]
+    [InlineData("ancestry-ambiguous", InboxReadCommand.Exit.AncestryAmbiguous)]
+    [InlineData("through", InboxReadCommand.Exit.Through)]
+    [InlineData("uncertain", InboxReadCommand.Exit.StoreDamaged)]
+    [InlineData("pageBudget", InboxReadCommand.Exit.PageBudget)]
+    [InlineData("page", InboxReadCommand.Exit.Page)]
+    [InlineData("from a newer host", InboxReadCommand.Exit.Refused)]
+    public async Task Each_refusal_has_its_own_exit_code_prints_no_page_and_commits_nothing(string reason, int expected)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(expected, await Run(Host(Json(new { refused = reason })), output, error, "--session-id", Session));
+        Assert.Empty(output.ToString());
+        Assert.DoesNotContain("inbox.commit", events);
+        Assert.StartsWith("inbox read: refused", error.ToString());
+        Assert.DoesNotContain("newer host", error.ToString());
+    }
+
+    [Fact]
+    public async Task A_host_that_cannot_be_reached_or_answers_badly_is_unavailable_and_its_text_is_not_echoed()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Task<JsonElement> Throws(string op, object? data) => throw new IOException("SECRET-BODY");
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run(Throws, output, error, "--session-id", Session));
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run(Host(Json(new { text = "SECRET-BODY" })), output, error, "--session-id", Session));
+        Assert.Empty(output.ToString());
+        Assert.DoesNotContain("SECRET-BODY", error.ToString());
+        Assert.DoesNotContain("inbox.commit", events);
+    }
+
+    [Fact]
+    public async Task A_page_replay_prints_the_page_and_never_commits()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Ok, await Run(Host(Served(Page)), output, error, "--session-id", Session, "--page", "last"));
+        Assert.Equal(Page + Environment.NewLine, output.ToString());
+        Assert.Equal(Json(new { session = Session, page = "last" }).GetRawText(), sent[0].GetRawText());
+        Assert.DoesNotContain("inbox.commit", events);
+    }
+
+    [Theory, InlineData("page"), InlineData("throw")]
+    public async Task A_commit_that_is_refused_or_loses_its_reply_is_reported_as_unconfirmed(string failure)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var host = Host(Served(Page), Json(new { refused = "page" }));
+        Func<string, object?, Task<JsonElement>> lost = (op, data) => op == "inbox.commit" ? throw new IOException("SECRET-BODY") : host(op, data);
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Run(failure == "page" ? host : lost, output, error, "--session-id", Session));
+        Assert.Equal(Page + Environment.NewLine, output.ToString());
+        Assert.Contains("not confirmed", error.ToString());
+        Assert.DoesNotContain("SECRET-BODY", error.ToString());
+    }
+
+    [Theory]
+    [InlineData]
+    [InlineData("--session-id")]
+    [InlineData("--session-id", "")]
+    [InlineData("--session-id", Session, "--through", "m2", "--page", "last")]
+    [InlineData("--session-id", Session, "--session-id", Session)]
+    [InlineData("--session-id", Session, "--json")]
+    public async Task A_bad_command_line_is_a_usage_error_and_reaches_no_host(params string[] options)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(2, await Run(Host(Served(Page)), output, error, options));
+        Assert.Empty(events);
+        Assert.StartsWith("usage: ", error.ToString());
+    }
+
+    // A 66,000-character value once passed parsing, overflowed the pipe frame and crashed the CLI.
+    [Theory, InlineData("--session-id"), InlineData("--through"), InlineData("--page")]
+    public async Task An_oversized_option_value_is_a_usage_error_and_reaches_no_host(string option)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        string[] options = option == "--session-id" ? [option, new string('s', 66_000)] : ["--session-id", Session, option, new string('m', 66_000)];
+        Assert.Equal(InboxReadCommand.Exit.Usage, await Run(Host(Served(Page)), output, error, options));
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public async Task A_request_too_large_for_the_pipe_is_unavailable_rather_than_a_crash()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Task<JsonElement> TooLarge(string op, object? data) => throw new MessageTooLargeException(66_000);
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run(TooLarge, output, error, "--session-id", Session));
+        var host = Host(Served(Page));
+        Func<string, object?, Task<JsonElement>> commitTooLarge = (op, data) => op == "inbox.commit" ? throw new MessageTooLargeException(66_000) : host(op, data);
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Run(commitTooLarge, output, error, "--session-id", Session));
+    }
+
+    [Fact]
+    public async Task A_socket_path_too_long_to_connect_is_unavailable_rather_than_a_crash()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var code = await InboxReadCommand.RunAsync(["inbox", "read", "--session-id", Session], Path.GetTempPath(), output, error,
+            _ => throw new ArgumentOutOfRangeException("path", "SECRET-BODY"));
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, code);
+        Assert.DoesNotContain("SECRET-BODY", error.ToString());
+    }
+}

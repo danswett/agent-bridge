@@ -139,6 +139,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
             if (!string.IsNullOrEmpty(a.Turn))
             {
                 var current = Held(a.Turn);
+                current = current with { Kind = a.Kind ?? current.Kind };
                 if (current.Prompt is null && !string.IsNullOrEmpty(a.UserMessage))
                 {
                     current = current with { Prompt = new HistoryPrompt { Text = a.UserMessage, From = a.UserMessageFrom, Label = a.UserMessageLabel } };
