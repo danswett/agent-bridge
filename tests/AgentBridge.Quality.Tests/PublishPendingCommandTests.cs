@@ -1,10 +1,44 @@
 using System.Globalization;
 using System.Text.Json;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
 public sealed class PublishPendingCommandTests
 {
+    [Fact]
+    public void Workflow_builds_and_invokes_the_native_publisher_without_a_PowerShell_shell()
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory),
+            ".github", "workflows", "publish-pending.yml"))));
+        var job = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])["pending"];
+        var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
+        var invoke = steps[^1];
+        Assert.Equal("bash", invoke["shell"].ToString());
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\"",
+            invoke["run"].ToString());
+        var env = (YamlMappingNode)invoke["env"];
+        Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
+        Assert.Equal("${{ github.repository }}", env["REPOSITORY"].ToString());
+        var build = Array.FindIndex(steps, s => s.Children.TryGetValue("run", out var run) &&
+            run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release -m:1");
+        var setup = Array.FindIndex(steps, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/setup-dotnet@", StringComparison.Ordinal));
+        Assert.True(setup >= 0 && setup < build && build < steps.Length - 1);
+        Assert.Equal("10.0.x", ((YamlMappingNode)steps[setup]["with"])["dotnet-version"].ToString());
+        foreach (var step in steps)
+        {
+            Assert.False(step.Children.ContainsKey("continue-on-error"));
+            if (step.Children.TryGetValue("shell", out var shell)) Assert.Equal("bash", shell.ToString());
+            if (step.Children.TryGetValue("run", out var run))
+            {
+                Assert.StartsWith("dotnet ", run.ToString(), StringComparison.Ordinal);
+                Assert.DoesNotContain(".ps1", run.ToString(), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
     const string Sha = "abcdef0123456789abcdef0123456789abcdef01";
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-01T12:00:00-08:00", CultureInfo.InvariantCulture);
     static string Run(long number = 20, string status = "completed", int attempt = 1, double hours = 1) =>
