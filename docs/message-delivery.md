@@ -55,7 +55,10 @@ once for that batch. A refused HA send cancels its own generation. Delayed box w
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
-an additional arm before replacing driver state. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
+an additional arm before replacing driver state. HA card and box paths report that refusal locally,
+without blocking replies to other sessions. Refused delivery results cancel their captured expectation
+even if a paused connector could not republish the session's card. Each fresh prompt is normalized once
+for exact and attachment-ambiguity comparisons. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
 and client history reloads within the host's bounded in-memory history. A host restart loses them.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;
 recovered journal-only lane payloads still do not acquire verified-principal attribution (see above).

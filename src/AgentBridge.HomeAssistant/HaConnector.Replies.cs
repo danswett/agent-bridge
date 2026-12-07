@@ -280,6 +280,11 @@ public sealed partial class HaConnector
             lock (gate) { p = published.TryGetValue(done.SessionId, out var found) ? found : null; }
             if (p is not null) { await ReplyDoneAsync(p, done, now, ct); }
             else if (done.Result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed) { DeleteImages(done.Images); }
+            else
+            {
+                done.Drive.CompleteReply(done.Generation, null);
+                log($"Home Assistant connector reply to {done.SessionId[..Math.Min(8, done.SessionId.Length)]} not sent: {done.Result.Outcome}");
+            }
             // Only once said: a pass that fails part-way says it again rather than not at all.
             replies.TryDequeue(out _);
             underWay.TryRemove(new KeyValuePair<string, long>(done.SessionId, done.Delivery));
@@ -527,7 +532,10 @@ public sealed partial class HaConnector
         // Each said before the publish is marked used: if saying it fails, the next pass reads the
         // same publish again rather than finding it used with nothing done.
         var drive = p.Drive;
-        var generation = usable ? drive.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), agentPrincipal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text) : 0;
+        var armed = usable ? await ArmReplyAsync(p, attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), ct,
+            principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text, rid: rid, sender: sender) : 0;
+        if (armed is null) { p.Reply.Handle(stamp); return CardRead.Taken; }
+        var generation = armed.Value;
         if (!usable || images.Count + files.Count != requested)
         {
             if (usable) { drive.CompleteReply(generation, null); }
@@ -594,6 +602,19 @@ public sealed partial class HaConnector
 
     static (ReplyResult, bool) Failure(string why) => (new ReplyResult(AnswerOutcome.Refused, why), true);
 
+    async Task<long?> ArmReplyAsync(Published p, string by, DateTimeOffset now, CancellationToken ct,
+        string? principal = null, string? words = null, bool wordsToCome = false, string? rid = null, string? sender = null)
+    {
+        try { return p.Drive.ArmDriver(by, now, principal, words, wordsToCome); }
+        catch (PromptAttributionCapacityException e)
+        {
+            if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
+            await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = e.Message }, ct);
+            log($"Home Assistant connector refused a reply to {p.SessionId[..Math.Min(8, p.SessionId.Length)]}: attribution capacity");
+            return null;
+        }
+    }
+
     // Send-DaemonReplyBoxText: a new press of Send, with the reply box's words.
     async Task BoxReplyAsync(string sessionId, Published p, DateTimeOffset now, CancellationToken ct)
     {
@@ -603,7 +624,10 @@ public sealed partial class HaConnector
         // The arm as it was before this press, which arming for it replaces.
         var drive = p.Drive;
         var before = drive.Save();
-        var generation = first ? drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : drive.Generation;
+        var armed = first ? await ArmReplyAsync(p, DriverOf(press.Snapshot?.UserId), now, ct,
+            PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : drive.Generation;
+        if (armed is null) { p.Reply.HandledPress = press.Value; p.Reply.PendingPress = null; return; }
+        var generation = armed.Value;
         var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
         if (box.Kind == "unknown" && box.Snapshot is null) { return; }
         // The tap on Send is what commits the box, so the press usually arrives first: give its
@@ -651,7 +675,12 @@ public sealed partial class HaConnector
         var text = box.Value;
         // A press that waited for its words is armed again now: something else (an agent's
         // publish, say) may have armed the next turn meanwhile, and these words are the press's.
-        if (!first) { generation = drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
+        if (!first)
+        {
+            armed = await ArmReplyAsync(p, DriverOf(press.Snapshot?.UserId), now, ct, PrincipalOf(press.Snapshot?.UserId), words: text);
+            if (armed is null) { p.Reply.HandledPress = press.Value; p.Reply.PendingPress = null; return; }
+            generation = armed.Value;
+        }
         else if (text is { } words) { drive.Expect(words, generation); }
         try { await TransientAsync(p, "Sending...", [], ct); }
         catch { drive.CompleteReply(generation, null); throw; }

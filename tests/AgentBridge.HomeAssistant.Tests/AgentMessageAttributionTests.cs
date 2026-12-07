@@ -23,6 +23,102 @@ public sealed class AgentMessageAttributionTests
     public Task Host_armed_reply_history_reload_keeps_the_sender_after_the_driver_and_prompt_change() =>
         AssertReply(false, historyReload: true);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_full_attribution_queue_refuses_only_that_reply_and_keeps_serving_other_sessions(bool box)
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var other = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        var otherEvents = f.CopilotSession(other, 101);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        Fixture.Append(otherEvents, Copilot.User("Another task", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        f.Processes.Run(AgentKind.Copilot, 101);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        var replies = new List<HaReply>();
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers,
+            AgentUserIds = ["agent-user"], FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => null, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: (reply, _) => { replies.Add(reply); return Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)); });
+        await connector.TickAsync();
+        for (var i = 0; i < HistoryLimits.Kept; i++) { drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Agent", "pending " + i, "Agent"); }
+        var generation = drivers.For(id).Generation;
+        var node = HaContract.NodeId(id);
+        if (box)
+        {
+            ha.Type(SessionEntities.Reply(node), "refused");
+            connector.Observe(ha.Press(SessionEntities.Submit(node), "agent-user"));
+        }
+        else { connector.Observe(ha.SendFromCard(node, "refused", driver: "agent", rid: "full")); }
+        connector.Observe(ha.SendFromCard(HaContract.NodeId(other), "still served", driver: "agent"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        Assert.Equal(other, Assert.Single(replies).SessionId);
+        Assert.Equal(generation, drivers.For(id).Generation);
+        Assert.Contains(ha.To(HaContract.Topics(node).ActivityState), p => p.Payload == "Reply NOT sent");
+        Assert.Contains(ha.To(HaContract.Topics(node).ActivityAttributes), p => p.Payload.Contains("Too many pending agent prompt attributions", StringComparison.Ordinal));
+        if (!box)
+        {
+            Assert.Contains(ha.To(HaContract.Topics(node).ActivityAttributes),
+                p => p.Payload.Contains("\"outcome\":\"refused\"", StringComparison.Ordinal));
+        }
+        await connector.TickAsync();
+        Assert.Single(ha.To(HaContract.Topics(node).ActivityState), p => p.Payload == "Reply NOT sent");
+    }
+
+    [Fact]
+    public async Task A_refused_reply_without_a_republished_card_cancels_only_its_original_expectation()
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        string? daemon = null;
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers,
+            FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => daemon, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: (_, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "no keys sent")));
+        await connector.TickAsync();
+        var node = HaContract.NodeId(id);
+        connector.Observe(ha.SendFromCard(node, "not sent", driver: "agent"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Newer", "newer send", "Newer");
+        daemon = "fixture daemon";
+        await connector.TickAsync();
+        daemon = null;
+        ha.PublishFailsFor = (topic, _) => topic == HaContract.DiscoveryTopic("sensor", node, "status");
+        await connector.TickAsync();
+        ha.PublishFailsFor = null;
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        Fixture.Append(events, Copilot.User("not sent", 10), Copilot.User("newer send", 11));
+        await source.RefreshAsync();
+        var history = await source.HistoryAsync(id, null, 20);
+        Assert.Null(history.Turns![1].Prompt!.From);
+        Assert.Equal((UserMessageFrom.Agent, "Newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
+    }
+
     static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false)
     {
         using var f = new Fixture();

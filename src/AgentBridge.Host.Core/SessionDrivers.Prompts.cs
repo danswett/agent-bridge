@@ -4,6 +4,8 @@ namespace AgentBridge.Host.Core;
 
 internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? From);
 
+public sealed class PromptAttributionCapacityException() : InvalidOperationException("Too many pending agent prompt attributions") { }
+
 public sealed partial class SessionDriver
 {
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
@@ -19,7 +21,7 @@ public sealed partial class SessionDriver
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
         expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
-        if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
+        if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new PromptAttributionCapacityException(); }
         expectedPrompts.Add(new(nextGeneration, now, words, label));
     }
 
@@ -44,7 +46,8 @@ public sealed partial class SessionDriver
             expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
             // Discarded evidence may have consumed any pending send; do not guess which one.
             if (discarded) { expectedPrompts.Clear(); }
-            var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
+            var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn))
+                .Select(p => p with { Text = Collapse(p.Text) }).ToArray();
             var attributed = new List<(string, string?)>();
             if (discarded || (expected is not null && openingPrompt is null))
             {
@@ -54,13 +57,13 @@ public sealed partial class SessionDriver
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false)).ToArray();
+                var matches = fresh.Where(p => MatchesNormalized(group.Key, p.Text)).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Identical agent/owner words in one read cannot be assigned safely.
                 // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
                 if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1)
+                    && groups.Count(g => MatchesNormalized(g.Key, matches[0].Text)) == 1)
                 {
                     var match = matches[0];
                     if (match.From is null or UserMessageFrom.Agent)

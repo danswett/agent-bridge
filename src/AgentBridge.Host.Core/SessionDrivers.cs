@@ -386,16 +386,18 @@ public sealed partial class SessionDriver
     static bool Matches(string words, string? shown, bool truncated = true)
     {
         if (shown is null) { return false; }
-        // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
         var said = Collapse(shown);
-        if (said == words) { return true; }
-        // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
-        if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }
+        if (MatchesNormalized(words, said)) { return true; }
         // Cut to its limit, the shown prompt is the start of what was sent.
         return truncated && System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
     }
+
+    // A reply may itself begin with "@README.md" or "[Image #1]": match it whole first,
+    // then strip only complete attachments that delivery put before it.
+    static bool MatchesNormalized(string words, string said) => said == words
+        || (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)]));
 
     [GeneratedRegex(@"^(?:@\S+|(?:\[Image #\d+\])+)(?: (?:@\S+|(?:\[Image #\d+\])+))*$")]
     private static partial Regex Attachments();
