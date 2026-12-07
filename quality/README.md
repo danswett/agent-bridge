@@ -1452,7 +1452,8 @@ the existing three-stage self-test/join activation is not implemented by A3a.
 **A3b: additive x64 installer/signing preparation.** The same uncalled workflow
 now binds installer hashes/notices to the verified SHA, FAST version and producing
 FULL run before installation. Channel, architecture, installed distribution and
-strict startup checks are preserved; only named, validated diagnostic text uploads.
+strict startup checks are preserved; the shared sanitizer rebuilds only failure/exit
+status, failed-check count and result-presence evidence for hosted diagnostic uploads.
 Only the separate opt-in `APP_SIGNING` job enters the signing environment and gets
 OIDC authority; it repacks the same-run published folder without building/running
 the app, requires timestamped publisher signatures and uploads a separate artifact.

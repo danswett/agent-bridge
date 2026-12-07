@@ -35,9 +35,47 @@ $execute = $installer.IndexOf('Start-Process $setup')
 Assert ($verify -ge 0 -and $execute -gt $verify) 'verifies provenance before execution'
 foreach ($required in '-Commit $env:TESTED -RunId $env:GITHUB_RUN_ID', 'Get-PeMachine',
     'Write-AppDistributionEvidence', 'app-self-test.ps1', 'app-self-test-cause --evidence',
-    'Binary diagnostic input refused', 'ReparsePoint', 'public-installed-selftest') {
+    'public-installed-selftest') {
     Assert ($installer.Contains($required)) "preserves installer check: $required"
 }
+$stage = [regex]::Match($installer, '(?ms)^        id: installed-selftest-text\r?\n.*?(?=^      -|\z)').Value
+$command = [regex]::Match($stage, '(?m)^        run: (?<command>[^\r\n]+)').Groups['command'].Value
+if ($command -eq '|') {
+    $command = [regex]::Match($stage, '(?ms)^        run: \|\r?\n(?<command>.*)').Groups['command'].Value -replace '(?m)^          ', ''
+}
+Assert (-not [string]::IsNullOrWhiteSpace($command)) 'installed diagnostic staging exists'
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "app-full-diagnostics-$([guid]::NewGuid().ToString('N'))"
+$savedTemp = $env:RUNNER_TEMP
+New-Item -ItemType Directory -Path "$scratch/selftest/installed" -Force | Out-Null
+Push-Location (Split-Path $PSScriptRoot -Parent)
+try {
+    $env:RUNNER_TEMP = $scratch
+    '{"failed":true,"exitCode":1,"failedChecks":["PRIVATE-DIAGNOSTIC"],"stderr":"PRIVATE-DIAGNOSTIC"}' |
+        Set-Content -LiteralPath "$scratch/selftest/installed/app-exit-cause.json"
+    foreach ($name in 'result.json', 'distribution-evidence.json') {
+        '{"message":"PRIVATE-DIAGNOSTIC"}' | Set-Content -LiteralPath "$scratch/selftest/installed/$name"
+    }
+    foreach ($name in 'app.stderr.log', 'app.log', 'setup.log', 'app-crash-analysis.txt') {
+        'PRIVATE-DIAGNOSTIC' | Set-Content -LiteralPath "$scratch/selftest/installed/$name"
+    }
+    '{"path":"PRIVATE-DIAGNOSTIC"}' | Set-Content -LiteralPath "$scratch/selftest/installer-input.json"
+    $global:LASTEXITCODE = 0
+    $said = @(& ([scriptblock]::Create($command)) 6>&1) -join "`n"
+    Assert ($LASTEXITCODE -eq 0) 'valid installed evidence stages successfully'
+    $files = @(Get-ChildItem -LiteralPath "$scratch/public-installed-selftest" -File -Recurse)
+    $public = @($files | ForEach-Object { $_.Name; Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+    Assert ("$public`n$said" -notmatch 'PRIVATE-DIAGNOSTIC') 'public installed diagnostics never expose raw JSON or logs'
+    Assert ($files.Count -eq 1 -and $files[0].Name -eq 'attempt-1.json') 'only rebuilt installed evidence is published'
+    $summary = Get-Content -LiteralPath $files[0].FullName -Raw | ConvertFrom-Json -AsHashtable
+    Assert ($summary.Count -eq 4 -and $summary.failed -eq $true -and $summary.exitCode -eq 1 -and
+        $summary.failedCheckCount -eq 1 -and $summary.resultPresent -eq $true) 'retains typed installed failure evidence'
+} finally {
+    $env:RUNNER_TEMP = $savedTemp
+    Pop-Location
+    Remove-Item -LiteralPath $scratch -Recurse -Force
+}
+Assert ($installer.Contains('./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"')) 'uses shared installed diagnostic sanitizer'
+Assert ($installer.Contains("if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'")) 'publishes only successful hosted diagnostic staging'
 Assert (-not $installer.Contains('test-app-self-test-cause.ps1')) 'does not call the retired installed-process evidence script'
 $build = $installer.IndexOf('run: dotnet build tools/AgentBridge.Quality -c Release')
 $judge = $installer.IndexOf(' app-self-test-cause --evidence ')
