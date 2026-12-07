@@ -21,8 +21,11 @@ sealed class MergeRuleConfig
     public List<string> IgnoreWorkflows { get; set; } = [];
     public MainGreenConfig MainGreen { get; set; } = new();
     public Arm64WaiverConfig? Arm64Waiver { get; set; }
+    public CodexWaiverConfig? CodexWaiver { get; set; }
     public CopilotWaiverConfig CopilotWaiver { get; set; } = new();
     public List<string> SensitivePaths { get; set; } = [];
+    public SizeCapConfig? SizeCap { get; set; }
+    public OutcomeGuardConfig? OutcomeGuard { get; set; }
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -66,6 +69,8 @@ sealed class MergeRuleConfig
         if (config.MainGreen.InfraSteps.Any(p => string.IsNullOrWhiteSpace(p.Key)
             || p.Value is null || p.Value.Count == 0 || p.Value.Any(string.IsNullOrWhiteSpace)))
             missing.Add("valid main_green.infra_steps");
+        if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
+            missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
         // With nowhere to read the second review from, one review would stand in for two on a
         // sensitive change, so the config refuses to load rather than guess.
@@ -73,10 +78,13 @@ sealed class MergeRuleConfig
             missing.Add("copilot_waiver.second_review");
         if (missing.Count > 0)
             throw new FormatException($"quality/merge-rule.yml has no {string.Join(", ", missing)}.");
-        if (config.Arm64Waiver is { } arm64 && (arm64.Switch != "ARM64_WAIVER" || arm64.Until == default
-            || arm64.Jobs is null || arm64.Jobs.Count != 3 || arm64.Jobs.Distinct(StringComparer.Ordinal).Count() != 3
+        if (config.Arm64Waiver is { } arm64 && (arm64.Jobs is null || arm64.Jobs.Count != 3 || arm64.Jobs.Distinct(StringComparer.Ordinal).Count() != 3
             || !arm64.Jobs.All(name => arm64.Allows(name, "failure"))))
-            throw new FormatException("arm64_waiver needs ARM64_WAIVER, an expiry and exactly the three arm64 jobs.");
+            throw new FormatException("arm64_waiver needs exactly the three arm64 jobs.");
+        if (config.CodexWaiver is { } codex && (codex.Switch != "CODEX_WAIVER" || string.IsNullOrEmpty(codex.Description) || codex.Description != codex.Description.Trim()))
+            throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
+        config.SizeCap?.Validate();
+        config.OutcomeGuard?.Validate();
         return config;
     }
 
@@ -111,19 +119,31 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
+    /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
+    public string? RelianceRecordFrom { get; set; }
 }
 
 sealed class Arm64WaiverConfig
 {
     public List<string> Jobs { get; set; } = [];
-    public DateTimeOffset Until { get; set; }
-    public string Switch { get; set; } = "";
 
-    public bool Active(DateTimeOffset now, string? value) => Switch == "ARM64_WAIVER" && value == "on" && now < Until;
+    // Permanent (owner, Nov 22, #2454): Arm64 jobs run and report but never gate. Exact names only.
+    public bool Active() => true;
 
     public bool Allows(string name, string? conclusion) => conclusion == "failure"
         && (name is "app (win-arm64)" or "app-installer (win-arm64)" or "product (windows-11-arm)")
         && Jobs is not null && Jobs.Contains(name, StringComparer.Ordinal);
+}
+
+/// <summary>
+/// Owner decision (#2454, Nov 22): while Codex is down, a second receipt (independent-review-2) whose description is exactly
+/// <see cref="Description"/> stands in for the second model family, next to a clean first receipt that names one, and only while the
+/// repository variable <see cref="Switch"/> is exactly "on" (unset: off). It never stands in for the first receipt. Revert when Codex returns.
+/// </summary>
+sealed class CodexWaiverConfig
+{
+    public string Switch { get; set; } = "";
+    public string Description { get; set; } = "";
 }
 
 /// <summary>
@@ -153,6 +173,10 @@ sealed class CopilotWaiverConfig
 sealed record MainFact(string State, string Reason)
 {
     public IReadOnlyList<string> Alerts { get; init; } = [];
+
+    /// <summary>An error that should pass on its own (a rate limit, a 5xx, a timeout); not part of the generation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Transient { get; init; }
 }
 
 /// <summary>A commit status on the head: GitHub keeps every one posted, newest last by time.</summary>
@@ -167,8 +191,11 @@ sealed record ReviewFact(string Author, bool IsBot, string State, string? Commit
 /// <summary>A workflow run's or check run's progress, in GraphQL's words (COMPLETED, SUCCESS...).</summary>
 sealed record RunFact(string Status, string? Conclusion);
 
-/// <summary>A check run or status on the head: success, pending or failure, and GitHub's word for it.</summary>
-sealed record CheckFact(string Name, string State, string? Detail, long? WaivedRunId = null);
+/// <summary>
+/// A check run or status on the head: success, pending or failure, and GitHub's word for it.
+/// <c>PostMerge</c>: a post-merge tier job that hasn't passed, counted as success but shown.
+/// </summary>
+sealed record CheckFact(string Name, string State, string? Detail, long? WaivedRunId = null, bool PostMerge = false);
 
 sealed record PullRequestFacts(
     int Number,
@@ -185,6 +212,9 @@ sealed record PullRequestFacts(
     RunFact? CodeQlCheck)
 {
     public string Title { get; init; } = "";
+    /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
+    public string Body { get; init; } = "";
+    public long? Whole { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
     public IReadOnlyList<CheckFact> Checks { get; init; } = [];
@@ -197,6 +227,9 @@ sealed record PullRequestFacts(
 
     /// <summary>False when the pull request has more labels than were read: a hold could be among the rest.</summary>
     public bool LabelsComplete { get; init; } = true;
+
+    /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
+    public bool CodexWaiverOn { get; init; }
 }
 
 /// <summary>The `merge-rule` status to post: success, pending, failure or error, and why.</summary>
@@ -280,6 +313,12 @@ static class MergeRule
         var receipt = LatestReceipt(config, pr, config.IndependentReview.Context);
 
         var sensitive = pr.FullyRead ? SensitiveFiles(config, pr.Files) : [];
+        var size = pr.FullyRead && config.SizeCap is { } cap
+            ? cap.Evaluate(pr, sensitive.Count > 0) : default;
+        if (size.Failure is not null)
+            failures.Add(size.Failure);
+        if (pr.FullyRead && config.OutcomeGuard?.Evaluate(pr) is { } outcome)
+            failures.Add(outcome);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
         // A file list GitHub cut short could hide a sensitive file, so it counts as one.
@@ -299,7 +338,13 @@ static class MergeRule
         // A reviewer's failure in the second context blocks below whatever else is on the head
         // (sr-962b).
         var second = LatestReceipt(config, pr, config.CopilotWaiver.SecondReview);
-        var families = needsSecond && receipt is not null && second is not null && DifferentFamilies(receipt.Description, second.Description);
+        var realFamilies = needsSecond && receipt is not null && second is not null && DifferentFamilies(receipt.Description, second.Description);
+        // The owner waiver (codex_waiver): the whole, case-sensitive description of a successful second receipt from an allowed poster, next to a
+        // successful first receipt that names a model family; it never stands in for the first. Off unless the switch is on.
+        var ownerWaived = needsSecond && pr.CodexWaiverOn && config.CodexWaiver is { } owner && !realFamilies
+            && receipt is { State: "success" } && ModelFamily.IsMatch(receipt.Description ?? "")
+            && second is { State: "success" } && string.Equals(second.Description, owner.Description, StringComparison.Ordinal);
+        var families = realFamilies || ownerWaived;
         // Copilot never replaces the first receipt; it only stands in for the second.
         var waived = receipt?.State == "success"
             && (!needsSecond || copilot || (second?.State == "success" && families));
@@ -366,13 +411,27 @@ static class MergeRule
         var reasons = failures.Concat(pending).ToList();
         var state = failures.Count > 0 ? (mainBlocks && main.State == "error" ? "error" : "failure") : pending.Count > 0 ? "pending" : "success";
         var description = state == "success"
-            ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? "Two model families' reviews on file" : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main tests-only bypass used" : "")}"
+            ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main tests-only bypass used" : "")}"
             : Capitalize(string.Join("; ", reasons));
+        if (size.Failure is not null)
+            description = $"{(mainBlocks ? $"{config.Base} {main.State}; " : "")}{(pr.IsDraft ? "draft; " : "")}"
+                + $"{(!pr.LabelsComplete || pr.Labels.Any(l => config.HoldLabels.Contains(l, StringComparer.OrdinalIgnoreCase)) ? "held; " : "")}"
+                + Capitalize(size.Failure);
+        if (size.Note is not null)
+        {
+            if (state == "success")
+                description = $"{size.Note}; {description}";
+            reasons.Add(size.Note);
+        }
         // Blocking reasons first: alerts are informational, and the 140-character cut must never
         // drop a hold. The detailed log names every alert.
         if (main.Alerts.Count > 0)
             description += $"; {main.Alerts[0]}{More(main.Alerts.Count)}";
         reasons.AddRange(main.Alerts);
+        var later = pr.Checks.Where(c => c.PostMerge).Select(c => $"post-merge, not counted: {c.Name} {c.Detail ?? "pending"}").ToList();
+        if (later.Count > 0)
+            description += $"; {later[0]}{More(later.Count)}";
+        reasons.AddRange(later);
         return new MergeVerdict(state, Truncate(Printable(description)), reasons, sensitive);
     }
 

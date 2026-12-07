@@ -83,6 +83,7 @@ with the wrong type):
 | `HelloResult` | `protocol` | |
 | `MachineInfo` | `id` | |
 | `Session` | `id`, `machine` | |
+| `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
@@ -107,6 +108,7 @@ with the wrong type):
 | `ResumableSession` | `id`, `launcher` | |
 | `RestoreSession`, `RestoreRunSession` | `id` | |
 | `LaunchDefaults`, `LaunchedWith` | | `permissions` |
+| `LaunchRequest`, `LaunchedWith` | | `mcpProfiles` (whole) |
 | `LaunchedTransfer` | `from` | |
 | `TrustQuestion` | | `id`, `agent`, `kind`, `folder`, `root`, `rootNote`, `warning`, `answerable` |
 | `SignedCommand` ([v1-transfer.md](v1-transfer.md)) | | `body`, `by`, `mac` |
@@ -267,7 +269,7 @@ Request `data`: `{}`, or `{ "changes": true }` to be told when what hello says c
 ```json
 {
   "protocol": 1,
-  "machine": { "id": "53d1997f…", "name": "DSWETT-DEV-VM1", "os": "windows", "hostVersion": "0.1.0" },
+  "machine": { "id": "53d1997f…", "name": "Laptop", "os": "windows", "hostVersion": "0.1.0" },
   "capabilities": ["sessions.read"]
 }
 ```
@@ -319,8 +321,10 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.blob` | `attachment.start` takes a `blob`: files over 256 KiB, up to 100 MiB, through the relay's blob store ([Large files](#large-files-through-the-blob-store)). Offered with `sessions.attach` on a channel through a relay, while the host is connected to one that has a blob store. Without it a client keeps to 256 KiB |
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
+| `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
+| `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. The host acts on a `clear` only through the relay, as the guarded clear of #804. |
 | `push` | `push.subscribe`, `push.unsubscribe`, `push.list`: Web Push notifications of questions, finished turns and sessions that need sign-in ([Notifications](#notifications)). Left out by a host whose `push.enabled` is off ([host-config.md](../host-config.md)): it then fails `push.subscribe` saying it doesn't send notifications, removes nothing on `push.unsubscribe` and lists no devices |
 | `usage` | `usage.get`, `usage.subscribe`: how much of each agent's allowance is gone ([v1-usage.md](v1-usage.md)) |
 | `usage.shared` | `usage.get` and `usage.subscribe` take `{ "shared": true }` and add the readings this host keeps from the account's other machines, each with `readBy` ([v1-usage.md](v1-usage.md#shared-readings)). Without asking, a client gets the host's own report as before |
@@ -350,6 +354,48 @@ consistent list uses `sessions.subscribe`.
 
 Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
+
+With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
+It describes the host lane's authenticated pending journal records with loaded payloads,
+not the agent terminal's own queue. Agent callers on the local pipe are refused this content-bearing read.
+With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
+request it; `service` (including the HA connector) and `host` roles are refused.
+With enforcement off (legacy mode), every relay peer can request it.
+Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
+`queue` has `available`, `durable`, `count`, `messages`, `truncated` and optional `next`.
+`durable: true` means every pending entry has protected recoverable payload evidence
+and the journal is certain. Memory-only offers or pending journal records without
+loaded authenticated payloads make it false; those unavailable payloads are excluded
+from `count` and `messages`. Normal lane startup
+recovers eligible never-handed-off entries after a host restart; reads do not initiate recovery.
+Unavailable means the lane is disabled or not yet built; its zero count is not
+proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
+Messages carry `request`, `sender` (the envelope's display provenance, not verified
+identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+`sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
+first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
+at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
+recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
+Urgent entries use delivery precedence, then queueable FIFO.
+At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
+pending count. Send optional `queueCursor` from `next` to continue; `truncated`
+means more entries follow. Cursors are opaque and bound to the session and pending
+order/priority snapshot. Invalid or stale cursors fail the request; restart without
+a cursor when the queue changes. There is no retained paging snapshot. The host reserves space
+for this snapshot before fitting the other session fields to 40 KiB. A handoff
+removes the entry before typing; it is no longer pending, not proof of delivery.
+For one pending message only, send `queueRequest: "<request UUID>"` together with
+`include: "queue"` and without `queueCursor`. The result has one message with `text`
+(the complete normalized delivery body), no `next`, and `truncated: false`; `count`
+still describes the complete pending list. Missing/nonpending UUIDs and full text
+whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
+`queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
+Text is never included in queue pages, lists, subscriptions or ordinary gets.
+No actions or push updates are offered.
+An older host ignores `include`; absent `queue` means unsupported, not empty.
+Hosts predating paging/full-text ignore those options: clients must not infer completeness
+without `next`/`truncated`, or treat a preview without `text` as the full message.
+The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
 `subagents` in full: the [Subagent](#subagent) with its own `response` (at most 16 KiB, the end
@@ -400,10 +446,9 @@ evicting a live row or allowing an omitted session to resume: its process stays 
 `owner`, `pr` and `finished` carry explicit evidence:
 unknown is not confirmed none or false. Idle does not mean work-finished. Removal bypasses
 upsert coalescing and quiet-session holding once discovery drops a row; list/get and new
-subscriptions then exclude it. This slice retains missing rows while their agent's discovery
-is held, even with positive ended evidence. The
-[lifecycle child](https://github.com/danswett/agent-bridge/pull/3202) adds ended-over-hold
-removal. A discovery hold alone is not evidence that a session ended.
+subscriptions then exclude it. Missing rows are retained while their agent's discovery
+is held, but positive ended evidence removes a session immediately, even during a hold.
+A discovery hold alone is not evidence that a session ended.
 
 This cut emits `owner`, `pr` and `finished` as `{ "state": "unknown" }` on every
 host-bound row; discovering known values or confirmed none/false is out of scope.
@@ -506,7 +551,7 @@ to #597's 5,120-byte goal. The goal is **not met**: 5,035 bytes remain. The work
 JSON are unchanged. The test's budget drops from 14,500 to **11,200 bytes** (1,045 bytes, or
 10.3%, of margin). Negotiated handles lower the unchanged workload further to **9,606 bytes**
 (549 saved, 4,486 above the goal), still 53 patches and no whole upserts. The budget is now
-**10,600 bytes**, 994 bytes (10.3%) of margin. Snapshot maps and subscribe/focus requests are not counted; 5 KB is not met.
+**10,600 bytes**, 994 bytes (10.3%) of margin. #3581's per-reply `responseId` then raised the measured total to 10,983..11,012 bytes, so the budget is now **11,400 bytes**. Snapshot maps and subscribe/focus requests are not counted; 5 KB is not met.
 
 #### Resuming without a snapshot
 
@@ -634,21 +679,43 @@ resume guards: a previously known unreadable runtime (dated, or one the 250 limi
 holds its agent across passes and restarts, without supplying a row. A positively exited or replaced
 process releases that guard. Native discovery supersedes an ended registration only with a
 process born after its last update, the row staying listed until the successor replaces it.
+If either timestamp is unavailable, the native candidate is not admitted and its agent is
+held: removing the ended row must not allow a duplicate resume. The hold lasts until fresh
+evidence proves the successor, the registration changes, or the candidate process exits.
+Registration session ids are compared ordinally, including across registration roots;
+case-distinct ids remain distinct.
 
 Sessions of the other agents are removed and resumed as usual. `reason` says what holds it, in
 words for a person, at most 512 bytes; a client shows it as it is ("discovery held: …", as the
-Home Assistant status line did). An agent is held when:
+Home Assistant status line did).
+
+Native Copilot or VS Code shim startup launched by this host is accounted for, not
+a discovery hold (#118):
+the launch service publishes its actual root PID and exact creation time before any
+await, under the same lock its discovery callback reads after observing processes.
+Until registration or the existing follow deadline (including its folder-trust
+extension), that root generation and its single proved VS Code shim/real-CLI child
+are accounted for. The existing shim-child rule still requires matching arguments,
+known creation times and a parent no newer than its child; ambiguous children are
+not startup-accounted. A missing record, unknown creation time, reused PID, exited
+or closed launch, or expired follow receives no exemption. This creates no session,
+does not exempt unrelated descendants or in-place CLI restarts, and does not change
+worktree usage/reclaim protection. Other incomplete-discovery reasons still hold.
+
+An agent is held when:
 
 | | `reason` says |
 |---|---|
 | Its processes could not be listed at all | `the copilot processes could not be listed` |
 | The runtime (`node`, `bun`) a live session ran in could not be read this time, by pid and start time; or a Copilot lock or a registration names a runtime that could not be read and was written by it, not by an earlier process with its pid | `a copilot process that could not be read (pid 4120)` |
-| An agent process no session or registration accounts for, for its first 2 minutes. A registration accounts only for the process that wrote it, not a later one given its pid. A session registers within seconds, so one still unaccounted for after that is not a session: the host carries on without it and logs that once. One whose start time cannot be read is never carried on without, since a new session given its pid could not be told from it. A process that only starts the agent's own executable and waits on it is counted as that executable, not as one more, while the executable runs: npm's node loader (`npm-loader.js`, `codex.js`), and VS Code's copilot shim (which Agency runs), known by its program's folder, `copilot-shim\copilot.exe`, when its child is the real CLI, given the same arguments, and the shim started no later than that child. A real CLI that starts another is never taken for a launcher. Scout's embedded `copilot --headless`, Codex's `app-server`, a host's Claude usage probe, and the `claude auth status` this host started before one ([v1-usage.md](v1-usage.md)) are nobody's session and never hold | `an unrecognised copilot process (pid 4120)` |
+| An agent process no session or registration accounts for, for its first 2 minutes. A registration accounts only for the process that wrote it, not a later one given its pid. A session registers within seconds, so one still unaccounted for after that is not a session: the host carries on without it and logs that once. One whose start time cannot be read is never carried on without, since a new session given its pid could not be told from it. A process that only starts the agent's own executable and waits on it is counted as that executable, not as one more, while the executable runs: npm's node loader (`npm-loader.js`, `codex.js`), and VS Code's copilot shim (which Agency runs), known by its program's folder, `copilot-shim\copilot.exe`, when its child is the real CLI, given the same arguments, and the shim started no later than that child. A real CLI that starts another is never taken for a launcher. Scout's embedded `copilot --headless`, Codex's `app-server`, a host's Claude usage probe, and the `claude auth status` this host started before one ([v1-usage.md](v1-usage.md)) are nobody's session and never hold, except that on macOS discovery cannot tell the host started that `auth status`, so there it holds as any unaccounted process does. Nor does an invocation that cannot open a session (#3933): the program, or a runtime and its script, with exactly one argument that only prints information or runs a management command. Claude: `--version`, `-v`, `--help`, `-h`, `update`, `doctor`, `install`. Copilot: `--version`, `--help`, `login`. Codex: `--version`, `-V`, `--help`, `-h`, `login`. Anything else, a prompt, print mode, `exec`, a resume, a model, a second argument, a word after an option, another case, or a command line that cannot be read, is not exempt by this rule and holds as before: an unfamiliar shape fails open to a hold, never to a missed session. Nor, on the conditions that follow, does a process shaped like Claude Code's search (#3933): Claude Code 2.1.330 runs ripgrep by starting its own executable again as `rg`, which is listed as one more Claude process. It holds nothing only if all of these are true: its image is `claude` (outside Windows a process named `claude.exe` is also listed, and is not exempt); its program (the first argument) is exactly `rg` and the next argument exactly `--no-config` (what follows is not read); its direct parent is any process listed for Claude (one with the `claude` image, or outside Windows `claude.exe`, or a `node` or `bun` one whose command line names `@anthropic-ai/claude-code` or has an argument ending in `/claude` or `/claude.js`) whose command line was read and does not itself have this shape; and both start times are known, the parent's no later. The parent need not be genuine Claude Code, a session or accounted for, and image and arguments are whatever the process's creator chose, so none of this proves a search. A process of this shape that fails any condition holds as any unaccounted process does. This rule does not exempt a search whose direct parent is a shell, nor one of another shape, as a later Claude Code may run (no version is checked). On macOS discovery cannot read a process's parent (the host reads parents there only for other checks), so this exemption never applies there; the shape has been seen only on Windows. Worktree reclaim still counts a search. Not held for, inside the trust boundary: a process of the same user given this image, these arguments and such a parent. A search that exits before its command line is read can still hold for about one pass. This is not a general rule that Claude-shaped processes are fine: any proposal to widen it goes to the Chief | `an unrecognised copilot process (pid 4120)` |
 | A registration (Claude, Codex) that cannot be read (its details included), is a link, is not named for its own session, names no process, or changed while it was read | `a claude registration changed while it was read` |
-| An unended Codex registration that names no process (its hooks fired before they could tell which Codex was theirs) holds for 2 minutes after its `Updated` (the file's write time when it has none) and while the Codex processes cannot be listed. Past that, it holds only while a Codex process nothing accounts for could be its session and have written it, and for at most an hour after its `Updated`. Such a process is an interactive one by its subcommand (none, a prompt, `resume` or `fork`; a server's name as a prompt or an option's value does not count, nor does a node or bun preload named codex; under npx or bunx the first argument named codex or naming `@openai/codex` at any version is Codex, as is the command in npx's `-c`), or one whose command line could not be read, never a server (`app-server`, `mcp-server`) or `exec` run; it is no launcher (npx, bunx, `pnpm dlx`, a version manager's shim: a `codex` whose own folder is `shims`, or Volta's `bin`; not a Codex that started another through its shell tool) of an interactive Codex executable it started, which is the session if any is and is counted itself (what started what is read up the executable's ancestry only as far as each process started no later than the one below it, so a reused parent pid ends it, and a process whose start time cannot be read launched nothing); and it started no later than one second after the registration's `Updated` (the slack the host allows elsewhere for start times the OS rounds; a wall clock stepped back by more than that between the Codex starting and its hook firing can let the grace end while it still waits), or its start time cannot be read. The reason then names that process, and the host logs once that it holds for it. Past both, no running Codex is taken for its session (one that exited before its `SessionEnd` left it behind): the host carries on without it and logs that once. A session left waiting on its hooks-trust question for more than the hour is carried on without too. A Claude registration that names no process holds as above | `a codex registration names no process`, or past the grace `a codex registration names no process (codex pid 960 could have written it)` |
+| An unended Codex registration that names no process (its hooks fired before they could tell which Codex was theirs) holds for 2 minutes after its `Updated` (the file's write time when it has none) and while the Codex processes cannot be listed. Exception (#3644, Codex 0.172, whose hooks name no process at all): one that is the session of a Codex this host launched and still follows is that session, bound to the launch's process, and holds nothing. The host lists Codex processes by image: `codex`, a vendored `codex-<arch>-<vendor>-<os>-<abi>` binary (never Codex's helper programs), and the node and bun runtimes; a launch whose image it did not list was never bound. While a launch stays unbound the host logs once per launch and reason the first condition it fails (not listed, start times apart, accounted for, no terminal, folder differs with both folders, another Codex that could have written it, or more than one fit). The launch's process must be listed with the start time the launch recorded (2 seconds of slack), be no server, and be named by no other registration; the registration must have been written no earlier than one second before that start, and name the folder the launch was asked to run in (compared without separators, a trailing separator or the extended-length prefix, and without case on Windows); no other launch fits the registration, nor other registration the launch; and no other running Codex could have written it (HoldForPidless's test: nothing accounts for it, it is interactive or unread, and it started no later than a second after the write), or none is bound. The binding runs after the thread locks, so a session they already list, with its true process, is never pointed at a launch, and a terminal they account for is not a rival writer. The binding is kept while that process (pid and start time) runs, since the launch stops being followed once it has confirmed and the hook goes on writing the file with no process, and is taken again at a host restart from what the host listed when it last ran (the process must still run with that start time); the session carries the registration, so its status and approvals show. Trust model: nothing authenticates the registration except its folder, its write time and uniqueness, and processes of the same user are inside the trust boundary; two fits bind nothing, which is a denial of the card, never a hijack. Availability: while any other interactive Codex that started no later than a second after the write runs on the machine and nothing accounts for it (the thread locks do not see Codex 0.172 terminals until their helper holders are counted), the launched Codex stays unlisted: it fails safe, never wrong, and appears, within the launch's follow window (10 minutes, 30 with a trust question), once the others exit or are accounted for; past it the launch stays unlisted. The restart re-take refuses a server, a process whose command line cannot be read and one whose start time cannot be read; a state file of the same user can still name another running interactive Codex (the trust boundary of a pid-named registration). Otherwise, past that, it holds only while a Codex process nothing accounts for could be its session and have written it, and for at most an hour after its `Updated`. Such a process is an interactive one by its subcommand (none, a prompt, `resume` or `fork`; a server's name as a prompt or an option's value does not count, nor does a node or bun preload named codex; under npx or bunx the first argument named codex or naming `@openai/codex` at any version is Codex, as is the command in npx's `-c`), or one whose command line could not be read, never a server (`app-server`, `mcp-server`) or `exec` run; it is no launcher (npx, bunx, `pnpm dlx`, a version manager's shim: a `codex` whose own folder is `shims`, or Volta's `bin`; not a Codex that started another through its shell tool) of an interactive Codex executable it started, which is the session if any is and is counted itself (what started what is read up the executable's ancestry only as far as each process started no later than the one below it, so a reused parent pid ends it, and a process whose start time cannot be read launched nothing); and it started no later than one second after the registration's `Updated` (the slack the host allows elsewhere for start times the OS rounds; a wall clock stepped back by more than that between the Codex starting and its hook firing can let the grace end while it still waits), or its start time cannot be read. The reason then names that process, and the host logs once that it holds for it. Past both, no running Codex is taken for its session (one that exited before its `SessionEnd` left it behind): the host carries on without it and logs that once, naming why each running Codex was excluded (accounted for, a launcher, started after the write, not interactive). A session left waiting on its hooks-trust question for more than the hour is carried on without too. A Claude registration that names no process holds as above | `a codex registration names no process`, or past the grace `a codex registration names no process (codex pid 960 could have written it)` |
 | Claude Code's own `sessions/<pid>.json` for a running Claude process (of its generation) that cannot be read whole, unless that process is a host's usage probe known by its exact options, which is set aside before its file is read. One that says the run is not interactive (SDK, print mode), or whose process is a host's usage probe (which Claude Code 2.1.316 records as interactive), accounts for its process as nobody's session | `a claude session file could not be read (pid 4120)` |
 | A session discovery found running whose transcript could not be read when it was first found, until it can | `a claude session that could not be read` |
 | A session, registration or Codex thread-lock folder that is there but cannot be read or listed, or is a link (a thread lock only while a Codex terminal runs). Only the OS saying a folder is not there is absence | `copilot's session folders could not be listed` |
+
+An agent's own search helper can make the host hold, and so refuse sends: Claude Code 2.1.330's search, listed as one more Claude nothing accounted for, held Claude discovery while it ran (up to the 2-minute grace), and a send by node id to a Claude session was then refused `sessionResolutionIncomplete` ([agent-lite.md](agent-lite.md)). By inference, not yet measured, the busier a machine's agents are, the more they search and the more such refusals there are. A search that meets every condition above no longer holds; that rule exempts no other.
 
 The next complete pass clears the hold with no restart, and removes what has really gone. A hold is said as soon as it begins, and said to clear (or to let an agent go) only once the sessions that pass found are listed, so a client never sees a session neither listed nor held; a pass that does both names the new agent at once and keeps the old one until then. An
 agent that is not installed (no registration folder, and for Claude no `sessions` folder) is never held.
@@ -686,8 +753,8 @@ A field's value, by type:
 | `text` | A string |
 | `number` | A number |
 
-Free text, in `text` or `other`, is at most 4 KiB of UTF-8; the whole request is at most
-16 KiB. A host collapses control characters and line breaks to spaces before typing.
+Free text, in `text` or `other`, is at most 16 KiB of UTF-8 (`Limits.AnswerText`, the same as a reply's); the whole request is at most
+17 KiB (`Limits.AnswerRequest`: that text plus `Limits.AnswerEnvelope`, 1 KiB, for the ids and flags around it). A host from before this (4 KiB) refuses a longer answer as "longer than 4 KiB" and never truncates it. A host collapses control characters and line breaks to spaces before typing.
 Free text of nothing but what shows as nothing (white space, control and format characters,
 default-ignorables such as U+3164, marks with no base; see `session.reply`) is empty, and
 `refused` as such.
@@ -696,6 +763,8 @@ An empty or blank value for a `required` `text` field is `refused` as needing an
 or text that is empty once its control characters (Cc) are made spaces, as a host types them,
 and JavaScript's `trim()` is applied (so `"   "`, `"\u0085"` and `"\u001b "` alike). Typing
 nothing records no answer, and blank text might be recorded trimmed to nothing.
+An empty array for a `required` `multi` is `refused` as needing an answer: a required multi-select needs at least one
+choice, for every agent (owner decision, Nov 23). An optional `multi` may be empty, where its `minItems` allows it.
 `Answers.Check` in C# is the validation every host applies before typing anything.
 
 Result: `{ "outcome": "<outcome>", "reason": "<text>", "stage": "<stage>", "code": "<code>" }`,
@@ -1029,7 +1098,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its idle-only, no-queue/no-retry contract is unchanged.
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
+for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
@@ -1055,6 +1125,9 @@ those characters, with no attachments, is `refused` as empty.
 
 Result: `{ "outcome", "reason", "mode", "stage"? }`, the outcomes of `session.answer`,
 with `timings` for a request that asked for progress, and optional `attachments`.
+Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
+`composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
+the field and still show `reason`. It never authorizes retrying the same request.
 `mode` is `queue` or `steer` (absent or unknown reads as `steer`).
 Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, or `queued` below;
 unknown reads as `typed`, never as delivery. Tolerant records may retain a stage on
@@ -1065,12 +1138,15 @@ adds optional `cleared: { text, marks, truncated }`: text that a clear attempt m
 have deleted, escaped with host-only `[start, length]` marks in UTF-16 units.
 It is returned even if the reply is later refused, and is never logged. This cut
 refuses before keys unless the complete single-row draft fits 500 escaped characters;
-it therefore always returns `truncated: false`. Lossless host-only composer evidence
-is mandatory: display-normalized screen text alone cannot authorize deletion.
-Replay requires the original sender, session and still-current host authority callbacks;
-foreign replay receives no escrow or progress. There is no wire confirmation field,
-production clear producer or capability in this cut. Signed person relay confirmation,
-policy and PWA/app presentation follow separately; existing clients are unchanged.
+it therefore always returns `truncated: false`. The wired signed relay path uses the
+screen-derived draft described in [host replies](../host-replies.md#clear-and-send-is-wired-804-slice-3b),
+accepting loss of outer ASCII spaces only; the foundation's host-only path requires lossless evidence.
+Replay binds the original sender, session, signed wire request and person-pin generation, not
+per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
+foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
+are wired; PWA/app presentation follows separately.
+
+A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
 `attachments: [{ "id": "<client attachment UUID>", "ref": "@<staged absolute path>" }]`
 binds each attachment to exactly the reference token in the recorded prompt, in the
@@ -1116,6 +1192,15 @@ typed only into the agent's input box as its screen shows it, since without
 agent-ha-bridge's hooks a host cannot otherwise see their permission prompts and questions;
 it is `refused` when that box is not on screen, or for Codex already has words in it. Codex takes only
 images as attachments; a Codex reply with any other file is `refused`.
+
+**Startup readiness (#3634).** Activity recorded in the session's **own transcript after
+launch began** releases its startup reply hold, even for an `unconfirmed` launch:
+any `user.message` (any source), `assistant.turn_start`, tool execution or subagent
+activity recorded there counts. `session.resume` alone, old or other-session activity,
+and turn counts do not. Without a readable transcript or qualifying activity an unready
+launch stays refused, with no timeout release. Visible trust/startup questions and open
+transcript `ask_user`, `permission.requested` or trust questions still refuse replies.
+See [the owner-approved decision and readiness checks](../host-replies.md#before-and-after-typing).
 
 **Queue confirmation contract (#2468 slice 2).** On a working Copilot session,
 `queue` types the text then Ctrl+Q under every existing input-box check, including
@@ -1408,6 +1493,24 @@ holds it against answers and replies (`busy`), which share the per-session seria
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
 
+### `session.window.show`
+
+Shows a session's existing Windows console for a person to take over at the keyboard.
+Request `data` is `{ "id": "<session id>" }` (`ShowWindowRequest`): a nonempty id of at
+most 256 characters. The host resolves its current observed process id and creation
+time; it never trusts a caller-supplied PID or attaches the serving host to a console.
+Only the unscoped local app on the actual local pipe, or a relay device with a current
+person pin, may call it. Disabling general remote pin enforcement does not allow it.
+Agents, scoped credentials, the host CLI and other local callers are refused.
+The same caller-specific capability shaping applies to `hello.changed` comparisons.
+
+Result is `{ "outcome": "shown", "reason": "<optional text>" }`
+(`ShowWindowResult`). `shown` means the console is visible; a `reason` may explain
+that Windows kept another window in front. `refused` means no verified current
+console can be shown or the host does not support it; `failed` means the attempt
+failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
+read as `failed`. This changes no keystroke delivery and launches no new session.
+
 ### `push.subscribe`
 
 Registers this device for notifications from this host. A client sends it on every
@@ -1419,7 +1522,9 @@ subscription, or a browser that renewed it, is brought up to date. Request `data
   "endpoint": "https://web.push.apple.com/QGuQyavXutnMhZ…",
   "keys": { "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV…", "auth": "BTBZMqHH6r4Tts7J_aSIgg" },
   "app": "https://danswett.github.io/agent-bridge/app/",
-  "device": "iPhone · Slipgates"
+  "device": "iPhone · Slipgates",
+  "notify": { "questions": true, "pinned": true, "all": false, "deliveryFailures": false,
+              "pinnedSessions": ["3f9c0a52-1d7e-4b8a-9c11-0a5e7d2b6f40"] }
 }
 ```
 
@@ -1428,6 +1533,7 @@ subscription, or a browser that renewed it, is brought up to date. Request `data
 | `endpoint`, `keys` | Exactly what the browser's `PushSubscription.toJSON()` gives, for a subscription made with the relay's VAPID key (`GET /v1/push/key`). `endpoint` is https; `p256dh` is a base64url P-256 point, `auth` 16 base64url bytes |
 | `app` | The client's own URL (https): where a tap on a notification opens it |
 | `device` | Optional. How `push.list` names this device; the channel's peer name otherwise |
+| `notify` | Optional. This device's notification filters (below). Absent means no filtering: question and finished-turn notices as before |
 
 Result: `{ "subscribed": true, "count": 2 }`, `count` being how many devices the host now
 notifies. A host keeps **one subscription per device** (the channel's peer id) and per
@@ -1442,6 +1548,31 @@ relay's account-scoped routing, so the host keeps the account boundary itself: i
 lists the peer among that account's devices, and refuses anything else. It saves
 subscriptions with the account they belong to, and drops them all if the profile signs
 in as another account.
+
+**Notification filters (`notify`).** Decided by the owner (option a, relayed by the Engineering Lead,
+Nov 22 2026, #1396). Four booleans and a set, kept **with this device's subscription**, so the
+**host filters when it sends**; the service worker never drops a push, because a browser requires a
+visible notification for every push it receives. A flag left out takes its default shown here.
+
+| Field | Default | Effect |
+|---|---|---|
+| `questions` | true | `question` notices (a session waiting on an answer). `resolved` follows the question it withdraws and is not filtered separately |
+| `pinned` | true | `finished` notices for the sessions in `pinnedSessions` |
+| `all` | false | `finished` notices for every session; it covers `pinned` |
+| `deliveryFailures` | false | A count-only notice, debounced to one per 60 s and always visible, for messages a lane could not deliver. A host that does not send it ignores the flag |
+| `pinnedSessions` | `[]` | The device's pinned session ids on this host: a **set**, not an order, at most 300 ids of 1 to 128 characters each; a request with more, or with an empty or longer id, fails as a request. An id the host does not know is ignored |
+
+A client sends `push.subscribe` again, with the whole current `notify`, whenever a flag or a
+pin changes while notifications are on; the host replaces the device's filters. The pinned set
+leaves the device only in this request, only to hosts of the account (the rule above), is
+stored with the subscription and removed with it, and is not returned by `push.list`. Only `failures` is decided by its own flag (`deliveryFailures`, off for a device that sent no `notify`); sign-in
+and the other notice kinds are not filtered. An older host that does not know `notify` ignores it
+and keeps sending everything. A request with a `notify` of the wrong shape fails as a request.
+A launched agent that waits on a folder-trust answer for two minutes (`TrustWaitAfter`, documented here, not a setting) is told to the owner by the host
+itself, once per launch, however often the question's `id` changes (it does when its words change, and on every look while its window can't be read in full): the `question` kind in the `needsYou` class, with host-built words (the agent's name, the machine's name, and "A launched session is
+waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
+sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
+A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
 
 ### `push.unsubscribe`
 
@@ -1468,6 +1599,9 @@ A credentialed agent on one host sends a signed own-agent envelope to another ho
 same account. Request `data`: `{ "envelope": "<base64url>", "text": "…", "killEpoch": 0 }`;
 the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 characters. Result:
 `{ "status": "delivered" | "refused", "code": "…", "request": "<uuid>", "killEpoch": 0 }`.
+A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
+to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that exact form, with `yyyy-MM-ddTHH:mm:ssZ`,
+and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |
@@ -1481,6 +1615,43 @@ The sender turns that into exactly one outcome:
 Each attempt uses a fresh request id. A resend is a new message and is never automatic.
 
 ### Managing a machine
+
+#### Remote lane-delivery configuration: contract only
+
+The first protocol slice of [the no-RDP route](https://github.com/danswett/agent-bridge/issues/4834)
+adds `RemoteConfigProtocol` argument validation only. **No receiver, capability,
+config write, audit producer or client UI is enabled by this slice.** Existing
+`manage.config.get/set` remain held, and the local pipe and LifecycleGuard
+refusals are unchanged. The later route is a person's action, not an agent grant.
+
+The reserved capability is `manage.config.laneDelivery`; operations are
+`manage.config.read`, `manage.config.change`, `manage.config.undo` and
+`manage.config.history`. Before implementing their receiver, require the existing
+device-signed person-command verification over the relay, current remote-management
+and read-only gates, bounded replay records, durable host audit and app-visible
+one-step undo. Same-account presence, a role name or a valid argument shape alone
+is never authority. Windows and PWA clients must show verified outcomes, not infer
+success from submission.
+
+Change and undo carry a `ManageCommand`; all inputs are inside its signed body's
+`args`, with no `contentSha256` or session/question/shown target. The signed
+`action` must match the operation. Parsers refuse duplicate, unknown and wrong-case
+argument names. `revision` is a receiver-produced 64-character lowercase hex
+SHA-256 revision of the configuration snapshot, checked again before commit.
+
+| Action | Exact signed arguments |
+|---|---|
+| `manage.config.change`, set | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "set", "value": true }` (`false` is also valid) |
+| `manage.config.change`, unset | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "unset" }` (no `value`, including JSON null) |
+| `manage.config.undo` | `{ "change": "<nonzero canonical lowercase hyphenated UUID>", "revision": "<current revision>" }` |
+
+Only the exact lane-delivery key is admitted. No prefixes, wildcards, arbitrary
+values, trust settings, kill switches or grant changes are delegated.
+`RemoteConfigChange.Value == null` means remove the explicit setting, not write
+JSON null. A parsed change/undo is not a committed change or an authorization
+receipt; storage, conflict handling and audit/undo execution are later slices.
+
+#### Existing person management
 
 **New (#801 slice A).** A person's phone, browser or Windows app restarts a machine's host, or
 repairs the hooks of an agent that machine's installation set up, so nobody has to sign in to
@@ -1712,6 +1883,7 @@ silently (ui.md §7.0; later #913 work).
 | `restored` | With `sessions.restore`: the host started again after a reboot or a crash took sessions with it ([What went](#hello)). Sent once every session it saw live is judged and those that died are restored, or 10 minutes after it started if some are still being judged then; not at all if none of them died. It says how many were restored and counts those offered, naming only the sessions that went mid-turn or with a question waiting and leaving the rest to Launch; sessions an earlier start already offered stay in `machine.restore` but are not notified again. To every subscribed device | Start of the host
 | `resolved` | A question that was notified is no longer pending: answered anywhere, or the session ended. Sent only to devices that were shown the question, and not to the device that answered it with `session.answer` (it was there). A `finished` that follows within 2 s is sent instead. Also withdraws a `group` once none of its questions is pending | Question |
 | `group` | **New (#913 rule 3).** A question of another session comes due within 30 s of one that went as itself, while that one (or one already grouped) is still pending: see [Bursts and the reminder](#bursts-and-the-reminder-913) | Burst |
+| `failures` | **New (S2b of the push filters).** The machine's delivery lane dropped messages, or could not confirm a handoff, in the last 60 s window: `data.failures` is how many. One per machine per window, a count only (never a session, id or text), sent at the end of the window and only to a device whose `notify.deliveryFailures` is on, always alerting (a device in use is told too, and a count still waiting for a device is replaced by the next; a window no device wants leaves no count behind). It opens the machine; an older client reads it as a question and does the same | Delivery lane |
 | `signIn` | **New (#800).** Sessions of the machine need sign-in: `attention` `signInNeeded`, except while its `recovery` is `pending` (signed in, waiting for the session to show it). Sent as soon as the first of them does, with no delay, to every subscribed device, on screen or not: a turn that ended on a 401 is `idle` with the previous turn's answer beside it, and nothing else tells the person every one of those sessions has stopped. Then again each hour while any still does, counted from when one reached a device, a restart of the host included (one that never went is made again by the next host). Once none does, one still waiting to be sent is withdrawn, and the next failure is notified at once. Never one per session, and never for an `error` or `notResponding` (ui.md §6.13): the row says those | Machine, agent and account, per hour |
 
 A device is sent at most one `finished` per session every 10 minutes. One that follows sooner
@@ -1734,7 +1906,7 @@ before the push would go. Then:
   a device in use shows its very card (`open` is its session and `openQuestion` its id): then it
   goes to none of them but a device still showing an earlier question's notice of that session,
   which it replaces. Its reminder still comes due 15 minutes on and is judged the same way;
-- `resolved`, `group`, `signIn` and `restored` go as before.
+- `resolved`, `group`, `signIn`, `restored` and `failures` go as before.
 
 This is judged as each push goes, not when it was made, and no delay is added to wait for a
 `sessions.focus`: one that reaches the host first wins. A device that never said, gave no
@@ -1843,9 +2015,9 @@ Every notice about one session on one machine shares:
   `<machine id>:signin:<agent>:<first 8 hex of SHA-256 of the account>` (of the empty string when
   the host does not know the account), one per machine, agent and account, so its hourly repeat
   replaces it. A `group` notice's, and its withdrawal's, is `<machine id>:~needsyou`, one per
-  machine.
+  machine. A `failures` notice's is `<machine id>:~failures`, one per machine, so each window's count replaces the last.
 * a **topic** (RFC 8030 `Topic`), the first 24 bytes of SHA-256 of
-  `agent-bridge-push|<machine id>|<session id>` (for `signIn` and `group`, the tag's part after the
+  `agent-bridge-push|<machine id>|<session id>` (for `signIn`, `group` and `failures`, the tag's part after the
   machine id in place of the session id), base64url (32 characters; Apple refuses
   other lengths, spike S5 finding 6): the push service replaces an undelivered push with
   the newer one, so a phone that was offline gets one notice per session, not a backlog.
@@ -1857,6 +2029,7 @@ Every notice about one session on one machine shares:
 | `signIn` | 6 h | `high` |
 | `restored` | 24 h | `normal` |
 | `group` | 24 h | `high`; `normal` when it changes silently or is withdrawn |
+| `failures` | 6 h | `normal` |
 | `hostGone` (#970, proposed) | 6 h | `high` |
 | `hostBack` (#970, proposed) | 6 h | `normal` |
 
@@ -1871,7 +2044,7 @@ service worker shows from the same fields everywhere else:
   "web_push": 8030,
   "notification": {
     "title": "Pick the session store",
-    "body": "DSWETT-DEV-VM1 · waiting on you\nWhich database should the session store use?",
+    "body": "Laptop · waiting on you\nWhich database should the session store use?",
     "navigate": "https://danswett.github.io/agent-bridge/app/?host=53d1997f…&session=0f3c…&question=toolu_01",
     "tag": "53d1997f…:0f3c…",
     "lang": "en",
@@ -1882,13 +2055,14 @@ service worker shows from the same fields everywhere else:
 
 | Field | Notes |
 |---|---|
-| `title` | The session's `title`, or "Copilot session" (by agent) without one. A sub-agent's question (Question `agent`) is titled "Delegate *name* asks · *title*", with the sub-agent's `name` from `subagents` (cleaned as in [Subagent](#subagent); "A delegate asks · *title*" without one); it keeps the session's tag, so the newer of the session's and its sub-agents' questions replaces the older. `signIn`: "*Agent* on *machine* needs sign-in" (ui.md §6.13). `group`: "Needs you", never changed by its updates, and its withdrawal's too. At most 120 bytes |
-| `body` | A first line naming the machine and what happened, then the text. `question`: "`<machine>` · waiting on you" ("waiting for your approval" for an `approval`, "waiting at the machine" for one marked `answerAtMachine`), then the question's `message` ("This session is waiting for an answer." if empty). `finished`: "`<machine>` · finished", then the first 880 characters of the main agent's own response (`own.response` while `source.response` names a sub-agent, else `response`), as agent-ha-bridge's preview, "…" if cut. `resolved`: "`<machine>` · no longer waiting", or "· session ended". `signIn`: "*n* sessions affected" ("1 session affected"); the title names the machine. `group`: "`<machine>` · *n* sessions waiting on you" ("1 session waiting on you" once the rest are answered); its withdrawal "`<machine>` · no longer waiting". Creative owns these words (#913, 6690989275). Never the account, a code, a URL or any of the agent's words. Whitespace runs are collapsed to one space for a lock screen. At most 1 KiB |
-| `navigate` | The subscription's `app` with `host`, `session` and, for `question` and `resolved`, `question`. `signIn`: `host` and `signin=<agent>` only, never `session` or `question` (#800 6646515428): an older client, which reads the kind as `question`, opens the machine and no question view or answer controls. `group` and its withdrawal: `host` and `needsyou=1`, built as `restored`'s (any `host`, `session` and `question` in `app` replaced), opening Needs you; an older client opens the machine. A client opens that machine and session, and the question ready to answer |
+| `title` | The session's `title`, or "Copilot session" (by agent) without one. A sub-agent's question (Question `agent`) is titled "Delegate *name* asks · *title*", with the sub-agent's `name` from `subagents` (cleaned as in [Subagent](#subagent); "A delegate asks · *title*" without one); it keeps the session's tag, so the newer of the session's and its sub-agents' questions replaces the older. `signIn`: "*Agent* on *machine* needs sign-in" (ui.md §6.13). `group`: "Needs you", never changed by its updates, and its withdrawal's too. At most 120 bytes `failures`: "Messages not delivered" (the machine is named in the body). |
+| `body` | A first line naming the machine and what happened, then the text. `question`: "`<machine>` · waiting on you" ("waiting for your approval" for an `approval`, "waiting at the machine" for one marked `answerAtMachine`), then the question's `message` ("This session is waiting for an answer." if empty). `finished`: "`<machine>` · finished", then the first 880 characters of the main agent's own response (`own.response` while `source.response` names a sub-agent, else `response`), as agent-ha-bridge's preview, "…" if cut. `resolved`: "`<machine>` · no longer waiting", or "· session ended". `signIn`: "*n* sessions affected" ("1 session affected"); the title names the machine. `group`: "`<machine>` · *n* sessions waiting on you" ("1 session waiting on you" once the rest are answered); its withdrawal "`<machine>` · no longer waiting". Creative owns these words (#913, 6690989275). Never the account, a code, a URL or any of the agent's words. Whitespace runs are collapsed to one space for a lock screen. At most 1 KiB `failures`: "`<machine>` · *N* messages not delivered" ("1 message not delivered" for one): the count only, never a session, id or message text. |
+| `navigate` | The subscription's `app` with `host`, `session` and, for `question` and `resolved`, `question`. `signIn`: `host` and `signin=<agent>` only, never `session` or `question` (#800 6646515428): an older client, which reads the kind as `question`, opens the machine and no question view or answer controls. `group` and its withdrawal: `host` and `needsyou=1`, built as `restored`'s (any `host`, `session` and `question` in `app` replaced), opening Needs you; an older client opens the machine. A client opens that machine and session, and the question ready to answer `failures`: the machine only, as for `restored` (`host`, never `session` or `question`). |
 | `silent` | `true` for `resolved`, which replaces a question without alerting again, for a `group` changed in place after its first push, and for `finished`: Done never alerts (#913), so a client that predates `data.class`, and Safari's Declarative Web Push, which shows without the service worker, play nothing for it. Absent for `signIn`, which has the question sound (owner, 2026-11-04, ui.md §6.13) |
-| `data.kind` | `question`, `finished`, `resolved`, `signIn`, `restored` or `group` (**new, #913**) (and, proposed, `hostGone` and `hostBack`: [Host gone](#host-gone-970)). A client reads a kind it doesn't know as `question`. A `group` has no approve or answer controls (#253) and no agent text (#263): `data.session` is empty, `data.question` absent, `data.sessions` its count; its withdrawal is a `resolved` with its tag, `data.session` empty. A `restored` notice is titled `<machine> restarted` (a reboot) or `<machine> · the bridge stopped` (Creative, #1022: "bridge", never "host", in copy; the built string changes in #970 slice 3), its body counts the sessions that went and names those mid-turn or with a question lost; its `navigate` has only `host` (the subscription's `app` with any `host`, `session` and `question` it carried replaced, not appended to; the rest of its query kept), its tag is `<machine id>:~restore` (proposed, #970: to a device that was sent a `hostGone` in this episode, the gone notice's tag and topic instead, [Host gone](#host-gone-970)), and its `data.session` is empty and `data.question` absent, so an app that reads it as a question (one from before `restored`, whose service worker adds no actions) shows these words and opens the machine, with nothing to answer |
+| `data.kind` | `question`, `finished`, `resolved`, `signIn`, `restored`, `group` (**new, #913**) or `failures` (**new, S2b**) (and, proposed, `hostGone` and `hostBack`: [Host gone](#host-gone-970)). A client reads a kind it doesn't know as `question`. A `group` has no approve or answer controls (#253) and no agent text (#263): `data.session` is empty, `data.question` absent, `data.sessions` its count; its withdrawal is a `resolved` with its tag, `data.session` empty. A `restored` notice is titled `<machine> restarted` (a reboot) or `<machine> · the bridge stopped` (Creative, #1022: "bridge", never "host", in copy; the built string changes in #970 slice 3), its body counts the sessions that went and names those mid-turn or with a question lost; its `navigate` has only `host` (the subscription's `app` with any `host`, `session` and `question` it carried replaced, not appended to; the rest of its query kept), its tag is `<machine id>:~restore` (proposed, #970: to a device that was sent a `hostGone` in this episode, the gone notice's tag and topic instead, [Host gone](#host-gone-970)), and its `data.session` is empty and `data.question` absent, so an app that reads it as a question (one from before `restored`, whose service worker adds no actions) shows these words and opens the machine, with nothing to answer |
 | `data.machine`, `data.session`, `data.question` | The machine's device id, the session's `id`, the question's `id` (not for `finished`). Neither `session` nor `question` for `signIn`, which is about the machine |
 | `data.agent`, `data.sessions` | `signIn`: whose sign-in it is (`copilot`, `claude`, `codex`), and how many of the machine's sessions need it. `group`: `sessions` only, how many sessions it stands for |
+| `data.failures` | `failures` only: how many messages the machine's delivery lane could not deliver in the window, a whole number of 1 or more. Never a session, id or text |
 | `data.class` | **New (#913).** The notice's [notification class](#notification-class-913): `needsYou` for `question`, `group` and `signIn`, and for `restored` after a crash; `done` for `finished`, never `needsYou` (a turn that ends with a question pending sends that question as its own `question` notice). Absent on `resolved`, which withdraws a notice rather than being one, on a `restored` after a reboot or a restart of the host (proposed, #970: except one that replaces a `hostGone` on its tag, which is `needsYou` whatever its cause), and from an older host, whose push a client handles as today. Unknown reads as absent |
 | `data.reminder` | **New (#913 rule 5).** `true` on a question's one reminder ([Bursts and the reminder](#bursts-and-the-reminder-913)); absent otherwise. A client may word or sound it as a reminder; one that ignores it shows the question again |
 | `data.at` | When the host sent it |
@@ -1935,14 +2109,14 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one (Copilot's `workspace.yaml` `name`). Otherwise the first user message, cut to 240 bytes |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |
 | `model` | string? | The model used for the latest turn, e.g. `claude-opus-5.5` |
 | `effort` | string? | The agent's own effort option id for the running session (as in `v1-launch.md` `efforts`), when the host knows it: at most 64 characters, plain text. Absent rather than empty or too long; older hosts send none, and older clients ignore it (#1327). Absent means unknown, never a guess; a host with nothing to report leaves it out, and a patch changing only `effort` is a normal `session.patch` |
 | `context` | string? | The agent's own context option id (as in `v1-launch.md` `contexts`, e.g. `1000000` or `long_context`), under the same rules as `effort`. Clients show it in Details after Model; a bare number is left out of the row, and a size such as `1M` reads `1M tokens` |
-| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` | `waiting` exactly when `question` is present, unless `ending`. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. A client that does not know `ending` reads it as `idle` |
+| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. `errored` overlays a lane error only without other attention or questions, including unreadable or nonempty composers without ownership proof; its `attention.code` is `lane-parked` and `attention.reason` is the closed `queueDeferral.laneError`. Delivery guards retain the underlying state. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
 | `statusSince` | time | When `status` last changed |
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
@@ -1959,6 +2133,7 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives an empty observation while backlog remains, until drain. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 
@@ -1973,6 +2148,11 @@ running (`working`); the main agent idle with background agents or commands stil
 (`idle` with `background`, shown as delegating); otherwise `idle`. Only the second is new,
 and it was already `waiting` for a sub-agent's permission prompt before hosts said whose it
 was.
+
+An `unconfirmed` launch does not pin an active session's status: once its own transcript
+has qualifying activity after launch began, the ordinary precedence above applies.
+Startup readiness and its remaining reply refusals are defined under [`session.reply`](#sessionreply);
+this is not a timeout or a change to launch/reply delivery confirmation.
 
 ### Phone sign-in (#800 slice 2, enabled per machine by #972)
 
@@ -2148,6 +2328,8 @@ status rather than instead of it.
 | `retryAt` | time? | `error`: when the agent said it can be tried again (a rate limit, a quota) |
 | `signIn` | `"phone"` \| `"machine"` \| `"unknown"`? | `signInNeeded`: `phone` when this host can relay the agent's own device-code sign-in to a person's device; `machine` only when the host knows it can be signed in nowhere else. Absent while not known; a host never sends `unknown`. A value a client does not know reads as `unknown`, which claims nothing: no sign-in from the phone is offered on it, and it is not said to be the machine's only |
 | `recovery` | `"checking"` \| `"signingIn"` \| `"pending"` \| `"failed"`? | `signInNeeded`: the host is checking for a still-valid stored credential, a person has started signing in, the agent is signed in again and the host is waiting for the session to show it (`pending`), or the check found none (`failed`). Absent otherwise. Unknown reads as `failed` |
+| `failure` | object? | Optional closed classification: `cause` and derived `disposition` (`transient` only for `emptyResponse`, otherwise `critical`). Causes: `unknown`, `emptyResponse`, `auth`, `quota`, `context`, `hostWedge`, `repeated`, `crashLoop`, `noProgress`, `unconfirmed`, `audit`, `exhausted`, `interrupted`, `cancelled`, `unavailable`. Unknown causes are `unknown`/`critical`, never arbitrary agent text. Display metadata, not permission to send |
+| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Neither is populated by the initial contract/classification slice; runtime wiring is a follow-up |
 | `lastEventAt` | time? | The transcript's last event, including while `error` or `signInNeeded` is present (#1844); not `updatedAt`, which can change without an agent event. Older hosts may omit it |
 
 * **`status` stays truthful.** A turn that ended on an error or a sign-in failure has ended, so
@@ -2162,7 +2344,7 @@ status rather than instead of it.
   * `signInNeeded`: only when the model is seen answering, in a message of its own words or a
     tool it asked for, dated after the latest sign-in failure. A prompt, a turn starting or
     ending, a hook and anything the bridge typed are written whether the agent can reach its
-    model or not, so none of them clears it: on VM1 (#800) a session ended a turn between two
+    model or not, so none of them clears it: in #800's sample a session ended a turn between two
     sign-in failures 51 ms apart. A sign-in alone never clears it: once one finishes
     (`signin.done` `signedIn`, when `sessions.signin` comes) or a still-valid credential is found,
     it stays `signInNeeded` with `recovery` `pending` until that same evidence, and no newer
@@ -2177,7 +2359,7 @@ status rather than instead of it.
   `question`.
 
 **What a host sends today.** Copilot only, from the `session.error` record that ends a turn,
-read by its structured fields (VM1's sign-in failures, #800, carry all three):
+read by its structured fields (#800's sign-in failures carry all three):
 
 * `signInNeeded` (provider `github`) when `remediation` is `"sign_in"`, `errorType` is
   `"authorization"` or `statusCode` is 401;
@@ -2213,11 +2395,15 @@ code when it is an HTTP status (100 to 599):
 | `error` / `other` | "*Agent* stopped with an error (*status*)." |
 | `notResponding` | "*Agent* isn't responding." |
 
-For exactly `errorType: "query"` with no `statusCode` or `remediation`, and the complete message
+For exactly `errorType: "query"` and the complete message
 `"No response was returned. Send your message again to retry."`, the host recognises an empty
-response (`CopilotTurnErrors.CanRetry`) and sends its own fixed template:
+response only when `CopilotTurnErrors.CanRetry` accepts the data: property names must be unique,
+and the only other fields allowed are `statusCode`, `remediation`, `code`, `status`, `error`,
+`retryable` and `retryAfter`, each absent or null. Only then does it send its fixed template:
 "Copilot returned no response. Sending your message again usually fixes it."
-Other errors keep their class template; no arbitrary agent text is copied.
+Any non-null extra signal (including `retryable: false`), unknown field (even null), or duplicate
+property keeps the class template instead. Other errors also keep their class template;
+no arbitrary agent text is copied.
 Details shows optional Error type, Message and Last activity age. The new rows appear only for errors.
 
 Copilot CLI follows the error that ends a turn with a notice of its own, an `assistant.message`
@@ -2292,9 +2478,10 @@ to be the owner's answer. The next known assistant cycle reestablishes attributi
 | `history` | ToolCall[]? | Only in `session.get`: the latest 50 tool calls, oldest first |
 | `userMessage` | string? | The latest user message, at most 2 KiB |
 | `userMessageFrom` | `"person"` \| `"schedule"` \| `"agent"` \| `"other"`? | **New (#489).** Who wrote `userMessage` when it was not the person typing: `schedule`, a prompt the agent's own scheduler sent; `agent`, one another agent sent, including a reply an agent sent through the bridge (`driver: agent` for the turn it started); `other`, anything else that is not someone typing. Absent means the person, and so does `person`. An unknown value reads as `other`, never as the person's. Absent whenever `userMessage` is |
-| `userMessageLabel` | string? | **New (#489).** A short plain-text label for a `userMessageFrom` that is not the person's, at most 64 bytes: a schedule's number (`"4"`, shown as "Scheduled prompt · #4"). Absent whenever `userMessage` is |
+| `userMessageLabel` | string? | **New (#489).** A short plain-text label for a `userMessageFrom` that is not the person's, at most 64 bytes: a schedule's number (`"4"`, shown as "Scheduled prompt · #4"). Absent whenever `userMessage` is. A relay message from an agent (#1365) is typed into the session behind a line `[Slipgates · from an agent on <machine> · session <id> · request <id> · not typed by your user]`. A host that verified the sender sends it as `agent` with the sender's label, and a client takes the attribution from `userMessageFrom` and `userMessageLabel` alone: a header typed by a person stays that person's text, never an agent's. Only when a host sends neither field and the text begins with exactly that line, a client draws a neutral "Unverified sender" disclosure with the full text kept, never as the agent's ([agent-principals.md](../design/agent-principals.md)) |
 | `turn` | string? | **New (#292).** The id of the latest turn, which `userMessage`, `reasoning`, `currentTool` and `question` belong to: the same id [`session.history`](v1-history.md#live-turns-and-history) gives it, so a client merging live activity with history pages draws it once. Absent before the first prompt, when the host could not read where the latest turn began, and after a record that may have started a turn but could not be read, until the next readable prompt. Never trimmed by the session budget |
 | `responseTurn` | string? | **New (#292).** The id of the turn the main agent's own latest reply (`own.response`, else `response`) was written in: `turn` once the latest turn has replied, an earlier turn's until then, so a client never draws the last turn's reply under a new prompt ([v1-history.md](v1-history.md#live-turns-and-history)). Absent with no such reply or when its turn is not known. Never trimmed |
+| `responseId` | string? | Optional (#2667, #3649), Copilot and unambiguous Claude/Codex replies: the latest main reply's `session.history` response-part id (record hash plus part index). Different ids retain successive replies within one turn; the same id updates one streaming slot. Stored parts replace that slot by id, without duplicating it. A Claude reply whose text grew across a thinking block, a tool or a notice (one message) keeps its first part's id. Absent with no known reply or ambiguous identity, such as the first message of a window that opens mid-turn ([rules](v1-history.md#live-turns-and-history)); unidentified Codex records and older hosts keep the legacy single-live-reply fallback, which updates only an id-less last part: a reply with no id after an identified one starts a new part on the client and never rewrites that one (#3649). Older clients ignore this field and keep reading `response`/`own.response` unchanged |
 | `turnCount` | number? | User prompts whose turn has finished: the prompts sent, less one while a turn is still in progress (`working` or `waiting`). Not the agent's own model rounds: Copilot writes `assistant.turn_end` after every round of tool calls, and those are not counted |
 | `compactions` | number? | Context compactions so far |
 | `background` | Background? | Work the session started that is still running after its own turn. Absent when there is none |
@@ -2309,7 +2496,7 @@ both are sent.
 | Field | Type | Notes |
 |---|---|---|
 | `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted |
-| `shells` | number | Background shell commands still running: started async, or started sync and left running in the background |
+| `shells` | number | Background shell commands still running: started async, or started sync and left running in the background. A shell counts from its latest start or "still running" mark, from the session's current process only, and stops counting once that mark is 4 hours old. Copilot refreshes a mark each time it says the command is "still running"; **Claude Code writes no such mark, so a Claude command is never refreshed and stops counting 4 hours after its start, running or not** (`Limits.BackgroundShellStale`): one whose end the transcript never shows would otherwise keep a finished session out of `idle` for ever, and a stuck reader still clears the same day (#1108, #1396). The host drops it only when both clocks agree: the wall clock against the mark, and the host's own monotonic clock against when it first saw that mark, so a clock step (a resumed VM, a time sync) can never end a running shell and a host that starts late counts it until it has watched the limit pass itself; nothing is written to the transcript. **Risk, accepted:** a command that runs silently for more than 4 hours, with no new start or "still running" mark, stops counting and its session reads `idle`. The host adds no process check (a transcript holds no shell process id), and an agent's End still needs the launcher's or Quality's attestation; what a person's End then stops is the person's decision. **What stays unaged:** the shown, relayed and busy-checked `background` is aged, but an AGENT's End (`StopService`, the `person-required` rule) still reads the host-only, never-sent `Session.BackgroundUnaged` and refuses a session holding a shell that merely aged out, so a command that still runs is never ended by an agent as idle |
 
 **`status` is unchanged by it.** A session whose own turn has ended is `idle`, truthfully;
 `background` says why it is not finished. A client shows a session that is `idle` with
@@ -2427,15 +2614,15 @@ that default is the only answer it can be given from another device, a client le
 out of an answer, and a required field's is refused as blank. A default with something visible
 in it, such as `"a\u200Bb"`, is answered as usual. So does a `text` or `number` field
 whose pre-filled default no answer can match: a `text` field's that is not a string, holds half
-a surrogate pair (a client sends it as U+FFFD) or is longer than `text` takes (4 KiB), a
+a surrogate pair (a client sends it as U+FFFD) or is longer than `text` takes (16 KiB), a
 `number` field's that is `null`, not plainly a number, or one JavaScript would hold as another
-number; a form whose smallest answer exceeds 16 KiB in the largest envelope a host takes (a
+number; a form whose smallest answer exceeds 17 KiB in the largest envelope a host takes (a
 256-character session id, a request id, `progress`), counting each pre-filled `text` or `number`
 default (a number as the number it holds, written the longer of the ways JavaScript and .NET
 write it), and every other default and every required field
 at its smallest (a required `number` at 0, or at the number nearest 0 that its bounds,
 `multipleOf` and `integer` allow, past an exclusive bound; a required `text`
-at its `minLength`, which past 4 KiB no answer can meet); and a form with
+at its `minLength`, which past 16 KiB no answer can meet); and a form with
 half a surrogate pair anywhere in its schema, which a host cannot read. Required `text` that
 must match a `pattern` or `format` is counted at its `minLength` (or one character): a host
 does not solve a pattern for its shortest match, so such a form may be offered and its answer
@@ -2489,7 +2676,7 @@ session is at most 40 KiB.
 |---|---|---|---|
 | Copilot CLI | `~/.copilot/session-state/<id>/` with a live `inuse.<pid>.lock`, plus `workspace.yaml` | From `events.jsonl`: `user.message`, `assistant.message` (`content`, `toolRequests`), `tool.execution_start` and `_complete`, `assistant.turn_start` and `_end`, `session.compaction_complete`, `session.model_change`, and `session.error` for [`attention`](#attention) | A `tool.execution_start` with `toolName: "ask_user"`, using its `arguments.message` and `arguments.requestedSchema`. Pending until a `human_response.recorded` or `tool.execution_complete` with the same `toolCallId`. A `permission.requested` (its `promptRequest`, else its `permissionRequest`) is an `approval`, pending until the `permission.completed` with the same `requestId` |
 | Claude Code | The bridge's registration files, else Claude Code's own `~/.claude/sessions/<pid>.json` (an interactive CLI, its pid running, written no earlier than that process started); and `~/.claude/projects/<slug>/<id>.jsonl` | Transcript `assistant` entries (`text`, `thinking`, `tool_use`) and `user` entries | A `tool_use` named `AskUserQuestion`, pending until a `tool_result` with its id. Claude Code 2.1.312 writes that `tool_use` only once the question is answered, so without agent-ha-bridge's `PreToolUse` hook a waiting question is not seen. A permission prompt, which only agent-ha-bridge's hook reports (its status `waiting`, newer than the transcript, over a running tool), is an `approval` with that tool's id, `answerAtMachine` |
-| Codex | The bridge's registration files, else (Windows) `~/.codex/thread-writer-locks/<id>.lock`, as the Restart Manager reports who holds it open. The lock must be held by exactly one running `codex.exe`, and that one must be an interactive terminal: its command line read, with no subcommand (a prompt at most), `resume` or `fork`, and no `app-server` or `mcp-server` argument. That is a Codex run with `--no-daemon`, not `exec`, `review`, `migrate-rollouts` and the like. A lock shared with the daemon or with an unreadable Codex names nobody. Each decision is checked again after 30 s. A terminal holding several locks is the session of the one whose rollout `session_meta` is its own top-level thread (`id` and `session_id` equal, `thread_source` "user") with an event since it started, else of none. A lone lock whose rollout names another thread (a sub-agent's) is not a session either. A registration agent-ha-bridge marked ended keeps its thread from being found this way; and `~/.codex/sessions/…/rollout-*.jsonl` | Rollout `event_msg` payloads | An approval agent-ha-bridge's hook recorded in `<id>.approval.json` beside the registration: an `approval` whose `id` is the marker's `DecisionId` (its generation), `#`, and a digest of what it shows (#958), `answerAtMachine` once the marker records agent-ha-bridge's own attempt (`DeliveryAttempted`). An `exec_approval_request` or `apply_patch_approval_request` in the rollout with no marker is an `approval` keyed by its `call_id`, `answerAtMachine` |
+| Codex | The bridge's registration files, else (Windows) `~/.codex/thread-writer-locks/<id>.lock`, as the Restart Manager reports who holds it open. The lock must be held by exactly one running Codex (image `codex`, or the vendored `codex-<arch>-<vendor>-<os>-<abi>` binary WinGet installs; #3644), and that one must be an interactive terminal: its command line read, with no subcommand (a prompt at most), `resume` or `fork`, and no `app-server` or `mcp-server` argument. That is a Codex run with `--no-daemon`, not `exec`, `review`, `migrate-rollouts` and the like. A lock shared with the daemon or with an unreadable Codex names nobody. A Codex helper program holding it (Codex 0.172's `codex-code-mode-host.exe` or `codex-windows-sandbox-setup.exe`, found by its image name; #3644) counts as the nearest listed Codex above it, whose parents are read only as far as each started no later than the one below: a helper of a terminal is that terminal, of the daemon is the daemon, and one with no listed Codex above it is no holder. Each decision is checked again after 30 s. A terminal holding several locks is the session of the one whose rollout `session_meta` is its own top-level thread (`id` and `session_id` equal, `thread_source` "user") with an event since it started, else of none. A lone lock whose rollout names another thread (a sub-agent's) is not a session either. A registration agent-ha-bridge marked ended keeps its thread from being found this way; and `~/.codex/sessions/…/rollout-*.jsonl` | Rollout `event_msg` payloads | An approval agent-ha-bridge's hook recorded in `<id>.approval.json` beside the registration: an `approval` whose `id` is the marker's `DecisionId` (its generation), `#`, and a digest of what it shows (#958), `answerAtMachine` once the marker records agent-ha-bridge's own attempt (`DeliveryAttempted`). An `exec_approval_request` or `apply_patch_approval_request` in the rollout with no marker is an `approval` keyed by its `call_id`, `answerAtMachine` |
 
 Copilot, Claude Code and Codex report `background` and `subagents`, each from what its own
 transcript says (below, and [design/subagents.md](../design/subagents.md) §3). A host
@@ -2530,7 +2717,7 @@ that added `background`).
   quoted text (a command printing a transcript, say) and are ignored. Detached shells
   (`started in detached background`) are services meant to outlive the session and are
   not counted. A subagent's shells are its own work, covered by its agent, and do not
-  report their ends to the session.
+  report their ends to the session. A shell whose latest start or "still running" mark is `Limits.BackgroundShellStale` (4 h) old stops counting in what is shown (see `background` above); an agent's End still sees it.
 * **Nothing outlives its CLI process.** `session.shutdown` ends everything, and work
   that began before the session's current process started is dropped: a CLI that was
   replaced can never report back what it started.
@@ -2590,7 +2777,7 @@ command); the shapes are in `tests/fixtures/claude`.
   its `description` and `prompt`, `model` its `resolvedModel`. 2.1.316 launches every
   `Agent` call that way; a result of any other shape lists nothing.
 * **Background commands.** A `toolUseResult.backgroundTaskId` (a `Bash` call with
-  `run_in_background`) starts one, counted in `background.shells`.
+  `run_in_background`) starts one, counted in `background.shells`. Claude writes no "still running" mark, so it is never refreshed: it stops counting 4 h (`Limits.BackgroundShellStale`) after its start, and a command that runs longer shows as idle there. An agent's End still refuses a session holding it (host-only `Session.BackgroundUnaged`, never sent).
 * **Ends.** A `<task-notification>` naming the agent or command by its `<task-id>`, once
   Claude has delivered it: a `user` entry whose content is one and which Claude marks as its own
   (`origin.kind` `task-notification` or `turnOrigin` `task_notification`), or the queue's

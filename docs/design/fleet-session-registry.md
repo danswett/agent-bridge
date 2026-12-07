@@ -19,7 +19,7 @@ the first-machine-pin requirement, following fleet #171/#433. A unique verified 
 match returns `found`; every result carries `fleetScope`, the authenticated relay
 account ID captured with that roster read. Caller-supplied scope/account fields cannot
 select another fleet. Missing scope refuses explicitly. Reconnect during a read refuses.
-Verification is unchanged: real unsigned records remain `unverified` until `hostSign`.
+Roster verification is unchanged: unsigned records remain unverified until `hostSign`; the messaging-only exception below does not set `Verified`.
 The typed result carries optional `model` only when supplied by the authenticated
 roster, never inferred from the request or name. The publisher and relay allow-list
 still exclude model; this does not enable live model-checked broadcasts (#416).
@@ -30,6 +30,15 @@ Design update, November 12, 2026 (Pacific), #2360: Engineering approved
 [explicit enrollment and signed replacement ordering](https://github.com/danswett/agent-bridge/issues/2360#issuecomment-6838324533).
 This is documentation only, not an implementation or deployment claim. The four follow-on
 workstreams below do not enable routing; #1776 remains the independent verification gate.
+
+Windows App enrollment, #2519 / S-N1 Part B: local person cards now offer an
+explicit public fleet label in Details, with the relay disclosure before Save.
+The draft starts blank, never from session content. The existing `session.rename`
+result supplies the visible duplicate warning only after success; missing or
+unrecognized status from an older host is explicitly unknown. Remote, read-only,
+unknown-agent and stale cards cannot save. No routing or caller authority changes.
+Host CLI completion is separate; the PWA half remains follow-up and requires its
+own approved enrollment authority, not a new remote rename path here.
 
 Source baseline for #2360: `d51108263f399fa1dc4bf81d38b30cf31ff2232e`.
 Runtime evidence follows; the PR #1422 plan is historical, not shipped reader/client behavior.
@@ -42,6 +51,19 @@ The completed signed record is byte-fitted within 16 KiB, retaining recent state
 changes and marking omissions with `truncated`/`total`. S-N2b's strict relay
 allow-list/total semantics and S-N2c's vectors must precede deployment of this
 publisher. This slice changes neither verification nor selection.
+
+Own-account messaging exception (owner, Nov 20, 2026, 21:22 PT): [AP5-lite](../protocol/agent-lite.md) local `fleet.find`/`fleet.list` uses fresh present-host rows marked `trust: "own-account"` while messaging is on, even without a verified roster. `found.session.trust` and list-row `trust` authorize messaging routing only, never launches, stop, phone approval or remote manage. Off or kill refuses routing as `off`; presence and registry must stay bound to one current connection snapshot whose account still matches the host's current identity account, or the read refuses `notSameAccount`, naming both accounts by their last four characters and the `agent-bridge whoami`/`agent-bridge sign-in` fix. A reconnect to the same account is read once more, wholly from the new connection; no connection, or a second reconnect, refuses `notConnected`, except a second reconnect for another account, which refuses `notSameAccount` (#5897). The actual send still requires own account and matching channel key. Statements below forbidding unsigned routing describe the roster-governed path and future replacement selection, not this temporary exception.
+
+Reader core, slice RC (#2462, part of #1776): `FleetRegistryReader` (`src/AgentBridge.Host/Fleet/FleetRegistryReader.cs`)
+holds registry state from `registry-get` replies and `registry-changed` frames (order rule, 60 s `at` rule, purge on
+`removed` and on a get that no longer lists a machine, 24 h cache on the monotonic clock). It has a verification seam for
+`hostSign` and nothing is wired to `fleet.list` or `fleet.find` yet; records stay unverified.
+
+Owner decisions (relayed by Engineering, Nov 22, 2026 Pacific): S8 is kept: Home Assistant may remain possible as an
+optional Slipgates client on the normal client protocol (no side door, no extra privileges); nothing in Home Assistant
+is required for Slipgates. The slice 11 dual run stays the gate before the HA connector is removed (S7). The suspension of
+`hostSign` (the Nov 20 own-account messaging exception above) stays temporary; R/#1776 remains a later slice. This
+replaces an earlier relayed note that S8 was dropped.
 
 ## Summary in plain English
 
@@ -81,8 +103,8 @@ cannot sign (agent-principals.md section 2); custody alone does not establish en
 Until the signing and verification dependencies land,
 **the relay can invent, change, hide or replay any record, and no client can tell.** So
 an unsigned record is only a display hint, like presence is today: clients may show
-it labelled "unverified", but name lookup never returns "found" from it and no message is ever
-routed by it. When #1776's signing and trusted readers land, a forged
+it labelled "unverified"; outside the own-account messaging exception, name lookup never returns "found"
+or routes a message from it. When #1776's signing and trusted readers land, a forged
 or altered record is rejected. Even then the relay can still read the list, hold it back, or show
 a copy up to 60 seconds old. The list is kept in relay memory only: never in the stored roster,
 never in logs, never in metrics.
@@ -163,7 +185,10 @@ All members are required unless noted.
   truncated), `sessions` and `sig`, and per session `id`, `node`, `name` (optional), `state`,
   `since` today; the planned contract adds optional `startedAt`, omitted when unobservable.
   Today's relay refuses that field (`RosterFields.cs:26,68`); deploy the reviewed new
-  allow-list before its publisher. No other field becomes allowed. No `cwd`,
+  allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
+  is allowed too, only toward a relay that advertises `rosterSessionRole`. Optional `displayRole`
+  (`lead`, `builder`, `reviewer`, `helper`) is separately negotiated with `rosterDisplayRole`;
+  see [roster.md](../protocol/roster.md). These additions do not allow arbitrary fields. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -202,7 +227,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
 | One relay frame | 24,576 bytes (24 KiB), always one machine | Under 40% of 65,561 |
 | Machines per account | 32 (`RelayOptions.cs:16`) | At most 32 machine frames plus one `known` frame |
 | `known` frame | 32 entries of about 150 bytes, under 8 KiB | Known-machine metadata with socket liveness, no sessions |
-| `registry-get` | one in 2 s per socket; sooner is refused `slow-down` | A get returns up to 33 frames |
+| `registry-get` | Per socket a token bucket: burst 20, refill 10/s. Per account, across its sockets: burst 50, refill 50/s. Past either, `slow-down` (#1396; named constants in `RegistryReadLimit`) | A get returns up to 33 frames, about 512 KiB worst case, so 50/s is about 25 MB/s per account at the extreme; the old one-in-2-s rule made every send's `fleet.list` collide |
 
 * **One machine per frame.** A `registry-get` is answered with one `registry` frame per machine,
   then one `known` frame, each tagged with the request `id` and `part` and `of`. There is no
@@ -221,7 +246,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
   guarantee. S-N2a fits signed bytes, marks count/byte omissions `truncated`; S-N2b validates
   `total > published count`, not today's `total > 64` (`RosterFields.cs:52`).
   Today the publisher rejects oversized records rather than
-  byte-truncating (`FleetPublisher.cs:57-60`). The 16/24 KiB and 64-session caps do not rise.
+  byte-truncating (`FleetPublisher.cs:57-60`). The 64-session cap does not rise; the record and frame caps are now negotiated ([roster.md](../protocol/roster.md#negotiated-registry-caps)).
 
 ## Relay frames
 
@@ -255,13 +280,17 @@ relay -> {"t":"registry-changed","machine":"…","removed":true}   machine forgo
 
 The relay's own received-time/sequence checks are not independent reader verification
 (`RosterFields.cs:110-141`). `RelayFleetRoster.Read` now implements the order rule, the
-in-memory cache, the purge of unlisted machines, and pinned-roster membership (#2643). The 60 s
-`at` rule, `registry-subscribe` and signature checks are still to come.
+in-memory cache, the purge of unlisted machines, and pinned-roster membership (#2643).
+The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `FleetRegistryReader` (slice RC)
+applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
+wired to `fleet.list`. Signature checks are still to come (#1776).
 
-* A host sends a new snapshot when any listed field changes, debounced to at most one per 2 s,
-  plus a heartbeat every 20 s even if nothing changed. A heartbeat is a new snapshot: `seq` rises
-  and `at` is the current time. The relay pushes each accepted change at once. Expected lag:
-  under 3 s, with a hard target of 5 s.
+* Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
+  discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
+  fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
+  view with both discovery-held guards. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
+  node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
   after at most 60 s without a heartbeat for half-open sockets. The row then shows offline within
   1 minute.
@@ -271,8 +300,11 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
   within 60 s of the reader's own clock (earlier or later) **and** the relay says the machine is
   online. Anything else is stale: its sessions are shown as "last seen at …" and never returned as
   live by `fleet.find`. There is no separate 5-minute window.
-* **Order.** Within one `epoch` a reader rejects a record whose `seq` is not greater than the
-  last one it accepted from that machine. A new `epoch` is accepted when its `at` is later than the
+* **Order.** Within one `epoch` a reader rejects a record whose `seq` is lower than the
+  last one it accepted from that machine. Equal is accepted: the relay serves the same snapshot on
+  every read until the host's next heartbeat, and `seq` rises only with a new snapshot. Once a reader
+  holds an order for a machine, a record whose `epoch`, `seq` or `at` is missing or malformed is
+  rejected too (#3262). A new `epoch` is accepted when its `at` is later than the
   `at` of the last record accepted from that machine. So a restarted host (new epoch, `seq` back at
   1) is accepted without any state kept on disk, and an old epoch's records are refused after a
   newer one was seen.
@@ -290,6 +322,69 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
     reader that was offline learns it from the next `registry-get`, which no longer lists the
     machine, and drops cache entries for machines not listed in `registry` or `known`.
 
+## Connection-local registry views (supersedes #1396 single-flight)
+
+The [host-local read contract](local-fleet-registry.md) replaces the shared `registry-get`
+and 1 s reuse window. `fleet.list`, `fleet.find` and Lite roster reads project immutable
+views published from the connection's registry stream and presence snapshots. Queries
+do not fetch, wait for a single flight or take the writer's parse/cache lock.
+
+* **`fresh: true` means locally fully published.** For `fleet.list`/`fleet.find`, the
+  captured view must match the connection's latest registry and presence snapshots
+  both at read and reply completion; an update still being published refuses.
+  Only boolean `true` requests this extra check. It starts no network read and does
+  not wait for publication. Without it, a same-generation published view may lag
+  an update; connection/account, stream availability/generation and membership
+  completion fences still apply.
+* **Name/send-time fence limits.** A caller rechecking a name with `fleet.list`
+  and `fresh: true` gets that local-publication guarantee, not a relay observation
+  after its request arrived. A rename already received in the latest snapshots
+  cannot be hidden behind an older published view in a successful fresh reply.
+  A rename not yet received, or one after the check, is not covered; the check
+  does not reserve a name or atomically bind a later send. Enrollment duplicate
+  checks and named-launch availability checks also request local freshness, not
+  a separate relay read or an account-wide uniqueness transaction.
+* **Unchanged safety boundaries.** Record liveness is the 60 s `at` rule; accepted
+  history is bounded to 24 h on a monotonic clock. Reconnect clears local history,
+  and unavailable reads refuse instead of fetching on demand. Authorization,
+  own-account messaging restrictions and target expected-node/discovery fences
+  remain separate. Names remain display text, not `fleet.find` selectors.
+
+**Deploy relay first:** the relay from [PR #4814](https://github.com/danswett/agent-bridge/pull/4814)
+advertising `registryStreamV1` must be deployed before host activation. Without it,
+`fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
+refuse with `unsupported`; there is no per-query registry-get fallback.
+
+## Native local roster projection
+
+Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
+and [4959](https://github.com/danswett/agent-bridge/issues/4959):
+`fleet.rosterSnapshot` opts a serving host into a compiled, CI-agnostic job.
+It runs at startup and once per minute, single-flight, with a 30-second read
+deadline and host-stop cancellation. A reader ignoring cancellation blocks
+further reads until it completes; its late result is never published.
+Each tick is one attempt, without immediate retries. This job can only replace
+an idempotent local projection; it is not a retry engine for uncertain effects.
+
+The current host's account/membership-fenced registry supplies the rows, without
+network reads or PowerShell. A same-folder flushed temporary file atomically
+replaces the profile's `roster-snapshot.json` only after the completion fence,
+cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
+`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
+views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+The legacy board allow-list is retained: short ID, sanitized role name, state,
+since, minutes/idle minutes, sanitized machine label, null model/compactions;
+only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
+never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
+and cleanup failures use the host log, without row contents or exception text.
+
+It may run on any opted-in host; when that host leaves, its local file ages out
+under the board's existing two-minute freshness rule. Registry authority remains
+in the relay; the file is a disposable local cache, not a second registry.
+Consumer path migration, authorized disposable-Azure-VM parity evidence and
+explicit task/retained-state retirement are later slices. No existing task or
+publisher is disabled or replaced operationally by this preparatory change.
+
 ## Offline machines and the cache
 
 The host's fleet reader keeps this cache in memory only (#2643), cleared on each new relay connection.
@@ -300,7 +395,7 @@ host goes offline. A reconnecting host can appear online before its full snapsho
 no sessions are invented in that interval.
 
 A reader may keep its last copy of a machine's record as a **cache**, with a maximum age of 24 h
-(then deleted). Cached records are always marked `stale: true` and `online: false` in `fleet.list`
+measured on a monotonic clock (then deleted; a wall-clock correction does not change it, #3262). Cached records are always marked `stale: true` and `online: false` in `fleet.list`
 and are never returned as live by `fleet.find`. The cache exists for two reasons only: showing
 "this session was on machine X, last seen at …", and the `ambiguous` and `offline` results in "Names and lookup".
 
@@ -310,7 +405,7 @@ A session name is **display text from an untrusted source**. This section says w
 from, who can set one, and how it is marked.
 
 * **Where a name comes from.** Only an explicit host-owned **fleet name that a person set**
-  (or the fixed launch rule), for Copilot, Claude and Codex alike. Without enrollment a
+  (or the bounded generic launch rule below), for Copilot, Claude and Codex alike. Without enrollment a
   session is listed unnamed. #2359 found missing enrollment, not a duplicate/scope failure.
   Transcript/title/summary, first prompt, workspace and HA/folder labels are never sources.
   `user_named` is ignored and has no traceable person setter in the host; never infer consent.
@@ -322,10 +417,13 @@ from, who can set one, and how it is marked.
   acting ops (local-pipe.md:101, 104). S-N1 owns the Windows app enrollment entry
   point and disclosure/warning on the existing CLI `rename` path; legacy slice 7 consumes it,
   not a second rename implementation. The Mac and iOS apps and the PWA are not app callers
-  (local-pipe.md:102) and cannot rename sessions. The owner-approved launch exception accepts
-  explicit `fleetName` only for a new host-created session: `SG ` plus one of `Chief of Staff`,
-  `Engineering Lead`, `Quality Lead`, `Product Lead`, `Creative Lead`, `Migration Lead`, `SRE Lead`,
-  `Reviewer [A-Z]`, or `(Builder|Worker) [0-9]{1,4}` (exact, ASCII). Live local/readable account matches
+  (local-pipe.md:102) and cannot rename sessions. The launch rule accepts explicit `fleetName`
+  only for a new host-created session: 1 to 64 ASCII characters from `A-Za-z0-9 _.+()-`,
+  with no surrounding whitespace (`FleetNames.IsValidName` plus the untrimmed-name check).
+  Generic names follow the accepted [roster-anchor R3a design row](roster-anchor.md#6-implementation-slices-dependency-order),
+  not a new owner approval of names. The [18:40/18:42/18:46 PT owner decisions](../owner-decisions.md#dec-1-2026)
+  record display-role admission, the routing/binding clarification and the real-time roster target;
+  names and display roles confer no routing or authorization evidence. Live local/readable account matches
   are refused; in-flight names stay reserved through late registration. The host logs only name,
   new session id and caller. Agent rename/self-launch refusals remain. Fresh `fleetNames.launchRule`
   in config defaults on when absent; off/invalid/unreadable refuses (App setter: #1832). Names are stored
@@ -384,7 +482,7 @@ truth. The host-owned fleet name is the canonical lookup key; routing still uses
 resolved machine/node, never a node ID typed by a person.
 
 ```
-{ "op": "fleet.find", "data": { "name": "SG Quality Lead", "machine": "<optional device id>" } }
+{ "op": "fleet.find", "data": { "sessionId": "<live node, bare 16-hex or published full UUID>", "machine": "<optional device id>" } }
 -> { "result": "found",      "fleetScope": "<account id>", "session": { "id", "node", "machine", "state", "since", "model"? } }
 -> { "result": "ambiguous",  "fleetScope": "<account id>", "candidates": [ { "id", "node", "machine", "state", "since",
                                                "online" } … ] }
@@ -394,11 +492,13 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>" }
 ```
 
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
 as described above. `incomplete` still lists only machine IDs. Display names do not verify a
 record or alter any lookup result. Only
-verified, live records ever contribute a `node`: `unverified` and `incomplete` answers
+roster-verified live records or messaging-only own-account live matches contribute a `node`: `unverified` and `incomplete` answers
 list machines and flags, never a node to route to. `model` is omitted when unavailable;
 callers requiring model binding must refuse missing/mismatched values, never guess.
 
@@ -409,23 +509,24 @@ first-pin requirement. Scope comes from the authenticated connection, never requ
 
 **Implemented selector precedence.** The following branches exist (`FleetList.cs:185-204`),
 but production `Verified` remains false. Verified cases are fixtures/future reader inputs,
-not today's live behavior. #2360 changes those branches only after the external reader lands:
+not today's roster-verified behavior. Own-account messaging uses the distinct trust exception in these branches; #2360 changes signed replacement selection only after the external reader lands:
 
-1. `incomplete`: any machine that could hold a match (every live machine, or only the one given
-   as `machine`) has `truncated: true`. This applies even when a verified match was seen, because a
-   duplicate could be hidden.
-2. `unverified`: at least one live unverified match, whether or not a verified live match also
+1. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
    exists.
-3. `ambiguous`: two or more verified live matches, including duplicates on the same machine.
-4. `offline`: matches exist only on offline or stale machines.
-5. `found`: exactly one verified live match in scope, with or without `machine`.
-   Offline/stale matches do not create a live duplicate.
-6. `notFound`: otherwise.
+2. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
+3. `found`: exactly one roster-verified or own-account messaging live ID match in scope, with or without `machine`.
+   Offline/stale matches do not create a live duplicate. Truncation does not suppress observed
+   matches: this proves membership, not uniqueness against omitted rows; the send still checks
+   the target machine/channel ([roster scale](roster-scale.md)).
+4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
+   absence is unknown. A machine pin restricts this check too.
+5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
+   below are historical name-selector responses, not current ID lookup results.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
-  that limitation. Signature verification remains mandatory; unsigned records never
-  yield `found`. Signed name ownership remains separate roster-v2 work.
+  that limitation. Outside the messaging-only own-account exception, signature verification remains mandatory and unsigned records never
+  yield `found`. The exception still verifies the send's signed envelope and channel key; signed name ownership remains separate roster-v2 work.
 * **Exact match**, case-sensitive, trimmed. Never fuzzy. A caller that wants a fragment search
   filters `fleet.list` itself.
 * **Callers pin.** A caller that is about to act, `agent.send` above all, passes the `machine` and
@@ -449,7 +550,7 @@ process wins only when the reader can prove one strictly newest signed `startedA
 | Multiple live names, equal/missing/unprovable order or insufficient cross-machine gap | `unverified` | `ambiguous` | Explicit `ambiguous` refusal, no selected session |
 | One live name, offline/stale predecessors | `unverified` | `found` | `found`; predecessors never compete |
 | Any live unverified match beside verified matches | `unverified` | `unverified` | Unchanged; one legacy unsigned same-name machine blocks rollout selection |
-| Live truncated machine in scope | `incomplete` | `incomplete` | Unchanged, before verification/order |
+| No observed live ID match; live truncated machine in scope | `incomplete` | `incomplete` | Page completeness governs absence; see [roster scale](roster-scale.md) |
 | Offline/stale only, or no match | `offline`, or `notFound` | Same | Same |
 
 `startedAt` is a proposed optional session-entry extension, not in today's relay allow-list.
@@ -537,8 +638,8 @@ sender's own pinned machines. It cannot make a message reach another account or 
 machine. That is the only protection, and it is not enough to rely on a name.
 
 **What a record is worth before #1776 verification.** A display hint, equal to a machine's presence today.
-Clients may show it, labelled "unverified". `fleet.find` returns `unverified`, never `found`, and
-scripts do not act on it. A person who needs a verified answer uses the end-to-end path (`sessions.list`
+Clients may show it, labelled "unverified". Outside the own-account messaging exception, `fleet.find` returns `unverified`, never `found`,
+and scripts do not act on it. A person who needs a verified answer uses the end-to-end path (`sessions.list`
 over the Noise channel, Option B), which does authenticate the host.
 
 **What changes after #1776** (roster v2, agent-principals.md section 8.10):
@@ -570,7 +671,9 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Machine names, last seen | Relay sees | Same | Unchanged |
 | Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
 | Session state and since | Never | Relay sees | Coarse enum only |
+| Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
+| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
 | Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
@@ -600,11 +703,11 @@ first draft of this note.
 |---|---|---|---|---|
 | 0 | This note (design slice, PR #1422) | S | none | Docs checks |
 | 1 | `fleet-registry.json` vectors and the records spec in roster.md (shape, allow-list, epoch and seq, truncation, paging, error codes, signing layout) | M* | 0 | C# writes and replays vectors; PWA and Apple mirror files assert the same bytes; a README table row |
-| R | **Roster v2 and `hostSign`** (agent-principals.md §8.10, #391). Not part of this epic's slices; needed for `verified` and for `found` | L, tracked in #391 | none | Its own suite |
+| R | **Roster v2 and `hostSign`** (#1776). Not part of this epic's slices; needed for `verified` and for `found` | L, tracked in #1776 | none | Its own suite |
 | 2a | #1400 part one, relay: allow-list, host-only put, in-memory registry, `registry-get` paged one machine per frame, size and rate refusals | L* | 1 | Allow-list pin (seeded prompt, path and token never appear); other account never sees it; not in blob, log or metrics; unknown member refused; over 16 KiB refused with the socket open; a 64-machine-equivalent get never builds a frame over 24 KiB; stale `seq` and old epoch refused |
 | 2b | #1400 part two, relay: `registry-subscribe` and `registry-changed`, same-account fan-out, offline within 60 s, forgotten machines dropped | M* | 2a | Offline within 60 s with the clock faked; fan-out stays in the account; count equals the host's; forgotten machine's record gone |
 | 3a | Host publisher: debounce, heartbeat, epoch and seq, truncation with `total`, per-machine off switch | L* | 1 | Debounce and heartbeat timing with a fake clock; restart gives a new epoch that readers accept; 65 sessions give 64 and `truncated`; off switch sends an empty list |
-| 3b | Existing host-owned setting/CLI and fixed SG launch rule (`FleetNames.cs:11-54`, `Program.cs:162-181`, `FleetLaunchNames.cs:36-76`); new enrollment UX is S-N1, not another rename op | L* historical | 3a | Retain source/filter/caller refusals; S-N1 adds disclosure, warning and squat cases; signing remains #1776 |
+| 3b | Existing host-owned setting/CLI and bounded generic new-session launch rule (1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace; `FleetNames.IsValidName`, `FleetLaunchNames.RunAsync`); new enrollment UX is S-N1, not another rename op | L* historical | 3a | Retain source/filter/caller refusals; S-N1 adds disclosure, warning and squat cases; signing remains #1776 |
 | RC | **Reader core** in the host (C#) and the shared test vectors: host as a registry client (`registry-get`, `registry-subscribe`, `removed` handling), 60 s liveness, epoch/seq/at order, 24 h cache and revocation purge, signature and roster-key check once `hostSign` exists | M* | 1, 2b | Fake clock for liveness; old epoch and replayed `seq` refused; restart accepted; a forgotten machine that reconnects with its old epoch and a higher `seq` accepted after `removed`; cache purged on `removed` and on a get that omits the machine; unsigned record never `verified`; shared vectors replay the same in every client; PWA and Apple readers are in slices 6 and 8 |
 | 4 | Existing agent-only `fleet.list` (`FleetList.cs:140-154,215-227`); RC cache remains future | L historical | RC, 3a, #1401 | No-hello/read-scope refusals; account isolation; names only as explicit content; audit before read |
 | 5 | Existing name-only `fleet.find` (`FleetList.cs:161-204`); #2360 changes only verified duplicate selection after external RC | M* historical | 4, RC | Production live names unverified; current verified fixtures ambiguous; future provably newest found, equal/close/unprovable ambiguous; scope and incomplete/unverified precedence unchanged |
@@ -615,12 +718,21 @@ first draft of this note.
 | 10 | Conformance cases for the registry in the shared suite (#1407) | S | 2b, RC, 5 | One suite, run against every client and the HA component |
 | 11 | 24 h dual run against HA, then S8 | n/a | 2a to 9, RC | At most 5 s lag, zero missing sessions, 100% of person-set names resolved |
 
+Slice 11's definitions (live, lag, missing, extra, person-set name), pass bar, exclusions and evidence file are in
+[slipgates-fleet `docs/ha-dual-run.md`](https://github.com/danswett/slipgates-fleet/blob/main/docs/ha-dual-run.md). The sampler and the run each
+need their own approval; the owner decides S7 after Quality attests the evidence.
+
+Stuck-prompt evidence needs no new field here. `fleet.list` already returns `attention`, `openAsks`, `unsentLength`, `unsentHash`,
+`observedAt` and `lastReplyAt` ([agent-operations.md](../protocol/agent-operations.md)); the fleet tools' relay roster projection
+(`Get-FleetRoster`) now carries them, so the stuck-prompt shadow reads them with HA off. The read scope is unchanged and an `approval`
+attention is passed through unmapped, so a reader refuses it rather than guessing.
+
 Issues to resize when this note is accepted: #1400 splits into 2a and 2b (both L/M, was one L);
 #1399 grows from S to M; #1412 stays L; the reader core RC is a new issue. The epic's seven-day
 estimate for the host side is unchanged only if `hostSign` (R) is built elsewhere in parallel.
 
-Until R lands, slices 1 to 8 still ship and the fleet view works, labelled "unverified"; `found`
-cannot be returned, so slice 9 (the scripts) cannot switch off HA name lookup before R. That makes
+Until R lands, slices 1 to 8 still ship and the fleet view works, labelled "unverified"; outside the own-account
+messaging exception, `found` cannot be returned and slice 9 cannot switch off HA name lookup before R. That makes
 roster v2 a real dependency of #1399's acceptance criterion "correct with HA blocked"; see
 Decision 4. #2151 removes the caller's machine requirement, not R's verification gate.
 
@@ -681,7 +793,8 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
    as online with no sessions, not as missing.
 3. **Names are untrusted display text** (Engineering, Trust). #2360 confirms: a name is published only
    if a person set it on the host on purpose (`session.rename`, app and host CLI only), or a launch-time
-   `fleetName` matches the fixed SG list for a new host-created session (agents still cannot self-launch).
+   `fleetName` follows the accepted roster-anchor R3a generic rule for a new host-created session:
+   1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace (agents still cannot self-launch).
    Stored in host state, never read from a transcript (Claude `aiTitle` is
    model-written), `workspace.yaml` (Copilot may fill it from the first prompt), prompt or folder;
    ASCII filter; agents get typed fields from `fleet.find` and `fleet.list`, and names only on
@@ -689,11 +802,11 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
    rename; S-N1 owns app enrollment and CLI disclosure/warning, not a new authority.
 4. **Signing and routing** (Engineering). #2360 confirms: records are unverified until #1776's
    roster-v2 enrollment, signing and trusted reader dependencies land; `fleet.find` returns
-   `found` only for verified live records. No routing from unverified records and no interim
+   `found` only for verified live records outside the own-account messaging exception. No other unsigned routing and no interim
    key; protected custody alone is insufficient.
 5. **Transport shape and limits** (Engineering). Recommended: dedicated `registry-*` frames, opt-in
    by `registry-get` or `registry-subscribe`, one machine per frame, 64 sessions, 16 KiB per
-   record, 24 KiB per frame, one get per 2 s. Confirm the numbers.
+   record, 24 KiB per frame, token-bucket gets (#1396: socket 20 burst + 10/s, account 50 burst + 50/s). Owner confirms the numbers.
 6. **Non-person client pairing** (Owner, tracked in S6). Needed before S8, not before slices 1 to 9.
 7. **Name-only lookup** (#2151, fleet #171/#433). Supersedes the first-machine-pin
    recommendation; a unique verified live name may be found within authenticated account scope.
@@ -704,19 +817,19 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
   name can never become a name.
 * That the registry is memory-only and absent from the blob, logs and metrics.
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
-* The name rules, the "untrusted display text" marking, that `fleet.find` never echoes a name, and
+* The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
+  echoes a session name (display-role discovery exposes names only with `include: "content"`), and
   that no agent-written title (Claude `aiTitle`, Copilot `name:`) reaches the relay.
-* That current name-only `found` requires one verified live match; #2360's future duplicate
+* That name-only `found` requires one roster-verified or messaging-only own-account live match; #2360's future duplicate
   selection requires all matches verified and one provably newest signed start. Scope,
   incomplete/unverified precedence, no inferred model and name-ownership limits remain.
 * That the relay's power is stated honestly: today it can forge, alter, hide and replay records and
   no client can tell; after `hostSign` it can read, withhold and replay within 60 s, not forge.
-* That `found` and `agent.send` are never produced or driven by an unverified, stale or offline
-  record.
+* That only the temporary own-account exception may route messaging from an unsigned record; stale/offline rows never route.
 
 ## Not in this note
 
 The messaging cut-over (#728), the audit log (#1401), script credentials (#1402, #1414),
-pairing of non-person clients (S6), roster v2 and `hostSign` (#391) and the client protocol as a
+pairing of non-person clients (S6), roster v2 and `hostSign` (#1776) and the client protocol as a
 whole (#1406, `docs/design/client-protocol.md`). This note must fit that frame: the registry is a
 few ordinary frames and two ordinary ops, with the same auth for every caller.

@@ -8,9 +8,10 @@ public sealed class InstallationScanTimeoutTests
     public async Task A_clear_59_second_scan_is_reused_by_the_remaining_preflight_checks()
     {
         var clock = new FakeTimeProvider();
-        var budget = new InstallationFiles.Budget(clock);
+        // An unchanged lock footprint, as the app's: what lets a clear scan be reused.
+        var budget = new InstallationFiles.Budget(clock) { LockedFiles = () => [] };
         var scans = 0;
-        string? Scan()
+        string? Scan(CancellationToken _)
         {
             Interlocked.Increment(ref scans);
             clock.Advance(TimeSpan.FromSeconds(59));
@@ -31,7 +32,7 @@ public sealed class InstallationScanTimeoutTests
         var clock = new FakeTimeProvider();
         var budget = new InstallationFiles.Budget(clock);
         var scans = 0;
-        string? Scan()
+        string? Scan(CancellationToken _)
         {
             clock.Advance(TimeSpan.FromSeconds(59));
             return Interlocked.Increment(ref scans) == 1 ? "fixture (pid 42)" : null;
@@ -50,10 +51,10 @@ public sealed class InstallationScanTimeoutTests
     {
         var clock = new FakeTimeProvider();
         var budget = new InstallationFiles.Budget(clock);
-        if (earlierHolder) { Assert.NotNull(await budget.ProbeOnceAsync(() => "earlier holder (pid 42)", default)); }
+        if (earlierHolder) { Assert.NotNull(await budget.ProbeOnceAsync(_ => "earlier holder (pid 42)", default)); }
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var scan = budget.ProbeOnceAsync(() =>
+        var scan = budget.ProbeOnceAsync(_ =>
         {
             entered.SetResult();
             release.Task.GetAwaiter().GetResult();
@@ -88,7 +89,7 @@ public sealed class InstallationScanTimeoutTests
         var clock = new FakeTimeProvider();
         var budget = new InstallationFiles.Budget(clock) { LockedFiles = () => InstallationFiles.LockedImages(folder) };
         var scans = 0;
-        string? Scan() => Interlocked.Increment(ref scans) == 1 ? null : "fixture (pid 42)";
+        string? Scan(CancellationToken _) => Interlocked.Increment(ref scans) == 1 ? null : "fixture (pid 42)";
         try
         {
             Assert.Null(await budget.ProbeOnceAsync(Scan, default));
@@ -99,6 +100,19 @@ public sealed class InstallationScanTimeoutTests
             Assert.Equal(2, scans);
         }
         finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // #3241: a budget given no lock footprint (the app always gives one) could not see an image
+    // newly held, so it keeps no clear scan to reuse.
+    [Fact]
+    public async Task A_clear_scan_without_a_lock_footprint_is_not_reused()
+    {
+        var budget = new InstallationFiles.Budget(new FakeTimeProvider());
+        var scans = 0;
+        string? Scan(CancellationToken _) => Interlocked.Increment(ref scans) == 1 ? null : "fixture (pid 42)";
+
+        Assert.Null(await budget.ProbeOnceAsync(Scan, default));
+        Assert.Equal("fixture (pid 42)", await budget.ProbeOnceAsync(Scan, default));
     }
 
     [Fact]
@@ -127,12 +141,12 @@ public sealed class InstallationScanTimeoutTests
     }
 
     [Fact]
-    public async Task A_rescan_timing_out_does_not_report_the_previous_holder_as_the_cause()
+    public async Task A_rescan_timing_out_does_not_release_a_previously_confirmed_holder()
     {
         var clock = new FakeTimeProvider();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var scans = 0;
-        var wait = InstallationFiles.AwaitReleaseAsync(() =>
+        var wait = InstallationFiles.AwaitReleaseAsync(_ =>
         {
             if (Interlocked.Increment(ref scans) == 1) { return "earlier holder (pid 42)"; }
             release.Task.GetAwaiter().GetResult();
@@ -142,10 +156,46 @@ public sealed class InstallationScanTimeoutTests
         {
             await InstallReleaseWaitTests.FinishAsync(wait, () => true, clock);
             var failure = new UpdateBlockedException(Assert.IsType<string>(await wait)).Message;
-            Assert.Contains("timed out", failure, StringComparison.Ordinal);
-            Assert.DoesNotContain("earlier holder", failure, StringComparison.Ordinal);
-            Assert.DoesNotContain(UpdateBlockedException.Prefix, failure, StringComparison.Ordinal);
+            Assert.Contains("earlier holder", failure, StringComparison.Ordinal);
+            Assert.Contains(UpdateBlockedException.Prefix, failure, StringComparison.Ordinal);
         }
         finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Three_stuck_scans_end_after_132_seconds_of_fake_time_without_confirming_a_holder()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var entered = System.Threading.Channels.Channel.CreateUnbounded<CancellationToken>();
+        var scans = 0;
+        using var cancel = new CancellationTokenSource();
+        var check = new InstallationFiles.Budget(clock).ProbeForInstallAsync(token =>
+        {
+            Interlocked.Increment(ref scans);
+            Assert.True(entered.Writer.TryWrite(token));
+            Assert.True(token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)), "scan was not canceled");
+            return InstallationFiles.Unknown;
+        }, cancel.Token);
+        var finish = clock.FinishAsync(check);
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var token = await entered.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                clock.Advance(attempt == 0 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                Assert.True(token.IsCancellationRequested);
+            }
+            await finish;
+        }
+        finally
+        {
+            await cancel.CancelAsync();
+            try { await finish; }
+            catch (OperationCanceledException) { }
+        }
+
+        Assert.Null(await check);
+        Assert.Equal(3, scans);
+        Assert.Equal(TimeSpan.FromSeconds(132), clock.GetUtcNow() - Make.T0);
     }
 }

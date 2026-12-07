@@ -581,9 +581,20 @@ easing in, its duration out, and how far it travels.
 | Toast and banner | In-app toasts; banners such as a new version being ready (a machine going offline is never a banner, §6.1, #950) | The event it reports | It slides 12 in from its edge and fades in, and what is below eases down to make room (Easing aside). It leaves the same way, quicker, and what was below eases back | `toast`: standard, decelerate; fast out; small | Windows: `InfoBar` with the tokens, on leaving too. PWA: the tokens on the banner coming in; a leaving one's copy, which nothing can find or tap, goes back the way it came, and the space eases closed over `shift`. System notifications are each OS's own | Cross-fade |
 | Sheet | The delegate sheet on iOS (§6.3), and any phone sheet | Opening a delegate; dragging between detents; dismissing | The sheet rises from the bottom edge and the scrim fades in. While dragged it follows the finger with no easing, and on release it settles at the nearest detent | `sheet`: emphasis, decelerate; standard out | iOS: `.sheet` with `.presentationDetents([.medium, .large])` and the system's spring. Android: `ModalBottomSheet`. PWA: the tokens on transform | Cross-fade at the detent. A drag still follows the finger |
 | Menu and flyout | The row menu, Sort, the overflow menu, flyouts | A click, a long press, Shift+F10 or the menu key | It fades in and settles 4 from its anchor. Choosing an item acts at once, and the menu fades out | `menu`: fast, decelerate; fast out; nudge | Windows: `MenuFlyout`'s own. PWA: the tokens, on a popover where supported. Apple and Android: the system menus | Instant |
-| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over, nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
+| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over (a pinned end still keeps the end as the question grows it, §6.4, #4243), nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
 | Reorder | The session list (#164, #592) | A touch hold then drag; a mouse or pen drag; Alt+↑/↓; Move up or Move down; a screen reader's move action; an order change during a return's grace (§6.1, #950) | The whole card lifts, then follows the pointer 1:1 with no easing. Its neighbours ease one slot aside, leaving a card-sized gap where it will land: no insertion line. The order commits at release; the card settles into the gap and lowers. A key, menu or screen-reader move trades the moved card and its neighbours together, without a lift. Automatic return updates use the move, never the lift; return-grace order changes retarget changed rows from their drawn places. Only rows whose places changed move | `reorder`: standard, standard | Windows: pointer-driven in-list drag, Composition `Translation`, not OLE drag, its ghost or caption, nor `ReorderThemeTransition`. PWA: Pointer Events and transforms with frame-coalesced FLIP, not HTML5 drag-and-drop. Apple and Android: system list drag mapped to this contract | Instant gap, neighbours, drop and cancel. Only the held card follows the pointer |
 | Collapse | A phone's session header (§6.2, #620) | Scrolling the conversation up 64 or down 32 in one direction, mid-conversation; a tap on the bar's title; focus moving into the header | The header slides down over the conversation, or back up under the bar. The conversation never moves. Near the top there is no motion of its own: the header rides with the scroll | `collapse`: standard, standard | PWA: the tokens on transform. Apple: the large title's own collapse. Android: the top app bar's scroll behaviours | Cross-fade |
+
+Windows' reply-box exception line fades in place with `acknowledge`, including its
+reduced-motion cross-fade. On clearing, a drawn-only copy fades out with the same
+entry's exit token; it has no hit testing or automation presence. The live line's
+words and announcements change immediately, without waiting for that copy.
+
+Windows animates the list's existing selection bar using `selection`: it slides
+between realized rows intersecting the viewport, or fades in when the previous row
+is off screen. First draw and reduced motion are instant; recycling and unloading
+settle the bar. The row fill and the shipped container-relative bar geometry stay
+unchanged.
 
 **Lift and make room (#592).** The lift uses `fast` and `decelerate`: scale 1.02 about
 the card's centre, a 5% Bridge tint on `card` (4% in light), the drag shadow, a `stroke2`
@@ -725,6 +736,8 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
 - **New sessions** go to the top of Sessions once, then stay put, in no group unless they
   continue a grouped session ("Groups", below). A machine's first list is
   placed together, newest first, once the machine has sent all of it.
+  **CHANGE C5 (proposed, not built):** a verified successor follows the stable-slot
+  exception below, not new-row insertion.
 - **Moving** is the person's only (#592; §5.3's lift and make room):
   - **Touch holds first:** a long press anywhere on the card, 500 ms on iOS and 400 ms on Android
     (the platform's timing; the PWA matches its device, 500 ms elsewhere). A 150 ms hold on the
@@ -807,7 +820,9 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
   most every 5 seconds, and not while you are pointing at the list, a row or Needs you has
   focus, a finger is down or scrolling, or you are typing in a reply or answer. The last
   hold ending applies the pending batch once 5 seconds have passed. A new session or new
-  question goes to the top of its group at once; no other held move is released. In the PWA
+  question goes to the top of its group at once; no other held move is released, except that in
+  the Windows app a pin, unpin or group change (create, rename, delete, move to or from) shows
+  the whole waiting order at once, even while held. In the PWA
   these moves glide with `reorder`, neighbours with `shift`; reduced motion is instant,
   focus stays on the same element and scroll stays anchored. Approval targets still wait
   500 ms from rest and pass the synchronous target check (§5.3, #491/#559).
@@ -866,6 +881,9 @@ launch lineage may come later, on top of this, once hosts report it.
   on the header on a desktop, the sheet's field on a phone), makes the group at the foot of
   your groups, expanded, and moves the row into it. A name is 1–40 characters after trimming,
   shown as plain text, and unique among your groups ignoring case; at most 32 groups.
+  *Windows (#1618 G5b):* the row menu has Move to group (each group with its count, the row's own checked, then
+  New group…) and Remove from group for a grouped row; Create stays off, with the reason shown, for an empty or duplicate
+  name. The moved row keeps focus; focus going to a collapsed group's header is not built yet.
 - **Where a moved row lands:** Move to group, a drop on a header, or New group… put the row
   at the top of the group. A row moved into a collapsed group leaves its place as §5.3's
   Arriving and leaving says, and keyboard focus goes to that group's header, whose name says
@@ -882,14 +900,17 @@ launch lineage may come later, on top of this, once hosts report it.
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
-  which sessions are in them roam with your order, pins and sort once #759 lands: keyed by
+  which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and
   under its privacy rules (ids and the names you gave, never titles or paths). Collapsed or
   expanded is per device and never roams; a group
   first seen on a device, made there or arriving from another, starts expanded. Until #759
   lands, all of it is per device.
+  **CHANGE C6 (canonical reconciliation):** sort choice does not roam, as #759's
+  canonical record design already specifies.
 - **A resumed session keeps its group by its resume lineage.** A session's membership outlives
-  its ending: it is kept for 30 days after the session was last listed, so a resume finds it.
+  its ending: it is kept for 30 days after the session was last listed, so a resume finds it;
+  expiry waits for its machine's complete list.
   - Resumed on its own machine, by anyone (a client's `session.launch` with `resume`, or at the
     machine), it keeps its id (v1-launch.md), so its key is unchanged: it goes back to its
     group, at the top, whether or not this client saw the launch.
@@ -901,6 +922,51 @@ launch lineage may come later, on top of this, once hosts report it.
     (a new id from a transfer no client saw, an agent that started afresh, or membership
     already dropped) is a new session: the top of Sessions, in no group. A host never reports
     lineage today; if it does later, it is used the same way.
+
+#### Verified successors (CHANGE C4-C5)
+
+**Proposed Nov 21, 2026, 22:26 PT; owner approval required, not implementation.**
+[Recycling](https://github.com/danswett/agent-bridge/issues/1504) extends the existing
+[group decision](https://github.com/danswett/agent-bridge/issues/767), for ALL user groups
+and all applicable orders. No named group, role label or coordinator gets special rules.
+The legacy resume rules above remain until adoption; verified role succession uses
+[the canonical identity/record rules](session-order-roaming.md#11-stable-presentation-identity-change-c1),
+not a matching title, prompt, fork/transfer result or session's self-claim.
+
+The approved successor occupies the same logical row: same pin, exact manual position
+(including its position in Pinned), and every order's kept user-group membership.
+It does not join the foot of Pinned or the top of its group/Sessions merely by launching.
+Unpin still uses the existing explicit-person-action rule. Group names, group order and
+collapse do not change. This device's order remains independent; sync remains optional.
+Most recent/Machine keep their existing derived sort rules; a changed actual host can
+change Machine sort or make the row leave a selected machine tab. Never display a false host.
+
+Before the signed handover commits, retain the predecessor's slot; a prepared successor
+has no inherited presentation. During vacancy, stale proof or competing current claims,
+keep its choices in a read-only slot with "Waiting for continuation" or "Identity conflict".
+Candidate details cannot assign the pin/groups. Dormant slots are not live-session or
+Needs-you counts; empty user groups and their saved memberships remain.
+
+A valid binding change enters the model immediately, but rendering waits for the existing
+pointer, drag, grabbed-row, menu and motion holds. Preserve scroll and row selection.
+Cancel any drag of the replaced activation, announcing "Session replaced. Move cancelled.";
+apply no move to the new activation. Close its old row menu instead of dispatching an action
+to the successor. Focus on a row moves to its neutral row heading, never an answer control.
+An open conversation, reply draft or approval remains attached to its exact old SESSION ID;
+show "Session replaced" with an explicit Open successor action, never silently navigate,
+copy a draft, submit a pending send or reuse an approval. Fresh snapshot and synchronous
+target checks still gate every action; sharing a presentation identity conveys no authority.
+
+Details show verified "Continues <predecessor>" and the person-visible handover receipt.
+"Treat this session separately" and "Follow this identity again" follow the scoped,
+persistent opt-out rules in [the same record design](session-order-roaming.md#14-person-visibility-and-undo-change-c4).
+Undo is preference-only: it never activates/stops a holder, re-pins the old session or
+grants a successor permissions. Ordinary unlinked sessions keep today's new-session defaults.
+Manage continuity also offers Move saved choices to this session and Forget saved slot;
+scope, overwrite preview, idempotence and device-acknowledged cleanup follow that record design.
+Dormant slots consume saved-row quota but no live/Ended count; prior adopted activations
+remain in slot details, not duplicate Ended/group rows. Adoption explicitly warns that a
+manual provider-ID resume stays separate until the person approves its continuation.
 
 **A machine away (#269).** A host's relay link drops now and then (a restart, an update, a
 network blip), often for under a minute. While its machine has left the relay's presence, and the
@@ -991,13 +1057,18 @@ On the PWA desktop and in the Windows app, "title row" is the list pane's header
 The owner may change the 3 s grace; the 1 s cue and the 600 ms point stand with it unless the
 owner changes them too.
 
-**Row anatomy (two lines):**
+**Row anatomy (two lines, plus queued work when reported):**
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, plus a PWA lane badge when needed, for example "3 delegates · DEV-VM1", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
+- **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
+  its status words; a parked lane alongside a question adds the badge without replacing
+  the existing status. A separate line shows the reported queued count and oldest
+  diagnostic age, so they remain readable at phone width. Missing ages stay absent;
+  stale rows show connection state instead of lane figures. No new action is offered.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
@@ -1132,7 +1203,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   | 15 | Updated | "2m ago" | Always |
   | 16 | Background | "2 background agents · 1 background command" | When any |
   | 17 | Turns | "12 turns", "1 turn" | When sent |
-  | 18 | Compactions | "3 compactions" | When more than 0 |
+  | 18 | Compactions | "compacted once" / "compacted 3 times", as in the session header | When more than 0 |
   | 19 | Process | "pid 4312", mono | When sent |
   | 20 | ID | The full session id, mono, then a Copy button | Always |
 
@@ -1335,6 +1406,9 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     draws chrome, that the last block is found by its name, which no other block has, and that every
     block, found and realised as a screen reader does it (FindItemByProperty, then Realize), is a
     list item numbered 1 to N in a set of N, none -1 ([app-windows.md](../app-windows.md)).
+    A Copy-Tab failure records the starting and landing focus paths, each Tab attempt, block
+    indices and realization, scroll offset/viewport/extent and rasterization scale. Focus-scroll
+    suppression uses the stop's position after leading alignment, even while that scroll is pending.
 - **Your messages:** a bubble at the right edge of the conversation's column (card fill,
   platform radius), at most 85% of the column's width, so a short message beside a short reply
   is still at the right (#255). The same in the stored turns above the live exchange, in the
@@ -1350,7 +1424,16 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     · #4" for a schedule (its `userMessageLabel`: "#" before a number, anything else in
     quotes); the
     `driven-badge` diamond and "Sent by an agent" for an agent, with `driverPrincipal` after it in
-    secondary text when the host knows; the diamond and "Automatic prompt" for `other`. Then the
+    secondary text when the host knows. On Windows, a nonempty agent `userMessageLabel` instead
+    reads "From: <session>" in that same agent-colour line, live and in history (#2928).
+    `PromptOrigin.Fact` cleans the untrusted name and caps it at 64 UTF-8 bytes; an empty cleaned
+    name keeps "Sent by an agent". The sender is not inferred from `driverPrincipal`.
+    The host captures `Limits.KeepStart(agentPrincipal, Limits.UserMessageLabel)` at arm time,
+    then binds that agent-principal snapshot to the prompt and keeps it in the turn's history
+    metadata, so a later driver never renames an earlier sender. The snapshot is display-only,
+    not an authenticated identity or an authorization/trust decision. Restoring an arm discards
+    unmatched attribution; labels already bound to a prompt stay.
+    For `other`, the diamond still reads "Automatic prompt". Then the
     age in meta style: when its turn began (`statusSince` when it started running, seen here). The
     protocol doesn't date a prompt, so one first seen after its turn has no age.
   - **Collapsed by default:** two lines of it in secondary text, then **Show prompt**, with the
@@ -1714,8 +1797,58 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   44 px Retry button instead of a gap. Remaining unread/queue/missing-reply UX is C2, not
   implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
-  scrolls; once they scroll, a new reply never moves the view (#1635, #1646). Reasoning, tool lines,
-  delegate events and questions are still to come. The Windows app loads earlier turns a page
+  scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
+  Returning within 8 px of the Windows conversation's measured end re-engages following
+  on the next reply or history update, including after a screen-reader retreat.
+  This end-entry tolerance is separate from the 1 px movement tolerance; it does not
+  widen pin-release exemptions or override active navigation, scrolling or holds.
+  Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
+  separately from reader movement, so their offset coercion does not consume the end pin.
+  Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
+  or press; an SDK intermediate layout event alone does not establish that custody. A pointer
+  merely over the transcript does not hold the end (#4243), though it still holds back a
+  question's bring-into-view.
+  Restores recheck session, release and hold state after measurement before moving the view.
+  Leading retained latest-response trims own their list anchor and invalidate earlier queued
+  numeric restores, but not stored-row or end corrections; plain appends preserve prior restores.
+  Only a signed extent decrease explains a shrink-sized drop; for stationary remeasurement
+  starting at a known end, the latest signed change survives until the next actual move,
+  so later growth cannot explain a shrink-sized drop or excuse a retreat from an earlier gap.
+  Stationary remeasurement evidence survives until the next actual move
+  or user release, and resets on reattachment, so a one-viewport layout landing is recognized
+  in either event ordering.
+  A question brought into view, a block requested by a screen reader or any other move back from
+  the end the app did not ask for releases the Windows end pin too: later layout must not scroll that destination away,
+  even before navigation first moves.
+  An unrelated final scroll event cannot end that custody before the requested target is reached.
+  A held scrollbar owns the view from its press until release or cancellation, before its
+  first movement as well as during the drag; history arriving meanwhile cannot restore the pin,
+  and the layout's top-block correction cannot move the view under it (#1756): a thumb drag's
+  steps are final view changes, and rows realised taller than estimated otherwise bounced the bar back up.
+  A layout drawn while the person held the thumb or a pan is not undone on release, which may
+  raise no view change: the top-block anchor starts again from where they left it (#4243, trackpad release).
+  Losing capture or rewatching history cancels that pointer's scrollbar custody and pressed hold even if its release happens outside the window.
+  A wheel notch owns the view from its input, before its first view change arrives, so no correction
+  cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
+  turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
+  reply streaming in is still followed (#4313).
+  A downward wheel at a pinned end retains that direction until its final view event or the same
+  250 ms lapse: a delayed backward SDK landing (including 20 px with no extent change) is not a reader
+  retreat. It keeps the pin and is corrected even under the pointer; scrolling away, pressing the
+  scrollbar or requesting navigation cancels that intent immediately (#4243). Another downward notch
+  before the correction settles retains the end destination while still waiting out its scrolling hold.
+  The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
+  End-following also waits while a finger is down or a mouse button or pen is pressed in the
+  conversation, then follows the latest measured end when the last hold ends, if still pinned;
+  a pointer merely over it holds nothing, so a reply (or a question) growing the end under the
+  mouse is followed (#4243). Under a hold it still undoes a layout move back from the end while
+  pinned, which would otherwise land the view a viewport short and loop as the wheel spins (#4243).
+  A held end-pinned view stops the older-prepend timer until the last hold ends, so no prepend lacks its end correction.
+  Opening another session still places its latest reply despite an inherited hold; subsequent
+  scrolling or navigation cancels that queued placement. Unloading or replacing the session
+  clears scrollbar and navigation custody. A nearest-edge bring request already spanning the viewport takes
+  no navigation latch unless an explicit alignment or offset asks it to move.
+  Reasoning, tool lines, delegate events and questions are still to come. The Windows app loads earlier turns a page
   at a time through "Load earlier messages" or scrolling upward within a screen of the top
   (#1593 W2b-1). Both use the history client's cursor and deduplication; the first visible
   stored turn keeps its screen position as a page is inserted above it. With history, a
@@ -1757,10 +1890,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     - empty: "No messages yet", centred;
     - the first page loading: "Loading conversation…", centred, with the reply box usable;
     - an earlier page failed: "Couldn't load earlier messages" and Try again, at the top, with
-      what is shown kept;
+      what is shown kept and the reader's place unmoved;
     - a host that sends no history: "Earlier messages aren't available from this machine",
       above the oldest message shown;
-    - the start reached: "Start of session · Mon, Nov 9, 8:31 AM", in local time as above;
+    - the start reached: "Start of session · Mon, Nov 9, 8:31 AM", in local time as above, shown
+      once the oldest held turn is drawn and without moving the reader's place;
     - a turn the host couldn't read: "A turn here couldn't be read", in its place, the turns
       around it kept;
     - a turn cut short (over the host's cap): its text as sent, ending "Cut short · see the
@@ -1923,13 +2057,22 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   window and announcements (the owner's #600 decision, below). As §6.4's "While an answer
   goes" says, the ring is on Send answer, and the chosen value stays selected and read-only.
   No client draws a ring on an option.
-- **Phone: one line at rest (#935, the owner, 2026-11-05).** Below 760 the box starts at one
-  line, 52 tall, with Attach before the text and Send after it, as the native composers do. It
-  grows a line at a time to six lines of text, then scrolls inside.
+- **Phone: three lines when expanded (the owner, 2026-11-23 about 23:30 PT, relayed by the
+  Chief; was one line at rest, #935, 2026-11-05).** The owner: "It's supposed to collapse when
+  scrolling to make more space, but the expanded version isn't tall enough. I think it should be
+  [three] lined to fill the space." Below 760 the expanded box is three lines of text, 100 tall
+  (the text 92), with Attach before the text and Send after it, both at its foot, as the native
+  composers do. The stylesheet holds the three lines from the first paint, so no frame is
+  shorter and nothing changes height after layout to move the conversation: the box's height is
+  never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
+  (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
+  inside. Only a phone with less room than three lines (a short screen with the keyboard up)
+  lowers it, to what is there. The collapse is unchanged: reading away from the end still folds
+  the area to its 48 bar, and that is the intended look, not a missing control.
 - **While a question waits** (§5.3), one line above the box in `needs` text: "Answer its
   question first. Go to the question". The link is a scroll the app makes to the question
   (§6.2: it leaves the header as it was) and puts focus on its first choice. With the notice,
-  the reply area is 99 at rest on a phone.
+  the reply area is 147 at rest on a phone.
 - **While its machine is offline** (§6.1, #950 rule 8), the box says why in text2, in place of
   its usual actions: "*machine* is offline · you can answer once it's back". Focus on a control it
   replaces moves to the line (§6.1, rule 8). During a return's hold, its controls are held as
@@ -2058,6 +2201,12 @@ machine, online ones first, then the account's offline machines (#213):
   start (#1064). The host's reason
   is never on the row: it is the line's tooltip and its accessible description, both reasons
   where there are two. No device id on the row.
+  In Windows, the count and Running both say "Not confirmed yet" until a connected,
+  online machine has a complete snapshot confirmed after any connection loss or event gap,
+  with no discovery hold. This applies to this machine too; retained counts are not current
+  measurements. A hold makes the count unknown immediately without showing "Discovery held"
+  or its reason before the existing two-minute threshold. Confirmed zero keeps "0 sessions"
+  on line 2 and "No sessions running" in Running; positive counts keep their existing words.
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
@@ -2065,6 +2214,10 @@ machine, online ones first, then the account's offline machines (#213):
   "Update ready · waiting for a question to be answered", never "answer at the machine".
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
+- **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
+  summary. "Host version: *reported value*" preserves the current hello's value as plain text.
+  An empty value says "Host version: Not reported"; disconnected, offline, discovery-held or
+  snapshot-unconfirmed evidence says "Host version: Not confirmed yet", never a cached version.
 - **PWA update block (#2187):** one glyph and status line, one text2 "Checked 36 min ago"
   line when known, then a 44 px secondary **Check now** button, never a link. Status reads
   "Up to date · *version*", "Update available · *version* (running *version*)", "Checking…",
@@ -2709,7 +2862,12 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a
@@ -2745,7 +2903,10 @@ above the agent rows (§6.9). It reads the same readiness as the rows, names the
 adds no host operation. "Sign in to the CLI itself" is always **Yours to check**, because the host
 cannot verify it yet (#691). The list hides once every step is Done, Yours to check or Optional. Each
 step is read to a screen reader with its state and position first, for example "Next, step 3 of 6,
-Connect its hooks". The *Start a new session* step is also Done once the host's own new-session test of an installed agent has passed (slice 3, #715). The stepper below replaces it.
+Connect its hooks". The *Verify selected agents* step is Done only when at least one agent is selected
+and every selected agent is installed, has completed hook setup with eligible current hook status,
+and has fresh, complete, correlated verification of its latest new-session test on the connected
+current host (less than ten minutes old; slice 3, #715). The stepper below replaces it.
 
 Settings with a guide. Six steps, in a stepper that **replaces Settings' own pane** while setup
 runs; the app rail stays, with Settings selected, so Sessions and Fleet are one click away
@@ -2874,6 +3035,7 @@ up / Repair and Remove connection. You can't tell whether anything is needed. No
 |---|---|---|---|
 | Ready | `done` in `ready` | "Ready · last hook 3:01 PM" (or "· test session passed 3:01 PM") | None |
 | Not tested yet | `idle`, Neutral | "Set up · not tested yet" | **Run test session** (#716). Until it ships: no button, and a hint. "Start a session in it to confirm" |
+| Not tested yet, on a migrated profile | `idle`, Neutral | "Set up · not tested yet" | As Not tested yet. No Set up (migration re-pointed this agent's hooks, so there is nothing to set up) and no Remove (this profile has no owned record for the host to undo) |
 | Not set up | `needs` | "Not set up" | **Set up** |
 | Needs repair | `failed`, Danger | "Setup didn't finish" | **Repair hooks** |
 | Managed elsewhere | None; neutral secondary text, no status colour | "Read-only · *why*" ("another bridge profile owns its hooks", "this machine's bridge is older" or "set in this bridge's settings") | None |
@@ -3323,6 +3485,7 @@ that survives a failed turn never hides the error behind "Delegating".
 | Code shown | "Waiting for sign-in · code expires *time*" | None (the sheet is open) |
 | Code expired | "Code expired" | Try again (a new request) |
 | Signed in, confirming (`recovery: pending`) | "Signed in · waiting for *n* sessions to confirm" | None |
+| Signed in here, the host's `pending` not yet come (`signin.done` first) | Same line, said once, held at most 5 s | Sign in (never Show code, whatever `recovery` says) |
 | Recovered (the host cleared `signInNeeded`) | "Signed in · *n* sessions recovered" for 60 s, then gone; or "Recovered by itself" when no person signed in | None |
 | Refused (the machine refused the request) | "Sign-in refused · *reason*" | Try again (a new request) |
 | Failed | "Sign-in failed" (`signin.done` carries no reason) | Try again (a new request) |
@@ -3356,6 +3519,9 @@ count, and its row to "Needs sign-in". Sessions that confirm leave the count one
   and it doesn't send the person to the machine: that's only for the host's `signIn: machine`.
 - **Expired:** the code is hidden and the sheet says "Code expired" with Try again, even before
   the host updates.
+- In the expired and couldn't-be-shown states, on both clients **Cancel** is the one filled
+  (accent) button and the default, as well as the Escape action; **Try again** is secondary.
+  The code-shown rule above is unchanged.
 - **Success:** the sheet closes and the banner goes to "Signed in · waiting for *n* sessions to
   confirm", not to recovered. Nothing is typed for the sessions, so each confirms on its next
   turn. A session that died mid-turn is to offer a **Continue** like §6.12's, from `signin.done`'s
@@ -3582,10 +3748,15 @@ question, as choosing its row does.
 **Session groups on each platform (#767).** The rules are §6.1's on every client; only the
 controls are each platform's. Where marked *to verify*, the pattern is still to be checked
 against that platform's own guidelines before it is built.
-- **Windows:** the header is an item of the sessions `ListView`, drawn as a disclosure button
-  with the ExpandCollapse automation pattern, so arrows, selection and drag stay the list's own,
-  rather than an `Expander` per group or `ListView`'s grouped `CollectionViewSource`, whose
-  headers don't collapse on their own. *To verify* against Fluent's list and tree guidance.
+- **Windows:** the header is a disclosure button with the ExpandCollapse automation pattern, so
+  arrows, selection and drag stay the list's own, rather than an `Expander` per group or
+  `ListView`'s grouped `CollectionViewSource`, whose headers don't collapse on their own. Built
+  (#1618 G5a): it sits over the group's first listed row (the next row when the group has none
+  listed, the list's end when none follows); a collapsed group lists its rows that need you and the
+  session open. Collapse is this device's, outside the group registers. Not built yet: the unread
+  dot, hiding a group with no match under a machine tab, a header's menu, ← and →, headers in the
+  arrow order, moving a group, creating or filling a group from the app, UIA Expand and Collapse
+  folding the list (a press does), and a UIA self-test stage. *To verify* against Fluent's list and tree guidance.
 - **PWA:** the header is a `<button aria-expanded aria-controls>` in the list's arrow order,
   and its rows sit in an element with `role="group"` named for the group. A phone's Move to
   group is a sheet.
@@ -3629,6 +3800,8 @@ line does (the Windows card's failed/refused answer receipt is an exception, #22
 - **A folder-trust question the machine stops listing** is one neutral line, "*Machine* no longer
   lists this question.", for 5 s, and then goes. What the person's own answer did (started,
   declined, not confirmed) keeps its words.
+- **A launch left waiting at a question** (#4742) stays on Launch while listed: "*Agent* is waiting at a
+  question: answer at the machine *Machine*", folder, "It was asking at *time*" (local), no controls.
 
 Windows follows the same rule in its own words for the same lines (#1195); the PWA is checked by
 `test/answer.spec.mjs`, `reply.spec.mjs`, `stop.spec.mjs` and `launch.spec.mjs`.
@@ -3660,7 +3833,13 @@ they are un-parked.
   and a centred search box. System caption buttons.
 - **Search:** finds sessions on every machine by the words of their title, repository, branch,
   agent or machine, titles starting with them first, then the most recently updated, whatever
-  machine the list shows, and opens the one chosen as a notification does.
+  machine the list shows, and opens the one chosen as a notification does. It finds a session by its
+  **id** too (owner request 09:33 PT Nov 24): the full GUID, or any prefix of 4 or more hex
+  characters (`0287fdf0`, `0287-fdf0`), in any case, with or without dashes. An id match shows the
+  session even when no word of its title matches, and lists it first, so newer title matches never
+  push it past the box's cap; fewer than 4 hex characters match names only. The phone app's
+  sessions-list search matches ids by the same rule (`pwa/js/session-id-search.js`), in the list's
+  own order.
 - **Navigation:** a compact `NavigationView` rail (Sessions, Fleet, Launch, Usage;
   Settings at the foot) with a selection pill. Settings opens its one page (§6.9). **Not built
   yet (#384 slice 5):** Settings' own pane of sections beside the rail, which first-run

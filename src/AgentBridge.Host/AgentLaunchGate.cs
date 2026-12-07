@@ -6,7 +6,7 @@ namespace AgentBridge.Host;
 public sealed record AgentLaunchPolicyVerdict(bool Allowed, string? Reason, AgentLaunchLimits? Limits,
     int RetryAfterSeconds = 0, bool Duplicate = false);
 
-// The pipe stays closed until the caller/content checks and launch-service wiring land.
+// Composed with the caller/content checks and the launch service by AgentPipeLaunch (#3237 S3).
 public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock = null, TimeProvider? auditTime = null)
 {
     readonly AgentLimits limits = new(clock);
@@ -37,7 +37,7 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
     }
 
     // Host lifecycle API for the ingress/idle-loop composition; never exposed as agent operations.
-    public void LaunchStarted(string origin, string request, string session) => limits.LaunchStarted(origin, request, session);
+    public void LaunchStarted(string origin, string request, string session, bool fleet = false) => limits.LaunchStarted(origin, request, session, fleet);
     public bool LaunchFinished(string origin, string request) => limits.LaunchFinished(origin, request);
     public bool SessionEnded(string session) => limits.SessionEnded(session);
     public bool ObserveSession(string session, DateTimeOffset? idleSince, bool personTyped) =>
@@ -57,7 +57,7 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
         if (problem is not null) { throw new InvalidOperationException("refused: agent launch options policy is unreadable"); }
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
         var agents = offered.Agents.Where(a => grant?.Agents.Contains(a.Id, StringComparer.Ordinal) == true)
-                .Select(a => a with { Profiles = null, Attachments = null,
+                .Select(a => a with { Profiles = null, Attachments = null, OneShot = null,
                     Defaults = a.Defaults is { } defaults ? defaults with { Profile = null } : null }).ToArray();
         var workspaces = offered.Workspaces.Where(w => w.Isolate == true && grant is not null
                 && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
