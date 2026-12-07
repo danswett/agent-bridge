@@ -1,0 +1,9 @@
+{"Order":8,"Args":["--slug","owner/repo","--days","0"],"Code":null,"Text":"--days 0 is not a count.","Usage":[
+  "  report [--slug OWNER/REPO] [--days N] [--base BRANCH] [--max-logs N] [--out FILE]",
+  "         [--run-url URL]",
+  "      The weekly quality report, as Markdown: flaky issues, main's red runs and the tests",
+  "      that failed most; pull requests opened, merged and stuck, and their stacks; and",
+  "      CI's wall time. Reads GitHub through gh and changes nothing; weekly-report.yml",
+  "      posts it on the quality epic. --max-logs (default 30) caps the failed CI test jobs",
+  "      whose logs are read for the tests that failed."
+]}

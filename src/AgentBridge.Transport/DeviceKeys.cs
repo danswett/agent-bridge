@@ -25,6 +25,16 @@ public enum KeyStorage { Tpm, Dpapi, File }
 
 public sealed record DeviceKey(P256KeyPair Key, KeyStorage Storage, string? TpmKeyName);
 
+// A profile folder holds protected key material but no reference to it (#2673): nothing was created, changed or deleted.
+public sealed class DeviceKeyConflictException(string message) : InvalidOperationException(message);
+
+public sealed class DeviceKeyNotReadyException : CryptographicException
+{
+    public const int DeviceNotReady = unchecked((int)0x80090030);
+    public const string StatusDetail = "TPM not ready (0x80090030)";
+    public DeviceKeyNotReadyException(Exception inner) : base($"TPM not ready (0x{inner.HResult:X8})", inner) { HResult = inner.HResult; }
+}
+
 public static class DeviceKeys
 {
     const string RefFile = "device-key.json";
@@ -33,11 +43,24 @@ public static class DeviceKeys
 
     sealed record KeyRef(string Storage, string? Name);
 
+    // Test seam, per thread: runs after the key is generated and before the protected file is written (race test).
+    [ThreadStatic] internal static Action<string>? BeforeDpapiWrite;
+
     // Opens the key a profile folder already has, or creates one: in the TPM when there
     // is one, else DPAPI. A key never moves between storages: a TPM key that can no
     // longer be opened (TPM cleared, disk moved to another machine) is an error, and the
     // device must be paired again, not quietly given a weaker key.
-    public static DeviceKey LoadOrCreate(string folder, KeyStorage? prefer = null)
+    public static DeviceKey LoadOrCreate(string folder, KeyStorage? prefer = null) => LoadOrCreate(folder, prefer, null, null);
+
+    internal static DeviceKey LoadOrCreate(string folder, KeyStorage? prefer,
+        Func<string, P256KeyPair>? openTpm, Func<string, Action, P256KeyPair>? createTpm)
+    {
+        try { return LoadCore(folder, prefer, openTpm, createTpm); }
+        catch (CryptographicException e) when (e.HResult == DeviceKeyNotReadyException.DeviceNotReady)
+        { throw new DeviceKeyNotReadyException(e); }
+    }
+
+    static DeviceKey LoadCore(string folder, KeyStorage? prefer, Func<string, P256KeyPair>? openTpm, Func<string, Action, P256KeyPair>? createTpm)
     {
         Directory.CreateDirectory(folder);
         var refPath = Path.Combine(folder, RefFile);
@@ -46,11 +69,14 @@ public static class DeviceKeys
             var r = JsonSerializer.Deserialize<KeyRef>(File.ReadAllText(refPath)) ?? throw new InvalidDataException(RefFile);
             return r.Storage switch
             {
-                "tpm" when OperatingSystem.IsWindows() => new(TpmP256.Open(r.Name!).ToKeyPair(), KeyStorage.Tpm, r.Name),
+                "tpm" when OperatingSystem.IsWindows() => new(openTpm is null ? TpmP256.Open(r.Name!).ToKeyPair() : openTpm(r.Name!), KeyStorage.Tpm, r.Name),
                 "dpapi" when OperatingSystem.IsWindows() => new(LoadDpapi(folder), KeyStorage.Dpapi, null),
                 _ => throw new PlatformNotSupportedException($"a {r.Storage} key cannot be opened here"),
             };
         }
+
+        // A missing reference does not prove there is no key (#2673): protected material with no reference is never replaced.
+        if (File.Exists(Path.Combine(folder, DpapiFile))) { throw Conflict(); }
 
         var storage = prefer ?? (OperatingSystem.IsWindows() ? (TpmP256.IsAvailable(out _) ? KeyStorage.Tpm : KeyStorage.Dpapi) : KeyStorage.File);
         switch (storage)
@@ -58,15 +84,14 @@ public static class DeviceKeys
             case KeyStorage.Tpm when OperatingSystem.IsWindows():
                 {
                     var name = $"agent-bridge-device-{Guid.NewGuid():N}";
-                    var made = new DeviceKey(TpmP256.Create(name).ToKeyPair(), KeyStorage.Tpm, name);
-                    File.WriteAllText(refPath, JsonSerializer.Serialize(new KeyRef("tpm", name)));
-                    return made;
+                    void Persist() => File.WriteAllText(refPath, JsonSerializer.Serialize(new KeyRef("tpm", name)));
+                    return new(createTpm is null ? TpmP256.Create(name, Persist).ToKeyPair() : createTpm(name, Persist), KeyStorage.Tpm, name);
                 }
             case KeyStorage.Dpapi when OperatingSystem.IsWindows():
                 {
                     using var e = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
                     var pkcs8 = e.ExportPkcs8PrivateKey();
-                    try { File.WriteAllBytes(Path.Combine(folder, DpapiFile), ProtectedData.Protect(pkcs8, DpapiEntropy, DataProtectionScope.CurrentUser)); }
+                    try { WriteNew(Path.Combine(folder, DpapiFile), ProtectedData.Protect(pkcs8, DpapiEntropy, DataProtectionScope.CurrentUser), folder); }
                     finally { CryptographicOperations.ZeroMemory(pkcs8); }
                     File.WriteAllText(refPath, JsonSerializer.Serialize(new KeyRef("dpapi", null)));
                     return new(LoadDpapi(folder), KeyStorage.Dpapi, null);
@@ -75,6 +100,17 @@ public static class DeviceKeys
                 throw new PlatformNotSupportedException($"{storage} keys are not available on this platform");
         }
     }
+
+    // Create-only: a file that appears between the check above and this write (another creator) is refused, never truncated.
+    static void WriteNew(string path, byte[] blob, string folder)
+    {
+        BeforeDpapiWrite?.Invoke(folder);
+        try { using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None); file.Write(blob); }
+        catch (IOException) when (File.Exists(path)) { throw Conflict(); }
+    }
+
+    static DeviceKeyConflictException Conflict() => new($"The protected device key file ({DpapiFile}) is in this profile folder but its reference file ({RefFile}) is missing, so no new key was made and nothing was changed. "
+        + "That key may still be recoverable: do not delete either file. Restore the reference file from a backup of this profile, or remove this device on purpose and pair it again.");
 
     public static bool Exists(string folder) => File.Exists(Path.Combine(folder, RefFile));
 
@@ -121,13 +157,13 @@ public sealed class TpmP256 : IDisposable
     {
         this.key = key;
         Name = key.KeyName!;
-        Check(NCryptOpenStorageProvider(out provider, ProviderName, 0), "open provider");
         // BCRYPT_ECCPUBLIC_BLOB: magic, cbKey, X, Y.
         var blob = key.Export(CngKeyBlobFormat.EccPublicBlob);
         var pub = new byte[NoiseConst.PubLen];
         pub[0] = 0x04;
         blob.AsSpan(8, 64).CopyTo(pub.AsSpan(1));
         Public = pub;
+        Check(NCryptOpenStorageProvider(out provider, ProviderName, 0), "open provider");
     }
 
     // "TPM-Version:2.0 -Level:0-Revision:1.59-VendorID:'MSFT'-..." on a Hyper-V virtual
@@ -137,25 +173,37 @@ public sealed class TpmP256 : IDisposable
     public static bool IsAvailable(out string? platform, string algorithm = "ECDH_P256")
     {
         platform = null;
-        if (NCryptOpenStorageProvider(out var p, ProviderName, 0) != 0) { return false; }
+        if (Availability(NCryptOpenStorageProvider(out var p, ProviderName, 0)) != 0) { return false; }
         using (p)
         {
             var buf = new byte[512];
-            if (NCryptGetProperty(p, "PCP_PLATFORM_TYPE", buf, buf.Length, out var n, 0) != 0) { return false; }
+            if (Availability(NCryptGetProperty(p, "PCP_PLATFORM_TYPE", buf, buf.Length, out var n, 0)) != 0) { return false; }
             platform = System.Text.Encoding.Unicode.GetString(buf, 0, n).TrimEnd('\0');
-            return NCryptIsAlgSupported(p, algorithm, 0) == 0;
+            return Availability(NCryptIsAlgSupported(p, algorithm, 0)) == 0;
         }
     }
 
+    internal static int Availability(int status) => status == DeviceKeyNotReadyException.DeviceNotReady
+        ? throw new DeviceKeyNotReadyException(new CryptographicException(status)) : status;
+
     // A per-user key (not a machine key), so another user on the machine cannot use it.
-    public static TpmP256 Create(string name) => new(CngKey.Create(CngAlgorithm.ECDiffieHellmanP256, name, new CngKeyCreationParameters
+    public static TpmP256 Create(string name) => Create(name, () => { });
+
+    internal static TpmP256 Create(string name, Action created) => Initialize(CngKey.Create(CngAlgorithm.ECDiffieHellmanP256, name, new CngKeyCreationParameters
     {
         Provider = Provider,
         ExportPolicy = CngExportPolicies.None,
         KeyCreationOptions = CngKeyCreationOptions.None,
-    }));
+    }), created);
 
-    public static TpmP256 Open(string name) => new(CngKey.Open(name, Provider));
+    public static TpmP256 Open(string name) => Initialize(CngKey.Open(name, Provider));
+
+    static TpmP256 Initialize(CngKey key, Action? created = null)
+    {
+        // Native creation has committed; persist its reference before any further provider call.
+        try { created?.Invoke(); return new(key); }
+        catch { key.Dispose(); throw; }
+    }
 
     public static bool Exists(string name) => CngKey.Exists(name, Provider);
 

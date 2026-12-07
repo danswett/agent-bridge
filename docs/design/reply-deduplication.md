@@ -45,7 +45,13 @@ mapping used to publish session nodes). Require a complete snapshot and exactly 
 match: a snapshot is complete only when `ISessionSource.Held == null`; check this
 before using its contents. Zero returns `noSuchSession`, several return
 `ambiguousSession`, and a non-null `Held` or otherwise incomplete discovery returns
-`sessionResolutionIncomplete`. Never choose an arbitrary match or fall back to
+`sessionResolutionIncomplete`. One exception (owner decision, #3933 option b): while
+`Held` names only some agents, a node id still resolves when exactly one listed session
+has it, that session's agent is not in `Held.Agents`, and `Held` is the same (reason and
+agents) before and after the scan. A held agent's own session never resolves by node id, a
+hold that appears, ends or changes during the scan refuses as `sessionResolutionIncomplete`
+(a hold seen at either read), and the node id's 16-character prefix is the only link: an
+unlisted session of another agent sharing it is the accepted residual risk. Never choose an arbitrary match or fall back to
 prefix matching. Pass the matched full `Session.Id` to gates,
 the claim store and `ReplyService`; HA resolves its raw ID to that same `Session.Id`.
 Thus both routes use one claim key.
@@ -68,9 +74,14 @@ the same id. A missing `rid` is not a storage error.
 ## Relationship to existing docs
 
 `docs/protocol/agent-lite.md` currently documents the separate in-memory stores,
-relay-only duplicate window, cross-route duplicate risk, and fallback-on-unconfirmed
-behavior. Those statements remain current until the Lite and HA integration cuts both
-land. Cut 3 updates the relay-side session resolver, claim, restart and acknowledgement
+relay-only duplicate window and cross-route duplicate risk. Those statements remain
+current until the Lite and HA integration cuts both land. **Its older
+fallback-on-unconfirmed behaviour is withdrawn:** an `unconfirmed` result is terminal,
+never retried, never re-typed and never sent over HA (the owner's no-HA-fallback rule;
+`docs/message-delivery.md`, "Busy sends to Claude"), so the same-id dedupe in this design
+protects only the fallbacks that remain (offline, `undeliverable`, and one send after a
+clean `busy` or `notReplyTarget` refusal) and the HA-versus-Lite race, never a resend
+after `unconfirmed`. Cut 3 updates the relay-side session resolver, claim, restart and acknowledgement
 behavior; cut 4 updates the HA fallback, shared-claim and acknowledgement behavior.
 Both cuts add
 their protocol-doc changes and tests before implementation; this design alone does
@@ -220,9 +231,10 @@ The Lite refusal/fallback table is part of the protocol contract:
 | Receiver result | Sender behavior |
 |---|---|
 | `status=delivered` (code null) | `LiteKind.Delivered`; success, no fallback. |
-| `status=unconfirmed` (`deliveryUnconfirmed`), or sender-side transport failure (`off`, `undeliverable`, `timeout`, `mode switched off`, `channel lost`) or unreadable acknowledgement | `LiteKind.Unconfirmed` or corresponding transport outcome; fall back once over HA with the exact same request ID. |
-| `refused: busy` or `refused: notReplyTarget`, only when disposition is `NoKeysSent` | Fall back once over HA with the same request ID. |
-| `refused: rate`, `requestReused`, `claimUnavailable`, `noSuchSession`, `ambiguousSession`, `sessionResolutionIncomplete`, `composerNotEmpty`, `deliveryFailed` with no keys, `notSameAccount`, `notPeer`, `lite-sender`, `lite-add`, `lite-target`, `replay`, `malformed`, local `badRequest`, `badMachine`, `badSession`, `badText`, `textTooLong`, `auditUnwritable`, `credential`, `no-sign-key`, or any `EnvelopeException.Code` | Final refusal; do not fall back. |
+| `status=unconfirmed` (`deliveryUnconfirmed`), or `timeout`, `mode switched off` while waiting, `channel lost` or an unreadable acknowledgement (keys may already have gone) | `LiteKind.Unconfirmed`; no HA fallback and no resend over any transport, since a resend could deliver it twice. Meant to be reported from the host's memory-only status store, which the sender would pull by request id (**planned**: the store is #3926, still open, and the lookup op `agent.receipt` of the receipt-lookup design, #3875, is not built, so today the sender's last word is `unconfirmed`; after a host restart the lookup would answer unknown, reported as unconfirmed) ([message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)). |
+| `off` or `undeliverable` (nothing was sent) | Fall back once over HA with the exact same request ID. |
+| `refused: busy` or `refused: notReplyTarget` (nothing was typed: Lite refuses before any key goes, which is the proof until the planned `KeyDisposition.NoKeysSent` of this design is built; then the fallback requires it) | Fall back once over HA with the same request ID. Never after a queued or unconfirmed result. |
+| `refused: rate`, `requestReused`, `claimUnavailable`, `noSuchSession`, `ambiguousSession`, `sessionResolutionIncomplete`, `composerNotEmpty`, `queueHeld`, `statusFull`, `deliveryFailed` with no keys, `notSameAccount`, `notPeer`, `lite-sender`, `lite-add`, `lite-target`, `replay`, `malformed`, local `badRequest`, `badMachine`, `badSession`, `badText`, `textTooLong`, `auditUnwritable`, `credential`, `no-sign-key`, or any `EnvelopeException.Code` | Final refusal; do not fall back. |
 
 Any other receiver refusal code, including `off` and `peerError`, is also final and
 never triggers HA fallback. This is distinct from a sender-side transport failure
@@ -231,7 +243,8 @@ such as `off`, which may fall back as specified above.
 `noSuchSession` means the current snapshot has zero matches for the Lite locator;
 `ambiguousSession` means several match. Neither permits typing or fallback to an
 arbitrary session. If any failure occurs after keys may have gone, send
-`status=unconfirmed` instead of a refusal code, so the sender's fallback is safe.
+`status=unconfirmed` instead of a refusal code, so the sender knows the keys may have
+gone and must not resend: `unconfirmed` is terminal, with no HA fallback.
 
 ## Placement and failure behavior
 
@@ -254,11 +267,52 @@ tests and implementation.
 | 1a. Claim ledger | New-profile and existing-host migration initializes once before ingress; interrupted initialization resumes only from genesis or revalidates an existing active ledger; completed migration with a missing marker or journal holds; concurrent instances serialize; restart preserves state; expiry is fixed; same-key hash mismatch refuses; matching-generation release works and stale release cannot clear a newer claim. | Add the shared per-profile claim state, durable migration/bootstrap record, pre-ingress upgrade path, lock, bounded live-record index and generation-fenced operations. | 320 |
 | 1b. Journal recovery | Truncated final frame is dropped and flushed; bad complete checksum and mid-file corruption hold; compaction survives crashes on either side of atomic replace; a valid backup below the marker's sequence, with the wrong hash, or without a complete-claims coverage proof is refused; operator recovery restores only a covering backup. | Add length/checksum framing, safe tail recovery, atomic snapshot compaction, sequence/hash marker validation and fail-closed recovery. | 300 |
 | 2. Local protocol and storage plumbing | Optional caller id survives local pipe parsing; malformed ids refuse; a post-key `Refused` retains `KeyDisposition.MayHaveBeenSent` through result conversion; only a proven pre-injector refusal records `NoKeysSent`; an exception after keys are typed retains `MayHaveBeenSent`; a UUID delivered for session A cannot supply session B's cached result, and a new claim generation cannot reuse an old result; both routes wait for completed profile migration. | Add the optional request id and conservative key-handoff evidence, pass the internal claim generation into `ReplyService`, scope outcome memory by `(Session.Id, generation)`, and share the migrated store with both routes. | 320 |
-| 3. Lite integration | `ReplyResult.Delivered` maps to `LiteDelivery.Delivered`; `Unconfirmed` maps to `Unconfirmed`; `Refused` with `MayHaveBeenSent` maps to `Unconfirmed`, while only `NoKeysSent` maps to `NotSent` and releases the claim; same id/text duplicates do not type; mismatched text refuses; zero or multiple matches refuse before gates or claim; a non-null `ISessionSource.Held` refuses before gates or claim even if a matching session appears in the snapshot; one match resolves Lite's short locator and HA's raw id to the same `Session.Id`; unconfirmed ack maps to fallback with the same id; listed and unlisted refusal codes follow the table and final-refusal rule. | Replace `LiteDelivery.Typed` with the explicit disposition and implement the tested `ReplyResult` mapping; integrate the exact-one current-session resolver and claim/completion into `LiteReceiver`/`LiteDeliver`; update session resolution, duplicate, restart, unconfirmed ack and refusal/fallback sections of `docs/protocol/agent-lite.md`. | 330 |
+| 3. Lite integration | `ReplyResult.Delivered` maps to `LiteDelivery.Delivered`; `Unconfirmed` maps to `Unconfirmed`; `Refused` with `MayHaveBeenSent` maps to `Unconfirmed`, while only `NoKeysSent` maps to `NotSent` and releases the claim; same id/text duplicates do not type; mismatched text refuses; zero or multiple matches refuse before gates or claim; a non-null `ISessionSource.Held` refuses before gates or claim even if a matching session appears in the snapshot; one match resolves Lite's short locator and HA's raw id to the same `Session.Id`; an unconfirmed ack maps to terminal `Unconfirmed` with no HA fallback and no resend; listed and unlisted refusal codes follow the table and final-refusal rule. | Replace `LiteDelivery.Typed` with the explicit disposition and implement the tested `ReplyResult` mapping; integrate the exact-one current-session resolver and claim/completion into `LiteReceiver`/`LiteDeliver`; update session resolution, duplicate, restart, unconfirmed ack and refusal/fallback sections of `docs/protocol/agent-lite.md`. | 330 |
 | 4. HA integration | HA and Lite race on the same canonical session/key; HA-only host and relay-down fallback work; no-`rid` card/Send-press retries dedupe locally; mismatched content refuses; duplicate and refusal acks match the mapping above; missing/corrupt store holds. | Integrate the shared store into `HaConnector`; update HA fallback and ack behavior in `docs/protocol/agent-lite.md` and the ownership boundary in `docs/message-delivery.md`. | 320 |
-| 5. Messenger (cross-repo) | Relay-first and HA-first paths reuse exactly one UUID; offline and unconfirmed fallbacks do not mint another; HA-only sends without `rid` remain supported. | In `danswett/slipgates-fleet` (`messenger/reply-session.ps1`, `messenger/FleetTransport.ps1`, and `messenger/Test-FleetMessenger.ps1`), allocate before route selection and pass the same ID to Lite and HA. Owner: the accepted owner of fleet issue #56, assigned by the Chief before this cut starts. Order: after cuts 2, 3 and 4 are accepted and landed, before enabling cross-route fallback; no messenger change can precede the receiver contract. | 180 |
+| 5. Messenger (cross-repo) | Relay-first and HA-first paths reuse exactly one UUID; the offline and busy fallbacks do not mint another, and `unconfirmed` has no fallback at all; HA-only sends without `rid` remain supported. | In `danswett/slipgates-fleet` (`messenger/reply-session.ps1`, `messenger/FleetTransport.ps1`, and `messenger/Test-FleetMessenger.ps1`), allocate before route selection and pass the same ID to Lite and HA. Owner: the accepted owner of fleet issue #56, assigned by the Chief before this cut starts. Order: after cuts 2, 3 and 4 are accepted and landed, before enabling cross-route fallback; no messenger change can precede the receiver contract. | 180 |
 
 Focused tests belong with the store tests, `LiteReceiverTests`, `ReplyTests`,
 `AgentLiteSenderTests`, and the messenger's route tests. This remains a design-only
 issue: no implementation or runtime tests are run here. The store location, relay/HA
 delivery behavior, and protocol changes make the eventual implementation sensitive.
+
+## Proposed CHANGE (owner approval needed, not in force): fewer discovery holds
+
+**Status: a proposal. Nothing here is implemented, and no rule above changes until the owner picks an option.** It touches how a
+live target is found, so it is sensitive (it changes what a node-id send may resolve to while discovery is incomplete).
+
+**The problem.** A node id is refused `sessionResolutionIncomplete` while session discovery is held (`LiteDeliver.FromNodeId`: a held
+pass may not list a live second session with the same node id). A live target therefore gets a refusal for as long as any hold stands.
+Before #3802 that refusal was `noSuchSession`; since then the sender can tell it to retry, and #1117's busy loop retries it three
+times, 20 s apart.
+
+**Evidence** (one host's log, 8.2 h; a sample, not the fleet). 196 hold episodes: median 2 s, 90th percentile 11 s, longest 49 s,
+the host held 3.3% of the time. Reasons: 164 an unrecognised `claude` process, 38 `copilot`, 16 `codex`. In the same machine's send
+log, 44 `noSuchSession` refusals, 39 of them to targets that delivered within 5 minutes (live), and, after #3802 reached the hosts, 4
+`sessionResolutionIncomplete`, all four delivered on a later try. A hold ends when the process is recognised, or exits, or after
+`Unaccounted.Grace` (2 min): `Unaccounted.Holding` holds for *any* agent process that is not yet matched to a session, because a real
+session that is still starting up must not be mistaken for a stranger and have its sessions retired or resumed.
+
+**Option (c), recommended: do not hold for a process that cannot be an interactive session.** Most holds are short-lived `claude`
+helper processes (sub-agents and non-interactive print-mode runs) that start, never register as a session and exit. Holding for one
+protects nothing: it will never be a session to retire or resume. `AgentProcess` already carries the command line, so a process whose
+command line shows the agent's non-interactive print mode is not held for. It fails open: an unreadable or unrecognised command line,
+or any other agent version's flags, is still held for, exactly as today. What it needs before anyone builds it: a **sample of the
+command-line shapes** of the processes holds name (flags only, never arguments or prompts, written to the host log in a bounded form),
+to confirm the helpers are what the counts suggest; real command-line fixtures for each agent and version in tests; a test that an
+interactive session started with the same binary is still held for until it registers. Expected effect: most of the 164 `claude`
+holds go away, so most refusals do; not verified until the sample exists.
+
+**Option (b): resolve a node id during a hold when the held kind differs from the target's.** While discovery is held only for agent
+kinds K (`DiscoveryHeld.Agents`), resolve a node id when exactly one listed session matches it and that session's agent kind is not in
+K. The only live session a hold can hide is one of a held kind, and two sessions of different kinds cannot share a node id short of a
+64-bit prefix collision, so the match is still exactly one. This departs from the current rule (any hold refuses a node id) and needs
+the owner's approval. **Its limit:** it only helps when the held kind is not the target's kind. Here that is about a quarter of holds
+(the `copilot` and `codex` ones), and the refused targets are mostly `claude` sessions, so it would remove few of the refusals seen.
+
+**Option (a): keep the rule.** The sender's retry (#1117, three tries 20 s apart, about a minute) already covers a hold up to the
+longest seen here (49 s). The cost is the occasional uncertain-looking refusal and a slower first reply.
+
+**Owner decision requested:** (c), (b), both, or (a). Whichever is picked lands as its own sensitive PR, tests first (fixtures for
+(c); a held-kind matrix for (b), including the same-kind and different-kind cases), and this section is replaced by the rule it
+adopts.

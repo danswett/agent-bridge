@@ -4,10 +4,15 @@ A temporary mode (#728, owner decision of 14:06 PT on 2026-11-08) that lets the 
 own machines message each other host to host over the relay until the signed roster (#55) exists.
 Legacy fleet messenger fallback is described below; the host does not perform it.
 Since the owner's decision of Nov 19, 2026, 22:07 PT it is **on by default**
-for a host signed in to the account: with no `agentMessaging.remote` key it is `own-account`, and it does anything
+for a host signed in to the account: with neither `agentMessaging.remote` nor `agentMessaging.scope` it is `own-account` (`same-person`), and it does anything
 only with a present same-account peer, by the trust rule below. A host with no signed-in account sends and receives
 nothing. An explicit `"off"`, an unreadable setting or a kill keeps it off; the kill switch stays. It is removed or
 folded into the roster path when that lands. It is built by slices L1 to L7 (#1349 to #1355, #1369, #1371).
+
+Beta scope (owner decision, Nov 23, exact time not supplied; option "Same person's agents only (Recommended)", recorded in slipgates-fleet
+`docs/owner-decisions.md` as: "an agent may message only agent sessions of the SAME signed-in person, on any of that person's machines;
+nothing crosses people. This records the default only, not the code."). [beta-messaging.md](../design/beta-messaging.md) names this scope
+and the slices that build on it. The roster, duplicate memory and audit requirements below are not satisfied by it: see its section 2.
 
 ## What it trusts, and what it does not
 
@@ -26,24 +31,166 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
-### Queueable relay adapter (source-only, #3574)
+### Product send command
+
+`agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
+[--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+`AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
+It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
+exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
+an unconfirmed send or the reserved discarded result below (never automatically
+resend), 8 is `busyExhausted` (still busy after the bounded retries below), and
+1 is not sent/refused/off/undeliverable.
+An urgent reason is required, nonblank, at most 256 characters, with no controls.
+Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
+
+**Reserved consumer behavior; no current producer established by this scope.**
+The CLI recognizes the literal authenticated local-host reply outcome `discarded`
+with a valid, nonempty request UUID as terminal non-delivery of an already accepted
+message. It emits normal reply JSON with `outcome: "discarded"` and the original
+validated `request`, clearing `code` to null before serialization so no private
+or future reason-like code is disclosed. It intentionally retains legacy exit 2,
+not exit 1 (not sent), 0 (delivered) or 6 (pending/queued).
+Exit-2 callers must inspect stdout's outcome first: known `discarded` is terminal
+non-delivery; absent, unknown or uncertain results remain conservative uncertainty
+(invalid arguments also use exit 2). Neither case permits automatic resend,
+reoffer or transport fallback. Unknown outcomes and discarded replies with
+malformed, missing or empty request UUIDs never produce a `discarded` result; they
+fail as the generic `unconfirmed` line below.
+This consumer preparation emits
+or enables no new wire outcome and proves no current producer or receipt-to-send
+propagation. Reconcile this literal with the future exact
+[queue-discard producer](https://github.com/danswett/agent-bridge/pull/5191)
+before its separate publication; a mismatch requires a new scope decision.
+
+`agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
+[--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
+`--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
+The existing 4096-character and control-character limits still apply.
+The ID may be a node, its bare 16 lowercase hex digits, or an exact published
+canonical UUID. After authenticating, the command calls `fleet.find` once,
+validates its live own-account match (including an optional exact device pin),
+then, just before delivery, repeats the same lookup with `fresh: true`
+(roster cut 12b). Only if that read still names the same account scope, device,
+node, published session ID and published process start (`startedAt`) does it
+call `agent.send` once using the returned node and device ID; a move, end,
+replacement, resume as a new process or new ambiguity in between refuses with
+code `targetChanged` (exit 1) and sends nothing. A fresh read that is
+`offline`, `incomplete` or `unverified` refuses with that code instead. A
+display-label rename alone is not a change. `startedAt` has whole-second
+precision, so a replacement process that started in the same second as the
+original, or a host that publishes no `startedAt`, cannot be told apart this
+way; the roster's
+`activationId` is not produced yet and is not compared. The re-check narrows
+the race but does not close it: a change after the fresh read and before the
+delivering host acts is not detected here. Unknown,
+ambiguous, incomplete, unverified or malformed matches never send.
+Every invocation writes exactly one JSON line, including failures, using the
+closed host outcomes above with `code` and `request` fields. Failures before send
+are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
+in the session-ID form exit 1; the older explicit-machine form retains exit 2.
+Exit 3 is reserved for the fleet script's sender-side outbox, which this command
+does not implement; receiver `queued`/`pending` always exits 6, never 3.
+There is no HA path, fallback or automatic replay on any outcome. The only retry
+(#5412) is a `refused` reply with code exactly `busy` that the host vouches
+`nothingSent` for: the command resends the same text at most three more times,
+30, 90 and 180 seconds apart, each carrying `sentAt` = the first attempt's Unix
+seconds, and writes one stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
+(above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth vouched `busy` ends as `refused` code `busyExhausted`,
+exit 8. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
+receiver also reports `busy` after keys that may have been typed (#5910), and each `agent.send` gets a fresh
+request ID the receiver cannot deduplicate, so a resend could type the text twice. Today no receiver
+`busy` carries `nothingSent` (that needs `KeyDisposition.NoKeysSent`, reply-deduplication.md cut 3), so a
+receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or code, including `rate` and
+`senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
+(exit 2) and is not retried. With `--expects-reply`, any receiver refusal the host does not vouch
+`nothingSent` for reads `unconfirmed` (exit 2) the same way.
+
+The local pipe and authenticated host-to-host request carry `priority` (`normal`
+by default, or `urgent`) and optional `reason` beside the signed envelope.
+These are requests, not signed authority: the receiver retains the verified
+agent/script principal and the existing journal grants or demotes urgency.
+Capability issuance and receiver-audience binding are described in [Urgent CLI and priority authority](#urgent-cli-and-priority-authority).
+With the lane off or a legacy typing target, an upgraded receiver refuses urgent
+as `urgent-unavailable`. Older hosts ignore these additive fields: urgent
+behavior requires upgraded sending and receiving hosts.
+
+### Copilot background-only wait
+
+The host may hand off once while Copilot's main turn waits only for background
+agents or shells: no question, a positively empty safe main input box, positive
+background counts, and that box's anchored footer explicitly showing
+`Waiting for background agents` or `Waiting for background commands` plus
+`esc stop agents` or `ctrl+c stop agents`, never an interrupt/edit hint.
+Generating, unknown/unreadable screens, drafts and questions do not qualify.
+Both text and Enter retain those checks and the current authority/process fences.
+The host confirms only a new own `user.message`; no row in the confirmation window
+means `unconfirmed`, not a second typing attempt. No native Ctrl+Q is authorized.
+
+### Urgent CLI and priority authority
+
+`agent-bridge-host send --machine <device-id> --session <node-id> --text <text> --urgent --reason <text>` uses the caller's `AGENT_BRIDGE_TOKEN`; normal sends omit both urgent flags. The pipe's `agent.send` and authenticated host-channel request carry `priority` (`normal|urgent`) and `reason`. The receiver validates after envelope verification: channel-authenticated fields request priority, never grant it. The signed principal selects the capability; urgent reasons must be nonblank and at most 256 characters. At the receiving machine, a person runs `agent-bridge-host grants priority issue <principal> <hourly:1-3> <minutes:1-1440> [--profile <name>]` and types the displayed digest in an unredirected console; `grants priority revoke <id>` uses the same confirmation. The principal is exactly `<sender-device-id>/<sender-session-id>` (or the authenticated script principal). Both mutations use the grants person/desktop ancestry guard, refuse credentialed callers, and act on the running host's own priority journal, bound to its account, device and profile. No independent writer or launch grant is created. The journal audits issuance, revocation, requests, consumption and demotion. Limits are at most three urgent sends per rolling hour and 24 hours of capability life; existing overlapping-capability and final-dispatch checks still apply.
+Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation. With lane delivery enabled for Copilot, Claude or Codex, admitted urgent uses the fenced empty-composer Enter steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt. Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success. Exit codes follow the [product send command contract](#product-send-command-partial-urgent-slice) above. This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
+
+### Queueable relay adapter (Phase 1 wired, on for fresh installs)
 
 The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
-`DeliveryLaneScheduler.Offer`/`Query` and dispatcher; it is **not enabled** in
-`Program` or `LiteComposition`. The legacy live-path limits below remain unchanged.
+`DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
+`Program` supplies the shared delivery gate to `LiteComposition`, which creates
+one composition, pump and notice sink, with shutdown wiring for that host run.
+`agentMessaging.laneDelivery` is **off by default in code**; a fresh install turns it on
+([host-config.md](../host-config.md), #5883), and an upgrade keeps its stored value.
+The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
+an unreadable setting leaves it off. An enabled lane whose journal cannot open
+refuses the send, never falls back to legacy typing.
+With the flag off, legacy Copilot delivery retains ordinary idle delivery and
+the guarded background-only exception above.
 Its contract follows [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2):
-a verified ordinary agent offer to a working session waits in the queueable lane,
+a verified, authorized ordinary Copilot, Claude or Codex offer to a working session waits in the host's queueable lane,
 without typing or holding ReplyService's claim/typing slot. The authenticated
 sender, resolved target and captured launch/grant/process fence stay bound to it.
 An ended ingress request does not revoke that authority; each dispatch rechecks it.
 
-Without recoverable protected shared payload storage the outcome is `pending`,
-not durable acceptance; this adapter never invents `queued` or `delivered`.
+With a verified process start binding, the host flushes a DPAPI-protected payload and
+its enqueue journal record before returning node-bound durable `queued`. Without
+that binding it returns memory-only `pending`, never invented durability.
+The current `reply-session.ps1` maps either initial acknowledgement to
+**exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
+a resend or a Home Assistant fallback. The host waits for a positively idle
+session or the guarded background-only wait above, and an empty input box,
+then makes one fenced, journaled batch handoff.
+Batching preserves each UUID/sender and checks every member's final authority;
+the UTF-8 burst budget limits a submission, never admission to the durable backlog.
+Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
+host `pending` does not mean the CLI's own queue accepted anything.
+Claude and unqualified Codex normal handoffs require positive idle and strictly
+empty composers, regardless of `claudeBusyQueue`. Their host-held path reserves
+the journal before keys and never retries Enter. Codex's prepared native key is
+Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
+An enqueue-only Claude receipt is not strict after-turn delivery and settles
+unconfirmed, never authorizing another handoff.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed
-without new keys; memory-only pending payloads follow the kernel's restart drop.
-The canonical frame and sequence come from the flushed pre-key handoff API.
+without new keys. Never-handed-off durable payloads recover in journal FIFO after
+current account, exact process and launch/grant fences pass; missing evidence holds.
+Memory-only pending payloads follow the kernel's restart drop.
+The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
+still applies. S5 notices are memory-only and returned on an authenticated same-ID
+reoffer/replay; they do not push an eventual receipt to the sender.
+The sequence and original body remain bound to the flushed pre-key handoff API.
+Both lane and legacy agent sends type the same human-readable Lite header:
+`[Slipgates · from an agent on <machine> · session <session> · request <id> · not typed by your user] <text>`.
+The verified principal supplies the fields, never message text. At the real key
+boundary the host arms exact-prompt attribution, publishing `userMessageFrom=agent`
+and its sender label for live cards and history. All clients use that provenance;
+a person pasting either header form is not promoted. Pending offers leave no arm;
+an unconfirmed send restores only its own still-waiting arm, never retypes.
+Windows/PWA retain their provenance-based rendering; native Apple clients show a
+collapsed agent disclosure instead of their former unconditional "You" section.
+This attribution applies to live offers in this host run. Restart-recovered
+durable offers retain the canonical journal frame without restoring a driver arm;
+clients do not infer trusted agent provenance from that frame.
 Leading attachment tokens use `(at)` so journal normalization cannot restore `@`.
 The lane normalizes the canonical body before escaping, including supplementary
 format characters that could otherwise disappear and expose an attachment token.
@@ -53,37 +200,167 @@ This never resolves a new recipient, renews authority or admits another offer.
 An optional positive-revocation predicate distinguishes an identified PID/start
 stamp or account change from a temporarily false current fence. Proven revocation
 flushes `dropped: revoked authority` before removing the item and notifying through
-the existing notice seam. Busy, questions, holds and missing evidence stay pending.
-This source cut adds no dispatcher, shared store, CLI/helper rollout or live probe.
+the existing notice seam. After admission, busy, questions, holds and missing
+dispatch evidence keep the item queued/pending. The queue store is node-bound, not
+shared cross-node storage; no live probe is added.
 
 - ID-first host selection ([#3607](https://github.com/danswett/agent-bridge/issues/3607)): `machine` is an exact present host device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact). Names are display only; names, fragments and a name-reusing successor never retarget. Unknown or offline IDs refuse loudly with the ID, before signing or opening a channel; the host never retries or falls back to HA.
 - Sender boundary: this cut acquires no session roster. The pipe still takes the receiver's exact session node, and the receiver retains its existing full-ID/node resolution and final-effect fences below. No role IDs or claims are introduced.
 - Own machines and own agents only. A message from any other account is never accepted, whatever it carries.
-- Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. A busy local target is refused as `busy`, not `offline`; queueing is a separate change.
+- Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target outside the [background-only wait exception](#copilot-background-only-wait) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
-  prefix line naming the sending machine and session.
-- Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
-- Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it and session discovery is not held (a held pass may miss a second one); none or several is refused as `noSuchSession`, and a hold as `sessionResolutionIncomplete` (the session may be live but not listed yet: retry), never guessed. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
-- Which sessions receive: only sessions this host launched in forced-ask mode, or allow-all mode with the grants above. On `SessionStarted`, the host atomically saves session id, permission mode, pid and exact process start time to device-key-authenticated, same-user-only `lite-launches.bin` beside `config.json`. After discovery at host startup, only entries still matching the live session's pid and process start time count; dead or changed entries are pruned, also during serving. An unreadable, corrupt, tampered or oversized file loads empty (safe); a failed save grants no recorded target. Sessions started by hand never qualify, even if listed. A host restart alone no longer requires relaunching an otherwise live, recorded session.
+  uses, and text goes only into an idle session (capability-authorized Copilot urgent or a Copilot session waiting only on background agents or shells too, see [Copilot background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
+  prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
+- Allow-all sessions: with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live allow-all session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
+- Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
+- Which sessions receive: a live launch must have verified forced-ask isolation, or be in allow-all mode with the grants above. The current launch log records permission text, not isolation: its `ask` entries are refused as `notReplyTarget`, with fixed gate reason `forcedAskUnproven`, including at dispatch and recovery after restart. No production forced-ask isolation provider exists yet, and no allow-all grant is enabled as a fallback. On `SessionStarted`, the host atomically saves session id, permission mode, pid and exact process start time to device-key-authenticated, same-user-only `lite-launches.bin` beside `config.json`. After discovery at host startup, only entries still matching the live session's pid and process start time count; dead or changed entries are pruned, also during serving. An unreadable, corrupt, tampered or oversized file loads empty (safe); a failed save grants no recorded target. Sessions started by hand never qualify, even if listed. A host restart preserves eligible allow-all entries, subject to current grants and every existing delivery guard.
 - Rate: the receiver allows at most 6 messages a minute and 60 an hour from one sending session to one
-  receiving session. The sender side allows 6 a minute per sender-receiver pair, in the messenger script (fleet #56), covering both the relay and Home Assistant routes. Beyond that is refused as `rate`, which is final.
-- The duplicate memory covers the relay route only. The relay and Home Assistant keep separate in-memory stores, so after an `unconfirmed` relay send the Home Assistant fallback can deliver the same message twice. This is rare and a known limit of the first version; a shared store comes after the cut-over.
-  The duplicate memory is in memory only, so a host restart inside the 2 minute window can also deliver one message twice.
+  receiving session. The sender side allows 6 a minute per sender-receiver pair, in the messenger script (fleet #56), covering both the relay and Home Assistant routes. The native sending host also enforces 6 `agent.send` attempts a minute per authenticated caller and target device/session (#5412), counting every attempt whatever its outcome, `busy` included; the seventh is refused locally as `senderRate` (final, nothing sent, audited like any refusal). Its windows are in memory, so a host restart resets them, and past 1,024 live pairs a new pair is refused (fails closed). Beyond the receiver's cap is refused as `rate`, which is final. **The receiver's budget counts deliveries that may have typed.** A refusal that typed nothing (`busy`, `notReplyTarget`, `composerNotEmpty` and the other plain refusals that carry a code) gives back exactly the hit its own request took, so a sender that retries a `busy` target cannot lock its pair out with `rate` (#1117); `delivered`, `queued`, `pending`, `unconfirmed`, a failed delivery (keys may have gone) and a result with no code stay spent, and a replay query never counts and never refunds. Because a refused send now costs no budget, the rate cap no longer bounds refused work: only the replay table (4,096 request ids, 150 seconds) does. **In place** (slipgates-fleet #1182, merged): the sender side keeps busy retries under the same 6 a minute per pair, with retries spaced at least 10 seconds apart and `reply-session.ps1` sending nothing, before its first attempt, to a pair that already has 6 Slipgates attempts in the last minute in its send log; a `rate` refusal from the receiver already stops the call.
+- The duplicate memory covers the relay route only. The relay and Home Assistant keep separate in-memory stores, so a resend over the other route could deliver the same message twice. That is why there is no Home Assistant fallback after an `unconfirmed` relay send (it is terminal and never resent); the separate stores matter only for the fallbacks that remain (offline, `undeliverable`, and one send after a clean `busy` or `notReplyTarget` refusal). A shared store comes after the cut-over.
+  Outside the journal-backed lane, the duplicate memory is in memory only, so a host restart inside the 2 minute window can also deliver one message twice.
 - A remote-host device ID absent from presence fails at once as `refused: noSuchMachine`, naming the ID. Nothing is signed or queued, and identity refusals hold without HA fallback.
 - "Delivered" means typed and acknowledged, not read.
 - **Not in the first version; each is required before anyone beyond the owner uses it:** the signed roster, durable duplicate memory, and a full audit log (today delivery outcomes and each evaluated gate's decision and reason are logged without message text).
   The owner accepted these skips. Until the roster lands, anyone with access to the owner's relay account
-   could message his sessions, and any message from a present own host is typed into a session there that is idle, has its input box on screen (empty for Copilot; see Claude under `notReplyTarget`), and is host-launched or allow-all (see the next limit).
+   could message his sessions, and any message from a present own host is typed into a session there that is idle (or a Copilot session in the guarded [background-only wait](#copilot-background-only-wait), or a working Claude with the proposed flag on), has its input box on screen (empty for Copilot; see Claude under `notReplyTarget`), and is host-launched or allow-all (see the next limit).
+
+### Optional `sentAt` (additive, #4435; no version change)
+
+The relay message may carry `sentAt`: the Unix seconds when the sender FIRST asked to send, kept by a tool that retries a busy send.
+It sits beside the envelope, unsigned, and a host that does not know it ignores it. A receiver uses it only to order messages from the
+same authenticated sender to the same session and to print `STALE: sent HH:mm PT, ...` on an older one that arrives after a newer one;
+never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
+own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
+
+<a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
+
+## Receipt lookup for an unconfirmed send (slices 1 to 3)
+
+When a send ends `unconfirmed` (no acknowledgement in 10 s, the channel lost, or the mode switched off while waiting) the sender
+cannot say whether the text was typed, and `reply-session` prints "Delivery is uncertain; Receipt lookup is unavailable; do not
+resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). The receiver/probe and pipe foundation A
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
+Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
+
+**What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
+ids, a restart forgets them), and a same-id offer from the same peer never types a second time: it is refused `replay` (or, with the
+lane, answered from the lane's own same-id query). An envelope lives 120 s. What is missing is an answer: `replay` does not say what the
+first attempt became. The receiver journal/probe answers it; that alone does not add sender retention or pipe lookup support.
+
+**Two different things, never mixed (a, b).** A lookup can fail in two ways that look alike and mean opposite things.
+
+* **(a) The journaled outcome of the first attempt.** Only an answered receipt (`status: "receipt"`) carries it, in `code`. If that code
+  is `refused:<code>`, the first attempt really was refused and nothing was typed: this is the only case a sender may call "not delivered".
+* **(b) Anything that goes wrong with the lookup itself.** A `refused` acknowledgement to the probe (`off` or killed, `rate`,
+  `notPeer`, `notSameAccount`, `malformed`, `busy` (the replay memory is full), `peerError`, `lite-action` from a host that does not know the probe, any envelope code), a timeout, a lost
+  channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
+  stays uncertain. A lookup result never feeds `reply-session`'s busy retry or the Home Assistant fallback, and never invites a resend.
+
+**Landed receiver contract (items 1 to 3); sender B requirements (item 4) and deferred fleet tool (item 5).**
+
+1. **Receiver journal.** Beside the replay id the receiver records what the first attempt became, exactly as it acknowledged it and
+   nothing stronger: `in-flight`, `delivered`, `refused` with its code, or the lane's `pending`/`queued`/`unconfirmed`. If delivery throws
+   or is cancelled after keys may have gone, the journal records `unconfirmed` (code `deliveryFailed`), never `refused`. The same 150 s
+   and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
+   recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
+   or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
+2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
+   it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
+   neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
+   and agent signing key. A probe with text is refused `malformed`. The receiver checks it like any lite envelope, then only looks the
+   id up: it never reaches delivery, and never adds the id to the replay memory (a replayed probe only reads again). Probes have their
+   own budget, 6 a minute per asking peer and request id, apart from the pair's delivery budget. An old host refuses the probe as
+   `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
+3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
+   `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
+   original acknowledgement did not already, and exposes no session or text.
+4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
+   machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
+   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
+   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
+   refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
+   unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
+5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
+   10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
+   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
+   (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
+   never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
+   uncertain and is never resent. This is not an exactly-once guarantee.
+
+**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
+a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
+the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
+Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
+A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
+
+**Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
+reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
+(3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
+
+**Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
+unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
+journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
+
+### Durable lane terminal prerequisite
+
+[Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
+implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+
+The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
+append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
+`At` is the host's UTC terminal-record time, not a read receipt. Later writes/reoffers cannot replace it or
+hand the request off again, including after restart. Acknowledgement preserves the first delivered time.
+A domain-separated metadata HMAC authenticates this fact without keeping message text; the existing body
+MAC still binds reoffers/recovered payloads. Invalid terminal metadata refuses journal opening.
+Older records without this evidence are not upgraded to authenticated terminal receipts.
+Older builds that do not recognize the new `refused` journal state fail closed when opening it;
+rollback must not strip or rewrite delivery evidence.
+
+The internal host call is `DeliveryJournal.Terminal(Guid request, string target, DeliverySender sender)`;
+it returns `DeliveryTerminalOutcome(Request, Outcome, At, Code)` or null, never another sender/target's fact.
+The existing scheduler `Query(request, target, sender)` uses it before conservative restart history and
+includes `At` and the stable code. A terminal drop remains `Dropped` in that internal status API.
+`targetEnded` consumes the existing drop reason from [queue-target-ended](https://github.com/danswett/agent-bridge/pull/5311);
+this slice does not copy or enable that PR's target-lifecycle wiring.
+Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
+`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
+other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
+the target's visible composer: at send time from a fresh read of that composer, or, when that read was unreadable or the window
+shrank after it, once at the first delivery attempt (a same-UUID replay then reads it). It is never retried, and later requests drain.
+Invalid identities/UUID collisions never overwrite the admitted request.
+An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
+same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.
+Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
+be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
+
+**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
+request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+pipe call (lowercase canonical UUID), never a new channel:
+
+```json
+{ "id": 3, "op": "agent.receipt", "data": { "request": "01234567-89ab-cdef-0123-456789abcdef" } }
+```
+
+Its terminal result data is `{ "request": "<same UUID>", "outcome": "delivered", "at": "<UTC ISO-8601>" }`,
+`{ "request": "<same UUID>", "outcome": "targetEnded" }`, or
+`{ "request": "<same UUID>", "outcome": "refused", "code": "<named cause>" }`.
+Keep [the existing caller/audit/unknown rules](local-pipe.md#agentreceipt-ap5-lite); null/lookup failure
+never means not delivered. The receiver's durable adapter for remote senders, relay message-put
+sender-status propagation/reconnect handling, and Fleet's wait are separate remaining slices.
 
 ## Turn it on (a person at each machine, in the agreed order)
 
 1. Nothing to set for the mode itself: a signed-in host with no `agentMessaging.remote` key is `own-account`
    ([host-config](../host-config.md)). A machine that was killed or set to `"off"` needs a person there to set
-   `agentMessaging.remote` to `own-account`; changes need no restart.
-   On an owner-approved receiving machine, set `agentMessaging.remote` to `own-account` explicitly. For the existing list path, set `agentMessaging.allowAllTargets` to `true` and list exact session ids in `agentMessaging.allowAllTargetSessions`. Alternatively, have the person at that machine set `agentMessaging.allowAllLaunchedTargets` to `true` to reach all live allow-all launches recorded by this host without maintaining ids. The new switch defaults false and never admits hand-started sessions. Setting it back to `false` leaves only the existing master-plus-list grants; disabling both paths refuses all allow-all targets. Neither changes launch authority, trust or person-only prompt answers.
+   `agentMessaging.remote` to `own-account` (`agentMessaging.scope` alone does not re-enable a killed machine); changes need no restart.
+   On an owner-approved receiving machine, set `agentMessaging.remote` to `own-account` explicitly. For the existing list path, set `agentMessaging.allowAllTargets` to `true`, list exact session ids in `agentMessaging.allowAllTargetSessions`, and set `agentMessaging.allowAllLaunchedTargets` to `false` so only the listed ids receive. Left absent, `agentMessaging.allowAllLaunchedTargets` is on (#5884) and reaches all live allow-all launches recorded by this host without maintaining ids; it never admits hand-started sessions. A person setting it to `false` leaves only the existing master-plus-list grants; disabling both paths refuses all allow-all targets. Neither changes launch authority, trust or person-only prompt answers.
 2. Nothing to pin: every other host signed in to the same account and present on the relay is a peer. The legacy
    `peers` commands and `own-peers.json` no longer decide who may send or kill.
 3. After each machine, send one message each way with the machines already on, then do the next.
@@ -95,16 +372,26 @@ This source cut adds no dispatcher, shared store, CLI/helper rollout or live pro
 2. Then run `agent-bridge-host agents lite kill [--profile <name>]` (L6) at a machine's own command line; it is
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
-   cannot be written (another part of `config.json` is invalid), the command exits 1 and the kill record holds the
-   machine off, across restarts, until a start can write the setting off. Within about 5 seconds the running host
+   cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
+   machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
-   mode off. A machine offline at the kill learns it at its next lite send, so run the kill there as well.
-3. One machine only: set `agentMessaging.remote` to `off`; it holds from the next message, and the default never
-   overrides an explicit `"off"`.
+   mode off. A machine offline at the kill learns it at its next lite exchange, including a message received
+   while already off: the trusted peer's higher epoch is saved before the mode check or envelope processing.
+   A lower epoch never re-enables it. Untrusted peers' epochs are ignored and logged, even while off.
+3. One machine only: set `agentMessaging.remote` (or `agentMessaging.scope`) to `off`; it holds from the next message, and the
+   default never overrides an explicit `"off"` in either key.
 4. Turning back on takes a person at that machine setting `agentMessaging.remote` to `own-account`. Nothing remote
-   can, and after a recorded kill removing the key (`config unset`) does not either.
+   can, and after a recorded kill removing the key (`config unset`) does not either, nor does `agentMessaging.scope`
+   (even `same-person`): that explicit `remote` value is the only thing that does.
+
+Verification while on is the receiver's acceptance boundary. A kill before that boundary refuses `off`;
+an accepted delivery may finish and acknowledge `delivered` after the flip. A sender still waiting when
+its mode turns off returns `unconfirmed` with reason `mode switched off`, including when the acknowledgement
+itself carries the newer kill epoch. The next sender call returns `off` without opening a channel.
+An off receiver may acknowledge a refusal before verifying a request id; that still reports `refused: off`,
+not an unreadable acknowledgement, unless its epoch first switches the sender off.
 
 **Roll back at once** on any one of: more than 1 percent of messages late or lost; p99 delivery over 250 ms for
 10 minutes; the relay down for more than 2 minutes; or any message delivered to the wrong session. Then tell the
@@ -122,44 +409,56 @@ Receiver refusals, in the order they are checked:
 | `malformed`, envelope codes | no `signPoint` (the sender's agent signing key); unsigned, bad signature, expired, from the future, another account, not the reply action, lacks the lite markers, or the text is not bound or too long (each has its own code) |
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
-| `notReplyTarget` | the target is not a session this host can type into. Lite types into Copilot and Claude Code sessions only (**owner-approved CHANGE, ~15:20 PT Nov 22**: Claude was refused before); Codex and unknown agents stay refused, and the lane (`laneDelivery`) still takes Copilot targets only. A Claude session is held to the same gates, idle, rate, signed account and process-incarnation fences as Copilot, and the fence is asked again before the first key and before each Enter pressed again when Claude took the first as part of the paste (a lost grant, kill switch or account stops the keys); its input box is read as the replier reads it (on screen, no `/` or `!` command waiting). Claude shows a suggested prompt in an empty box that a screen read cannot tell from typed words, so only a box that is off screen or holds a command is `composerNotEmpty` for Claude |
-| `busy` | the target is not idle, or the duplicate memory is full |
+| `notReplyTarget` | the target is not a session this host can type into. The lane supports Copilot, Claude and Codex under the same signed account, launch/grant and process-incarnation fences. With the lane off, legacy delivery still supports only Copilot and Claude; unknown adapters always refuse. Claude lane composers must be strictly empty; legacy suggestions/commands retain their existing rules. A lost grant, kill switch or account stops the final keys |
+| `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot, Claude or Codex offer instead becomes `pending`/`queued`; a refused journal or pending question still refuses |
+| `laneStopped` | the enabled lane's delivery pump is stopped or globally faulted, including a stop while target authorization is awaited, so this call accepted no new offer, even if the lane was never built. Final: never retried or sent over Home Assistant. An already built lane preserves authenticated prior UUID outcomes; a cold stopped lane does not open history, so its refusal says nothing about an earlier attempt |
 | `composerNotEmpty` | someone has typed in the target's input box; nothing was typed |
+| `queueHeld` | a relay message to this session is still held in Claude's own queue (proposed, with `agentMessaging.claudeBusyQueue`); nothing was typed. Final: not retried and never sent over Home Assistant, which `busy` would allow |
+| `statusFull` | the host's status store for busy-Claude sends is full (proposed, same flag); nothing was typed. Final, as `queueHeld` |
 | `noSuchSession` | the target session does not exist, or the target is a node id that no live session or more than one maps to, (discovery held is `sessionResolutionIncomplete`, below). A fresh Copilot session with no `events.jsonl` yet also fails closed at the typing fence (including a full id); retry after its first transcript event |
-| `sessionResolutionIncomplete` | the target is a node id and session discovery is held, so a live session may not be listed yet. Nothing was typed; retry after a few seconds. Final for the sender's HA fallback, as `noSuchSession` is (docs/design/reply-deduplication.md; #1396) |
+| `sessionResolutionIncomplete` | the target is a node id that did not resolve, or stopped resolving before typing, while discovery was held: its session's agent held, the hold changed during the lookup, or no single listed session maps to it, so a live session may not be listed yet. Nothing was typed; retry after a few seconds. Final for the sender's HA fallback, as `noSuchSession` is (docs/design/reply-deduplication.md; #1396) |
 
 What the sender gets, and what the legacy fleet messenger does (report-only, outside this host cut).
 These historical fallback rows describe external scripts, not a host fallback or permission to
 resolve names. The ID-first refusal contract above takes precedence for identity failures.
+For current `reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
+never a resend or HA fallback; fleet-tool receipt lookup remains deferred independently of the host slices above.
 
 | Outcome | The messenger |
 | --- | --- |
 | `delivered` | success; the only success |
 | `refused` with `badMachine` or `noSuchMachine` | final identity failure naming the device ID; no name, fragment or HA fallback |
-| `off` (including the mode turned off while the signing key was made; nothing sent), `undeliverable` (machine offline, nothing queued; a device id matches only the present host with that id, never a host name), `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | falls back to Home Assistant once; after `unconfirmed` the first message may still have been typed, so the fallback can deliver it twice |
-| `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant |
+| `off` (including the mode turned off while the signing key was made; nothing sent) or `undeliverable` (machine offline, nothing queued; a device id matches only the present host with that id, never a host name) | falls back to Home Assistant once |
+| `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sender B contract above specifies bounded receipt lookup, but fleet-tool slice 3 is deferred: today's `reply-session` still reports uncertainty. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
+| `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
+| `refused` with `senderRate` | the sending host's own 6-a-minute pair cap (#5412); nothing left the host, so it carries `nothingSent` and an `--expects-reply` send reports it `refused`. Final, as `rate` |
+| `refused` with `queueHeld` or `statusFull` | final failure shown to the sender; never retried and never sent over Home Assistant (a `busy` code here would bypass the depth cap) |
+| `refused` with `laneStopped` | final failure shown to the sender; never retried or sent over Home Assistant, which would bypass the stopped lane |
 | any other `refused` (other account, replay, size, and so on) | final failure shown to the sender |
 
 ## Acceptance tests (tick before cut-over)
 
-Run on staging, then production, with two approved machines first and the other two joining after.
+**Legacy idle-path checks:** run on staging, then production, with two approved machines first and the other two joining after.
+These legacy checks do not describe Phase 1 host queue admission and are not a new
+live-run grant. With `laneDelivery` on, an authorized busy Copilot offer instead
+returns `pending`/exit 6, waits idle/empty (or the guarded Copilot [background-only wait](#copilot-background-only-wait)), and has no blind handoff replay.
 
 - [ ] 12 ordered pairs of the four machines, 50 messages each: all delivered once and acknowledged within 30 seconds; fallbacks counted, and more than about 2 percent on a healthy relay fails.
 - [ ] Relay duplicates: the same message id sent twice over the relay inside 2 minutes is delivered once; 20 races from two machines at once lose nothing and duplicate nothing on the relay route. Not tested for once-only across relay and Home Assistant (known limit above).
 - [ ] Relay unreachable: messages arrive through Home Assistant. Target offline: a fast, clear failure.
-- [ ] Busy target and non-empty input box: refused, nothing typed. Other account, absent host and wrong static key: refused, nothing typed.
+- [ ] Busy target (a working Claude too, with the proposed flag off) and non-empty input box: refused, nothing typed. Other account, absent host and wrong static key: refused, nothing typed.
 - [ ] A fresh install has the mode on only when signed in with a present same-account peer; signed out it sends and receives nothing; after a kill it stays off across restarts; a malformed or unreadable setting is off. A 60 KB message is refused at the cap; a one-character message is delivered.
 - [ ] The 7th message in a minute from one pair is refused as `rate` and not retried over Home Assistant; another pair is unaffected.
-- [ ] A deliberate refusal case, a host-down fallback to Home Assistant, and a coordinator and a builder session on each machine each receive a message. A host restart keeps recorded forced-ask targets; a changed pid, reused pid with another start time, or corrupt launch file refuses them. Hand-started sessions are always `notReplyTarget`.
-- [ ] Delivered text carries the prefix line. A live recorded allow-all session receives only when idle, explicit remote is on, and the existing master-plus-list grant or the owner-set all-launched switch is on. Restart preserves it; default/invalid/off preserves the list path. The receiver rechecks its kill switch, remote setting, grant, process generation and signed-in account (the envelope's account) on admission, after waiting for the shared typing slot and immediately before injection; remote off, a revoked grant, kill, or an account switch meanwhile, or no account at all (including during a same-host send), types nothing, and the account case is refused as `notSameAccount`.
+- [ ] A deliberate refusal case and authorized coordinator/builder delivery are checked without a transport fallback. An `ask` launch without isolation proof is always `notReplyTarget`, including after restart. A host restart keeps recorded allow-all targets only with current person-enabled grants; a changed pid, reused pid with another start time, or corrupt launch file refuses them. Hand-started sessions are always `notReplyTarget`.
+- [ ] Delivered text carries the prefix line. A live recorded allow-all session receives only when idle (a Copilot session in the guarded [background-only wait](#copilot-background-only-wait) too; a working Claude too, only with `agentMessaging.claudeBusyQueue` on, after the [qualification plan](../design/busy-claude-queue-qualification.md)), explicit remote is on, and the existing master-plus-list grant or the all-launched switch (on when absent, #5884) is on. Restart preserves it; an explicit `false`, invalid or off value preserves the list path. The receiver rechecks its kill switch, remote setting, grant, process generation and signed-in account (the envelope's account) on admission, after waiting for the shared typing slot and immediately before injection; remote off, a revoked grant, kill, or an account switch meanwhile, or no account at all (including during a same-host send), types nothing, and the account case is refused as `notSameAccount`.
 - [ ] Fleet switch off: every messenger is back on Home Assistant within 60 seconds. Per-machine kill: that machine stops using the relay at once (it refuses with `off`) and messengers fall back to Home Assistant.
 
 ## Home Assistant retirement checklist (tick after the 24 hour soak of all four machines)
 
 - [ ] Every fleet coordinator machine runs this mode with a passing one-message check each way.
 - [ ] The fleet switch, the per-machine kill and the fallback have each been exercised once.
-- [ ] Only owner-approved machines enable either allow-all path: the existing master plus exact ids, or the explicit owner-set all-launched messaging switch.
+- [ ] Only owner-approved machines keep either allow-all path on: the existing master plus exact ids, or the all-launched messaging switch (on when absent since #5884; set `false` on any other machine).
 - [ ] No sender still writes the Home Assistant reply payload.
 - [ ] A week has passed with no Home Assistant reply-path use.
 - [ ] Before any rollout beyond the owner: the roster, durable duplicate memory and full audit log are built.

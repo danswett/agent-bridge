@@ -52,21 +52,22 @@ public sealed class RegistryOutboxTests
     }
 
     [Fact]
-    public async Task Sixteen_kilobyte_frames_hit_the_byte_cap_and_queued_bytes_never_pass_it()
+    public async Task Four_mebibytes_are_accepted_and_one_byte_more_overflows_the_stalled_subscriber_once()
     {
         var stall = new Stalled();
         var outbox = new RegistryOutbox(stall.SendAsync, stall.Overflow);
-        outbox.Enqueue(Frame(16 * 1024));
+        outbox.Enqueue(Frame(128 * 1024));
         await Wait.UntilAsync(() => stall.Sent == 1, "first frame in flight");
 
-        var peak = 0L;
-        for (var i = 0; i < 40; i++)
-        {
-            outbox.Enqueue(Frame(16 * 1024));
-            peak = Math.Max(peak, outbox.QueuedBytes);
-        }
-
-        Assert.True(peak <= RegistryOutbox.MaxBytes, $"queued {peak} bytes");
+        // One double-size frame, so the byte cap is reached while the frame count is still under MaxFrames.
+        for (var i = 0; i < 30; i++) { outbox.Enqueue(Frame(128 * 1024)); }
+        outbox.Enqueue(Frame(256 * 1024));
+        Assert.Equal(4 * 1024 * 1024, outbox.QueuedBytes);
+        Assert.Equal(0, stall.Overflows);
+        outbox.Enqueue(Frame(1));
+        outbox.Enqueue(Frame(1));
+        Assert.True(outbox.Closed);
+        Assert.Equal(0, outbox.QueuedBytes);
         Assert.Equal(1, stall.Overflows);
         stall.Release();
     }

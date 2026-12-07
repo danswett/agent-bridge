@@ -119,6 +119,9 @@ that: a source will then require an approved person's device.
 * moves it where the agent looks: Copilot `~/.copilot/session-state/<new id>`; Claude
   `~/.claude/projects/<folder slug>/<new id>.jsonl`; Codex
   `~/.codex/sessions/<yyyy>/<MM>/<dd>/rollout-<stamp>-<new id>.jsonl`;
+* for Claude and Codex, stages the transcript in an exclusively reserved file beside
+  its destination, then moves it into place without overwriting an existing file at
+  that path; a failed move removes only its own staging file, not the existing session;
 * checks it is where the agent looks for that id, and removes it otherwise, so a Copilot
   launch never starts an empty session under the new id.
 
