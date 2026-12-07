@@ -50,7 +50,8 @@ public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster,
         deadline.CancelAfter(Deadline);
         try
         {
-            rows = await roster.EntriesAsync(account, deadline.Token).WaitAsync(deadline.Token);
+            rows = await roster.EntriesAsync(account, deadline.Token).WaitAsync(deadline.Token) ??
+                throw new InvalidDataException();
             // A synchronous read returns a completed task, which WaitAsync never checks against the token.
             deadline.Token.ThrowIfCancellationRequested();
         }

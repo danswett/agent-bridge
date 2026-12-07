@@ -392,11 +392,29 @@ public class RelayMessageHandlersTests
         Assert.Equal(["request-conflict", "bad-request"], peer.Replies.Skip(3).Select(r => r.GetProperty("error").GetString()));
         Assert.Single(await Queue(store).PendingAsync("7", Host));
         Assert.Empty(await Queue(store).PendingAsync("7", Moved));
+        roster.Entries = [new("8", Moved, "a")]; await Send();
+        Assert.Equal((Host, "queued", null), (peer.Replies.Last().GetProperty("host").GetString(), State(peer), Error(peer)));
         await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes("7\n" + Moved))), [1], null, default);
         roster.Entries = [new("7", Moved, "a")]; await Send(id: Guid.NewGuid());
         Assert.Equal((Moved, "migration-required"),
             (peer.Replies.Last().GetProperty("host").GetString(), Error(peer)));
+    }
+
+    [Fact]
+    public async Task A_named_put_retried_after_its_session_leaves_the_roster_returns_its_existing_receipt()
+    {
+        var store = new Store(); var peer = new Peer(Sender); var request = Guid.NewGuid();
+        var roster = new RelayMessageTargetResolverTests.FakeRoster(new RelayMessageTargetEntry("7", Host, "a"));
+        Task Send(string capsule = "AQID") => new RelayMessageHandlers(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance,
+            targets: RelayMessageTargetResolverTests.Resolver(roster)).HandleAsync(JsonSerializer.SerializeToElement(
+            new { t = "message-put", request, host = Host, session = "a", principal = "principal", capsule }));
+        await Send(); await Queue(store).AcknowledgeAsync("7", Host, request);
+        roster.Entries = []; await Send(); roster.Entries = [new("8", Host, "a")]; await Send();
+        roster.Fail = true; await Send(); await Send("CQ==");
+        Assert.Equal(new (string?, string?)[] { ("queued", null), ("delivered-to-host", null), ("delivered-to-host", null),
+            ("delivered-to-host", null), (null, "request-conflict") },
+            peer.Replies.Select(r => (r.GetProperty("state").GetString(), r.GetProperty("error").GetString())));
     }
 
     sealed class Peer(string device) : IRelayMessagePeer

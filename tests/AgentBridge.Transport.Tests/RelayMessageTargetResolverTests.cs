@@ -129,6 +129,8 @@ public class RelayMessageTargetResolverTests
         var roster = new FakeRoster(new RelayMessageTargetEntry("7", A, "s1")) { Fail = true };
         var resolved = await Resolve(roster, A, "s1");
         Assert.Equal((null, RelayMessageTargetProblem.Unavailable, "unavailable"), (resolved.Host, resolved.Problem, resolved.Code));
+        roster.Fail = false; roster.Entries = null!;
+        Assert.Equal(RelayMessageTargetProblem.Unavailable, (await Resolve(roster, A, "s1")).Problem);
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             Resolver(new FakeRoster(new RelayMessageTargetEntry("7", A, "s1"))).ResolveAsync("7", null, A, "s1", cancelled.Token));

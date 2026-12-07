@@ -59,21 +59,18 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (!resolve) { receipt = await queue.AcceptAsync(peer.Account, host!, offer, lifetime.Token); }
                     else
                     {
-                        // Queue only the trusted roster's single match; failures never fall back to the named host.
-                        var resolved = await targets!.ResolveAsync(peer.Account, Text(message, "account"), target,
-                            session, lifetime.Token);
-                        // A host-less retry keeps the host its request was first bound to, even after the session moves.
-                        if (target is null && resolved.Problem is RelayMessageTargetProblem.Unknown or
-                                RelayMessageTargetProblem.Ambiguous or RelayMessageTargetProblem.Unavailable &&
-                            await queue.BoundAsync(peer.Account, offer, lifetime.Token) is { } bound)
+                        var requested = Text(message, "account");
+                        // An identical retry returns its committed receipt (a host-less one keeps its first host) before
+                        // the roster is read, so a moved, ended or unreadable session never refuses an accepted request.
+                        if ((requested is null || requested == peer.Account) &&
+                            await queue.BoundAsync(peer.Account, offer, lifetime.Token, target) is { } bound)
                         { (host, receipt) = bound; }
-                        else if (resolved.Code is { } code) { throw new RelayQueueException(code); }
+                        // Queue only the trusted roster's single match; failures never fall back to the named host.
+                        else if (await targets!.ResolveAsync(peer.Account, requested, target, session, lifetime.Token)
+                            is var resolution && resolution.Code is { } code) { throw new RelayQueueException(code); }
                         else if (target is null)
-                        {
-                            host = resolved.Host!;
-                            (host, receipt) = await queue.AcceptHostlessAsync(peer.Account, host, offer, lifetime.Token);
-                        }
-                        else { host = resolved.Host!; receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
+                        { host = resolution.Host!; (host, receipt) = await queue.AcceptHostlessAsync(peer.Account, host, offer, lifetime.Token); }
+                        else { host = resolution.Host!; receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
                     }
                 }
                 else if (type == "message-ack")

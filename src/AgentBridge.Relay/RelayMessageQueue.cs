@@ -46,14 +46,16 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         return (bound.Value!, receipt);
     }
 
-    // Read-only: the host and receipt a host-less request is already bound to, for a retry the roster can no longer resolve.
-    public Task<(string Host, Receipt Receipt)?> BoundAsync(string account, Offer offer, CancellationToken ct = default)
+    // Read-only: the host and receipt a host-less request (or, given a host, that host's entry) is already bound to,
+    // so a retry the roster can no longer resolve still returns its committed receipt.
+    public Task<(string Host, Receipt Receipt)?> BoundAsync(string account, Offer offer, CancellationToken ct = default,
+        string? host = null)
     {
         var (bind, _, digest) = Prepare(offer);
         return RunAsync<(string Host, Receipt Receipt)?>(async token =>
         {
             var (_, document) = await ReadAsync(Name(account), token);
-            if (document.Entries.Find(e => Binds(e, bind)) is not { } e) { return null; }
+            if (document.Entries.Find(e => Binds(e, bind, host)) is not { } e) { return null; }
             if (e.Digest != digest) { throw new RelayQueueException("request-conflict"); }
             await CheckLegacyAsync(account, e.TargetHost, token);
             return (e.TargetHost, ReceiptFor(e));
@@ -101,7 +103,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     // Only an explicit host-less binding counts: named puts may reuse one request id across several mailboxes.
-    static bool Binds(Entry e, Offer offer) => e.Hostless && e.Request == offer.Request &&
+    static bool Binds(Entry e, Offer offer, string? host = null) =>
+        (host is null ? e.Hostless : e.TargetHost == host.ToLowerInvariant()) && e.Request == offer.Request &&
         string.Equals(e.SenderHost, offer.SenderHost, StringComparison.OrdinalIgnoreCase) &&
         e.Principal == offer.Principal && e.Session == offer.Session;
     // At most the oldest unacknowledged offer of each session; a reconnect reads the same heads.
