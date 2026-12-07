@@ -1,5 +1,11 @@
 # Forms soak (screen-only)
 
+**Retired under [5739](https://github.com/danswett/agent-bridge/issues/5739).** The optional rig's
+PowerShell scripts, MCP stub and CI/catalog callers are deleted; no native replacement is claimed.
+This directory retains [first-run evidence](results-first-run.md) and the historical description
+below. All run, trust and scheduled-task recipes below are archived, not supported instructions.
+No installed task or live machine was changed; these results are not product beta acceptance.
+
 Draws Copilot CLI `ask_user`-style forms from a stub MCP server, in consoles of fixed sizes,
 and answers them with the host's own form reader, planner, screen check and injector. No model
 call is needed for the form itself. Part of #1138; background in #1123 and #1193.

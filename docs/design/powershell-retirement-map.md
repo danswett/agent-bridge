@@ -178,6 +178,10 @@ paths only after the HA evidence gates. No legacy installation is changed.
 
 `Invoke-FormsSoak.ps1`, `Redaction.ps1`, `Test-Redaction.ps1`.
 
+Retired by [5739](https://github.com/danswett/agent-bridge/issues/5739): scripts, stub and CI/catalog
+callers deleted; README/task recipe archived and first-run evidence retained. No installed task changed.
+The counts above remain the pinned December 5 inventory, not current installed state.
+
 Owner: native lab/support parity, [4956][i4956]; task recipe [4951][i4951].
 Proposed native console/screen-reader harness and shared redaction tests,
 or gated retirement of the optional recipe with its evidence retained.
