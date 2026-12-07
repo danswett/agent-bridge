@@ -11,6 +11,10 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     readonly List<string> logs = [];
     static readonly string Text = new('a', 64), Attachments = new('b', 64);
     ReplyClaimLedger Open(Action<string, byte[]>? write = null) => new(folder, key, logs.Add, time, write);
+    ReplyClaimLedger Compacting(Action<string, string, string>? replace = null) =>
+        new(folder, key, logs.Add, time, null, compactBytes: 1, replace: replace);
+    string Journal => Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName);
+    string Marker => Path.Combine(folder, ReplyClaimLedger.MarkerName);
     Action<string, byte[]> FailAt(int n) { var writes = 0;
         return (path, bytes) => { if (++writes == n) { throw new IOException("fixture interrupted"); } DeviceMacFile.Write(path, bytes, logs.Add); }; }
     public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
@@ -187,5 +191,94 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         Assert.False(Open(FailAt(3)).Initialize());
         File.WriteAllBytes(Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName), [1]);
         Assert.False(Open().Initialize());
+    }
+
+    [Theory]
+    [InlineData(2), InlineData(14), InlineData(-1)]
+    public void A_torn_final_frame_is_dropped_and_replay_continues_from_the_last_whole_frame(int cut)
+    {
+        Assert.True(Open().Initialize()); _ = Open().Acquire("s", "r1", Text, Attachments);
+        var whole = File.ReadAllBytes(Journal);
+        using (var stream = new FileStream(Journal, FileMode.Append)) { stream.Write(whole[..(cut < 0 ? whole.Length + cut : cut)]); }
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r1", Text, Attachments).State);
+        Assert.Equal(whole, File.ReadAllBytes(Journal));
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r2", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public void Damage_to_a_frame_the_marker_covers_holds_and_preserves_the_journal(bool cut)
+    {
+        Assert.True(Open().Initialize()); _ = Open().Acquire("s", "r1", Text, Attachments); _ = Open().Acquire("s", "r2", Text, Attachments);
+        var bytes = File.ReadAllBytes(Journal);
+        if (cut) { bytes = bytes[..^1]; } else { bytes[10] ^= 1; }
+        File.WriteAllBytes(Journal, bytes);
+        Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(bytes, File.ReadAllBytes(Journal));
+    }
+
+    ReplyClaimResult SeedHistory()
+    {
+        Assert.True(Open().Initialize());
+        var dead = Open().Acquire("s", "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Released, Open().Release("s", "r1", dead.Generation, noKeysSent: true).State);
+        var kept = Open().Acquire("s", "r2", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: true).State);
+        return kept;
+    }
+
+    [Fact]
+    public void Compaction_keeps_only_live_claims_and_their_generations()
+    {
+        var kept = SeedHistory(); var before = new FileInfo(Journal).Length;
+        Assert.Equal(ReplyClaimState.Acquired, Compacting().Acquire("s", "r3", Text, Attachments).State);
+        Assert.True(new FileInfo(Journal).Length < before);
+        Assert.False(File.Exists(Journal + ".compact")); Assert.False(File.Exists(Journal + ".bak"));
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: false).State);
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r1", Text, Attachments).State);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Compaction_interrupted_on_either_side_of_the_replace_loses_no_claim(bool replaced)
+    {
+        var kept = SeedHistory(); var live = File.ReadAllBytes(Journal);
+        var crashing = Compacting((source, target, backup) =>
+        { if (replaced) { File.Replace(source, target, backup); } throw new IOException("fixture crash"); });
+        Assert.Equal(ReplyClaimState.Unavailable, crashing.Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(replaced, !live.SequenceEqual(File.ReadAllBytes(Journal)));
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: false).State);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Acquired, Compacting().Acquire("s", "r4", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Delivered, Open().Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Theory]
+    [InlineData("older"), InlineData("wrong-hash"), InlineData("incomplete-snapshot")]
+    public void Operator_recovery_accepts_only_a_backup_that_covers_the_marker(string kind)
+    {
+        byte[] backup, covering;
+        if (kind == "incomplete-snapshot")
+        {
+            _ = SeedHistory();
+            _ = Compacting((source, target, copy) => { File.Replace(source, target, copy); throw new IOException("fixture crash"); })
+                .Acquire("s", "r3", Text, Attachments);
+            covering = File.ReadAllBytes(Journal);
+            backup = covering[..(4 + BitConverter.ToInt32(covering) + 32)]; // the snapshot frame without the claim it promised
+        }
+        else
+        {
+            Assert.True(Open().Initialize());
+            var (journal, marker) = (File.ReadAllBytes(Journal), File.ReadAllBytes(Marker));
+            _ = Open().Acquire("s", "r1", Text, Attachments); backup = File.ReadAllBytes(Journal);
+            if (kind == "wrong-hash") { File.WriteAllBytes(Journal, journal); File.WriteAllBytes(Marker, marker); }
+            _ = Open().Acquire("s", "r2", Text, Attachments); covering = File.ReadAllBytes(Journal);
+        }
+        File.WriteAllBytes(Journal, backup);
+        Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r9", Text, Attachments).State);
+        File.WriteAllBytes(Journal, covering);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r9", Text, Attachments).State);
     }
 }

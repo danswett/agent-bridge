@@ -172,6 +172,11 @@ Initialization or marker-write failure refuses before typing.
    the replacement. Retain the prior valid file as a recovery backup until then.
    Never compact by truncating the live journal in place. A failed completion after
    possible typing reports `unconfirmed`.
+   The snapshot opens with a frame naming the prior high-water sequence/hash and the
+   count of live claims that follow it; replay holds unless every promised claim is
+   present, so a cut or partial copy of a snapshot cannot silently drop a claim. A
+   torn final frame is repaired only on an active marker and only when the frames
+   before it still cover the marker.
 
 Claims expire 24 hours from their first acquisition; duplicates do not extend expiry.
 Keep at most 4,096 live claims per target session and never evict a live entry. At
