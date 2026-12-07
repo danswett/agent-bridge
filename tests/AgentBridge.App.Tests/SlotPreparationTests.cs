@@ -73,6 +73,7 @@ public sealed partial class SlotPreparationTests : IDisposable
     [InlineData(@"lib/app/nested\escape")]
     [InlineData("/absolute")]
     [InlineData("lib/app/agentbridge.exe")]
+    [InlineData("lib/app/link.__symlink")]
     public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
     {
         MakePackage(extra: entry);
@@ -145,6 +146,50 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(Root, "current")));
     }
 
+    [Fact]
+    public void Case_aliases_cannot_hide_a_missing_file_in_an_existing_slot()
+    {
+        MakePackage(extra: "lib/app/\u10D0");
+        Prepare();
+        File.Copy(Path.Combine(Slot, "\u10D0"), Path.Combine(Slot, "\u1C90"));
+        File.Delete(Path.Combine(Slot, "dependency.dll"));
+        Assert.Throws<InvalidDataException>(() => Prepare());
+    }
+
+    [Theory]
+    [InlineData("release.nuspec")]
+    [InlineData("lib/app/AgentBridge.deps.json")]
+    public void Oversized_metadata_is_rejected_before_parsing(string name)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            var entry = zip.GetEntry(name)!;
+            string text;
+            using (var reader = new StreamReader(entry.Open())) { text = reader.ReadToEnd(); }
+            entry.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry(name).Open());
+            writer.Write(text.PadRight(4 * 1024 * 1024 + 1));
+        }
+        Assert.Contains("metadata", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Fact]
+    public void The_entry_limit_is_enforced_even_when_the_directory_count_is_forged()
+    {
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Create))
+        {
+            for (var i = 0; i < 10001; i++) { zip.CreateEntry($"padding/{i}"); }
+        }
+        using (var file = File.OpenWrite(Package))
+        {
+            file.Position = file.Length - 14;
+            file.Write([1, 0, 1, 0]);
+        }
+        Assert.Contains("entry limit", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
+        Assert.False(Directory.Exists(Root));
+    }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);
 }
