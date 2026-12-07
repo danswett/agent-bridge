@@ -3,6 +3,8 @@ using AgentBridge.Host;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
+using FleetEndBatch = AgentBridge.Host.FleetEndBatch;
+using FleetEndBatchRequest = AgentBridge.Host.FleetEndBatchRequest;
 
 public sealed class FleetEndBatchTests : IDisposable
 {
