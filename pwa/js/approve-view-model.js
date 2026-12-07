@@ -49,7 +49,7 @@ export class ApproveViewModel {
   get banner() {
     const p = this.#pending;
     return `A new device wants to join: ${cleanName(p.name)}, says it is ${ApproveTexts.kindText(p.kind, p.platform)}, id ${this.idShown}, `
-      + `signed in ${ApproveTexts.ago(this.#now() - p.signedInAt)}`;
+      + `signed in ${ApproveTexts.ago(Number.isFinite(p.signedInAt) ? this.#now() - p.signedInAt : NaN)}`;
   }
 
   // Code 2, for the person to type at the joining device: null until code 1 has matched.

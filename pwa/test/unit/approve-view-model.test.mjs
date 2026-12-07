@@ -145,7 +145,10 @@ test('a device that lies about its id or sign-in time shows a placeholder or "ju
   assert.equal(mk({ id: '<img src=x onerror=1>' }).idShown, 'unknown');
   assert.equal(mk({ id: 'ab\ncdefghij' }).idShown, 'unknown');
   assert.equal(mk({ id: undefined }).idShown, 'unknown');
-  assert.match(mk({ signedInAt: undefined }).banner, /signed in just now$/);
+  for (const signedInAt of [undefined, null, '', false, true, '0', String(NOW), [], {}, NaN, Infinity, -Infinity, 0n, Symbol('time')]) {
+    assert.match(mk({ signedInAt }).banner, /signed in just now$/, String(signedInAt));
+  }
+  assert.match(mk({ signedInAt: 0 }).banner, new RegExp(`signed in ${Math.floor(NOW / 3_600_000)} h ago$`));
   assert.equal(ApproveTexts.ago(59 * 60_000), '59 min ago');
   assert.equal(ApproveTexts.ago(60 * 60_000), '1 h ago');
   assert.equal(vm.idShown, '3f9a 2c71 b0de 4a5f');
