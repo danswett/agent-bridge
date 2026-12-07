@@ -1,0 +1,4 @@
+{"Order":100,"Args":[],"Code":null,"Text":"--target is required.","Usage":[
+  "  product-test-retry --target SOLUTION [--filter FILTER] [--results DIR]",
+  "      Collect coverage, then retry only failed methods once; retain original TRX and flake ledger."
+]}
