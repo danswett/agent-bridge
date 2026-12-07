@@ -7,7 +7,8 @@ using Xunit;
 public sealed class RosterViewVectorTests
 {
     readonly JsonObject vectors = VectorFiles.Read("roster-views.json");
-    static int Number(JsonNode node, string key) => node[key]!.GetValue<int>();
+    static int Number(JsonNode node, string key) => node[key] is JsonValue value && value.TryGetValue<int>(out var n)
+        ? n : throw new InvalidDataException("integer");
     static string Text(JsonNode node, string key) => node[key]!.GetValue<string>();
     static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
     static long Count(JsonNode node, string key, string reason)
@@ -21,6 +22,8 @@ public sealed class RosterViewVectorTests
     {
         if (!condition) { throw new InvalidDataException(reason); }
     }
+    static void Closed(JsonNode node, params string[] keys) =>
+        Require(node is JsonObject obj && obj.All(p => keys.Contains(p.Key)), "members");
 
     static Dictionary<string, byte[]> Sources(JsonNode recipe) =>
         Enumerable.Range(0, Number(recipe, "groups")).ToDictionary(i => $"group-{i}",
@@ -37,8 +40,14 @@ public sealed class RosterViewVectorTests
             for (var part = 0; part < parts; part++)
             {
                 var data = bytes.Skip(part * size).Take(size).ToArray();
-                entries.Add((new() { ["group"] = group, ["part"] = part, ["parts"] = parts,
-                    ["bytes"] = data.Length, ["sha256"] = Hash(data) },
+                entries.Add((new()
+                {
+                    ["group"] = group,
+                    ["part"] = part,
+                    ["parts"] = parts,
+                    ["bytes"] = data.Length,
+                    ["sha256"] = Hash(data)
+                },
                     new() { ["group"] = group, ["part"] = part, ["data"] = Convert.ToBase64String(data) }));
             }
         }
@@ -58,8 +67,13 @@ public sealed class RosterViewVectorTests
                 entry.Shard["view"] = view.DeepClone();
                 shards.Add(entry.Shard);
             }
-            pages.Add(new() { ["view"] = view, ["groups"] = (long)Number(recipe, "groups"),
-                ["manifest"] = manifest, ["shards"] = shards });
+            pages.Add(new()
+            {
+                ["view"] = view,
+                ["groups"] = (long)Number(recipe, "groups"),
+                ["manifest"] = manifest,
+                ["shards"] = shards
+            });
         }
         return pages;
     }
@@ -76,7 +90,10 @@ public sealed class RosterViewVectorTests
         for (var index = 0; index < pages.Count; index++)
         {
             var page = pages[index];
+            Closed(page, "view", "groups", "manifest", "shards");
             var view = page["view"]!;
+            Closed(view, "scope", "generation", "revision", "complete", "page");
+            Closed(view["page"]!, "snapshot", "index", "next", "complete");
             Require(Id(view["scope"]) && Id(view["generation"]) && Id(view["page"]!["snapshot"])
                 && (view["page"]!["next"] is null || Id(view["page"]!["next"])), "id");
             foreach (var key in new[] { "scope", "generation", "revision" })
@@ -95,6 +112,8 @@ public sealed class RosterViewVectorTests
             {
                 var item = manifest[i]!;
                 var shard = shards[i]!;
+                Closed(item, "group", "part", "parts", "bytes", "sha256");
+                Closed(shard, "view", "group", "part", "data");
                 Require(JsonNode.DeepEquals(view, shard["view"]), "mixed-shard");
                 var group = Text(item, "group");
                 Require(Id(item["group"]), "id");
@@ -122,7 +141,11 @@ public sealed class RosterViewVectorTests
             string json;
             try { json = new UTF8Encoding(false, true).GetString(bytes); }
             catch (DecoderFallbackException) { throw new InvalidDataException("group-utf8"); }
-            try { Require(JsonNode.Parse(json) is JsonObject, "group-json"); }
+            try
+            {
+                using var document = JsonDocument.Parse(json, new() { AllowDuplicateProperties = false });
+                Require(document.RootElement.ValueKind == JsonValueKind.Object, "group-json");
+            }
             catch (JsonException) { throw new InvalidDataException("group-json"); }
         }
         return result;
@@ -148,16 +171,31 @@ public sealed class RosterViewVectorTests
             if (entry["parts"] is not null) { entry["parts"] = int.MaxValue; }
             else { entry["view"] = view.DeepClone(); entry["sig"] = new string('s', 96); }
         }
-        var manifest = new JsonObject { ["view"] = view.DeepClone(), ["groups"] = long.MaxValue,
-            ["manifest"] = page["manifest"]!.DeepClone(), ["sig"] = new string('s', 96) };
+        var manifest = new JsonObject
+        {
+            ["view"] = view.DeepClone(),
+            ["groups"] = long.MaxValue,
+            ["manifest"] = page["manifest"]!.DeepClone(),
+            ["sig"] = new string('s', 96)
+        };
         Assert.InRange(Bytes(manifest), 1, 16 * 1024);
         foreach (var shard in page["shards"]!.AsArray())
         {
             Assert.InRange(Bytes(shard!), 1, 16 * 1024);
-            var frame = JsonSerializer.SerializeToNode(new { t = "registry", id = long.MinValue,
-                machine = new string('m', 32), name = new string('M', 64), online = false,
-                lastSeen = "2026-12-01T20:00:00Z", record = shard, part = int.MaxValue, of = int.MaxValue,
-                generation = new string('x', 128), revision = long.MaxValue })!;
+            var frame = JsonSerializer.SerializeToNode(new
+            {
+                t = "registry",
+                id = long.MinValue,
+                machine = new string('m', 32),
+                name = new string('M', 64),
+                online = false,
+                lastSeen = "2026-12-01T20:00:00Z",
+                record = shard,
+                part = int.MaxValue,
+                of = int.MaxValue,
+                generation = new string('x', 128),
+                revision = long.MaxValue
+            })!;
             Assert.InRange(Bytes(frame), 1, 24 * 1024);
         }
         var reply = new JsonObject { ["re"] = long.MinValue, ["ok"] = true, ["result"] = page };
@@ -195,67 +233,86 @@ public sealed class RosterViewVectorTests
         Assert.Equal(Encoding.UTF8.GetBytes("{\"value\":\"x\"}"), Replay([page])["group-0"]);
     }
 
-    [Fact]
-    public void Incomplete_or_mixed_vectors_cannot_claim_a_complete_scope()
+    public static IEnumerable<object[]> RefusalNames() => VectorFiles.Read("roster-views.json")["refused"]!
+        .AsArray().Select(r => new object[] { Text(r!, "mutation") });
+
+    [Theory]
+    [MemberData(nameof(RefusalNames))]
+    public void Incomplete_or_mixed_vectors_cannot_claim_a_complete_scope(string mutation)
     {
         var recipe = vectors["valid"]!.AsArray().Single(r => Text(r!, "name") == "oversized-utf8");
-        foreach (var refusal in vectors["refused"]!.AsArray())
+        var refusal = vectors["refused"]!.AsArray().Single(r => Text(r!, "mutation") == mutation);
+        var pages = Pages(recipe!);
+        var page = pages[1];
+        var manifest = page["manifest"]!.AsArray();
+        var shard = page["shards"]![0]!;
+        switch (Text(refusal!, "mutation"))
         {
-            var pages = Pages(recipe!);
-            var page = pages[1];
-            var manifest = page["manifest"]!.AsArray();
-            var shard = page["shards"]![0]!;
-            switch (Text(refusal!, "mutation"))
-            {
-                case "scope": page["view"]!["scope"] = "another-scope"; break;
-                case "generation": page["view"]!["generation"] = "another-generation"; break;
-                case "revision": page["view"]!["revision"] = 9007199254740994L; break;
-                case "negative-revision":
-                    foreach (var p in pages) { p["view"]!["revision"] = -1L; }
-                    break;
-                case "snapshot": page["view"]!["page"]!["snapshot"] = "another-snapshot"; break;
-                case "missing-page": pages.RemoveAt(1); break;
-                case "continuation": pages[0]["view"]!["page"]!["next"] = null; break;
-                case "incomplete": page["view"]!["complete"] = false; break;
-                case "partial-page": page["view"]!["page"]!["complete"] = false; break;
-                case "missing-shard": page["shards"]!.AsArray().Clear(); break;
-                case "missing-part": manifest.Clear(); page["shards"]!.AsArray().Clear(); break;
-                case "duplicate": manifest.Add(manifest[0]!.DeepClone()); page["shards"]!.AsArray().Add(shard.DeepClone()); break;
-                case "parts": manifest[0]!["parts"] = 4; break;
-                case "hash": manifest[0]!["sha256"] = new string('0', 64); break;
-                case "bytes": manifest[0]!["bytes"] = 0; break;
-                case "group-count": page["groups"] = 2L; break;
-                case "shard-view": shard["view"]!["scope"] = "another-scope"; break;
-                case "invalid-id": page["view"]!["scope"] = ""; break;
-                case "long-id": manifest[0]!["group"] = new string('g', 129); break;
-                case "id-character": manifest[0]!["group"] = "bad/id"; break;
-                case "empty-pages":
-                    foreach (var p in pages) { p["groups"] = 0L; p["manifest"] = new JsonArray(); p["shards"] = new JsonArray(); }
-                    break;
-                case "descriptor-bound":
-                    while (manifest.Count < 5) { manifest.Add(manifest[0]!.DeepClone()); page["shards"]!.AsArray().Add(shard.DeepClone()); }
-                    break;
-                case "part-range": manifest[0]!["part"] = 3; shard["part"] = 3; break;
-                case "base64": shard["data"] = "="; break;
-                case "base64-whitespace": shard["data"] = " " + Text(shard, "data"); break;
-                case "base64-trailing-bits": shard["data"] = "Zh=="; break;
-                case "wide-group-count":
-                    foreach (var p in pages) { p["groups"] = long.MaxValue; }
-                    break;
-                case "negative-group-count": pages[0]["groups"] = -1L; break;
-                case "fractional-group-count": pages[0]["groups"] = 0.5; break;
-                case "group-utf8":
-                case "group-json":
-                    var damagedShard = pages[0]["shards"]![0]!;
-                    var damaged = Convert.FromBase64String(Text(damagedShard, "data"));
-                    damaged[0] = Text(refusal!, "mutation") == "group-utf8" ? (byte)255 : (byte)0;
-                    damagedShard["data"] = Convert.ToBase64String(damaged);
-                    pages[0]["manifest"]![0]!["sha256"] = Hash(damaged);
-                    break;
-                default: throw new InvalidDataException("unknown refusal mutation");
-            }
-            var error = Assert.Throws<InvalidDataException>(() => Replay(pages));
-            Assert.Equal(Text(refusal!, "reason"), error.Message);
+            case "scope": page["view"]!["scope"] = "another-scope"; break;
+            case "generation": page["view"]!["generation"] = "another-generation"; break;
+            case "revision": page["view"]!["revision"] = 9007199254740994L; break;
+            case "negative-revision":
+                foreach (var p in pages) { p["view"]!["revision"] = -1L; }
+                break;
+            case "snapshot": page["view"]!["page"]!["snapshot"] = "another-snapshot"; break;
+            case "missing-page": pages.RemoveAt(1); break;
+            case "continuation": pages[0]["view"]!["page"]!["next"] = null; break;
+            case "incomplete": page["view"]!["complete"] = false; break;
+            case "partial-page": page["view"]!["page"]!["complete"] = false; break;
+            case "missing-shard": page["shards"]!.AsArray().Clear(); break;
+            case "missing-part": manifest.Clear(); page["shards"]!.AsArray().Clear(); break;
+            case "duplicate": manifest.Add(manifest[0]!.DeepClone()); page["shards"]!.AsArray().Add(shard.DeepClone()); break;
+            case "parts": manifest[0]!["parts"] = 4; break;
+            case "hash": manifest[0]!["sha256"] = new string('0', 64); break;
+            case "bytes": manifest[0]!["bytes"] = 0; break;
+            case "group-count": page["groups"] = 2L; break;
+            case "shard-view": shard["view"]!["scope"] = "another-scope"; break;
+            case "invalid-id": page["view"]!["scope"] = ""; break;
+            case "long-id": manifest[0]!["group"] = new string('g', 129); break;
+            case "id-character": manifest[0]!["group"] = "bad/id"; break;
+            case "empty-pages":
+                foreach (var p in pages) { p["groups"] = 0L; p["manifest"] = new JsonArray(); p["shards"] = new JsonArray(); }
+                break;
+            case "descriptor-bound":
+                while (manifest.Count < 5) { manifest.Add(manifest[0]!.DeepClone()); page["shards"]!.AsArray().Add(shard.DeepClone()); }
+                break;
+            case "part-range": manifest[0]!["part"] = 3; shard["part"] = 3; break;
+            case "base64": shard["data"] = "="; break;
+            case "base64-whitespace": shard["data"] = " " + Text(shard, "data"); break;
+            case "base64-trailing-bits": shard["data"] = "Zh=="; break;
+            case "wide-group-count":
+                foreach (var p in pages) { p["groups"] = long.MaxValue; }
+                break;
+            case "negative-group-count": pages[0]["groups"] = -1L; break;
+            case "fractional-group-count": pages[0]["groups"] = 0.5; break;
+            case "unknown-page": page["extra"] = true; break;
+            case "unknown-view": page["view"]!["extra"] = true; break;
+            case "unknown-page-fence": page["view"]!["page"]!["extra"] = true; break;
+            case "unknown-descriptor": manifest[0]!["extra"] = true; break;
+            case "unknown-shard": shard["extra"] = true; break;
+            case "wide-index": page["view"]!["page"]!["index"] = 2147483648L; break;
+            case "wide-part": manifest[0]!["part"] = 2147483648L; break;
+            case "wide-parts": manifest[0]!["parts"] = 2147483648L; break;
+            case "wide-bytes": manifest[0]!["bytes"] = 2147483648L; break;
+            case "group-duplicate":
+            case "nested-group-duplicate":
+                pages = [vectors["example"]!.DeepClone().AsObject()];
+                var duplicate = Encoding.UTF8.GetBytes(Text(refusal!, "json"));
+                pages[0]["shards"]![0]!["data"] = Convert.ToBase64String(duplicate);
+                pages[0]["manifest"]![0]!["bytes"] = duplicate.Length;
+                pages[0]["manifest"]![0]!["sha256"] = Hash(duplicate);
+                break;
+            case "group-utf8":
+            case "group-json":
+                var damagedShard = pages[0]["shards"]![0]!;
+                var damaged = Convert.FromBase64String(Text(damagedShard, "data"));
+                damaged[0] = Text(refusal!, "mutation") == "group-utf8" ? (byte)255 : (byte)0;
+                damagedShard["data"] = Convert.ToBase64String(damaged);
+                pages[0]["manifest"]![0]!["sha256"] = Hash(damaged);
+                break;
+            default: throw new InvalidDataException("unknown refusal mutation");
         }
+        var error = Assert.Throws<InvalidDataException>(() => Replay(pages));
+        Assert.Equal(Text(refusal!, "reason"), error.Message);
     }
 }

@@ -63,6 +63,8 @@ replace `view.complete` or full continuation/group coverage. Partial data may be
 shown as unknown/incomplete, never as a successful negative lookup.
 
 Keep the 16 KiB signed-record, 24 KiB registry-frame and 60,000-byte reply budgets.
+These conservative vector bounds also fit the negotiated 96 KiB/128 KiB registry
+caps in [roster.md](roster.md#negotiated-registry-caps); they do not require negotiation.
 Measure final serialized envelopes; reject oversize rather than trimming groups.
 Four descriptors/shards per page is a bound, not a minimum or a total roster cap.
 

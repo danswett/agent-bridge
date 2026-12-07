@@ -65,6 +65,17 @@
     { "mutation": "negative-group-count", "reason": "group-count" },
     { "mutation": "fractional-group-count", "reason": "group-count" },
     { "mutation": "group-utf8", "reason": "group-utf8" },
-    { "mutation": "group-json", "reason": "group-json" }
+    { "mutation": "group-json", "reason": "group-json" },
+    { "mutation": "group-duplicate", "json": "{\"value\":\"x\",\"value\":\"y\"}", "reason": "group-json" },
+    { "mutation": "nested-group-duplicate", "json": "{\"value\":[{\"x\":1,\"\\u0078\":2}]}", "reason": "group-json" },
+    { "mutation": "unknown-page", "reason": "members" },
+    { "mutation": "unknown-view", "reason": "members" },
+    { "mutation": "unknown-page-fence", "reason": "members" },
+    { "mutation": "unknown-descriptor", "reason": "members" },
+    { "mutation": "unknown-shard", "reason": "members" },
+    { "mutation": "wide-index", "reason": "integer" },
+    { "mutation": "wide-part", "reason": "integer" },
+    { "mutation": "wide-parts", "reason": "integer" },
+    { "mutation": "wide-bytes", "reason": "integer" }
   ]
 }
