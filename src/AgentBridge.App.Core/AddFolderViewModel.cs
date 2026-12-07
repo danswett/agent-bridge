@@ -78,7 +78,7 @@ public sealed class AddFolderViewModel(HostConnection host, Func<Task<string?>> 
         if (State != AddFolderState.Confirming || PendingPath is not { } path || sending) { return; }
         if (!Available)
         {
-            // The host stopped offering it while the confirmation was open: end the flow rather than leave it waiting for ever.
+            // End an open confirmation when the host stops offering approval.
             PendingPath = null;
             StatusText = AddFolderTexts.Generic;
             State = AddFolderState.Refused;
