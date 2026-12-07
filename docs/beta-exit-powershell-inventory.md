@@ -6,6 +6,11 @@ Static reconciliation for [the inventory issue][i4959], part of
 This is repository evidence, not deployment, installed-copy cleanup, enablement,
 permission to run a task/probe, or beta acceptance.
 
+The [culprit workflow cutover][i5719] removes `quality/revert-culprit.ps1`
+and `quality/test-revert-culprit.ps1`, migrates the workflow to the native command
+and keeps native parity tests. The rows/counts below retain the pinned baseline;
+retirement closure awaits this slice's merged receipt, not runtime activation.
+
 ## Scope, counts and closure
 
 At this cut, `git ls-files` finds **100 tracked `.ps1`/`.psm1` files outside
@@ -382,6 +387,7 @@ this repository-only inventory. A future installed-copy/evidence cut is separate
 [i4956]: https://github.com/danswett/agent-bridge/issues/4956
 [i4958]: https://github.com/danswett/agent-bridge/issues/4958
 [i4959]: https://github.com/danswett/agent-bridge/issues/4959
+[i5719]: https://github.com/danswett/agent-bridge/issues/5719
 [p4567]: https://github.com/danswett/agent-bridge/pull/4567
 [p4753]: https://github.com/danswett/agent-bridge/pull/4753
 [p4825]: https://github.com/danswett/agent-bridge/pull/4825
