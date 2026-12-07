@@ -27,6 +27,27 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### Offline complete product-shard evidence
+
+`agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
+reuses the existing product gate with explicit input, no environment reads, network or
+child processes. The context is a JSON object with exactly eight case-sensitive string
+fields (including the JSON-encoded OS plan):
+
+```json
+{"GITHUB_SHA":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","GITHUB_RUN_ID":"123",
+ "GITHUB_RUN_ATTEMPT":"2","PLAN_RESULT":"success","PRODUCT_SELECTED":"true",
+ "WHOLE_RING":"false","PRODUCT_OS":"[\"ubuntu-latest\"]","PRODUCT_RESULT":"success"}
+```
+
+The command preserves complete-plan, exact SHA/run, positive older-or-current attempts,
+ARM-only failures and aggregate-result agreement. Exit 0 accepts, 1 refuses unreadable
+or invalid input/evidence (including malformed Unicode in the nested OS plan or shard
+fields), and 2 rejects arguments. Refusals do not echo malformed Unicode input. This
+validates supplied claims, not their provenance. The environment-driven
+`product-shard-gate` and all active callers, workflow gates, selection and test execution
+remain unchanged.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
@@ -628,11 +649,23 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      headroom. Local planning/offline dpkg install, browser downloads, setup and tests are
      outside these network retry budgets; dpkg is deliberately not wrapped in the network
      timeout. These fakes establish bounds/branches, not hosted cold-run success.
-     **The by-hand proof of that fallback has no trigger today.** `ci.yml` no longer runs `pwa-ui` (S2 piece 5c moved it to `full.yml`, #4104), and `full.yml`'s `workflow_dispatch` takes no input at
-      all (#4254's CodeQL fix), so there is no `force-apt-fallback` to pass and no guard that checks a branch's commit. The follow-up (#4508) adds one boolean input with its guard; its text here then
-      gives the command and the rules (a throwaway branch's own new commit, never `main`'s head or an open pull request's, because the checks land on that commit and the merge rule reads the latest run per head,
-      so on a pull request's head they would stand in for its own run; a run started there by mistake leaves a failed run on that head, and re-running the pull request's older run does not clear it: stop and
-      report it, and recover only as Quality or Engineering authorizes). Once it can be run, each `pwa-ui` leg takes the Azure mirror
+     To prove that fallback once without waiting for a slow mirror, run it at a commit `main` already proved: FULL tests a commit only
+     with a successful FAST push run on `main` at that exact commit (the `trigger` job's commit step, for a run by hand too), so a throwaway
+     branch's own new commit never reaches `pwa-ui`. Take an older `main` commit, never `main`'s head, whose FAST push run succeeded
+     (the newest `headSha` from `gh run list --workflow ci.yml --branch main --event push --status success --json headSha` that is not
+     `main`'s head) and that is no open pull request's head; `--ref` runs that commit's own `full.yml`, so it must already have this
+     input (wait for `main` to move past the commit that added it); push a throwaway branch at exactly that commit, with no commit of its own
+     (`git push origin <sha>:refs/heads/<branch>`), never open a pull request from it, and run
+     `gh workflow run full.yml --ref <branch> -f force-apt-fallback=true` (the run tests that branch's tip: no input names a commit;
+     Pages, the release train and `full-red` read only FULL runs on `main`, so a run on the branch is none of theirs)
+     (`pwa-ui` moved to `full.yml` in S2 piece 5c, #4104; `full.yml`'s dispatch takes this one boolean and no commit input, #4254). Its `trigger` job fails any
+     run by hand, before a job runs, that asks for the fallback on `main` or a tag, or at `main`'s
+     head or any open pull request's, or at a commit without that FAST run, and one that does not ask for it unless it is on the `main` ref: its checks, `full-gate` among them,
+     land on the commit, and the merge rule reads the latest run per head, so on a pull
+     request's head they would stand in for its own run. One started there by mistake still
+     leaves a failed CI run on that head, and since the merge rule takes the newest run,
+     re-running the pull request's older run doesn't clear it: stop and report it, and recover
+     only as Quality or Engineering authorizes. Each `pwa-ui` leg then takes the Azure mirror
      off before downloading anything (the action's `force-apt-fallback`; `pwa-e2e` and
      `spikes-linux` download as before), says in its log that it was forced and not timed out,
      fails if apt still fetches a package from Azure, and counts the packages that came from
@@ -975,6 +1008,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
+     Checkpoint histories count all posters and context casing variants against GitHub's 1,000-status limit per SHA/context.
+     At 999, generation and sweep checkpoints reserve the final slot for pending and stop recording
+     success. An authorized pending checkpoint is retained permanently; retired generations cannot
+     suppress full drains, which keep their fresh probes without consuming further checkpoint slots.
+     Already-exhausted invalidation fails visibly and withholds head successes, never revocations.
+     Each writer pass reads one paginated SHA snapshot and extends it only after confirmed posts;
+     failed reads/posts are not treated as durable invalidation. A new SHA has a fresh budget.
      Legacy marker-producing full drains also checkpoint completion. Probe reads count in `API`.
      Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
      duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
@@ -1258,7 +1298,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   was given, and each job's `actions/checkout` is that sha, so a run that tested another commit than the one it is found for is visible. The first train run is read by a person.
 * **Delivered in pieces** (each at most 400 whole lines, tests and this text first): (1) the selector and this text, done (#4217); (2) the selector's conditions
   (Arm64 pack, SBOMs, `full-gate`, `head_sha`) and this wording; (3) the catalog's `lane` and the validators reading both workflows, done: a suite's `lane` is `fast` (the default; its `where` names `ci.yml` jobs) or `full` (its `where` names `full.yml` jobs), `check` reports a mismatch, and once `full.yml` exists it is checked too (it may trigger only on `workflow_run`, `schedule` and `workflow_dispatch`; its `full-gate` must need every other job, run `if: always()` and read `toJSON(needs)`); (4) `spikes` and `spikes-linux` to
-  `full.yml`, done (`full.yml` now exists: a `trigger` job, the two spikes jobs and `full-gate`; the spikes also left `main_green`); (5) `pwa-ui` and `pwa-e2e`, in three parts: 5a Pages waits for FULL, done (`pages-candidate.ps1` reads the PWA jobs from either lane); 5b `pwa-e2e` to `full.yml`, done (and `pages.yml` watches `Full` and passes the FULL lookup); 5c `pwa-ui`, done: its six legs are in `full.yml`, the apt-fallback proof has no trigger until the follow-up (#4508) gives `full.yml`'s dispatch its one boolean `force-apt-fallback` (`ci.yml` keeps its `workflow_dispatch` for Quality's critical release only: `critical-release` and `critical-reason`, no `force-apt-fallback`), and the pull-request-only repeat-changed-specs step is dropped (owner decision A: flakes surface in FULL; `tools/repeat-changed-specs.mjs` stays); (6) the `app` job split into the FAST build and the FULL self-test, pack and installers, with `full-gate`;
+  `full.yml`, done (`full.yml` now exists: a `trigger` job, the two spikes jobs and `full-gate`; the spikes also left `main_green`); (5) `pwa-ui` and `pwa-e2e`, in three parts: 5a Pages waits for FULL, done (`pages-candidate.ps1` reads the PWA jobs from either lane); 5b `pwa-e2e` to `full.yml`, done (and `pages.yml` watches `Full` and passes the FULL lookup); 5c `pwa-ui`, done: its six legs are in `full.yml`, the apt-fallback proof's trigger is `full.yml`'s dispatch with its one boolean `force-apt-fallback` (#4508; `ci.yml` keeps its `workflow_dispatch` for Quality's critical release only: `critical-release` and `critical-reason`, no `force-apt-fallback`), and the pull-request-only repeat-changed-specs step is dropped (owner decision A: flakes surface in FULL; `tools/repeat-changed-specs.mjs` stays); (6) the `app` job split into the FAST build and the FULL self-test, pack and installers, with `full-gate`;
   (7) `full-red.yml`, `main_green` and `main-red` on the FAST names, done. Quality alone pushes `ci.yml`, `full.yml` and the merge rule: from (4) on, a piece is a patch.
 **Main's concurrency: finish one, keep only the latest pending push.** First attempts share `ci-main` with
 `cancel-in-progress: false`: a newer arrival replaces the pending run, never the running run. Untested and
@@ -1339,7 +1379,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   it from the workflow, as now). Tests that bind a fixed port, a named pipe or a machine-wide mutex name must take a
   per-job name: a clash there is a bug this move exposes, not one to retry.
 * **An ab-ci product test step takes a share of its machine, not all of it** (#4104). Several runners share one machine's
-  cores. On a self-hosted runner only, `Invoke-ProductTestRetry` (`quality/product-test-retry.ps1`) sets
+  cores. The legacy shard helper and native Quality `product-test-retry` command share this cap:
+  on a self-hosted runner only, they set
   `DOTNET_PROCESSOR_COUNT` and `dotnet test -m` to one number N, on the first attempt and the retry: at most N test
   projects run side by side, and each .NET process they start sees N processors, so xunit's default thread count
   follows. It is not a CPU quota: up to N projects of N threads each.
@@ -1351,10 +1392,11 @@ start within about a minute; a queue that grows is the signal to add runners or 
   step of the job is capped by this.
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
-for the staged product-retry port. It preserves the script's counters, identities,
+for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
+still use the legacy helper; its script/tests remain for bounded deletion separately.
+The reader preserves counters, identities,
 backed xUnit diagnostics and `AllowEmpty` marker; `ProductTrxTests` uses synthetic
-adapter evidence only. It has no production caller yet: retry/shard orchestration,
-command registration, workflow cutover and PowerShell retirement are separate steps.
+adapter evidence only.
 
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
@@ -1442,14 +1484,28 @@ app or scanner. The self-test/desktop/crash-diagnostics port remains a separate 
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the
 A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
 version counter before checkout; its artifacts have separate `full-` names.
-It snapshots the published bytes before running the app and grants no signing
-or release writes. Its caller must grant `actions: read` and `contents: read`.
-Both preparatory jobs are cataloged alongside the existing FAST app entries;
-FAST, `full-gate`, release and Pages contracts are unchanged.
-Installer/signing/provenance (A3b), publication and
+It snapshots the published bytes before running the app. Its caller must grant
+`actions: read`, `contents: read` and `id-token: write`, because a reusable workflow
+cannot elevate its caller's permissions, even for an opt-in job.
+Only the separate signing job requests OIDC; the app job grants no signing or release writes.
+The preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged. Publication and
 attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
 the existing three-stage self-test/join activation is not implemented by A3a.
 `pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
+**A3b: additive x64 installer/signing preparation.** The same uncalled workflow
+now binds installer hashes/notices to the verified SHA, FAST version and producing
+FULL run before installation. Channel, architecture, installed distribution and
+strict startup checks are preserved; the shared sanitizer rebuilds only failure/exit
+status, failed-check count and result-presence evidence for hosted diagnostic uploads.
+Only the separate opt-in `APP_SIGNING` job enters the signing environment and gets
+OIDC authority; it repacks the same-run published folder without building/running
+the app, requires timestamped publisher signatures and uploads a separate artifact.
+It cannot publish a release or attest one. Arm64/both-architecture integration
+remains pending before activation; existing FAST checks and waivers are untouched.
+`pwsh build/test-app-full-release.ps1` checks these boundaries without executing
+an installer or signer; `build/test-app-installer-input.ps1` tests altered identities
+and bytes offline. This preparation is not a completed release gate.
 
 ### Independent review depth
 
@@ -1782,8 +1838,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Nothing here posts a status, check or label, so no merge verdict reads it.
   Offline test: `quality/test-main-red.ps1` (catalog suite `main-red`).
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
-  `pwsh quality/revert-culprit.ps1 -Repository <owner/repo>` acts once main has been red for 15 minutes
-  (`red-minutes.ps1`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
+  `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
+  (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
   open `quarantined` issue. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
   the current attempt of every red run since the spell's first (a run with no entry leaves the culprit unknown),
   and exactly one commit, from exactly one merged PR, separates the last
@@ -1792,7 +1848,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   or a leftover branch with no PR, it opens one `revert-culprit` issue. Both carry the `revert-culprit` label; once
   either exists for that culprit or `main-red` issue, later runs do nothing. It refuses to revert from a shallow history. It never arms or merges: Quality gates the revert like
   any PR. It runs in a GitHub Actions job, so no machine owns it; its state is the branch, PR and issue on GitHub.
-  Offline test: `quality/test-revert-culprit.ps1`.
+  Offline tests: `RevertCulpritTests`, `RevertCulpritCommandTests` and `GitPushTests` (catalog suite `revert-culprit`).
   The internal native `RevertCulprit` evaluator has focused offline tests in
   `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
   short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
@@ -1805,8 +1861,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `GitPush.Push` scopes authentication to the push
   child. Result strings and artifact bodies retain legacy attribution for parity.
   `RevertCulpritCommandTests` covers offline orchestration and effect refusals.
-  This additive command does not migrate callers: the workflow still calls the
-  PowerShell script. Workflow cutover is slice 4; script/test removal is later cleanup.
+  `revert-culprit.yml` builds main's native source and invokes the command directly;
+  the legacy script, fixture and CI fixture caller are retired. Workflow tests pin
+  main-only checkout, history, permissions, concurrency and failure propagation.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
@@ -1814,7 +1871,17 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   30 minutes, and every spell gets a named cause. It reads with a cached ETag, so a poll that finds
   nothing new costs no rate limit. The Quality Lead puts its one-line result in the 08:00 digest and
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
-  Offline test: `quality/test-red-minutes.ps1` (catalog suite `red-minutes-script`).
+  For an acquired run snapshot, the native offline command is
+  `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
+  It emits JSON without GitHub reads, cache updates or the Pacific-time spell formatter.
+  The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
+  `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
+  at that clock and window reproduce every field in the
+  [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
+  p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
+  pre-window spell while its listed duration remains 90 minutes.
+  The production `quality/red-minutes.ps1` remains for online acquisition/text reports
+  and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
@@ -1985,6 +2052,9 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   activation and a success/RunId contract require a separate reviewed change. Native guard
   and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
   `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
+  The verdict job uses `lab-nightly-gate --verdict` (see `--help`) to read only both roles'
+  result.json files, emitting JSON and exit 0 only for pass; fail/invalid exit 1, bad inputs
+  exit 2 without a verdict. It grants no execution clearance and ignores audio reports.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its

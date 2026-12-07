@@ -1,0 +1,12 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "beta-release-manifest",
+  "Usage": [
+    "  beta-release-manifest --release-json FILE --repository OWNER/REPO --product-name NAME --out FILE",
+    "      Offline generation only from supplied metadata; requires an owned new output.",
+    "      No network or publication; validation does not authenticate the snapshot.",
+    ""
+  ]
+}
