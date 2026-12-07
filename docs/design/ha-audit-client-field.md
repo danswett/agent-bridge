@@ -25,8 +25,8 @@ which id is which client. That is the only thing missing for the per-client spli
   its own `client`, `kind` or `platform` changes nothing.
 * **No roster hit: omit both fields.** An unknown, quarantined, held or revoked device is written as before, unattributed. The host
   never guesses a client.
-* **Open check for the code PR:** devices.md signs `kind` in the member record; confirm that `platform` is covered by the signed,
-  hash-chained entry too. If it is not, write `ClientKind` only and say so.
+* **Signed as a pair.** In [devices.md, Entries](../protocol/devices.md#entries), both `kind` and `platform` belong to the `device`
+  in the signed entry body. If either value cannot be verified, omit both fields; never emit a kind-only attribution.
 
 ## Caveat: no roster on the host yet
 
@@ -68,6 +68,7 @@ and **never used for decisions**. This note records it; the code is a separate, 
   outside the request type, the row type and the one writer names the field, and with tests that an answer with a wrong or hostile
   value is delivered, refused and counted exactly as one without it.
 * **Not the client field.** `ClientKind` and `ClientPlatform` stay host-derived from the verified roster and are unchanged.
+
 ## Departure check against the audit design
 
 | Audit design rule | This note |
