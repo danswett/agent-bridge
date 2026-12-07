@@ -365,8 +365,11 @@ public static class ProtocolVectors
             .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
         f.Record<HealthObservation>(HostToHost)
             .Valid("host-version", new("0.1.200", T0));
+        f.Record<LaneDeliveryStop>(HostToHost)
+            .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
         f.Record<MachineHealth>(HostToHost)
-            .Valid("full", new(new("0.1.200", T0), new("pending", T0)));
+            .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
+            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))

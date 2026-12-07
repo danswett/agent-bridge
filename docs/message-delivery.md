@@ -53,6 +53,28 @@ Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
 No expiry, eviction, routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
+`send --session-id <id> --expects-reply` has the host write the marker
+before delivery and print its `correlation`. Only an agent session caller with
+a full session id and live incarnation may ask; the CLI sends the addressee's full
+session id, taking it from the checked `fleet.find` row when given a node id, and
+refuses with `badSessionId` before sending when no full id names the routed node.
+Off, undeliverable or a refusal the sending host made before anything left it
+withdraws the fresh marker. Any receiver refusal (`deliveryFailed`, or `busy`
+or `notReplyTarget` when keys may have been typed), any other outcome or an
+error keeps it. `expectsReply` must be a
+JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
+A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
+code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+A refusal the sending host made before anything left it carries
+`nothingSent: true` and stays `refused` (exit 1). An older host ignores
+`expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
+reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
+`notReplyTarget`) as `unconfirmed`, keeping its code. Any other possibly sent
+reply without a correlation also reports `unconfirmed`.
+Limits: the host checks only that the full id names the routed node, and a
+marker binds the account signed in when it is written, even if a sign-in
+switch lands mid-send. Delivery attribution and Observe wiring come later.
 `HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
 https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
 An incomplete process binding returns unknown (`null`), not a false clear signal.
@@ -208,6 +230,18 @@ lookup and same-id retries return distinct `expired-retention`, never unknown or
 proof of non-delivery; never resend with a new id. There is no timer or GC thread.
 Tombstones still consume document/entry capacity. Compaction, scalable account
 storage, production policy, durable admission and runtime wiring remain deferred.
+An inert `RelayMessageReceiptHandler` answers `message-receipt` using the authenticated
+account, sender device/principal and explicit target host/request. Other senders see
+byte-identical `not-found` responses to unknown requests; owners see retained states,
+including `failed` with reason `expired`, or `expired-retention` tombstones, distinct
+from unknown and storage `unavailable`. Results echo the target host and request id
+for mailbox correlation. Dispatch, CLI and the legacy replay lookup remain unchanged.
+The supported stored states are only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention`. Session-delivery and non-expiry failure reads are deferred
+with their writers and schema support; records using those states return
+`unavailable`. Admission refusals such as `queue-bound` are not stored receipts.
+There are no stored `Reason` or `ReceiptExpiresAt` fields: the only returned failure
+reason is `expired`, and retention uses `TerminalAt` plus configured duration.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
@@ -430,6 +464,9 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
+While stopped, the host publishes `laneDelivery` health and `fleet list --json` shows the machine attention
+`lane delivery stopped: <journal|worker|pump-exception> since <t>` (a failed journal write that throws is `journal`);
+receipts from that host carry the same `attention`. It clears when delivery resumes ([roster.md](protocol/roster.md#session-registry-each-machines-sessions)).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
@@ -688,6 +725,7 @@ Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3
 - **Mapping to the sender:** Accepted is `queued` (exit 6 in `reply-session.ps1`), Delivered is `delivered`, Unconfirmed is `unconfirmed`. **Gaps to fix:** (a) slice D2a: `LiteDeliver.cs:148` returns `Typed=true` for both Delivered and Unconfirmed, so a sender cannot tell them apart; it must carry `LiteKind.Queued`/`Unconfirmed`/`Delivered`. (b) slice D2b (#3876, behind the flag): for a busy Claude send the replier reports `Delivered` as soon as the `enqueue` row is seen, which is Accepted, not consumption; Lite must ack it `queued`, never `delivered`.
 - **Not sent:** refused before any key (question, fence, rate limit, composer, `queueHeld`, `statusFull`). Safe to resend later. The one HA fallback applies only to a `busy` or `notReplyTarget` refusal, which means nothing was typed: `ReplyResult.KeyDisposition.NoKeysSent` is the planned proof ([reply-deduplication.md](design/reply-deduplication.md), cut 3) and is not built yet, so until it is a Lite `busy` or `notReplyTarget` refusal is itself the proof, because Lite refuses before any key goes; once it exists the fallback requires it. Never after Accepted or Unconfirmed, and never for `queueHeld` or `statusFull`.
 - **Coexistence with `laneDelivery`, settled (owner option 2, relayed by Engineering R9, recorded by Quality on #3866; not yet in owner-decisions.md):** Claude keeps the busy-queue typing path even with `agentMessaging.laneDelivery` on. The lane serves Copilot; it does not replace the Claude path. Before this, Lite refused every non-Copilot target while the lane was on (the gate at LiteDeliver.cs:96), so the flag did nothing then. Slice #3901 (merged) changed that gate: with `claudeBusyQueue` on, a Claude target skips the lane gate and lane block and is typed on the legacy path (its legacy text, guards and replier; Claude's words are not normalised by the lane journal). With the flag off a Claude is still refused `notReplyTarget` while the lane is on, as before. Copilot, Codex, the lane, its journal and scheduler are unchanged.
+- **Incomplete history on admission:** without a currently held record, transcript-derived admission requires a readable, complete transcript of at most 4 MiB. An unreadable transcript, an unterminated last row or any larger transcript leaves the slot held/unknown and refuses `queueHeld` with no keys, even before the first relay send on a live host, after a host restart, or when the tail shows consumption or the current process is newer. A missing transcript remains admissible. The consumption/process-restart release rules above require complete history for this admission check; missing earlier rows are never proof the queue is empty. This is a conservative availability limit, not proof of an outstanding relay prompt.
 ### Tests (RED first)
 Busy Claude types once and is Accepted; a Copilot actively generating a turn still refuses (only the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait) is admitted); question, draft and ambiguous screen refuse with no key; flag off keeps Busy; busy-to-idle flip is not `Unconfirmed`; a keys-went send with no row in the 60 s confirm window is `Unconfirmed` (`noRow`); Accepted not consumed at 120 s is reported `unconfirmed` (`watchEnded`) and stays held; a simulated host restart forgets the record, the lookup answers `unknown` and never Delivered, and nothing is typed again; after a host restart a relay-framed unconsumed `enqueue` in the transcript still holds the slot and a second send is refused `queueHeld`; rows older than the current Claude process do not hold it; Claude restart or session end ends the report and frees the slot; a `remove` row does not free the slot; the held slot survives the 120 s report; a second send while a message is held is refused `queueHeld` with no keys, is not retried by `reply-session.ps1`, and never falls back to HA; a full store is refused `statusFull`; a prompt taken after the 120 s report moves the record from `unconfirmed` to `delivered`; a prompt taken after 600 s is still attributed to the agent (the arm is kept fresh while held); a prompt taken after a host restart is shown as the person's while its text keeps the sender line; a send confirmed at 12 s reaches a 10 s sender as `unconfirmed` and the store says `queued`; a held record outlives the 150 s window until it clears; `enqueue` then `remove` is not Delivered; an unknown result is never resent; an Expect race (the box changes after Lite's read, before the keys) types nothing; with `laneDelivery` on, a busy Claude with the flag on is typed on the legacy path and the lane records nothing, with the flag off it is still refused `notReplyTarget`, Copilot stays on the lane, and Claude's typed words equal the no-lane path.
 ### Rollback
