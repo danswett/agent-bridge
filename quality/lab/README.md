@@ -33,6 +33,7 @@ Where this file and those comments disagree, the comments win and this file is f
 | `test-run.ps1`: offline runner-interface checks | **Written**, in the same `lab-scripts` suite; no Azure or product execution | Engineering |
 | `beta-acceptance.ps1` and `.github/workflows/beta-acceptance.yml` (#1185): the Beta installer on hosted `windows-latest` and `windows-11-arm`, not the Azure lab | **Draft.** Steps 1, 2, 3, 6 (download and verify, silent install and first run, simulated agent, uninstall); pairing and driving from the PWA (a relay built from the Beta's source against a fake GitHub, no secrets) and feedback are NOT RUN. Not yet dispatched | Engineering |
 | `tools/AgentBridge.AcceptRelay` (#1272): the product relay beside an auto-approving fake GitHub, both on 127.0.0.1, so acceptance signs a host in with no secret or real account. `dotnet run --project tools/AgentBridge.AcceptRelay -- serve --port 0` prints `READY relay=http://127.0.0.1:<port>` | **Written**; catalog `accept-relay-build` builds it. No script uses it yet | Engineering |
+| `accept-pwa.mjs`: supplied-loopback-relay PWA driver ([step-5 slice](https://github.com/danswett/agent-bridge/issues/1274)) | **Written, fake host only.** Builds the PWA, signs in through the auto-approving fake GitHub, pairs over Noise and checks the answer at the fixture host. Not wired to the installed host or dispatched | Engineering |
 | `fleet.yml`, the images and their S0 snapshots | **Unbuilt** | SRE |
 | Scenarios and the simulated agent (`tests/AgentBridge.AgentSim`) | **Unbuilt** | Engineering |
 | The `lab` environment, OIDC principal and reusable workflow | **Unbuilt**; nothing is scheduled or dispatchable | SRE, owner (bootstrap) |
@@ -48,6 +49,31 @@ Where this file and those comments disagree, the comments win and this file is f
 The catalog's `lab-e2e-simulated` stays `planned` and `lab-e2e-agents` stays `partial` (the
 shadow soak, not this lab) until a scenario runs here.
 
+### Step-5 driver interface (not clean-install evidence)
+
+`node quality/lab/accept-pwa.mjs --relay http://127.0.0.1:<relay-port> --out <evidence-dir> --site-port <site-port>`
+uses only explicit numeric loopback origins. The caller owns the acceptance relay and must
+start `AgentBridge.AcceptRelay` with `Relay__AllowedOrigins__0=http://127.0.0.1:<site-port>`
+in its process environment. That tool replaces the release-hint HTTP feed with an in-memory
+fake and clears inherited stores/telemetry; it never reads the production release feed.
+The driver owns only its temporary site, browser and Node fixture
+host; it never starts, configures or stops the installed product. The relay must use the
+auto-approving fake GitHub, whose verification URI is also loopback.
+
+Dependencies are the pinned `pwa/package-lock.json` packages. Browser installation is explicit
+in a separately authorized lab/CI run (`npm ci` then `npx playwright install chromium` from
+`pwa`), never automatic in the driver or offline tests. `pwa-result.json` contains `result`
+(`PASS` or `FAIL`), sanitized `detail` and `screenshot` (relative path or null). Failure PNGs
+mask sign-in and avatar content. Exit 0 requires both the PWA receipt and exactly one matching
+host-side delivery; failure exits 1, invalid arguments or evidence-write failure exits 2.
+
+`test-beta-acceptance.ps1` checks the input/delivery guards offline. Its optional browser case
+runs only when `ACCEPT_PWA_TEST_RELAY` and `ACCEPT_PWA_TEST_SITE_PORT` name an authorized fake
+stack. The step-4 installed-host handoff ([dependency](https://github.com/danswett/agent-bridge/issues/1273))
+is absent: this slice stubs its relay input and uses a simulated host. `beta-acceptance.ps1`
+and its workflow still report steps 4 and 5 **NOT RUN**. A fixture pass is not evidence for
+the installed host, clean-VM gate, nightly lab or Beta promotion; integration is a later slice.
+
 `agent-bridge-quality lab-nightly-gate --help` describes the additive native offline
 validation/refusal command ([bounded cut](https://github.com/danswett/agent-bridge/issues/4997)).
 It requires an explicit `--root DIR`, observes only provisioner/runner file presence,
@@ -55,6 +81,16 @@ and always refuses execution: all ten source-owned prerequisites and the extra P
 hold remain unmet. Invalid values are not echoed. No accepted job/run ID is produced.
 The active PowerShell guard, callers and workflow remain unchanged; this is neither
 lab execution permission nor retirement of the source's unreachable accepted path.
+
+`agent-bridge-quality lab-release-gate --help` describes the additive standalone
+[release guard cut](https://github.com/danswett/agent-bridge/issues/4998).
+It requires `--root DIR`, an explicit release tag and first-attempt dispatch context,
+and observes only dependency presence. Valid inputs still return refusal (exit 1):
+contract approval, nightly landing, nightly clearance and release-consumer readiness
+remain source-owned unmet prerequisites. Invalid values refuse with exit 1;
+malformed arguments or an unusable root return exit 2. Supplied values are never
+echoed. No dependency executes, accepted job is produced, or active PowerShell
+guard/workflow caller is changed; the release lab remains HELD.
 
 ## 2. Ownership
 

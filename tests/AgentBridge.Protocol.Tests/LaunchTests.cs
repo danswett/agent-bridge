@@ -19,11 +19,19 @@ public class LaunchTests
         Assert.Null(LaunchProtocol.Check(Launch(model: "")));
     }
 
+    [Theory, InlineData("\"fleet-ado\""), InlineData("[null]"), InlineData("[3]")]
+    public void Task_profile_selection_cannot_be_lossily_read_as_default(string value)
+    {
+        var data = JsonSerializer.Deserialize<JsonElement>($$"""{"request":"{{Uuid}}","agent":"agency","mcpProfiles":{{value}}}""");
+        Assert.Throws<MalformedRecordException>(() => Received.Read<LaunchRequest>(data));
+    }
+
     [Fact]
     public void A_claim_is_opaque_but_bounded_and_watch_inputs_are_strict()
     {
         Assert.Null(LaunchProtocol.Check(Launch() with { Claim = new string('x', 200), DisplayRole = "builder", EndWhenIdle = true }));
-        Assert.Contains("claim", LaunchProtocol.Check(Launch() with { Claim = new string('x', 201) }));
+        Assert.Equal("claim must be 1 to 200 characters without control characters",
+            LaunchProtocol.Check(Launch() with { Claim = new string('x', 201), DisplayRole = "builder" }));
         foreach (var json in new[] { "{}", """{"request":"REQ","deadline":"tomorrow"}""",
             """{"request":"REQ","deadline":"2026-12-04T07:00:00Z","other":true}""",
             """{"request":"REQ","request":"REQ"}""" })
@@ -42,6 +50,18 @@ public class LaunchTests
     {
         Assert.StartsWith("unknown agent 'gemini'", LaunchProtocol.Check(Launch(agent: "gemini")));
         Assert.StartsWith("unknown permissions 'yolo'", LaunchProtocol.Check(Launch(permissions: "yolo")));
+    }
+
+    [Fact]
+    public void End_when_idle_is_only_for_a_new_session_that_is_not_a_lead()
+    {
+        Assert.Null(LaunchProtocol.CheckEndWhenIdle(Launch(resume: "s") with { EndWhenIdle = false, CoordinatorRole = "lead" }));
+        Assert.Null(LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, DisplayRole = "reviewer" }));
+        Assert.Equal("endWhenIdle is only for a new session", LaunchProtocol.CheckEndWhenIdle(Launch(resume: "s") with { EndWhenIdle = true }));
+        Assert.Equal("endWhenIdle is only for a new session", LaunchProtocol.CheckEndWhenIdle(Launch() with
+        { EndWhenIdle = true, Transfer = new LaunchTransfer { From = "device", Session = "s" } }));
+        Assert.Equal("endWhenIdle is refused for a lead", LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, CoordinatorRole = "quality" }));
+        Assert.Equal("endWhenIdle is refused for a lead", LaunchProtocol.CheckEndWhenIdle(Launch() with { EndWhenIdle = true, DisplayRole = "lead" }));
     }
 
     [Fact]
