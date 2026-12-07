@@ -15,6 +15,9 @@ internal sealed partial class DeliveryLaneScheduler
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     readonly HashSet<Guid> recoverable = [];
+    readonly HashSet<Guid> damageRefused = [];
+    // Refused payloads whose delete failed (say, a sharing violation): every dispatch pass retries them.
+    readonly HashSet<Guid> unremovedPayloads = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
@@ -51,16 +54,17 @@ internal sealed partial class DeliveryLaneScheduler
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.");
             }
-            // #5979 F5: damaged history blocks every journal write, so a new offer is refused here, before any typed admission or refusal record.
-            if (journal.MailboxDamaged)
-            { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses new offers.", "mailboxUnavailable"); }
+            // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
+            // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
+            var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
+            if (journal.Refuses(target, header))
+            { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses this route.", "mailbox-damaged"); }
             var first = Invisible.First(DeliveryEnvelope.NormalizeBody(body));
             if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
             if (first is '/' or '!')
             { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
             var revokedProof = false;
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
-            var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
             DeliveryOfferStatus Refuse(string reason, string code)
             {
                 LatchJournalUncertainty();
@@ -163,6 +167,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 return journal.MailboxOutcome(request, target, sender) is { } mail ? Mailed(mail) : new(DeliveryOfferState.Pending, "Mailbox outcome unavailable.");
             }
+            if (damageRefused.Contains(request)) { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refused this route.", "mailbox-damaged"); }
             var terminal = journal.Terminal(request, target, sender);
             var state = terminal?.Outcome switch
             {
@@ -220,6 +225,26 @@ internal sealed partial class DeliveryLaneScheduler
         if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
+    // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
+    // Its saved payload goes too, since the journal cannot record the refusal: without it Restore never re-queues the UUID after a repair and restart.
+    void DropRefused(string session, string? only = null)
+    {
+        foreach (var unremoved in unremovedPayloads.ToArray()) { RemovePayload(unremoved); }
+        if (!sessions.TryGetValue(session, out var lanes)) { return; }
+        foreach (var id in lanes.Urgent.Concat(lanes.Queueable).Where(m => only is null ? journal.Refuses(session, m.Header) : m.Header.Id == only).Select(m => m.Header.Id).ToArray())
+        {
+            RemoveItem(session, id); fences.Remove((session, id));
+            if (!Guid.TryParse(id, out var uuid)) { continue; }
+            recoverable.Remove(uuid); damageRefused.Add(uuid); RemovePayload(uuid);
+        }
+    }
+
+    void RemovePayload(Guid id)
+    {
+        try { QueueStore?.Remove(id); unremovedPayloads.Remove(id); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unremovedPayloads.Add(id); }
+    }
+
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
@@ -250,6 +275,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 using var snapshot = BeginFence?.Invoke();
+                if (!uncertain) { DropRefused(session); }
                 if (admission is null || uncertain || dispatching.Contains(session) || Mailbox?.Ringing(session) == true || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
@@ -323,6 +349,9 @@ internal sealed partial class DeliveryLaneScheduler
                 if (handedOff.Count > 0 || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
                 if (batch.Any(member => member.Sender == DeliveryClass.Agent) && !TypingRate.Allows(session, spend: true))
                 { throw new TargetRateHeldException(); }
+                // Probe first so a refusal leaves no member reserved; the refused item leaves the lane, never latching it.
+                if (batch.Any(member => journal.Refuses(session, member.Header)))
+                { DropRefused(session); throw new MailboxDamagedException(); }
                 try
                 {
                     foreach (var member in batch)
@@ -331,7 +360,7 @@ internal sealed partial class DeliveryLaneScheduler
                         handedOff.Add((member, header));
                     }
                 }
-                catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+                catch (Exception x) when (x is not MailboxDamagedException) { uncertain = true; gate.MarkJournalUncertain(); throw; }
                 finally
                 {
                     foreach (var member in handedOff) { RemoveItem(session, member.Header.Id); }
@@ -380,7 +409,7 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
-        catch (TargetRateHeldException) when (handedOff.Count == 0) { return LaneResult.Waiting; }
+        catch (Exception x) when (x is TargetRateHeldException or MailboxDamagedException && handedOff.Count == 0) { return LaneResult.Waiting; }
         catch
         {
             if (handedOff.Count > 0)

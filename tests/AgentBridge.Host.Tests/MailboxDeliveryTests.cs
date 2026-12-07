@@ -323,8 +323,8 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     // #5979 F3: filed mail whose outcome is unproven (an uncertain journal) or held (damaged replay) waits, for a query and an
-    // unchanged retry alike; another sender, target or body is still refused. F5: damaged history refuses a fresh offer with a
-    // named code before any journal write, so nothing is typed and no uncertainty is latched.
+    // unchanged retry alike; another sender, target or body is still refused. F5 (#5930's named reason): damaged history refuses a
+    // fresh agent offer as mailbox-damaged before any journal write, so nothing is typed and no uncertainty is latched.
     [Theory, InlineData(true), InlineData(false)]
     public async Task Filed_mail_with_an_unavailable_outcome_waits_and_damaged_history_refuses_new_offers_without_a_write(bool damaged)
     {
@@ -350,12 +350,14 @@ public sealed class MailboxDeliveryTests : IDisposable
         if (!damaged) { return; }
         var lines = rig.Lines.Count;
         var fresh = Offer(rig);
-        Assert.Equal((DeliveryOfferState.Refused, "mailboxUnavailable"), (fresh.State, fresh.Code));
-        Assert.Equal("mailboxUnavailable", Offer(rig, keep: false).Code);
+        // #5930 supersedes the F5 code: one damage refusal path, named mailbox-damaged, and owner words are not refused.
+        Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (fresh.State, fresh.Code));
+        Assert.Equal("mailbox-damaged", Offer(rig, keep: false).Code);
         Assert.False(rig.Lane.Uncertain);
         Assert.Equal(lines, rig.Lines.Count);
         Assert.Empty(rig.Journal.PendingRecords(S));
         Assert.Empty(typed);
+        Assert.NotEqual(DeliveryOfferState.Refused, Offer(rig, "owner words", owner: true).State);
     }
 
     [Fact]
