@@ -33,6 +33,23 @@ public class FullWorkflowTests
     }
 
     [Fact]
+    public void S1_retirement_preserves_results_and_native_builds_without_the_PowerShell_harness()
+    {
+        var s1 = Path.Combine(Root, "spikes", "s1-console-injection");
+        Assert.Empty(Directory.EnumerateFiles(s1, "*.ps1", SearchOption.AllDirectories));
+        Assert.True(File.Exists(Path.Combine(s1, "RESULTS.md")));
+        Assert.True(File.Exists(Path.Combine(s1, "Injector", "Injector.csproj")));
+
+        var steps = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["spikes"])["steps"]).Children
+            .OfType<YamlMappingNode>().Where(s => s.Children.ContainsKey("run")).ToList();
+        Assert.DoesNotContain(steps, s => Scalar(s, "run").Contains("Parser]::ParseFile", StringComparison.Ordinal));
+        var build = steps.Single(s => Scalar(s, "name") == "Build spike projects");
+        Assert.Contains("Get-ChildItem spikes -Recurse -Filter *.csproj", Scalar(build, "run"), StringComparison.Ordinal);
+        Assert.Contains("dotnet build $p.FullName", Scalar(build, "run"), StringComparison.Ordinal);
+        Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", Scalar(build, "run"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Full_yml_runs_after_a_finished_ci_run_on_main_or_by_hand_and_never_for_a_pull_request_or_a_push()
     {
         var on = (YamlMappingNode)Load(".github/workflows/full.yml")["on"];
