@@ -32,6 +32,159 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData("launched", 0)]
+    [InlineData("queued", 7)]
+    [InlineData("waiting-on-person", 8)]
+    [InlineData("failed", 9)]
+    public async Task Wait_returns_the_recorded_outcome_from_one_watch_without_resubmitting(string state, int exit)
+    {
+        var operations = new List<string>();
+        var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var result = await Run([.. Flags, "--wait", "2"], (op, data) =>
+        {
+            operations.Add(op);
+            if (op == LaunchWatch.Op)
+            {
+                var (request, deadline) = LaunchWatch.Read(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                Assert.Equal(Request.ToString("D"), request);
+                Assert.InRange(deadline, before.AddSeconds(2), DateTimeOffset.UtcNow.AddSeconds(2));
+                return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(request, state,
+                    state is "launched" or "waiting-on-person" ? Session.ToString("D") : null,
+                    state == "failed" ? "process-exited" : null, before, before, null), ProtocolJson.Options));
+            }
+            var pending = Receipt(false) with { Result = new(LaunchOutcome.Unconfirmed), Permissions = null, Usage = null };
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)pending : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, LaunchWatch.Op }, operations);
+        Assert.Equal(state == "launched" ? "started" : state == "queued" ? "pending" : state,
+            result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(state == "queued", result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(state == "launched", result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(state, result.Json.GetProperty("state").GetString());
+        if (state is "launched" or "waiting-on-person")
+        { Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString()); }
+    }
+
+    [Fact]
+    public async Task Wait_has_a_ten_minute_default_and_works_with_json_input()
+    {
+        var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var result = await Run(["fleet", "launch", "--wait", "--json", "-"], (op, data) =>
+        {
+            if (op == LaunchWatch.Op)
+            {
+                var (request, deadline) = LaunchWatch.Read(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                Assert.InRange(deadline, before.AddMinutes(10), DateTimeOffset.UtcNow.AddMinutes(10));
+                return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(request, "queued",
+                    null, null, before, before, null), ProtocolJson.Options));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
+        }, input: JsonSerializer.Serialize(Input, ProtocolJson.Options));
+        Assert.Equal(7, result.Exit);
+    }
+
+    [Fact]
+    public async Task Wait_stops_at_its_deadline_even_when_the_status_source_never_answers()
+    {
+        var watches = 0;
+        var launches = 0;
+        var never = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = Run([.. Flags, "--wait", "1"], (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { launches++; }
+            if (op == LaunchWatch.Op) { watches++; return never.Task; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
+        });
+        try
+        {
+            var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(7, result.Exit);
+            Assert.Equal("pending", result.Json.GetProperty("outcome").GetString());
+            Assert.True(result.Json.GetProperty("uncertain").GetBoolean());
+            Assert.Equal(1, launches);
+            Assert.Equal(1, watches);
+        }
+        finally { never.TrySetResult(JsonSerializer.SerializeToElement(new { })); }
+    }
+
+    [Theory]
+    [InlineData("policy", 5)]
+    [InlineData("bad-argument", 2)]
+    [InlineData("unavailable", 6)]
+    public async Task Wait_preserves_admission_refusals_without_watching(string reason, int exit)
+    {
+        var result = await Run([.. Flags, "--wait"], (op, _) =>
+        {
+            Assert.NotEqual(LaunchWatch.Op, op);
+            var refused = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Refused),
+                null, false, null, null, reason);
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)refused : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData("wrong-request")]
+    [InlineData("missing-state")]
+    [InlineData("invalid-session")]
+    [InlineData("unknown-state")]
+    public async Task Wait_keeps_invalid_watch_responses_pending_and_does_not_leak_peer_errors(string damage)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var result = await Run([.. Flags, "--wait"], (op, _) =>
+        {
+            if (op != LaunchWatch.Op)
+            { return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options)); }
+            var status = JsonSerializer.SerializeToNode(new AgentLaunchStatus(Request.ToString("D"), "launched",
+                Session.ToString("D"), null, now, now, null), ProtocolJson.Options)!.AsObject();
+            if (damage == "wrong-request") { status["request"] = Guid.NewGuid().ToString("D"); }
+            else if (damage == "missing-state") { status.Remove("state"); }
+            else if (damage == "invalid-session") { status["session"] = "fixture-secret-do-not-print"; }
+            else { status["state"] = "fixture-secret-do-not-print"; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(status));
+        });
+        Assert.Equal(7, result.Exit);
+        Assert.Equal("pending", result.Json.GetProperty("outcome").GetString());
+        Assert.False(result.Json.GetProperty("registered").GetBoolean());
+        Assert.DoesNotContain("fixture-secret-do-not-print", result.Error);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("2147483648")]
+    [InlineData("--wait")]
+    public async Task Wait_rejects_invalid_durations_and_duplicate_switches_before_connecting(string value)
+    {
+        var result = await Run([.. Flags, "--wait", value], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData(false, 9)]
+    [InlineData(true, 0)]
+    public async Task Wait_returns_an_already_terminal_admission_without_an_extra_watch(bool started, int exit)
+    {
+        var result = await Run([.. Flags, "--wait"], (op, _) =>
+        {
+            Assert.NotEqual(LaunchWatch.Op, op);
+            var receipt = started ? Receipt(true) : Receipt(false) with
+            { Result = new(LaunchOutcome.Failed), Reason = "policy" };
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+    }
+
+    [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
     [InlineData(false, true, false)]
