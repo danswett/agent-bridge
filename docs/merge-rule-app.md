@@ -52,6 +52,8 @@ coalescing on a retired generation. This trades the optimization for bounded sto
 new permissions. A SHA already exhausted with no authorized pending checkpoint fails visibly;
 generation invalidation failure withholds new successes, including `fixes-main`, but not revocations.
 A new main SHA starts a fresh budget. No runner-local state or permission expansion is required.
+If both marker and budget reads fail, no blind marker invalidation is attempted. Head errors
+fail closed; an old unchanged marker can defer their recovery until a scoped or forced judgement.
 
 ## Owner's steps (about 10 minutes, all in the browser)
 
