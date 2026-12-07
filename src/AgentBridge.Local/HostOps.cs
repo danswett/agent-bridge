@@ -21,6 +21,22 @@ public static class HostOps
     public const string AgentSignInCapability = "host.agents.signIn";
     public const string AgentsSignIn = "host.agents.signIn";
 
+    // The person's script credentials (HA retirement row 1): the app lists, mints, rotates, revokes and ticks launch:fleet,
+    // each press with the host's confirmation for that action. In hello only for the app, on Windows.
+    public const string ScriptCredentialsCapability = "host.scripts";
+    public const string ScriptList = "scripts.list";
+    public const string ScriptConfirm = "scripts.confirm";
+    public const string ScriptAdd = "scripts.add";
+    public const string ScriptRevoke = "scripts.revoke";
+    public const string ScriptGrantFleet = "scripts.grant-fleet";
+    public const string ScriptRevokeFleet = "scripts.revoke-fleet";
+
+    // The person approves a folder for launching from the app, no terminal (host.workspace.add). In hello only for the app.
+    public const string WorkspacesCapability = "host.workspaces";
+    public const string WorkspaceAdd = "host.workspace.add";
+    public const string WorkspaceList = "host.workspace.list";
+    public const string WorkspaceRemove = "host.workspace.remove";
+
     public const string Status = "host.status";
     // Answers with the status, then sends a host.status event whenever it changes.
     public const string Subscribe = "host.subscribe";
@@ -40,7 +56,7 @@ public static class HostOps
     public const string UpdateReport = "host.update.report";
     // The app is about to stop the host, or replace it with an update (#238): the host starts no
     // usage probe whose process would go with it for the next while, and says whether one is still
-    // running or in its grace. The app waits until none is before it stops the host. For the app
+    // running or in its grace. Ordinary Stop waits until none is before stopping the host. For the app
     // alone, like every management op. An older host answers "unknown op": it runs no such probe.
     public const string ProbeHold = "host.probes.hold";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
@@ -52,7 +68,16 @@ public static class HostOps
     // lane owns: wired here, minimally, to the contract the design gives it. An older host answers
     // "unknown op", and the press ends refused.
     public const string UpdateDepart = "host.update.depart";
+    // Approve-gesture enrollment (#3450, brief 184): this host's v1 enrollment descriptor and the
+    // state of its one open attempt. For the app alone, like every management op; never the relay's.
+    public const string EnrollDescribe = "host.enroll.describe";
+    public const string EnrollStatus = "host.enroll.status";
+    // Code 2 as the person typed it here, and the pin once the approver's add is in the chain (brief 184b).
+    public const string EnrollCode = "host.enroll.code";
+    public const string EnrollFinish = "host.enroll.finish";
 }
+
+public sealed record HostStopRequest(bool AbandonUsageProbes = false);
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying.
 public sealed record UpdateDepartRequest(string Request);
@@ -128,8 +153,13 @@ public sealed record SignInStatus(SignInState State, string? UserCode = null, st
 // while absent, when the folder-trust devices may, and only while folder trust is on.
 // PhoneSignIn: permissions.phoneSignIn, signing an agent in from a person's device (#972).
 // FleetLaunchRule: fleetNames.launchRule, on or off, read fresh for each launch; null from older hosts.
+// AgentMessagingScope: the effective agentMessaging scope (docs/design/beta-messaging.md section 3), same-person or off,
+// read fresh for each message, with the kill epoch and agentMessaging.remote counted in; null from older hosts.
+// AgentMessagingOffBy: why messaging is off although the config does not ask for it: "kill" when a recorded kill with no
+// agentMessaging.remote own-account keeps it off (only a person at the machine sets that key); null otherwise.
 public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, bool RemoteFolderTrust = false, IReadOnlyList<string>? RemoteFolderTrustDevices = null,
-    bool DevBoxKeepAwake = false, string? EscapedApproval = null, IReadOnlyList<string>? EscapedApprovalDevices = null, bool PhoneSignIn = false, bool FleetShare = true, string? FleetLaunchRule = null)
+    bool DevBoxKeepAwake = false, string? EscapedApproval = null, IReadOnlyList<string>? EscapedApprovalDevices = null, bool PhoneSignIn = false, bool FleetShare = true, string? FleetLaunchRule = null,
+    string? AgentMessagingScope = null, string? AgentMessagingOffBy = null)
 {
     // By the devices in it, not the list object, so a restart is not asked for because two reads
     // of the same file made two lists.
@@ -139,7 +169,8 @@ public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, 
         && DevBoxKeepAwake == other.DevBoxKeepAwake && EscapedApproval == other.EscapedApproval
         && (EscapedApprovalDevices is null) == (other.EscapedApprovalDevices is null)
         && (EscapedApprovalDevices ?? []).SequenceEqual(other.EscapedApprovalDevices ?? [], StringComparer.Ordinal)
-        && PhoneSignIn == other.PhoneSignIn && FleetShare == other.FleetShare && (FleetLaunchRule ?? "on") == (other.FleetLaunchRule ?? "on");
+        && PhoneSignIn == other.PhoneSignIn && FleetShare == other.FleetShare && (FleetLaunchRule ?? "on") == (other.FleetLaunchRule ?? "on") && (AgentMessagingScope ?? "same-person") == (other.AgentMessagingScope ?? "same-person")
+        && AgentMessagingOffBy == other.AgentMessagingOffBy;
 
     public override int GetHashCode() => HashCode.Combine(RemoteApproval, Name, RemoteFolderTrust, RemoteFolderTrustDevices?.Count ?? 0, DevBoxKeepAwake);
 }
@@ -186,6 +217,9 @@ public sealed record HostStatus
     // Why the host acts on nothing from other devices now (delivery.readOnly, or agent-ha-bridge
     // running), absent when it does: an install a device asked for before is not carried out.
     public string? ReadOnly { get; init; }
+    // The profile's disk for fleet launches (#2771): "diskLow: ..." under 1 GiB free (the fleet grant and fleet launches are refused), "disk unknown" when
+    // free space cannot be read (launches are still allowed), absent when fine.
+    public string? Disk { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.
@@ -208,8 +242,11 @@ public sealed record SignInRequest(string? Relay = null);
 // elsewhere is never approved again by a list made before. DevBoxKeepAwake: devBox.keepAwake,
 // applied at once. PhoneSignIn: permissions.phoneSignIn, at the next start.
 // FleetLaunchRule: fleetNames.launchRule, on or off, applied at the next launch without restart.
+// AgentMessagingScope: agentMessaging.scope, same-person or off, applied from the next message without restart; only a
+// person's app may send it, and a kill (agentMessaging.remote off) keeps it off, which refuses the change.
 public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name = null, bool? RemoteFolderTrust = null, IReadOnlyList<string>? RemoteFolderTrustDevices = null,
-    IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null);
+    IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null,
+    string? AgentMessagingScope = null);
 
 public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false);
 

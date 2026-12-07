@@ -9,6 +9,12 @@ namespace AgentBridge.Host.Lite;
 
 // The relay raised Undeliverable, or the peer could not be reached at all: nothing was sent.
 public sealed class LitePeerOfflineException(string message) : Exception(message);
+// A present host that is not a trusted own-account peer (G9c2): the sender refuses it as peer-not-trusted and sends nothing.
+// Code is the same-person rule's named refusal (notSameAccount or notPeer) when a lite send raised it (#5881).
+public sealed class LitePeerNotTrustedException(string message, string? code = null) : Exception(message)
+{
+    public string Code { get; } = code ?? LiteReceiver.NotPeer;
+}
 
 // What the sender needs of the relay link: who this host is, who is present, and one request to a peer.
 // The real one is RelayLiteLink; tests use a fake channel. SendAsync must honour `ct`: the 10 s limit and
@@ -18,20 +24,21 @@ public interface ILiteLink
     string Self { get; }
     string Account { get; }
     IReadOnlyList<PresenceEntry> Presence { get; }
-    Task<LiteAck> SendAsync(string peerId, object request, CancellationToken ct);
+    Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct);
 }
 
-// AP5-lite L3 (#728, #1351): sends a signed own-agent envelope to a pinned host of the same account and reports
+// AP5-lite L3 (#728, #1351): sends a signed own-agent envelope to a present host of the same account (no pin) and reports
 // one typed outcome. Never resends, and never reports delivered without the receiver's acknowledgement.
 public sealed class AgentLiteSender(
-    ILiteMode mode, ILitePeers peers, ILiteLink link, Func<AgentCredential, bool> credentialLive, Func<IEnvelopeSigner?> signer,
+    ILiteMode mode, ILiteLink link, Func<AgentCredential, bool> credentialLive, Func<(IEnvelopeSigner Sign, byte[] Point)?> signer,
     byte[] staticPublic, TimeProvider? time = null, TimeSpan? ackTimeout = null, TimeSpan? watchEvery = null) : ILiteSender
 {
     public const string OfflineText = "that machine is offline; nothing was queued";
-    public const string NoCredential = "credential", NoSigner = "no-sign-key", NotPeer = LiteReceiver.NotPeer, Malformed = LiteReceiver.Malformed;
+    public const string NoCredential = "credential", NoSigner = "no-sign-key", NotPeer = LiteReceiver.NotPeer, Malformed = LiteReceiver.Malformed, BadMachine = "badMachine", NoSuchMachine = "noSuchMachine";
     public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement";
 
     readonly TimeProvider time = time ?? TimeProvider.System;
+    readonly string machine = Wire.DeviceId(staticPublic);
     readonly TimeSpan ackTimeout = ackTimeout ?? TimeSpan.FromSeconds(10);
     readonly TimeSpan watchEvery = watchEvery ?? TimeSpan.FromMilliseconds(500);
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
@@ -40,77 +47,116 @@ public sealed class AgentLiteSender(
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = Guid.NewGuid().ToString("D");
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
+        // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
+        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
 
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
         var script = caller.Kind == "script";
-        if ((script ? !AgentCredentials.ValidScript(caller, link.Self)
+        if ((script ? !AgentCredentials.ValidScript(caller, machine)
             : caller.Kind != "session" || string.IsNullOrEmpty(caller.Session) || caller.Principal is not null)
             || !credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
-        var peer = peers.All().FirstOrDefault(p => p.DeviceId == input.Machine || string.Equals(p.Name, input.Machine, StringComparison.OrdinalIgnoreCase));
-        if (peer is null) { return Out(LiteKind.Refused, NotPeer); }
-        if (!link.Presence.Any(p => p.Id == peer.DeviceId && p.Kind == "host")) { return Out(LiteKind.Undeliverable, OfflineText); }
-        if (signer() is not { } sign) { return Out(LiteKind.Refused, NoSigner); }
+        // Presence comes from the relay; names are display only and cannot retarget an absent device ID.
+        // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
+        var account = link.Account;
+        if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
+        var ids = input.Machine == link.Self ? [link.Self]
+            : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
+        if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
+        if (ids.Count == 0) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, NoSuchMachine, "is unknown or offline; nothing was queued")); }
+        var peerId = ids[0];
+        var signed = signer();
+        // Making the key can wait up to 30 s on its file lock; messaging turned off or a caller that lapsed meanwhile signs nothing.
+        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
+        if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
-        var from = new LiteSender(link.Account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
+        var from = new LiteSender(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
             Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
         byte[] envelope;
-        try { envelope = LiteProfile.Seal(from, new LiteTarget(peer.DeviceId, input.Session, Zero12), request, data, time.GetUtcNow().ToUnixTimeSeconds(), sign); }
+        var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
+        try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
-        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var timeout = new CancellationTokenSource(ackTimeout, time);
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         using var watching = new CancellationTokenSource();
         var switchedOff = false;
         // The mode can be turned off while we wait; the receiver may already have typed the text, so that is unconfirmed.
-        var watcher = Task.Run(async () =>
+        async Task WatchAsync()
         {
             try
             {
-                using var tick = new PeriodicTimer(watchEvery);
-                while (await tick.WaitForNextTickAsync(watching.Token))
+                using var tick = new PeriodicTimer(watchEvery, time);
+                while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false))
                 {
                     if (!mode.On) { switchedOff = true; flight.Cancel(); return; }
                 }
             }
             catch (OperationCanceledException) { }
-        });
-        flight.CancelAfter(ackTimeout);
+        }
+        var watcher = WatchAsync();
+        LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !mode.On ? ModeSwitchedOff : code);
         try
         {
-            var ack = await link.SendAsync(peer.DeviceId, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch }, flight.Token);
+            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token).ConfigureAwait(false);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
+            // An off receiver refuses before parsing the envelope, so it has no verified request id.
+            // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
-            return ack.Status switch
+            return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null),
-                "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
+                "pending" => Out(LiteKind.Pending, ack.Code),
+                "queued" => Out(LiteKind.Queued, ack.Code),
+                "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
+                // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
+                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
-        catch (LitePeerOfflineException) { return Out(LiteKind.Undeliverable, OfflineText); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Out(LiteKind.Unconfirmed, switchedOff ? ModeSwitchedOff : TimedOut); }
-        catch (TimeoutException) { return Out(LiteKind.Unconfirmed, TimedOut); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Out(LiteKind.Unconfirmed, ChannelLost); }
+        catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
+        // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
+        catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
+        catch (TimeoutException) { return Unconfirmed(TimedOut); }
+        catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
         // The watcher must be finished before the sources are disposed, or its next tick would fault unobserved.
-        finally { watching.Cancel(); await watcher; }
+        finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
     }
 
-    // The host's own sender: the agent signing key is opened once and held, and credentials are judged by the store.
-    public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILitePeers peers, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic)
+    internal static string MachineRefusal(string? machine, string code, string reason)
+    {
+        var id = machine is { Length: > 64 } ? machine[..(char.IsHighSurrogate(machine[63]) ? 63 : 64)] + "..." : machine ?? "<missing>";
+        return $"refused: {code}: machine ID {JsonSerializer.Serialize(id)} {reason}";
+    }
+
+    // The host's own sender; credentials are judged by the store.
+    public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic) =>
+        new(mode, link, c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
+
+    // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
+    // A damaged key file is refused, never replaced.
+    public static Func<(IEnvelopeSigner Sign, byte[] Point)?> HostSigner(string profileFolder, ILiteMode mode)
     {
         AgentSignKey? key = null;
         var gate = new object();
-        IEnvelopeSigner? Signer()
+        return () =>
         {
-            lock (gate) { key ??= AgentSignKey.Open(profileFolder); }
-            return key is null ? null : new KeySigner(key);
-        }
-        return new AgentLiteSender(mode, peers, link, c => credentials?.IsLive(c) == true, Signer, staticPublic);
+            lock (gate)
+            {
+                try { key ??= AgentSignKey.OpenOrCreate(profileFolder, mode.On); }
+                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException or CryptographicException) { return null; }
+                return (new KeySigner(key), key.PublicPoint);
+            }
+        };
     }
 
     sealed class KeySigner(AgentSignKey key) : IEnvelopeSigner
@@ -120,28 +166,95 @@ public sealed class AgentLiteSender(
 }
 
 // The link on the live relay connection, attached and detached as the host connects and disconnects.
-public sealed class RelayLiteLink : ILiteLink
+public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? localStatic = null, Func<string>? localAccount = null) : ILiteLink, IFleetLaunchLink
 {
     sealed record Current(RelayClient Relay, ChannelHub Hub);
     Current? now;
+    readonly byte[]? localStatic = localStatic?.ToArray();
+    readonly string localId = localStatic is null ? "" : Wire.DeviceId(localStatic);
 
     public void Attach(RelayClient? relay, ChannelHub? hub) => Volatile.Write(ref now, relay is null || hub is null ? null : new Current(relay, hub));
-    public string Self => now?.Relay.DeviceId ?? "";
-    public string Account => now?.Relay.AccountId ?? "";
+    public string Self => now?.Relay.DeviceId ?? localId;
+    public string Account => now?.Relay.AccountId ?? localAccount?.Invoke() ?? "";
     public IReadOnlyList<PresenceEntry> Presence => now?.Relay.Presence ?? [];
+    public PresenceSnapshot? AuthenticatedPresence
+    {
+        get
+        {
+            var current = Volatile.Read(ref now);
+            var snapshot = current?.Relay.Snapshot;
+            return current is not null && !current.Relay.Completion.IsCompleted && snapshot?.Previous is not null
+                && ReferenceEquals(current, Volatile.Read(ref now)) ? snapshot : null;
+        }
+    }
 
-    public async Task<LiteAck> SendAsync(string peerId, object request, CancellationToken ct)
+    // G9c2: one request to a present host of this account on its own channel, judged by the same own-peer rule as a lite send.
+    // Nothing is sent to a peer the rule refuses; the channel is always closed; a failure after the send is the caller's to treat as unconfirmed.
+    public async Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
     {
         var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
+        if (peerId == l.Relay.DeviceId) { throw new LitePeerOfflineException("not another host"); }
         SecureChannel ch;
         try { ch = await l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)); }
         catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
         try
         {
-            var response = await ch.RequestAsync(LiteReceiver.Op, request, TimeSpan.FromSeconds(10), ct);
-            if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True) { return new LiteAck("refused", "peerError", "", 0); }
-            return response.GetProperty("result").Deserialize<LiteAck>() ?? throw new JsonException("empty acknowledgement");
+            var c = LiteChannel.Of(ch);
+            if ((c.Account != account ? LiteReceiver.NotSameAccount : c.Untrusted) is { } why) { throw new LitePeerNotTrustedException($"not a present host of this account ({why})"); }
+            var response = await ch.RequestAsync(op, request, TimeSpan.FromSeconds(30), ct);
+            // The channel wraps a served reply as { ok, result }; the sender reads the bare result. Anything else is a lost answer.
+            if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True || !response.TryGetProperty("result", out var result))
+            { throw new IOException("the peer did not answer the launch"); }
+            return result.Clone();
         }
         finally { await l.Hub.CloseAsync(ch); }
+    }
+
+    public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+    {
+        if (localReceiver is not null && peerId == localId)
+        {
+            var currentAccount = localAccount?.Invoke() ?? "";
+            if (string.IsNullOrEmpty(currentAccount) || account != currentAccount || Self != localId) { throw new LitePeerOfflineException("local account changed"); }
+            ct.ThrowIfCancellationRequested();
+            return await localReceiver.ReceiveAsync(new LiteChannel(localId, "host", localStatic, localId, currentAccount, true),
+                JsonSerializer.SerializeToElement(request), ct);
+        }
+        var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
+        return await SendAfterOpenAsync(l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)), ch =>
+            // The opened channel is judged by the same rule the receiver uses; nothing is sent to a peer it refuses (#5881).
+            SamePersonSend.SendAsync(LiteChannel.Of(ch), account, request, new RelayChannelDelivery(ch), ct), ch => l.Hub.CloseAsync(ch), ct);
+    }
+
+    internal static async Task<LiteAck> SendAfterOpenAsync<T>(
+        Task<T> opening, Func<T, Task<LiteAck>> send, Func<T, Task> close,
+        CancellationToken ct, Action<AggregateException>? faultObserved = null)
+    {
+        async Task<LiteAck> SendOpenedAsync()
+        {
+            T channel;
+            try { channel = await opening; }
+            catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                return await send(channel);
+            }
+            finally { await close(channel); }
+        }
+
+        var sending = SendOpenedAsync();
+        try { return await sending.WaitAsync(ct); }
+        finally
+        {
+            // Opening cannot be cancelled. Its eventual channel must close, and faults after
+            // the caller stops waiting must still be observed even without a test callback.
+            _ = sending.ContinueWith(t =>
+            {
+                var failure = t.Exception!;
+                faultObserved?.Invoke(failure);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 }

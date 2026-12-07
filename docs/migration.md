@@ -39,6 +39,12 @@ The host serving the profile must be running for `migrate`. The migration proves
 by restarting it, and a rollback restarts it too. The Windows app's Settings page does not offer
 this yet; that is WinUI slice 2 (`docs/app-windows.md`).
 
+A leftover `~\.agent-ha-bridge` blocks fresh hook Set up (Settings > Agents). With
+`installation.json` in it, it is a full installation: run `migrate --dry-run`, then `migrate`, as
+above. Without one, and with nothing using it, Set up renames it aside to
+`.agent-ha-bridge.legacy-<timestamp>` and records how to undo that
+([host-hooks.md](host-hooks.md), #3644); a folder with no `installation.json` cannot be migrated.
+
 ## What migrate does
 
 In order. A failure at any step after the snapshot rolls back on its own, and the report ends
@@ -184,6 +190,13 @@ anything back: a link made there since the migration refuses the whole rollback,
 rolled back and `migration.json` and the snapshot kept, naming the link and the snapshot copy
 to put back by hand if it cannot be made a plain folder or file again.
 
+Migration only re-points Codex registrations that already exist. A migrated profile with no
+Codex registration can add one afterwards (Settings > Agents Set up or Repair, or `hooks install
+codex`, #3648): it registers the `agent-bridge` plugin in the Codex home with migrate's own hook,
+leaves `intake.json` and the migrated runtime alone, and is not in `migration.json`, so a
+rollback does not undo it (Remove connection does, so remove it before a rollback: once rolled
+back, the legacy root again blocks Remove for an unmigrated profile). The Codex trust prompt is still the owner's to approve.
+
 A rehearsal baseline (`agent-bridge-rehearsal baseline save`) hashes these cached copies too,
 in the Codex home (and Copilot and Claude homes) agent-ha-bridge's `installation.json` records,
 which are the ones a migration rewrites, whatever `CODEX_HOME` or `--home` says. A record that
@@ -250,7 +263,7 @@ tells them apart by folder, as agent-ha-bridge did.
 #38's table lists `detailedActivity` and `homeAssistant.*` as having no equivalent. The HA
 connector (#60) has since given the first four rows above one, so they are carried. The
 connector is pointed at the same Home Assistant and **left off**. It needs a token of its own,
-given at the machine (`agent-bridge-host ha token set`), and then `homeAssistant.enabled`.
+given at the machine (`agent-bridge-host ha token set`), and then turned on at the machine with `agent-bridge-host ha on` (audited; generic `config set homeAssistant.enabled` is refused).
 
 Everything else is named in the report as not carried and stays in agent-ha-bridge's file:
 `codexStartPrompt`, `discoverWorkspaces`, `platform.*`, `usage.*`,

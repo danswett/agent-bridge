@@ -92,6 +92,8 @@ public sealed partial class MainWindow : Window
         };
         UsagePane.ViewModel = viewModel.Usage;
         LaunchPane.ViewModel = launch;
+        GrantsPane.ViewModel = new GrantListViewModel();
+        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; FleetGrantsButton.Focus(FocusState.Programmatic); };
         if (viewModel.Settings is { } s)
         {
             SettingsPane.ViewModel = s;
@@ -201,6 +203,7 @@ public sealed partial class MainWindow : Window
 
     internal SessionsPage Sessions => SessionsView;
     internal SettingsView SettingsPage => SettingsPane;
+    internal GrantListView GrantsPage => GrantsPane;
     internal FrameworkElement RootElement => Root;
     internal NavigationView Rail => Nav;
     internal TitleBar Bar => AppTitleBar;
@@ -232,6 +235,7 @@ public sealed partial class MainWindow : Window
     }
 
     internal bool FeedbackOpen => feedbackDialogOpen;
+    internal Func<FeedbackDialog>? CreateFeedbackDialog { get; set; }
 
     internal async Task ShowFeedbackAsync()
     {
@@ -240,15 +244,8 @@ public sealed partial class MainWindow : Window
         feedbackDialogOpen = true;
         try
         {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = root,
-                Title = "Send feedback",
-                Content = "Feedback isn't available in the Windows app yet.",
-                CloseButtonText = "Close",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            AutomationProperties.SetAutomationId(dialog, "FeedbackUnavailable");
+            var dialog = CreateFeedbackDialog?.Invoke() ?? new FeedbackDialog();
+            dialog.XamlRoot = root;
             await dialog.ShowAsync();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException)
@@ -258,8 +255,16 @@ public sealed partial class MainWindow : Window
         finally { feedbackDialogOpen = false; }
     }
 
+    void OnGrants(object sender, RoutedEventArgs e)
+    {
+        MachinesPage.Visibility = Visibility.Collapsed;
+        GrantsPane.Visibility = Visibility.Visible;
+        GrantsPane.Opened();
+    }
+
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
+        GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
