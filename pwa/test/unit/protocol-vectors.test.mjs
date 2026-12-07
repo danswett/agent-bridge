@@ -457,6 +457,7 @@ const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
+  LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
@@ -538,6 +539,16 @@ const NOT_REPLAYED = {
   DeliverySender: 'local authenticated sender helper, never accepted from the reply wire (#2568)',
   DeliveryHeader: 'local envelope metadata; the PWA has no delivery parser yet (#2568)',
   DeliveryEntry: 'local parser result; the PWA has no delivery parser yet (#2568)',
+  RelayMessageCorrelation: 'local bound-operation helper; no PWA typed relay client yet (#5566)',
+  RelayMessageReceipt: 'abstract local result; its concrete replay carrier is test-only (#5566)',
+  RelayMessageQueued: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageAtHost: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageAtSession: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageFailed: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageUnknown: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageExpiredRetention: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
 };
 
 // ---- the replay ----
