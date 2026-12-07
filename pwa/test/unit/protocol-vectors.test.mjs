@@ -457,6 +457,7 @@ const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
+  LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
