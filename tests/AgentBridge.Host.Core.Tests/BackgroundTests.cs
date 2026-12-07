@@ -420,6 +420,33 @@ public class BackgroundTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_TaskStop_fixture_ends_a_shell_on_initial_and_incremental_reads(bool incremental)
+    {
+        const string ClaudeId = "c1a0de00-0000-4000-8000-000000000044";
+        using var f = new Fixture();
+        var transcript = f.ClaudeTranscript(ClaudeId);
+        f.ClaudeRegistration(ClaudeId, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        var lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "fixtures", "claude", "taskstop-local-bash.jsonl"));
+        await using var source = f.Source();
+        if (incremental)
+        {
+            Fixture.Append(transcript, lines[..3]);
+            await source.RefreshAsync();
+            Assert.Equal(new Background { Shells = 1 }, source.Get(ClaudeId)!.Activity.Background);
+        }
+        Fixture.Append(transcript, incremental ? lines[3..] : lines);
+        await source.RefreshAsync();
+
+        var session = source.Get(ClaudeId)!;
+        Assert.Equal(SessionStatus.Idle, session.Status);
+        Assert.Null(session.Activity.Background);
+        Assert.Null(session.BackgroundUnaged);
+    }
+
+    [Theory]
     [InlineData("unknown", "local_bash", false, true)]
     [InlineData("bg1", "local_agent", false, true)]
     [InlineData("bg1", "", false, true)]
