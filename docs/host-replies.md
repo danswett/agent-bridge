@@ -312,7 +312,8 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   permission prompt shows indented options under one rule; an `AskUserQuestion` shows tabs
   between its rules and "Esc to cancel" beneath. Neither is taken for the box. After a turn
   Claude suggests a next prompt in the empty box, as text a screen read cannot tell from
-  typed words, so the box is typed into whatever it shows: words someone left in it would go
+  typed words (sessions the host launches have suggestions turned off:
+  [host-launch.md](host-launch.md#remote-launch-route)), so the box is typed into whatever it shows: words someone left in it would go
   with the reply, and Claude's record of them would leave the reply `unconfirmed`. One
   exception: words starting with `/` or `!` (after whatever shows as nothing) are a command
   held for Enter, which a reply would complete and run. Claude strips invisible characters
