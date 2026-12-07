@@ -310,7 +310,7 @@ public sealed partial class ReplyService : ISessionReplier
                 track.MayHaveBeenSent = true;   // from here a key could go; an attempt that reports KeysWent false narrows it again
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request, value => cleared = value)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request);
                 keysWent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -792,7 +792,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false,     Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -828,6 +828,7 @@ public sealed partial class ReplyService : ISessionReplier
         await gate.WaitToTypeAsync();
         timeline.Turn();
         long from;
+        JsonlMark? boundary = null;
         var described = new List<string>();
         InjectionResult result;
         // Whether a send before this one went: a refusal then is no longer "nothing typed".
@@ -882,6 +883,7 @@ public sealed partial class ReplyService : ISessionReplier
             IReadOnlyList<AgentSend> sends = plan.Sends;
             if (handoff is not null)
             {
+                boundary = JsonlMark.Of(transcript, from);
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 // #5301 review: the screen is held to the handoff's checks before anything is reserved, so a turn or dialog still drawn leaves the items queued.
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
@@ -956,8 +958,40 @@ public sealed partial class ReplyService : ISessionReplier
         }
 
         if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence); }
-        return Typing(agent, () => FirstOf(Prompts(agent, transcript, from).Prompts, plan.Says, p => p.At),
-            seen => ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen));
+        Seen? watched = null;
+        return Typing(agent, () =>
+            {
+                var since = Prompts(agent, transcript, from);
+                // As for Copilot: anything the late watch sees past `from`, or cannot read, relinquishes the recovery Enter.
+                if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
+                watched?.Observe();
+                return FirstOf(since.Prompts, plan.Says, p => p.At);
+            },
+            async seen =>
+            {
+                if (handoff is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
+                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen);
+                // MSGREL-4B: the whole handoff was typed and Enter went, but nothing was recorded since `from` (#5977 for Claude and Codex).
+                return handoff is null || stillCurrent is null || requestId is null || result.Status != InjectionStatus.Typed
+                    || (result.SubmitWritten ?? result.EnterWritten) == false || confirmed.Outcome != AnswerOutcome.Unconfirmed
+                    || seen.Ended || seen.Advanced
+                    || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unchanged(hook: true) ? confirmed
+                    : confirmed with { ResumeHandoff = AgentResumeHandoff(session, requestId, plan.Composed, Fence, () => Unchanged(hook: true) && !seen.Advanced) };
+            });
+
+        // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
+        bool Unchanged(bool hook)
+        {
+            if (boundary is null) { return false; }
+            try
+            {
+                using var stream = Jsonl.Open(transcript);
+                if (stream is null) { return false; }
+                if (hook) { TranscriptOpened?.Invoke(); }
+                return boundary.Holds(stream) && stream.Length == from;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        }
 
         static Attempt Done(ReplyResult r) => new(r, null);
     }
@@ -1060,6 +1094,9 @@ public sealed partial class ReplyService : ISessionReplier
             // Taken before the look, so a record written between the look and the wait wakes it.
             using var written = options.Writes?.Next(transcript);
             var since = Prompts(agent, transcript, from);
+            // As ConfirmAsync: only a lane handoff sets seen.Unchanged, and any advance relinquishes its recovery Enter.
+            if (seen.Unchanged is not null && (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || Jsonl.Length(transcript) != from)) { seen.Advance(); }
+            seen.Observe();
             foreach (var prompt in since.Prompts)
             {
                 if (mine is null)

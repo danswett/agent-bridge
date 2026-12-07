@@ -935,6 +935,72 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
     }
+    // MSGREL-4B (owner Q2, Dec 6): the Copilot own-Enter rule for Claude and Codex lane handoffs.
+    [Theory]
+    [InlineData(ClaudeId, "own")]
+    [InlineData(CodexId, "own")]
+    [InlineData(ClaudeId, "nbsp")]
+    [InlineData(ClaudeId, "foreign")]
+    [InlineData(CodexId, "foreign")]
+    [InlineData(ClaudeId, "recorded")]
+    [InlineData(CodexId, "recorded")]
+    [InlineData(ClaudeId, "revoked")]
+    [InlineData(CodexId, "revoked")]
+    [InlineData(ClaudeId, "wrapped")]
+    [InlineData(CodexId, "wrapped")]
+    [InlineData(ClaudeId, "dialog")]
+    [InlineData(CodexId, "dialog")]
+    [InlineData(ClaudeId, "empty")]
+    [InlineData(CodexId, "empty")]
+    [InlineData(ClaudeId, "advanced")]
+    [InlineData(CodexId, "advanced")]
+    public async Task An_unrecorded_lane_handoff_presses_one_fenced_Enter_only_on_its_own_exact_words(string id, string mode)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var words = "short reserved words";
+        var current = true;
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+        console.OnInject = plan =>
+        {
+            console.Rows = Shows(Typed(console.Plans[0].Plan));
+            if (mode == "advanced" && plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.Assistant(second++, "end_turn", Claude.Text("Noted.")) : Codex.Event(new { type = "task_complete" }, second++)); }
+        };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = words,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => words };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        int Enters() => console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None);
+        Assert.Equal(1, Enters());
+        if (mode == "advanced") { Assert.Null(result.ResumeHandoff); return; }
+        Assert.NotNull(result.ResumeHandoff);
+        switch (mode)
+        {
+            case "nbsp": console.Rows[5] = "❯\u00A0" + words; break;
+            case "foreign": console.Rows = Shows("someone else's words"); break;
+            case "recorded": Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
+            case "revoked": current = false; break;
+            case "wrapped":
+                console.Rows = Shows("short reserved");
+                console.Rows.Insert(id == ClaudeId ? 6 : 5, "words");
+                break;
+            case "dialog": console.Rows = id == ClaudeId ? ClaudePermission() : CodexApproval(); break;
+            case "empty": console.Rows = Shows(id == ClaudeId ? "" : null!); break;
+        }
+        var reason = await result.ResumeHandoff!();
+        var own = mode is "own" or "nbsp";
+        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : "composer-unverified", reason);
+        Assert.Equal(own ? 2 : 1, Enters());
+        Assert.Equal(own ? 1 : 0, logged.Count(line => line.Contains("lane recovered", StringComparison.Ordinal)));
+        if (own) { Assert.Equal(0, console.Plans[^1].Plan.Sends.Single().EnterDelayMs); }
+        // At most once per attempt: a second resume, even with the words still there, presses nothing.
+        console.Rows = Shows(words);
+        Assert.Equal(mode == "foreign" ? "foreign-draft" : "composer-unverified", await result.ResumeHandoff!());
+        Assert.Equal(own ? 2 : 1, Enters());
+    }
     [Theory]
     [InlineData(ClaudeId, "authority", true)]
     [InlineData(CodexId, "authority", true)]
