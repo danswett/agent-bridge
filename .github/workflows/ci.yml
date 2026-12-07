@@ -1515,19 +1515,19 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-revert-culprit.ps1
       - name: .NET for the native Quality command callers
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
       - name: Restore native Quality dependencies from main's product cache
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
           key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
           restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
       - name: dotnet build tools/AgentBridge.Quality -c Release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release

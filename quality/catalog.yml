@@ -1290,7 +1290,7 @@ suites:
     # The verdict passes a cut only when both roles pass it. Ring 0 includes Linux drafts.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/lab/**, .github/workflows/lab-nightly.yml]
+    triggers: [quality/lab/**, .github/workflows/lab-nightly.yml, tools/AgentBridge.Quality/LabNightlyGateCommand.cs, tools/AgentBridge.Quality/LabNightlyVerdict.cs]
     command: pwsh quality/lab/test-nightly.ps1
     where: ci.yml light
     status: exists
