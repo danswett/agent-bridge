@@ -1,12 +1,12 @@
 # Pairing without a person at the machine (non-person principals)
 
-**Status: Part B direction APPROVED by the owner for script credentials only; its build is gated on Part A. Nothing here
-is built or in force.** Owner decision of November 23, 2026, about 08:25 PT, relayed by the Engineering Lead (no direct
+**Status: Part B direction APPROVED by the owner for script credentials only; its build is gated on Part A. Part B
+is not built or in force; Part A is partly built (section 4).** Owner decision of November 23, 2026, about 08:25 PT, relayed by the Engineering Lead (no direct
 owner link exists): the direction of Part B is approved **for script credentials only**, and it is to be built **only
 after Part A exists**: the in-app press and device approval (section 4). Approving the direction is not approving code, a
 credential, a policy change or a rollout: the grant's fields, lifetimes and defaults below remain a proposal, and each
 build slice is designed, reviewed and gated on its own. Part A records the rules already decided, each with its build
-status (several are decided but not built). **Part B also waits for the unresolved replay/recovery design in sections 5
+status, not a claim of completed end-to-end acceptance. **Part B also waits for the unresolved replay/recovery design in sections 5
 and 9; local backup detection does not establish single-use authority.** Written November 22, 2026 (Pacific Time) for the Home Assistant retirement
 (epic #1396), parity row 20 (agent credential
 distribution) and row 11 (pairing).
@@ -15,7 +15,8 @@ Sources, all read in this repository: [device-approval.md](device-approval.md) (
 [roster-v2-transition.md](roster-v2-transition.md) (#1825), [agent-principals.md](agent-principals.md) (#519),
 [script-credentials.md](script-credentials.md) (#1402, #1414), [fleet-grants.md](fleet-grants.md) (#3237),
 [client-protocol.md](client-protocol.md) (row 20), and the release-gate harness #736 and enforcement #1359 as the
-issues that gate the build. Where this note says something exists, it names where; it did not re-run the code.
+issues that gate acceptance. Where this note says something exists, it names the implementation; it did not re-run the code.
+Older build-status snapshots in the sources do not supersede the implementation references in section 4.
 
 ## 1. The question
 
@@ -36,7 +37,9 @@ being replaced (parity row 20 and row 34).
 ## 3. What does not change, in either part
 
 * **Only a person authorizes.** Only an active, non-probationary, non-held person's device in the pinned roster
-  may authorize a roster change, using its recorded presence mechanism. Its kind and `sign` key come from the
+  may authorize the **roster v2 transition**, using its recorded presence mechanism. Other roster actions retain
+  device-approval.md 3.4's action-specific rules: a probationary device may remove junior devices immediately.
+  Its kind and `sign` key come from the
   verified roster, "never the relay's hello kind, a display name, a bearer token, or an agent's credential"
   (roster-v2-transition.md, Who authorizes). Presence is enforced outside the app (device-approval.md 4.6).
 * **A host cannot consent.** "A host's `hostSign` key proves only host-key possession. It cannot authorize the
@@ -49,36 +52,41 @@ being replaced (parity row 20 and row 34).
 
 ## 4. Part A: rules decided (build status below)
 
-Each rule is decided; the build status is stated for each because most of it is not built.
+Each rule is decided; component implementation and end-to-end acceptance are distinguished below.
 
 1. **A new machine's host joins by a person's approval.** A pending device shows a six-digit code; an approved
    person's device types it, shows a second code, and the person types that on the new device; the approver signs
    the roster `add` with a presence proof (device-approval.md 4.1 to 4.2). A machine with an app and a host
-   enrols both with two signed entries (4.7). **Build status: not built.** device-approval.md is a "decided design,
-   not built" (every section 11 decision made 2026-11-04). Roster v2 (#1825, roster-v2-transition.md) is a proposed
-   design whose foundations are merged (the pin reader #1830, the pin writer, `host.roster.pin`); host enrolment, the
-   person-approval UI and the enforcement gate (#1359) are not built.
+   enrols both with two signed entries (4.7). **Build status: partly built.** Host-side enrolment exists in
+   `HostEnrollment.cs`, wired to local control and remote enrolment steps in `Program.cs`. The pin reader, pin writer
+   and v2 transition exist (`HostRosterPin.cs`, `HostRosterPinWriter.cs`, `HostRosterTransition.cs`).
+   The enforcement gate (#1359) exists in `HostRosterGate.cs`, wired to `ChannelHub.RosterGate` in `Program.cs`
+   for `security.roster: enforce`. These components do not establish complete person-approval/presence flows,
+   an enabled rollout or passing row 11 acceptance; those require their own end-to-end evidence.
 2. **A script credential is minted only by a person's press in the Slipgates app, on that machine's own host.**
    "Never an agent, never a script, never a remote device" (script-credentials.md 5; Q3 closed by the owner:
-   "there is no remote mint at all"). **Build status: the app press is not built.** Today the host CLI
-   `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet` mints (built: #2286, PR 2582, #2820): a terminal
-   step that script-credentials.md says is "retired or app-gated when the app path lands". Rollout is one
-   press per script per machine (script-credentials.md 7).
+   "there is no remote mint at all"). **Build status: the local app press is built** in `ScriptCredentialsView.cs`
+   and `ScriptCredentialsModel.cs`, with host-side confirmation in `ScriptCredentialCommands.Handle`.
+   The retired host CLI mutations (`scripts add|revoke|grant-fleet|revoke-fleet`) now refuse valid requests with
+   exit 4 before opening a store (`ScriptCredentialCommands.RunAsync`); they are not an issuance path.
+   Rollout is one press per script per machine (script-credentials.md 7), not evidence supplied by this note.
 3. **An agent session's credential is minted by the host at launch** (`read`, or `read+reply` with depth 1 for a
    fleet child), bound to the process, or adopted by a person at the machine (agent-principals.md 3.3 to 3.5;
    client-protocol.md row 20). **Build status: the launch minting and the adoption ops are built**
    (`AgentCredentials.cs`).
 
-**What Part A would give row 20 once the app press and device approval are built:** a fresh machine gets its agent
+**What Part A must demonstrate for row 20:** a fresh machine gets its agent
 and script credentials with no HA token step and no pasted token, but a person must be at that machine for each
-script credential press, and someone with the approving device reads the new machine's code. **Today it does not
-meet row 20**: the CLI mints (a terminal step), and device approval and roster v2 are not built.
+script credential press, and someone with the approving device reads the new machine's code.
+The app issuance, host enrolment and gate implementations alone do not prove this acceptance or full device approval;
+this note records no passing row 20 evidence.
 
 ## 5. Part B: approved direction for script credentials only (build gated on Part A; not built)
 
 **The owner's decision (about 08:25 PT, November 23, 2026; relayed, see the status above):** the direction is approved for
 **script credentials only** (not agent sessions, fleet children, hosts or connectors) and is built **only after Part A exists**:
-the in-app press (4.2) and device approval (4.1). Until both exist Part B is not built and no code for it is written.
+the in-app press (4.2) and device approval (4.1). The app press and host-side components exist, but Part B stays
+unbuilt until Part A's full path and acceptance are established, as well as the recovery gate below.
 
 **What it would change:** the rule in 4.2, "only a person's press at the machine, never a remote device". It would
 allow one more way to authorize a script credential on an unattended machine: a **provisioning grant**, issued by a
@@ -117,7 +125,10 @@ recovery of missing replay evidence and cannot bypass the recovery/build gate be
 
 **What a stolen or intercepted grant can do (proposed; intact replay state).** A grant carries no secret and the credential is never
 sent anywhere: the host mints it on its own disk, in an owner-only file, protected for the user the script runs as
-(script-credentials.md 7), which a holder of the grant cannot read. What a holder could try, and why each fails:
+(script-credentials.md 7). A **remote grant holder without access as that local user** does not thereby gain the
+credential. Owner-only permissions and Windows CurrentUser DPAPI are **not a boundary against same-user code**:
+code running as that user can read the credential (script-credentials.md 6). The limits below concern a remote
+holder without that local access, not a compromised local user.
 
 | Attempt | Why it fails |
 |---|---|
@@ -125,11 +136,11 @@ sent anywhere: the host mints it on its own disk, in an owner-only file, protect
 | Change the name, scope, expiry or machine | The signature covers them; the host verifies it against the roster |
 | Use it twice | With intact replay state, the id is recorded as consumed before minting; whole-state rollback is unresolved below |
 | Use it later | With trustworthy host time, expires within 24 hours; clock-rollback recovery remains gated below |
-| Present it from outside the account | The host takes provisioning only from a device of its own account, as it does `push.*`; fleet grants are designed to (G9, not built); the relay delivers nothing else |
+| Present it from outside the account | The host must verify the authenticated sender belongs to its own account, as for `push.*`; relay routing is not authorization (fleet grants propose the same restriction, G9) |
 | Use it after the person was removed | The signer is re-checked in the verified roster at consumption |
-| Read the minted credential | The token never leaves the host and the file is owner-only and user-bound |
+| Read the minted credential remotely | The grant contains no token and the host returns none; owner-only, user-bound storage does not protect it from code running as the same local user |
 
-With intact replay state, the worst case left is that the holder gets there first and the host mints, once, the very credential the person
+With intact replay state and no access as the local user, the worst case left is that a remote holder gets there first and the host mints, once, the very credential the person
 meant for that named script on that machine; the person can then revoke that credential with the existing person
 revoke (script-credentials.md 5). A grant for one name cannot mint a different name's.
 
@@ -141,10 +152,13 @@ revoke (script-credentials.md 5). A grant for one name cannot mint a different n
 * **How.** A signed **revoke** naming the grant id, sent over the same account-scoped channel to the target host,
   which records the id as revoked. A revoke for an id the host has not seen yet is recorded all the same, so a
   revoke that overtakes the grant still wins.
-* **How fast.** Effective the moment the target host has it: a grant is only ever consumed by that host, so a
-  revoke that reaches it first stops it. A host that is offline cannot consume either, and on reconnect it **takes
-  its pending revokes before accepting any grant**. The relay can delay a message but cannot forge one, so delivery
-  is best effort and **expiry is the bound while receiver time is trustworthy**: a grant is dead at its expiry
+* **How fast.** Effective only when the target host **durably records the revoke before consumption**, serialized
+  with that consumption. A durably received revoke wins even if the grant arrives later. There is no reconnect
+  ordering guarantee: the untrusted relay can withhold a revoke and deliver a valid grant first. The current relay
+  has no offline delivery queue (`RelayHub.cs` returns `undeliverable` for an absent target), so an offline revoke
+  can be lost; reconnecting does not prove that all revokes arrived. Without a durable receipt, the grant may still
+  be consumed. Cancellation cannot undo an already-minted credential; that needs the credential's person revoke.
+  Delivery is best effort and **expiry is the bound while receiver time is trustworthy**: a grant is dead at its expiry
   (at most 24 hours; the owner may choose a shorter one, question 2). Clock-rollback recovery remains gated below.
 * **What a person sees.** On the issuing device and any other person device, each grant is listed as **issued**,
   **consumed** (the host confirmed), **revoked**, or **expired**. Revoking shows "revoking" until the host's signed
@@ -198,9 +212,10 @@ separately reviewed script-credentials.md design. The relay sees the signed gran
 "provision a fresh VM" a manual step per script. Part B removes that step; it does not remove the person.
 
 **Cost and risk:** it adds a remote authorization path for a credential, which the owner has ruled out once
-("never a remote device"); the grant must therefore be verifiably the person's, which depends on the roster work
-that is not built (#1825 enrolment and #1359 enforcement). Until the verified roster exists, the host cannot check
-the signer, and so refuses (section 6). Rolling it out is a separate decision from approving it.
+("never a remote device"); the grant must therefore be verifiably the person's. Host enrolment and enforcement
+components exist (section 4), but Part B still needs completed Part A acceptance and a pinned, verified roster
+with the signer's current authority. If those checks cannot be made, the host refuses (section 6).
+Rolling it out is a separate decision from approving it.
 
 ## 6. Refusals
 
@@ -233,13 +248,15 @@ Both parts refuse, with a stated reason, and never fall back to HA, a bearer tok
 
 Evidence is recorded in the epic (#1396) per row, every client the parity rule requires, 3 times per machine:
 
-* **Part A (once the app press and device approval are built; today the CLI mints, so not yet).** A fresh machine, with no HA present and no token pasted: its host is enrolled by a person's approval
+* **Part A (required end-to-end evidence, not implied by the built app press or host components).** A fresh machine, with no HA present and no token pasted: its host is enrolled by a person's approval
   with the matching code; one app press per script mints its credential; the script then calls `fleet.list` and
   `agent.send` with it; a credential from another machine is refused; a revoked one is refused; the refusals in
   section 6 that apply to Part A each return their reason.
 * **Part B (approved for script credentials only; checked only once Part A exists).** All of Part A, and: a provisioning grant consumed once mints the credential with no
   person at the machine and no HA present; replaying it, an expired one and one for another machine are each
-  refused; a revoked unconsumed grant (also one revoked before it reached the host) is refused. Missing, unreadable,
+  refused; a grant whose revoke was durably recorded before consumption (including before grant arrival) is refused.
+  A lost offline revoke or one withheld until after consumption must not be presented as confirmed cancellation;
+  test both orderings and require the host's durable acknowledgement before showing "revoked". Missing, unreadable,
   incomplete or detectably restored replay evidence disables provisioning; replacing the store or turning it on
   again alone must not recover authority. Every applicable section 6 refusal has a test returning its stated reason.
   Tests must show durable consumption before any mint, no mint after failed/uncertain persistence, no second mint
@@ -261,8 +278,9 @@ script credentials only, to be built only after Part A (the in-app press and dev
 1 below. If the owner says nothing further, Part A stays as decided and Part B is not built.
 
 1. **Keep Part A as it is, or approve Part B?** **Answered: Part B approved, script credentials only, gated on Part A.**
-   Part A would meet row 20's "no HA token step" once the app press and device approval are built, with a person's press per
-   script per machine; today it does not (the CLI mints, and neither is built). Part B removes the need for a person at the
+   Part A meets row 20's "no HA token step" only with end-to-end evidence of device approval and the local app press,
+   with a person's press per script per machine. The app press and host components are built, but this note supplies
+   no completed acceptance or rollout evidence. Part B removes the need for a person at the
    machine, and reverses "never a remote device" for script credentials; the owner has now approved that direction.
 2. **If B is built:** the grant's longest lifetime, and whether provisioning is off by default on every host. **Not yet
    answered.** The stated defaults apply until the owner says otherwise: 24 hours at most, and off on every host until a
@@ -273,9 +291,11 @@ script credentials only, to be built only after Part A (the in-app press and dev
 
 ## 9. What the build waits on
 
-Two builds, in order. **Part A** (device approval, the in-app press, roster v2) starts only when #1359 (enforcement), #1825
-(roster v2 and enrolment) and the #736 harness are recorded as landed. **Part B**, approved for script credentials only,
-starts only after Part A exists, and then as its own designed and reviewed slices (the grant, the revoke, the consumed-id
+Two stages, in order. **Part A** completes the end-to-end device-approval and credential path and records the row 11/20
+acceptance in the #736 harness. Its existing app press, host enrolment, pin/transition and #1359 enforcement
+implementations are inputs to that work, not missing code or proof of a completed rollout.
+**Part B**, approved for script credentials only, starts only after Part A exists with that evidence,
+and then as its own designed and reviewed slices (the grant, the revoke, the consumed-id
 store). **Before any Part B implementation slice starts, the unresolved anti-rollback/recovery and clock/retention
 design in section 5 must also be completed and reviewed against section 7.** Approving Part B's direction does not
-waive that gate. No host code is written for either before its gate.
+waive that gate. No Part B implementation is authorized before its prerequisites are met.
