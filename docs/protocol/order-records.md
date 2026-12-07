@@ -62,7 +62,8 @@ level, integers only (no fraction or exponent). It carries the merge state of §
 (`pwa/js/order-merge.js`, `OrderMerge.cs`) in a compact form, because the merge form does not fit
 64 KiB at the design's 500 rows: the record of vector `limits` (500 rows, 125 group memberships, 32
 groups, 20 tombstones) is 43,616 bytes in the form below, 87 a row, and 97,610 bytes in the merge
-form (more with 32-hex host ids). The expansion is exact, so the merge ports are unchanged.
+form (more with 32-hex host ids). The expansion is exact; the JavaScript merge preserves a
+tombstone's original day through local persistence.
 
 ```jsonc
 { "v": 1,
@@ -81,6 +82,8 @@ form (more with 32-hex host ids). The expansion is exact, so the merge ports are
 - A key lives in its live map or in `x`, never both. `day` is the UTC day number (milliseconds / 86,400,000,
   rounded down, at most 100,000) on the writer's clock when it wrote the tombstone; it is read only to
   age the tombstone (§5), never to order anything. A `day` after the reader's today is aged as today.
+  Copies of the same tombstone with conflicting known days are refused; a legacy copy without
+  a day keeps its dated peer's day. Locally created group tombstones record the deletion day.
 - A row key is the host index (decimal), a line feed and the session id (1 to 128 characters, no
   control character). A fractional key is 1 to 32 characters of `[0-9a-z]`, compared as strings. A
   group id is a lowercase UUID, 36 characters. A group name is 1 to 40 characters, trimmed, with no

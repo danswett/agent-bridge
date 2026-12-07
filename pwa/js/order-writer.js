@@ -1,4 +1,4 @@
-import { canonical, fromMergeForm, LIMITS, OrderRecordError, parseOrder } from './order-record.js';
+import { canonical, fromMergeForm, isGroupId, LIMITS, OrderRecordError, parseOrder } from './order-record.js';
 import { sealedSize } from './record-seal.js';
 
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -15,6 +15,7 @@ export function fitOrder(merge, { nowDay, ended = {} }) {
   for (const name of ['rows', 'membership', 'groups']) {
     state[name] = Object.fromEntries(Object.entries(merge[name]).filter(([key, r]) => {
       if (!object(r)) { throw new OrderRecordError('bad-shape'); }
+      if (name === 'groups' && !isGroupId(key)) { throw new OrderRecordError('bad-key'); }
       if (name !== 'groups' && !key.includes('\n')) { throw new OrderRecordError('bad-key'); }
       if (name === 'rows' && r.tombstone !== true && !object(r.value)) { throw new OrderRecordError('bad-shape'); }
       if (r.tombstone !== true) { return true; }

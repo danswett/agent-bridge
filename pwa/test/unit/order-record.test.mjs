@@ -40,10 +40,7 @@ test('the compact form expands to the merge form of order-merge.js and back, exa
     const merged = toMergeForm(parseOrder(c.text));
     assert.deepEqual(merged, c.mergeForm, c.name);
     assert.equal(canonical(fromMergeForm(c.mergeForm, { nowDay: 0 })), c.text, `${c.name}: back, whatever order the merge form lists its devices and hosts`);
-    // The merge ports read it as they read their own state (a tombstone's day is not theirs to keep yet).
-    const plain = structuredClone(merged);
-    for (const map of Object.values(plain)) { for (const r of Object.values(map)) { delete r.day; } }
-    assert.deepEqual(mergeOrder(merged, merged), mergeOrder(plain, plain), c.name);
+    assert.deepEqual(JSON.parse(JSON.stringify(mergeOrder(merged, merged))), merged, c.name);
   }
 });
 
@@ -122,6 +119,37 @@ test('the 500-row boundary uses fractional key, then device tag, then real row k
   const reverse = fitOrder({ ...state, rows: Object.fromEntries(Object.entries(state.rows).reverse()) }, { nowDay: 100 });
   assert.deepEqual(forward.omitted, [key(501), key(0)]);
   assert.deepEqual(reverse, forward);
+});
+
+test('merge and local persistence retain tombstone days before writer aging', () => {
+  const { state } = writerInput({ rows: 1, days: [69, 70, 101] });
+  const before = structuredClone(state);
+  const persisted = JSON.parse(JSON.stringify(mergeOrder(state, state)));
+  const result = fitOrder(persisted, { nowDay: 100 });
+  const output = toMergeForm(parseOrder(result.text));
+  for (const name of ['rows', 'membership', 'groups']) {
+    const old = name === 'groups' ? sid(0, 9) : 'old\nt0';
+    const boundary = name === 'groups' ? sid(1, 9) : 'old\nt1';
+    const future = name === 'groups' ? sid(2, 9) : 'old\nt2';
+    assert.equal(Object.hasOwn(output[name], old), false);
+    assert.equal(output[name][boundary].day, 70);
+    assert.equal(output[name][future].day, 101);
+  }
+  assert.deepEqual(state, before);
+});
+
+test('writer rejects invalid group keys before conversion or tombstone aging', () => {
+  for (const key of ['__proto__', 'constructor', 'not-a-uuid', '00000000-0000-4000-8000-ABCDEF000010']) {
+    for (const tombstone of [false, true]) {
+      const { state } = writerInput({ rows: 1 });
+      state.groups = Object.fromEntries([[key, {
+        counter: 1, deviceTag: '0'.repeat(32), ...(tombstone ? { tombstone: true, day: 69 } : { value: 'Work' }),
+      }]]);
+      const before = structuredClone(state);
+      assert.throws(() => fitOrder(state, { nowDay: 100 }), (e) => e.code === 'bad-key');
+      assert.deepEqual(state, before);
+    }
+  }
 });
 
 test('writer refuses reader-invalid values and invalid local day inputs without modifying them', () => {
