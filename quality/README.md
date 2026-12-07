@@ -27,6 +27,27 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### Offline complete product-shard evidence
+
+`agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
+reuses the existing product gate with explicit input, no environment reads, network or
+child processes. The context is a JSON object with exactly eight case-sensitive string
+fields (including the JSON-encoded OS plan):
+
+```json
+{"GITHUB_SHA":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","GITHUB_RUN_ID":"123",
+ "GITHUB_RUN_ATTEMPT":"2","PLAN_RESULT":"success","PRODUCT_SELECTED":"true",
+ "WHOLE_RING":"false","PRODUCT_OS":"[\"ubuntu-latest\"]","PRODUCT_RESULT":"success"}
+```
+
+The command preserves complete-plan, exact SHA/run, positive older-or-current attempts,
+ARM-only failures and aggregate-result agreement. Exit 0 accepts, 1 refuses unreadable
+or invalid input/evidence (including malformed Unicode in the nested OS plan or shard
+fields), and 2 rejects arguments. Refusals do not echo malformed Unicode input. This
+validates supplied claims, not their provenance. The environment-driven
+`product-shard-gate` and all active callers, workflow gates, selection and test execution
+remain unchanged.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
