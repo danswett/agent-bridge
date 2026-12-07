@@ -51,7 +51,8 @@ the native `agent-bridge-quality` tool. Options and admission remain owned by
 F7 uses the [approved Project fields][rank]: product-only backlog, `Priority`,
 numeric **epic-only** `Rank` (ascending), then issue number; slices inherit
 their epic's rank. Unreadable, malformed or misconfigured input admits nothing,
-not an empty ready queue. This note neither creates a board nor changes pace.
+not an empty ready queue. Proven-unranked slices follow ranked slices; unknown
+rank input is not proof of unranked work. No board or pace changes here.
 The [F7 authority decision][authority] is gated direction, not activation:
 contract/native-launch prerequisites and a separate go-live order still apply.
 
@@ -138,7 +139,7 @@ person-only trust/grant/host changes stay with the person.
 
 Use focused fake tests first: scope mismatch, stale fence, duplicate intent,
 lost commit/ack, restart after intent, malformed/partial provider pages,
-missing rank, revoked/exhausted grant, unsafe end and changed review head.
+unranked-versus-unreadable rank, revoked/exhausted grant, unsafe end and changed review head.
 Each effect test proves zero extra launch/send/end/arm/rerun admissions.
 Verify native exit/JSON failures propagate rather than becoming success or zero.
 Installed parity, node-loss and beta acceptance belong to separately authorized
