@@ -22,7 +22,7 @@ public sealed partial class FleetList
         {
             state = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             if (!FleetDiscoveryIndex.IsState(state))
-            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending, agents, shell, errored or parked"); }
+            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending, awaitingAnswer, agents, shell, errored or parked"); }
         }
         var content = data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "content";
         return new(known, state, content);
