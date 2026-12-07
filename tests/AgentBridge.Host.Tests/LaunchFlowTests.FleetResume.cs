@@ -25,11 +25,14 @@ public sealed partial class LaunchFlowTests
         Directory.CreateDirectory(profile);
         var credentials = new AgentCredentials(profile, "machine");
         var launcher = Launcher(Config(c => c with { Permissions = LaunchProtocol.Ask, ResumeCount = 0 }), credentials: credentials);
+        var fleet = new List<string>();
+        launcher.FleetTargetStarted += (id, _) => { lock (fleet) { fleet.Add(id); } };
 
         var result = await launcher.ResumeFleetAsync(new ResumeAsk(FleetId, AgentKind.Copilot,
             new RestoreLaunch("copilot", "App", null, null, null, null, null, LaunchProtocol.AllowAll), Coordinator));
 
         Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason + " / " + string.Join(" | ", logged));
+        lock (fleet) { Assert.Equal([FleetId], fleet); }   // Relay A: a fleet resume is a fleet target, as its first launch was
         Assert.Equal(FleetId, result.Session);
         Assert.Equal(["--session-id", FleetId, "--banner", "--allow-all"], Assert.Single(starter.Specs).Arguments);
         var process = source.ProcessOf(FleetId);

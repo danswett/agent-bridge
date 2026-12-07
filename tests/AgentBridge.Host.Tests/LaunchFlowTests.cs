@@ -641,16 +641,16 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         const string Restored = "79797979-7979-4979-8979-797979797979";
         Resumable(Restored, app, "Restored");
         var launcher = Launcher(Config());
-        var (fleet, started) = (new List<(string, Started)>(), new List<Started>());
+        var (fleet, started) = (new List<(string, FleetLaunch)>(), new List<Started>());
         starter.AfterStart = s => { lock (started) { started.Add(s); } };
-        launcher.FleetTargetStarted += (id, s) => { lock (fleet) { fleet.Add((id, s)); } };
+        launcher.FleetTargetStarted += (id, n) => { lock (fleet) { fleet.Add((id, n)); } };
         LaunchRequest Ask() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "API" };
         var ha = await launcher.LaunchAsync(Ask(), "home-assistant");
         var restored = await launcher.ResumeAsync(new ResumeAsk(Restored, AgentKind.Copilot, null, RestoreRecorder.RestorePrincipal));
         var verified = await launcher.LaunchVerificationAsync(Ask(), "device-1");
         var plain = await launcher.LaunchAsync(Ask(), "device-1");
         Assert.All([ha, restored, verified, plain], r => Assert.Equal(LaunchOutcome.Started, r.Outcome));
-        lock (fleet) { Assert.Equal([(ha.Session!, started[0])], fleet); }
+        lock (fleet) { Assert.Equal([(ha.Session!, started[0])], fleet.Select(n => (n.Item1, n.Item2.Process))); }
     }
 
     [Fact]

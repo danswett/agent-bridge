@@ -61,7 +61,7 @@ public static class LiteComposition
         // Only the host raises FleetTargetStarted, from its own launch path; nothing a caller or session sends sets it.
         var fleet = new FleetTargets(id => LiveProcess(source, id), launcher.OwnsFleetTarget);
         launcher.FleetTargetStarted += fleet.Launched;
-        source.Changed += (_, change) => { if (change.Kind == SessionChangeKind.Removed) { fleet.Forget(change.Id); } };
+        source.Changed += (_, change) => { if (change.Kind == SessionChangeKind.Removed) { fleet.Forget(change.Id, change.Revision); } };
         var fleetGate = new FleetTargetGate(fleet, roster ?? (() => null));
         IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings), fleetGate];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
@@ -156,22 +156,29 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
 // Relay A (owner, Nov 20 12:37 PT): sessions this host started for Home Assistant's launch path, a fleet launch or an agent under a grant.
 // In memory only, so a host restart forgets them. An entry is the exact session id and the process LaunchService started for it: only that
 // process at its exact creation time, or one under it (an npm shim's cmd.exe starts the agent), is it. Unreadable refuses and keeps the
-// entry; a known other process ends it. A late note for an older process never replaces a newer one.
+// entry; a known other process ends it. Launches are ordered by LaunchService's generation: only a newer launch replaces an entry. Ended
+// and removed entries stay as a floor (a few bytes per id until the host restarts), so a late note never brings an ended launch back.
 public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Started, Started, bool?> owns)
 {
-    readonly ConcurrentDictionary<string, Started> entries = new(StringComparer.Ordinal);
+    sealed record Entry(Started? Live, long Generation, long Seen, long Removed);
+    readonly ConcurrentDictionary<string, Entry> entries = new(StringComparer.Ordinal);
 
-    public void Launched(string session, Started started) =>
-        entries.AddOrUpdate(session, started, (_, held) => held.StartedAt > started.StartedAt ? held : started);
+    // A note counts only if its session was seen at or after the latest removal, so the session it saw is a relaunch.
+    public void Launched(string session, FleetLaunch note) => entries.AddOrUpdate(session,
+        _ => new(note.Process, note.Generation, note.Seen, 0),
+        (_, held) => note.Generation > held.Generation && note.Seen >= held.Removed ? new(note.Process, note.Generation, note.Seen, held.Removed) : held);
 
-    // A removed session is never a fleet target again, even if a person brings the same id back.
-    public void Forget(string session) => entries.TryRemove(session, out _);
+    // A removal at a source revision ends a launch seen before it; a queued older removal leaves a relaunch seen after it. A person bringing
+    // the same id back makes no note, so it is never a fleet target.
+    public void Forget(string session, long revision) => entries.AddOrUpdate(session,
+        _ => new(null, 0, 0, revision),
+        (_, held) => held with { Live = held.Seen >= revision ? held.Live : null, Removed = Math.Max(held.Removed, revision) });
 
     internal Started? Capture(string session)
     {
-        if (!entries.TryGetValue(session, out var launched)) { return null; }
+        if (!entries.TryGetValue(session, out var held) || held.Live is not { } launched) { return null; }
         var own = live(session) is { StartedAt: { } at } process ? owns(launched, new(process.Id, at)) : null;
-        if (own == false) { entries.TryRemove(KeyValuePair.Create(session, launched)); } // only this entry, never a newer launch's
+        if (own == false) { entries.TryUpdate(session, held with { Live = null }, held); } // only this entry, never a newer launch's
         return own == true ? launched : null;
     }
 }

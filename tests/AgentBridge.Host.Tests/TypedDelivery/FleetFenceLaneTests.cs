@@ -14,7 +14,7 @@ public sealed partial class AgentLiteDeliveryTests
         var (signed, host) = FleetTargetGateTests.Serving(new World());
         var f = new Fixture(); var roster = signed;
         var targets = new FleetTargets(f.ProcessOf, (started, process) => process.StartedAt == started.StartedAt);
-        targets.Launched(Target, new(f.ProcessId, f.ProcessAt));
+        targets.Launched(Target, new(new(f.ProcessId, f.ProcessAt), 1, 0));
         using var lane = Composition(f);
         var deliver = f.Build(composition: lane, fleet: new FleetTargetGate(targets, () => roster));
         Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", sender: host), "hi", default)).Outcome);

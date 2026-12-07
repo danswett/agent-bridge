@@ -203,6 +203,10 @@ public sealed class LaunchServiceOptions
 //     before it asks, so its launch is started only once its window shows it ready.
 //   * Never while agent-ha-bridge is active for this user (G5), and never twice for one request
 //     (OutcomeMemory). One start at a time, so worktrees and Codex's binding cannot race.
+// Relay A: a fleet target's note. Generation orders this host's launches (a process start time does not); Seen is the session
+// source's revision read just before the session was seen present, so a removal at a later revision may have ended it.
+public sealed record FleetLaunch(Started Process, long Generation, long Seen);
+
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
@@ -329,8 +333,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public event Action<string, string>? SessionOwned;
 
     // Relay A: the same moment, only for a session Home Assistant's launch path, a fleet launch or an agent under a grant started (never
-    // a person's app or PWA launch, a restore or a verification launch), with the process the launch started. Raised by this host alone.
-    public event Action<string, Started>? FleetTargetStarted;
+    // a person's app or PWA launch, a restore or a verification launch; a fleet resume is one), with the process the launch started.
+    // Raised by this host alone, only while the session is present.
+    public event Action<string, FleetLaunch>? FleetTargetStarted;
+    long fleetGenerations;
     public bool? OwnsFleetTarget(Started started, Started process) => starter.OwnsExactly(started, process);
 
     // A launch already answered Unconfirmed (its window not seen ready in time) whose window is seen
@@ -1498,7 +1504,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
                         { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal,
-                            FleetTarget = !restoring && (agentPrincipal is not null || principal == "home-assistant") };
+                            FleetTarget = (!restoring || fleetResume) && (agentPrincipal is not null || principal == "home-assistant"),
+                            Generation = Interlocked.Increment(ref fleetGenerations) };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -2006,12 +2013,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && FleetTargetStarted is null)) { return; }
+        // Retried on each pass until the session is seen present; the revision is read first, so a removal after it ends the note.
+        if (p.FleetTarget && p.FleetNoted != id && FleetTargetStarted is { } fleet && source.Revision is var seen && source.Get(id) is not null)
+        {
+            p.FleetNoted = id;
+            try { fleet(id, new(p.Started, p.Generation, seen)); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the fleet-target registry could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
+        }
+        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null)) { return; }
         p.NotedId = id;
         try { SessionStarted?.Invoke(id, p.Launched); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
-        try { if (p.FleetTarget) { FleetTargetStarted?.Invoke(id, p.Started); } }
-        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the fleet-target registry could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionOwned?.Invoke(id, p.Principal); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
     }
@@ -2386,6 +2398,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public LaunchedWith Launched { get; } = launched;
         public Action<string>? AuditRegistered;
         public bool FleetTarget { get; init; }
+        public long Generation { get; init; }
+        public string? FleetNoted;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
         // The question in the last window that could be read, and when: said when following ends (#4742).

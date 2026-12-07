@@ -176,7 +176,7 @@ public sealed partial class AgentLiteDeliveryTests
         var (signed, host) = FleetTargetGateTests.Serving(new World());
         var f = new Fixture(); var roster = signed;
         var targets = new FleetTargets(f.ProcessOf, (started, process) => process.StartedAt == started.StartedAt);
-        targets.Launched(Target, new(f.ProcessId, f.ProcessAt));
+        targets.Launched(Target, new(new(f.ProcessId, f.ProcessAt), 1, 0));
         f.OnWait = _ => { if (change == "dropped") { roster = null; } else if (change == "replaced") { f.ProcessAt = f.ProcessAt.AddTicks(1); } };
         var sent = await f.Build(fleet: new FleetTargetGate(targets, () => roster)).DeliverAsync(Envelope("hi", sender: host), "hi", default);
         Assert.Equal((change == "unchanged", change == "unchanged" ? 1 : 0), (sent.Typed, f.Typed.Count));
