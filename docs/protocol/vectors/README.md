@@ -44,6 +44,7 @@ its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge
 | `agent-envelope.json` | The signed agent-command envelope (#722, [agent-principals §4.3](../../design/agent-principals.md)): a `hostSign` public key, one valid envelope per action, and envelopes a verifier must refuse, each with its refusal code (a case may carry its own `hostSign`). Only the C# library replays this file so far; the PWA and other implementations do not. ECDSA signatures are not deterministic, so `EnvelopeTests.cs` in `tests/AgentBridge.AgentEnvelope.Tests` replays the committed file and rewrites it only with `UPDATE_PROTOCOL_VECTORS=1` |
 | `fleet-registry-signing.json` | Fixed canonical/framed bytes and public-only hostSign signatures, signed-field mutations and refusal cases (#2370). `FleetRecordSigningTests.cs` replays it in C#; host reader #2371 and PWA #2379 consume the same oracle. The old-sequence signature is authentic but stale, not a cryptographic failure |
 | `fleet-metadata-size.json` | Proposed R1 signed-size bounds, regenerated in memory and checked by `FleetMetadataSizeTests.cs`; not admitted wire records. Empty `records`/`knownDifferences` keep generic replayers compatible. The generator is authoritative; update these measured expectations deliberately when it changes. |
+| `registry-fields.json` | Hand-maintained S-N2c fixtures: optional strict UTC-second starts, count-relative totals, ended omission/empty/drop, expiry erasure and offline metadata/replay. `RegistryFieldsVectorTests.cs` replays all sections; the PWA signed reader replays `validation` only. PWA lifecycle/stream integration is follow-up under [2969](https://github.com/danswett/agent-bridge/issues/2969); Apple has no registry harness and remains parked under [1882](https://github.com/danswett/agent-bridge/issues/1882). |
 | `noise-ik-p256.json` | Not records: the channel's Noise IK handshake (#603) with fixed keys (spike S2's), each message and the transport messages after it, byte for byte. `NoiseTests.cs` in `tests/AgentBridge.Transport.Tests` writes it, and `pwa/test/unit/channels.test.mjs` replays it with WebCrypto |
 | `session-patches.json` | The recorded sessions in `tests/fixtures` as a subscriber that asked for patches is sent them: the snapshot's upsert, then each `session.patch` with the session the client must then hold |
 | `role-claim.json` | Not records: a role holder claim's canonical bytes, signing input and refusal codes ([role-ids.md](../../design/role-ids.md), slice 1). `RoleClaimVectorTests.cs` replays it. |
@@ -93,6 +94,12 @@ host channel records. Their JSON examples do not expose `ReplyRequest.Sender` on
 It also covers the dormant remote-config parser results in `manage.json`, not their signed
 wire arguments: `unset` omits the parsed nullable `value`, while signed arguments require an
 explicit `operation`. No receiver or PWA controls are enabled.
+
+`delivery.json` also covers the local `RelayMessageCorrelation` and typed receipt helpers
+([S1](../../design/relay-store-and-forward-slices.md)). These are parsed results, not
+the `message-result` wire shape. The abstract `RelayMessageReceipt` uses a concrete
+test-only replay carrier; production serialization is unchanged. The PWA does not yet
+consume these helpers and lists that disposition in its replay table.
 
 `knownDifferences` lists each place where an implementation does not yet do what a vector says,
 with the issue that decides which side moves:

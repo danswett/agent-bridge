@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
@@ -16,14 +17,167 @@ public sealed class FleetLaunchCommandsTests
         "--name", Input.Name, "--workspace", "repo", "--agent", "claude"];
     static FleetLaunchReceipt Receipt(bool registered) => new(Request, Grant, 1,
         new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", registered, new(1, 2, 1), new(3, 10, 6));
+    static MemoryStream PromptStream(string prompt, bool bom = false) =>
+        new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
     static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
-        Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "")
+        Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input));
+        var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input),
+            openPromptFile, standardInput);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone(), error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task Prompt_file_or_stdin_sends_the_whole_text_at_the_utf8_limit(bool file, bool multibyte, bool bom)
+    {
+        var prompt = multibyte ? new string('\u00e9', 8192) : new string('a', 16384);
+        Assert.Equal(16384, Encoding.UTF8.GetByteCount(prompt));
+        var opened = 0;
+        var launches = 0;
+        var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(Input with { Prompt = prompt }, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        }, input: "must not use console decoding", openPromptFile: path =>
+        {
+            opened++;
+            Assert.Equal("fixture.txt", path);
+            return PromptStream(prompt, bom);
+        }, standardInput: () => PromptStream(prompt, bom));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+        Assert.Equal(file ? 1 : 0, opened);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task Prompt_input_one_utf8_byte_over_the_limit_refuses_before_any_host_call(bool file, bool multibyte, bool bom)
+    {
+        var prompt = (multibyte ? new string('\u00e9', 8192) : new string('a', 16384)) + "b";
+        Assert.Equal(16385, Encoding.UTF8.GetByteCount(prompt));
+        var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"],
+            (_, _) => throw new Exception("must not connect"), input: "must not use console decoding",
+            openPromptFile: _ => PromptStream(prompt, bom),
+            standardInput: () => PromptStream(prompt, bom));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        Assert.Contains("stage=arguments reason=bad-argument", result.Error);
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("--prompt", "inline")]
+    [InlineData("--json", "-")]
+    [InlineData("--prompt-file", "-")]
+    public async Task Conflicting_prompt_sources_refuse_before_reading_or_connecting(string flag, string value)
+    {
+        string[] args = [.. flag == "--json" ? ["fleet", "launch"] : Flags, "--prompt-file", "fixture.txt", flag, value];
+        var result = await Run(args,
+            (_, _) => throw new Exception("must not connect"),
+            openPromptFile: _ => throw new Exception("must not open"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("\0")]
+    public async Task Invalid_prompt_paths_refuse_without_opening_the_file(string path)
+    {
+        var result = await Run([.. Flags, "--prompt-file", path],
+            (_, _) => throw new Exception("must not connect"),
+            openPromptFile: _ => throw new Exception("must not open"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Prompt_file_or_stdin_preserves_line_breaks_and_supplementary_characters(bool file)
+    {
+        const string prompt = "first line\r\nsecond line\t\U0001f600";
+        var launches = 0;
+        var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(prompt, Assert.IsType<FleetLaunchInput>(data).Prompt);
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        }, input: "must not use console decoding", openPromptFile: _ => PromptStream(prompt),
+            standardInput: () => PromptStream(prompt));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("builder")]
+    public async Task The_end_when_idle_switch_is_sent_as_true_in_the_launch_input(string? role)
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run([.. Flags, .. role is null ? [] : new[] { "--display-role", role }, "--end-when-idle"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(Input with { DisplayRole = role, EndWhenIdle = true }, sent);
+    }
+
+    [Theory]
+    [InlineData("--display-role lead")]
+    [InlineData("--end-when-idle")]
+    public async Task End_when_idle_for_a_lead_or_given_twice_refuses_without_contacting_the_host(string extra)
+    {
+        var result = await Run([.. Flags, "--end-when-idle", .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Invalid_utf8_prompt_input_refuses_without_contacting_the_host(bool file, bool bom)
+    {
+        byte[] bytes = [.. bom ? Encoding.UTF8.GetPreamble() : [], 0xff];
+        var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"],
+            (_, _) => throw new Exception("must not connect"),
+            openPromptFile: _ => new MemoryStream(bytes), standardInput: () => new MemoryStream(bytes));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
     }
 
     [Theory]
