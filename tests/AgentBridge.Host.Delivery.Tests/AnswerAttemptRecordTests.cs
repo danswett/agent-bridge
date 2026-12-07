@@ -23,6 +23,7 @@ public sealed class AnswerAttemptRecordTests
     [InlineData("unconfirmed", AnswerOutcome.Unconfirmed)]
     [InlineData("approval", AnswerOutcome.Refused)]
     [InlineData("approval-screen", AnswerOutcome.Refused)]
+    [InlineData("record-log-fails", AnswerOutcome.Delivered)]
     public async Task Each_new_answer_attempt_writes_one_content_free_allow_listed_record(string stop, AnswerOutcome outcome)
     {
         using var f = new Fixture();
@@ -51,6 +52,12 @@ public sealed class AnswerAttemptRecordTests
         await source.RefreshAsync();
         var injector = new Replay(events, stop == "screen", stop != "unconfirmed");
         var logged = new List<string>();
+        // A record that cannot be written must not turn an answer already typed into a failure.
+        void Log(string s)
+        {
+            logged.Add(s);
+            if (stop == "record-log-fails" && s.StartsWith("{\"schema\":\"delivery-record/v1\"", StringComparison.Ordinal)) { throw new IOException("log"); }
+        }
         var service = new AnswerService(source, f.Processes, injector, injector, injector, new AnswerOptions
         {
             CopilotHome = f.CopilotHome,
@@ -61,7 +68,7 @@ public sealed class AnswerAttemptRecordTests
             ConfirmTimeout = TimeSpan.FromMilliseconds(10),
             CopilotRemoteApproval = stop != "approval",
             HostVersion = "0.1.7",
-        }, logged.Add);
+        }, Log);
         if (stop == "closed") { Fixture.Append(events, Copilot.ToolDone("q1", 4)); await source.RefreshAsync(); }
         var answer = CopilotPlannerTests.Answer(new Dictionary<string, string> { [FieldName] = Canary }) with { Id = Id, Question = stop == "another" ? "q0" : "q1" };
         if (approval)

@@ -565,9 +565,15 @@ public sealed class AnswerService : ISessionAnswerer
         finally
         {
             CopilotAnswerTrace.Current.Value = previous;
-            var digest = SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + request.Id));
-            var keyed = ledger.Keyed(digest);
-            log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result, options.HostVersion));
+            // A throw here would replace the outcome of an answer already typed; the record is
+            // only diagnostics, so its failure is dropped rather than reported as the delivery's.
+            try
+            {
+                var digest = SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + request.Id));
+                var keyed = ledger.Keyed(digest);
+                log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result, options.HostVersion));
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
         }
     }
 

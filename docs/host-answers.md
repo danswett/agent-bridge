@@ -484,6 +484,7 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     whole or asked afresh; other outcomes use fixed
     `answer.<outcome>` keys, and delivered attempts have no refusal reason. This adds no
     persistence, upload, client send id or reply recording; those remain separate slices.
+    A record that cannot be written is dropped; it never changes the answer's outcome.
   * It fails closed: such an answer is not typed at all into a screen the host cannot
     read, nor words made only of spaces and line-drawing characters, which leave nothing to
     look for (`refused`, nothing typed); and a field or words that do not show, or a screen
