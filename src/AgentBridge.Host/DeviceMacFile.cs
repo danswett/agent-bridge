@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -37,7 +38,7 @@ internal static class DeviceMacFile
         finally { CryptographicOperations.ZeroMemory(shared); if (derived is not null) { CryptographicOperations.ZeroMemory(derived); } }
     }
 
-    internal static void Write(string path, byte[] bytes, Action<string> log)
+    internal static void Write(string path, byte[] bytes, Action<string> log, bool writeThrough = false)
     {
         PrivateFolder.Ensure(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -48,7 +49,9 @@ internal static class DeviceMacFile
                 if (OperatingSystem.IsWindows()) { AgentAuditLog.NarrowFileWindows(temp); }
                 stream.Write(bytes); stream.Flush(true);
             }
-            File.Move(temp, path, overwrite: true);
+            // File.Move can return before an overwriting rename is on disk; Windows write-through waits for it.
+            if (!writeThrough || !OperatingSystem.IsWindows()) { File.Move(temp, path, overwrite: true); }
+            else if (!MoveFileEx(temp, path, 0x9)) { throw new IOException("write-through replace failed", Marshal.GetHRForLastWin32Error()); } // REPLACE_EXISTING | WRITE_THROUGH
         }
         finally
         {
@@ -56,4 +59,6 @@ internal static class DeviceMacFile
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log("authenticated store temporary file could not be removed"); }
         }
     }
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string from, string to, int flags);
 }

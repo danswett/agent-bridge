@@ -17,7 +17,8 @@ namespace AgentBridge.App.Core;
 //   goes quiet installs anyway after WaitAtMost (and ReturnGrace after the machine last stopped
 //   refusing), over a turn running, but never while a question waits or whether one does cannot
 //   be told: the update stops the host, and the question must not be stranded (Product's rule).
-//   It says "Needs you" instead.
+//   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
+//   as the host's heal (HealHostAsync); a person's press is never held by the window.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
 // (ObservedUpdater.HoldAfter), and never ends the app. A release that has waited longer than
@@ -433,7 +434,7 @@ public sealed class AutoUpdater
 
     string? Skipping(DateTimeOffset now) =>
         BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ForcedAt(now) && BackstopHeld() == QuestionWaits ? QuestionLine : null;
+            && now >= ForcedAt(now) && InUpdateWindow(now) && BackstopHeld() == QuestionWaits ? QuestionLine : null;
 
     string Busyness()
     {
@@ -442,8 +443,9 @@ public sealed class AutoUpdater
             return Idle ? $"no session has been busy for {IdleFor.TotalMinutes:0} minutes yet"
                 : "a session on this machine has a turn running or a question waiting";
         }
-        // Install between turns: the gap settling, or the backstop's time.
+        // Install between turns: the update window, the gap settling, or the backstop's time.
         var now = time.GetUtcNow();
+        if (!InUpdateWindow(now)) { return Window.Held ? "updates are held on this machine; it waits for your press" : $"it waits for the update window {Window.Label}"; }
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
         var at = ForcedAt(now);
@@ -454,6 +456,12 @@ public sealed class AutoUpdater
 
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
+
+    // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
+    // turns (its gap and its backstop) and the host's heal, goes only inside it; outside it a ready release waits and the
+    // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
+    InstallWindow Window => InstallWindow.Of(prefs());
+    bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
 
     // When the backstop may install over a turn running: WaitAtMost from WaitFrom, and no sooner
     // than ReturnGrace after the machine last stopped refusing it.
@@ -511,7 +519,7 @@ public sealed class AutoUpdater
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
             // Install between turns: only the backstop held by a question (or not knowing) keeps
             // it; until then it installs at the first gap, or at ForcedAt.
-            if (BetweenTurns) { return now >= ForcedAt(now) ? BackstopHeld() : null; }
+            if (BetweenTurns) { return now >= ForcedAt(now) && InUpdateWindow(now) ? BackstopHeld() : null; }
             return WaitsForRestart;
         }
         // Not offered: a newer release found since, whose download keeps failing, is the reason,
@@ -604,7 +612,8 @@ public sealed class AutoUpdater
             field = null;
         }
         Keep();
-        log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}");
+        log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
+            + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
         Remember(outcome, reason, to, request, now ? code : null, step);
     }
 
@@ -706,7 +715,7 @@ public sealed class AutoUpdater
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
         // Install between turns governs only what installs unasked.
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
-        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked) { return null; }
+        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
         if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
         if (idleSince is not null) { Arm(now); }
@@ -830,6 +839,8 @@ public sealed class AutoUpdater
             if (Pending is not null || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
             // "Download updates automatically" off: nothing happens unasked, and this is unasked.
             if (!prefs().AutoUpdate) { return; }
+            // Unasked, so only inside the update window (#4468), as an install between turns.
+            if (!InUpdateWindow(now)) { return; }
             if (updater.InstalledVersion is not { } app || host.State != LinkState.Connected || host.Status?.Version is not { } running) { return; }
             if (healApp != app) { (healApp, healSentFor, healSentAt, healLast, healFailures, healSaid) = (app, null, null, null, 0, false); }
             var identity = UpdateVersions.Identity(app);
@@ -927,7 +938,8 @@ public sealed class AutoUpdater
                 // CheckEvery more.
                 if (checkDue) { (checksHeldUntil, checksHeld, lastCheckAt, lastCheckFailed) = (null, null, null, null); }
             }
-            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery); }
+            // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
+            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
             if (checkNow || checkDue)
             {
                 checkNow = false;
@@ -1037,6 +1049,10 @@ public sealed class AutoUpdater
             if (installing || manager.UpdateUnderWay || Interlocked.Exchange(ref claimed, 1) == 1) { return; }
             try
             {
+                // From here no check or download replaces the package: a check under way finishes first, and if it
+                // did replace it the install is not begun, as before (Stale), then the newer one is offered.
+                using var applying = await updater.ApplyingAsync();
+                if (Stale()) { return; }
                 if (goNow is not null) { await DepartAsync(because); }
                 else { await InstallAsync(because, (go, false)); }
             }
@@ -1062,9 +1078,14 @@ public sealed class AutoUpdater
         string? found;
         try
         {
+            // Retry the known download without making it depend on another feed check.
+            if (install is not null && updater.RetryAt is not null && updater.Found is { } retry)
+            {
+                found = retry;
+            }
             // A check a moment ago answers: its release, or its failure, unless one from Settings
             // has succeeded since.
-            if (lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
+            else if (lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at)) { throw new InvalidOperationException(failed); }
                 found = updater.Found;
@@ -1090,7 +1111,7 @@ public sealed class AutoUpdater
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }
-            // Not again for a while after it failed, from here or Settings (ObservedUpdater).
+            // An explicit Install retries once; Checks and background work keep the download hold.
             if (found is not null && updater.Ready != found) { await DownloadAsync(check, install); }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -1121,7 +1142,7 @@ public sealed class AutoUpdater
     async Task DownloadAsync(string? check, string? install)
     {
         var to = updater.Found;
-        try { await updater.DownloadAsync(_ => { }); }
+        try { await updater.DownloadAsync(_ => { }, retryNow: install is not null); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
@@ -1219,7 +1240,7 @@ public sealed class AutoUpdater
         if (why is not null && (why != lastWhyNot || saidAt is not { } said || now - said >= SayAgainAfter))
         {
             var link = why == HostGone ? $" (the app's link to it: {host.State}{(host.StateDetail is { } d ? $", {d}" : "")})" : "";
-            log($"auto-update: not installing updates: {why}{link}");
+            log($"auto-update: not installing updates: {why}{link} (reason={RefusalCode(why)})");
             saidAt = now;
         }
         // The machine no longer refusing: ReturnGrace before the backstop (ForcedAt).
@@ -1356,6 +1377,38 @@ public sealed class AutoUpdater
     // person chose not to; otherwise why it did not install, still on this version, host back.
     public async Task<string?> RestartToUpdateAsync(Func<string, Task<bool>>? confirm = null)
     {
+        log("auto-update: manual Restart to update requested");
+        try
+        {
+            var why = await RestartToUpdateCoreAsync(confirm);
+            if (why is not null) { LogManualRefusal(why); }
+            return why;
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            log($"auto-update: manual Restart to update failed reason=exception: {e.Message}");
+            throw;
+        }
+    }
+
+    internal void LogManualRefusal(string why) =>
+        log($"auto-update: manual Restart to update refused reason={RefusalCode(why)}: {why}");
+
+    static string RefusalCode(string why) => why switch
+    {
+        NotNow => ManageReason.Cancelled,
+        NotInstalled or DevelopmentCopy or HostGone or SessionsUnread => ManageReason.Unavailable,
+        SwitchedOff => ManageReason.Disabled,
+        PolicyHold => UpdateCode.PolicyUnreadable,
+        _ when why.Contains("already being installed", StringComparison.Ordinal) => ManageReason.Busy,
+        _ when why.StartsWith("no update has been downloaded", StringComparison.Ordinal) => "not-downloaded",
+        _ when why.StartsWith("bridge profile ", StringComparison.Ordinal) => UpdateCode.OtherProfile,
+        _ when why.StartsWith("the update downloaded", StringComparison.Ordinal) => UpdateCode.ReleaseChanged,
+        _ => "install-refused",
+    };
+
+    async Task<string?> RestartToUpdateCoreAsync(Func<string, Task<bool>>? confirm)
+    {
         if (updater.InstalledVersion is null) { return NotInstalled; }
         // One install at a time, this one or a device's from the tick: the loser must neither
         // clear the winner's flag nor answer its press (HostManager refuses it only once stopping).
@@ -1370,6 +1423,8 @@ public sealed class AutoUpdater
             await work.WaitAsync();
             held = true;
             if (installing || manager.UpdateUnderWay) { return "an update is already being installed"; }
+            // The release chosen below is the one applied: a newer one found meanwhile waits until this has ended.
+            using var applying = await updater.ApplyingAsync();
             SourceMoved();
             // Downloaded by Settings since the last tick: that is the one to install.
             if (updater.Ready is { } downloaded && downloaded != Pending)
@@ -1563,7 +1618,6 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (local && host.State == LinkState.Connected) { await manager.WaitForUsageProbesAsync(); }
                 if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
@@ -1586,6 +1640,7 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
+            if (local) { log("auto-update: abandoning usage probes for the manual install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
             // runs after the stop's waits, right before the handoff (#2884 review).
             await manager.StopAndApplyAsync(() =>
@@ -1601,7 +1656,7 @@ public sealed class AutoUpdater
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -1634,7 +1689,11 @@ public sealed class AutoUpdater
         catch (InstallRefusedException e)
         {
             installing = false;
-            if (e.Hold) { HoldOver(); Changed(); return NotNow; }
+            if (e.Hold)
+            {
+                log($"auto-update: deferring {to} reason=not-quiet: the install conditions changed before handoff");
+                HoldOver(); Changed(); return NotNow;
+            }
             if (request is null) { Refused(e.Message); }
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
             HoldOver(); Changed(); return e.Message;
@@ -1668,7 +1727,7 @@ public sealed class AutoUpdater
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException(NotNow); }
+            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
         }
 

@@ -39,6 +39,8 @@ Several agent sessions often work here at once.
   git -C <primary clone> worktree add -b <branch> <worktrees root>/agent-bridge-<slug> origin/main
   ```
 - Stage only the files you changed. Never `git add -A` and never `git stash`. Never touch a branch or worktree you did not create.
+- Never put the owner's name or email in a git identity or any command (no `git -c user.email` or `user.name`, no `--author`). Git identity is already configured on the host: use a plain `git commit`. A personal identity in a command trips a hidden privacy prompt that stalls the session.
+- Follow the [build conventions](docs/contributor-workflow.md#build-conventions): native first, plain main-merge carries, no latched retries, exact-head fix packets.
 - Remove a worktree you created, by name, once its PR is merged (`git worktree remove`, without `--force`). Never sweep a shared worktree root.
 - Agent commits end with the trailers `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` and `Copilot-Session: <your session id>`.
 
@@ -52,13 +54,13 @@ supersedes older guidance: 400 WHOLE lines in both repos, Quality-only PR custod
 and arming, guarded evidence, optional bots and protected held work.
 The [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
 is the sole standing decision/exception register, not a second register here.
-One designated Engineering writer proposes AGENTS changes through normal PRs,
-never direct-main agent edits. [Rule 17](docs/contributor-workflow.md#staged-rule-17)
+AGENTS changes, including explicitly Chief-assigned scoped corrections, go through
+a designated Engineering writer and normal PRs, never direct-main agent edits. [Rule 17](docs/contributor-workflow.md#staged-rule-17)
 is adopted policy, but has **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**.
 
 1. Prepare unpublished work from fresh `origin/main`; it may rebase, with affected validation repeated. Never rebase or force-push a published head: refresh it with a plain main-merge or child commit.
 2. Send scope, exact head and verification to Quality; Quality opens the PR and edits its body.
-3. Copilot and Codex reviews are optional extras: do not request them, wait for them, or depend on them. Wait for green CI on the final head and the independent-review receipts (rules 4 and 5); the receipts are the gate. If a bot does leave comments, fix the substantive ones or reply with a reasoned disposition. Threads left only by the Copilot or Codex bots can be resolved with `quality/resolve-bot-threads.ps1` once the receipts are on the head ([docs/contributor-workflow.md](docs/contributor-workflow.md#resolving-bot-only-threads)).
+3. Copilot and Codex reviews are optional extras: do not request them, wait for them, or depend on them. Wait for green CI on the final head and the independent-review receipts (rules 4 and 5); the receipts are the gate. If a bot does leave comments, fix the substantive ones or reply with a reasoned disposition. Threads left only by the Copilot or Codex bots can be resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>` once the receipts are on the head ([docs/contributor-workflow.md](docs/contributor-workflow.md#resolving-bot-only-threads)).
 4. **Merge policy; reader enforcement is STALE.** The current evaluator/config can accept one independent receipt plus completed Copilot instead of the required second family; green does not prove compliance.
    **Before arming or permitting merge, Quality MUST manually verify** authorized posters and that each reader posted its own receipt and status (owner decision 2026-11-21, option A; Quality spot-checks, it no longer posts them); actual approved model/effort (or approved retained continuity); successful receipts backed by linked CLEAN review verdicts explicitly naming the PR's current full head SHA; reviewer independence/non-authorship; and completed required whole/security reads. Ordinary PRs need one required independent receipt (new single reads: `gpt-6.1-sol`); sensitive/two-family heads need BOTH independent, distinct-family receipts. Copilot NEVER counts. Missing proof holds the PR.
    **Required gates, not a claim of complete automated reader enforcement:** GitHub's main ruleset ([quality/ruleset-main.json](quality/ruleset-main.json)) requires `quality-gate` green, the `merge-rule` status green, 0 unresolved threads, squash only, and no conflicts. Main's copy of `.github/workflows/merge-rule.yml` posts `merge-rule` on each head from [quality/merge-rule.yml](quality/merge-rule.yml). Required policy: main is green (the latest finished push run of `ci.yml` on main passed, judged again each time one finishes), not a draft, no `hold` or `do-not-merge` label, an independent review's receipt on the head (`independent-review`; always required: a Copilot review is not needed and never replaces an independent receipt or reader family), CodeQL green on the head, every other check and status on the head passed (success, skipped or neutral; not only `quality-gate`), and for a sensitive change (rule 5) a second independent receipt, `independent-review-2`, on the same head from a reviewer of another model family (each receipt names its verified model; a `docs/status.md` row alone needs only the first). While main is red, nothing merges but its fix: a fix-forward PR asks Quality for the `fixes-main` label (adding labels takes triage rights), which exempts it from "main is green" and nothing else. Its description names what's missing; `dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule --pr <n>` shows the evaluator's verdict without posting anything, not proof of the manual reader checks above; run it from a freshly fetched `origin/main` checkout (`git fetch origin`, then `git switch --detach origin/main` in a worktree kept for it), never the PR's worktree, whose own evaluator and rules would judge it (the tool prints the commit they came from and refuses anything but `origin/main`'s). A CodeQL run that ended `skipped` (a PR opened seconds before `ready_for_review`) fails closed until CodeQL runs again: `gh workflow run codeql.yml --ref <branch>`, or close and reopen the PR. To keep a PR from merging whatever else it has, add the `hold` label (`gh pr edit <n> --add-label hold`). Since 2026-11-08 (owner decision) the receipts are the default gate: Copilot and Codex reviews are optional extras, and no `copilot-waived` label is needed (it is still accepted and changes nothing). A failed `independent-review` or `independent-review-2` blocks.
@@ -104,7 +106,9 @@ Keep iterative PRs draft (fast CI only); submit readiness to Quality. Never push
 
 Every merge to `main` whose CI builds the app (any change the app's jobs select) publishes a
 release-build pre-release of the Windows app
-(`v0.1.<run>`, Velopack, with deltas), and installed apps download it in the background and
+(`v0.1.<run>`, Velopack, with deltas), at least 15 minutes after the previous release (owner
+decision: a run inside that is deferred, never dropped; a critical fix may skip it by Quality's
+dispatch; docs/app-windows.md, "Spacing"), and installed apps download it in the background and
 install it when the person chooses Restart to update (#516). A red `main` CI therefore blocks
 publishing: fix it quickly. PR builds are dev
 builds, and guard G6 limits their HA connector to a disposable HA.
@@ -112,8 +116,8 @@ builds, and guard G6 limits their HA connector to a disposable HA.
 ## Relay deploys
 
 - `relay.yml` deploys to staging and smoke-tests it.
-- Production is a separate job whose required reviewer is the owner's account. The owner typed "Deploying never needs me" (Nov 23). The conditions are Chief S17's wording as relayed, not the owner's: SRE approves it through the per-command danswett route, after the normal gates (merged on main through Quality, staging deploy and smoke green, only the newest run, a health check after, the runbook rollback if bad, report to Chief). Not covered: enforce flags, kill switches, repository settings or variables, credentials ([docs/relay-deploy.md](docs/relay-deploy.md#who-approves-a-production-deploy)).
-- An older run waiting at the production gate blocks newer ones (concurrency group `relay-production`), so cancel superseded runs.
+- Production automatically follows successful staging smoke on `main`; no per-deploy person approval is required (owner decision Dec 1, 2026, 10:51 PT; required reviewer removed). Production smoke failure restores the validated previously ready digest and smoke-tests recovery while leaving the run failed ([docs/relay-deploy.md](docs/relay-deploy.md#who-approves-a-production-deploy)). Quality's merge gates remain; this grants no enforce-flag, kill-switch, repository-setting, variable or credential changes.
+- Production deploy and recovery share the `relay-production` lock without cancelling an active rollout. Manual `workflow_dispatch` with `rollback_to` remains available.
 - Infrastructure changes go through `infra/deploy.ps1` (staging), then `-Production` with `-ProductionImage <running digest>` to keep the current image ([docs/relay-deploy.md](docs/relay-deploy.md)).
 
 ## Guards you will meet
