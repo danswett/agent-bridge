@@ -148,7 +148,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
@@ -301,29 +301,31 @@ jobs:
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
-          # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
+          # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
           JOBS: product ha-integration app app-installer light
         run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
+          $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
+          $compare = @(if ($ring -gt 1) { '--compare-ring1' })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            dotnet $tool plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -MainPush -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -Jobs $jobs
+            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
+            dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
+          if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
   runner-pool:
     name: runner pool
@@ -368,21 +370,54 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           $shards = @()
+          $counts = @{}
+          $reason = 'runner inventory unavailable'
           try {
             $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
-            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
-            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
-            $idle = @($pages.runners | Where-Object {
-              $labels = @($_.labels.name)
-              $_.status -eq 'online' -and $_.busy -eq $false -and
-                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
-            })
+            foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
+              $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
+              $counts[$pool] = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and $_.busy -eq $false -and
+                  @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+              }).Count
+            }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+            $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
-            $shards = @($eligible | Select-Object -First $idle.Count)
+            $shards = @($eligible | Select-Object -First $counts[$pool])
+            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "reason=$reason" >> $env:GITHUB_OUTPUT
           $global:LASTEXITCODE = 0
+      - name: Runner pool summary
+        id: pool-summary
+        if: always()
+        shell: pwsh
+        env:
+          POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
+          SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+          CREDENTIALS: ${{ steps.pool-credentials.outcome }}
+          KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
+          TOKEN: ${{ steps.pool-token.outcome }}
+          INVENTORY: ${{ steps.runner-pool.outcome }}
+          MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
+          PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+          REASON: ${{ steps.runner-pool.outputs.reason }}
+        run: |
+          $main = $pr = 'unknown'
+          $reason = if ($env:POOLS_ENABLED -ne 'true') { 'runner pools disabled (legacy routing)' }
+            elseif ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+            elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for reserved pools' }
+            elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+            elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+            elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
+            else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
+          "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
 
   product:
     name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})

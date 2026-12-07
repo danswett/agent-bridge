@@ -8,6 +8,7 @@ internal sealed class FleetSessionIndex
 {
     static readonly ConditionalWeakTable<ImmutableList<FleetSession>, FleetSessionIndex> cache = new();
     readonly Dictionary<string, List<FleetSession>> rows = new(StringComparer.Ordinal);
+    readonly FleetNameIndex<FleetSession> names = new();
 
     FleetSessionIndex(IReadOnlyList<FleetSession> sessions)
     {
@@ -15,6 +16,7 @@ internal sealed class FleetSessionIndex
         {
             Add(session.Node, session);
             if (FleetSessionId.ForNode(session.SessionId, session.Node) is { } uuid) { Add(uuid, session); }
+            if (session.Name?.Trim() is { Length: > 0 } name) { names.Add(name, session); }
         }
     }
 
@@ -46,4 +48,7 @@ internal sealed class FleetSessionIndex
 
     public static IEnumerable<FleetSession> Find(IReadOnlyList<FleetSession> sessions, string id) =>
         Get(sessions).Find(id);
+
+    public static IEnumerable<FleetSession> FindName(IReadOnlyList<FleetSession> sessions, string name) =>
+        Get(sessions).names.Find(name);
 }
