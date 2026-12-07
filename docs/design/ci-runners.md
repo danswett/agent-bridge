@@ -80,6 +80,6 @@ Exit 0 means complete evidence without breaches, 1 a breach, 2 incomplete eviden
 
 This is the first reporting slice of
 [5531](https://github.com/danswett/agent-bridge/issues/5531).
-Read-only collection, complete pagination/attempt provenance and a source of
-historical hosted-capacity attestations remain follow-up work; this command does
-not infer those facts or claim live qualification.
+[Read-only collection](ci-queue-collection.md) adds complete pagination and attempt
+provenance. Historical hosted-capacity attestations remain explicit caller-supplied
+evidence; neither mode infers them or claims live qualification.
