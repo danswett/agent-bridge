@@ -3,6 +3,7 @@ using System.Text.Json;
 namespace AgentBridge.Quality.Tests;
 
 // #2741: before an agent ends a session an agent started, an open pull request on the session's branch refuses the end.
+[Trait("Category", "Process")]
 public sealed class EndCheckCommandTests : GitRepoTestBase
 {
     sealed class FakeGitHub(Func<IReadOnlyDictionary<string, object>, string>? answer = null) : IGitHub
