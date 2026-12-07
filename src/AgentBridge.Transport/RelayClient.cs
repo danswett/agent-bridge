@@ -52,7 +52,7 @@ public sealed class RelayRefusedException(WebSocketCloseStatus? status, string? 
 
 // One device's connection to the relay: sign in to it, prove the device key, then send
 // and receive opaque frames addressed by device id.
-public sealed class RelayClient : IAsyncDisposable
+public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 {
     readonly ClientWebSocket ws;
     readonly SemaphoreSlim sendLock = new(1, 1);
@@ -427,6 +427,12 @@ public sealed class RelayClient : IAsyncDisposable
     // Test use: control frames this client has no case for, such as the session registry's.
     internal event Action<JsonElement>? Unhandled;
 
+    // Store-and-forward replies for RelayMessageConnection (X0), which sends only message-* controls.
+    event Action<JsonElement>? messageControl;
+    event Action<JsonElement>? IRelayMessageSocket.MessageControl { add => messageControl += value; remove => messageControl -= value; }
+    // Relaxed escaping keeps base64 '+' one byte, so a full capsule stays within Wire.MaxFrame.
+    Task IRelayMessageSocket.SendMessageControlAsync(object control, CancellationToken ct) => SendTextAsync(control, ct, RegistryJson);
+
     // Test use: send raw bytes the relay must refuse.
     internal async Task SendRawAsync(byte[] data, WebSocketMessageType type)
     {
@@ -531,6 +537,7 @@ public sealed class RelayClient : IAsyncDisposable
                             registryStream.ApplyChanged(j);
                             Unhandled?.Invoke(j.Clone());
                             break;
+                        case "message-result" or "message-deliver": messageControl?.Invoke(j.Clone()); break;
                         default: Unhandled?.Invoke(j.Clone()); break;
                     }
                 }

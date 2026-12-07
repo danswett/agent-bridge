@@ -174,6 +174,7 @@ public sealed class PowerShellRatchetCommandTests
     }
 }
 
+[Trait("Category", "Process")]
 public sealed class PowerShellRatchetIndexTests : GitRepoTestBase
 {
     [Theory]
