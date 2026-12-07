@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
@@ -140,6 +142,49 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         Assert.False(result.Completed);
         Assert.Equal(original, File.ReadAllBytes(Config));
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Backup_is_private_before_commit_and_rejects_an_existing_public_copy(bool existing)
+    {
+        Write("{\"mcpServers\":{\"personal\":{\"env\":{\"secret\":\"fixture-only\"}}}}");
+        var directory = new DirectoryInfo(Path.GetDirectoryName(Config)!);
+        if (OperatingSystem.IsWindows())
+        {
+            var acl = directory.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                FileSystemRights.ReadAndExecute, InheritanceFlags.ObjectInherit | InheritanceFlags.ContainerInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            directory.SetAccessControl(acl);
+            AgentAuditLog.NarrowFileWindows(Config);
+        }
+        else { File.SetUnixFileMode(Config, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+        var original = File.ReadAllBytes(Config);
+        var backup = Config + ".slipgates-" + MigrationRecord.Hash(original) + ".bak";
+        if (existing)
+        {
+            File.WriteAllBytes(backup, original);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(backup, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+            Assert.False(DeviceMacFile.IsPrivate(backup));
+            Assert.Throws<InvalidOperationException>(() => CopilotMcpRegistration.Plan(directory.FullName, Profile, Source, true).Apply());
+            Assert.Equal(original, File.ReadAllBytes(Config));
+            Assert.False(File.Exists(Path.Combine(directory.FullName, "agent-bridge-mcp.json")));
+            return;
+        }
+        try
+        {
+            DurableFile.BeforeCommit.Value = path =>
+            {
+                if (path == backup || path == Config) Assert.True(DeviceMacFile.IsPrivate(Assert.Single(directory.GetFiles(".*.tmp")).FullName));
+            };
+            CopilotMcpRegistration.Plan(directory.FullName, Profile, Source, true).Apply();
+        }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        Assert.True(DeviceMacFile.IsPrivate(backup));
+        Assert.True(DeviceMacFile.IsPrivate(Config));
+        Assert.Equal(original, File.ReadAllBytes(backup));
     }
 
     [Theory]

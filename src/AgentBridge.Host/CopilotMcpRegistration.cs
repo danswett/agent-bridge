@@ -1,5 +1,8 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Migration;
 using AgentBridge.Protocol;
 
@@ -108,7 +111,9 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             using var final = Parse(after);
             if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8) && new FileInfo(path).LinkTarget is null) after = null;
         }
-        return new(path, before, after, ownerPath, ownerBefore, ownerAfter, ownerFinal, install && legacy != null);
+        var plan = new CopilotMcpRegistration(path, before, after, ownerPath, ownerBefore, ownerAfter, ownerFinal, install && legacy != null);
+        if (install && plan.Changed && before != null && File.Exists(plan.BackupPath)) Save(plan.BackupPath, before, before, privateFile: true);
+        return plan;
     }
 
     bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
@@ -128,7 +133,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             var backup = BackupPath;
             if (new FileInfo(backup).LinkTarget is not null)
                 throw new InvalidOperationException("Copilot MCP backup is a file link; no changes made.");
-            Save(backup, Read(backup) == null ? null : Before, Before);
+            Save(backup, Read(backup) == null ? null : Before, Before, privateFile: true);
         }
         if (OwnerAfter != null) Save(OwnerPath, OwnerBefore, OwnerAfter);
         if (OwnerBefore != null || OwnerAfter != null) Save(Path, Before, After);
@@ -136,8 +141,21 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         if (OwnerAfter == null) Save(OwnerPath, OwnerBefore, null);
         Describe(output);
     }
-    static void Save(string path, byte[]? before, byte[]? after)
+    static FileStream CreatePrivate(string path)
     {
+        if (!OperatingSystem.IsWindows()) return PrivateFolder.CreateNew(path);
+        // Establish protection at creation, before writing any unrelated MCP credentials.
+        var me = WindowsIdentity.GetCurrent().User!;
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.SetOwner(me);
+        security.AddAccessRule(new FileSystemAccessRule(me, FileSystemRights.FullControl, AccessControlType.Allow));
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, 4096, FileOptions.None, security);
+    }
+    static void Save(string path, byte[]? before, byte[]? after, bool privateFile = false)
+    {
+        if (privateFile && File.Exists(path) && !DeviceMacFile.IsPrivate(path))
+            throw new InvalidOperationException($"Copilot MCP backup {path} is not private to this user; MCP registration was left unchanged.");
         if (before == null && after == null || before != null && after != null && before.AsSpan().SequenceEqual(after))
         {
             if (MigrationRecord.Hash(path) != (before == null ? null : MigrationRecord.Hash(before)))
@@ -145,7 +163,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             return;
         }
         if (after == null) DurableFile.Remove(path, MigrationRecord.Hash(before!));
-        else DurableFile.Replace(path, after, before == null ? null : MigrationRecord.Hash(before));
+        else DurableFile.Replace(path, after, before == null ? null : MigrationRecord.Hash(before), create: CreatePrivate);
     }
     static int Bom(byte[] bytes) => bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? 3 : 0;
     static JsonDocument Parse(byte[] bytes)
