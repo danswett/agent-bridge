@@ -6,7 +6,7 @@ using System.Xml.Linq;
 
 namespace AgentBridge.App.Core;
 
-public static class SlotPreparation
+public static partial class SlotPreparation
 {
     public sealed record Prepared(string RelativePath, string Version, PackageDigest Digest, string ManifestIdentity);
     static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",

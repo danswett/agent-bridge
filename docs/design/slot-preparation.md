@@ -13,5 +13,15 @@ properties are refused. Streamed bytes must match declared lengths.
 The helper can retain its three sidecars or be a sidecar-free closed bundle; the
 latter must pass the shared `HostwBundle` verifier for the app/host runtime target.
 Neither form is execution proof or a compatibility-marker/activation gate.
-Publication/reuse and atomic activation remain separate slices of
-https://github.com/danswett/agent-bridge/issues/2869.
+
+Publication/reuse carries https://github.com/danswett/agent-bridge/pull/3214.
+`Prepare` retains the checksum-verified package, validates before writes, extracts
+into a unique private stage under `root\slots`, verifies every file, then renames
+the directory without overwrite. Existing or competing winning slots are checked
+against the package, never repaired. Case-insensitive matches must be distinct;
+a duplicate cannot substitute for a missing dependency. Only owned stages are removed.
+Canonical path/reparse checks reuse `CoordinatorHandoff.Full`; ancestry is checked,
+not retained across every operation, so the existing same-user ancestor rename race
+and power-loss directory durability limitation remain. A receipt is not a live lease.
+Neither legacy `current` nor an activation pointer is touched. Activation remains
+a separate slice of https://github.com/danswett/agent-bridge/issues/2869.
