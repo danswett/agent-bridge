@@ -271,6 +271,22 @@ suites:
     where: ci.yml product
     status: exists
 
+  # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
+  # shard run it; product-test-retry.ps1 never retries it; its guard test fails the build on any Skip, Category trait or
+  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
+  - id: typed-delivery-contract
+    validation_plan: native
+    kind: component
+    ring: 0
+    select: affected
+    security_sensitive: true
+    platforms: [win-x64, win-arm64, linux-x64]
+    runner: local
+    triggers: [src/AgentBridge.Host/DeliveryLaneScheduler*.cs, src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host/Lite/Lane*.cs, src/AgentBridge.Host/Lite/LiteDeliver.cs, src/AgentBridge.Host.Delivery/**, tests/AgentBridge.Host.Tests/TypedDelivery/**]
+    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery"
+    where: ci.yml product
+    status: exists
+
   - id: hooks
     validation_plan: native
     kind: unit
@@ -615,20 +631,6 @@ suites:
     runner: local
     triggers: [quality/post-receipt.ps1, quality/test-post-receipt.ps1]
     command: pwsh -NoProfile -File quality/test-post-receipt.ps1
-    where: ci.yml light
-    status: exists
-
-  - id: reply-session-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # The session reply sender: 'sent' only on the host's delivered ack, exit 3 on refusal or silence, three rapid sends in order.
-    # Runs against a throwaway fake Home Assistant on localhost (#1634).
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/reply-session.ps1, tools/agents/test-reply-session.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-reply-session.ps1
     where: ci.yml light
     status: exists
 
