@@ -16,16 +16,13 @@ public sealed class PowerShellRatchetCommandTests
             ["rev-parse", "--show-toplevel"] => Path.GetTempPath(),
             ["merge-base", "--", "origin/main", "HEAD"] => "base",
             ["ls-files", "-z"] => Paths(count, trackedCeiling),
+            ["show", ":quality/powershell-ceiling.txt"] => ceiling,
             ["ls-tree", "-r", "--name-only", "-z", "base"] => Paths(baseCount, baseCeiling is not null),
             ["show", "base:quality/powershell-ceiling.txt"] => baseCeiling!,
             _ => throw new InvalidOperationException("unexpected git command")
         };
         using var output = new StringWriter();
-        var code = PowerShellRatchetCommand.Run([], output, Git, path =>
-        {
-            Assert.Equal(Path.Combine(Path.GetTempPath(), "quality", "powershell-ceiling.txt"), path);
-            return ceiling;
-        });
+        var code = PowerShellRatchetCommand.Run([], output, Git);
         return (code, output.ToString());
     }
 
@@ -103,13 +100,14 @@ public sealed class PowerShellRatchetCommandTests
                 ["rev-parse", "--show-toplevel"] => root,
                 ["merge-base", "--", "release", "HEAD"] => "base",
                 ["ls-files", "-z"] => Paths(1),
+                ["show", ":quality/powershell-ceiling.txt"] => "1\n",
                 ["ls-tree", "-r", "--name-only", "-z", "base"] => Paths(2, false),
                 _ => throw new InvalidOperationException("unexpected git command")
             };
         }
         using var output = new StringWriter();
         Assert.Equal(0, PowerShellRatchetCommand.Run(["--base", "release", "--repo", root],
-            output, Git, _ => "1\n"));
+            output, Git));
     }
 
     [Fact]
@@ -121,12 +119,13 @@ public sealed class PowerShellRatchetCommandTests
             ["rev-parse", "--show-toplevel"] => Path.GetTempPath(),
             ["merge-base", "--", "origin/main", "HEAD"] => "base",
             ["ls-files", "-z"] => paths,
+            ["show", ":quality/powershell-ceiling.txt"] => "2\n",
             ["ls-tree", "-r", "--name-only", "-z", "base"] => paths,
             ["show", "base:quality/powershell-ceiling.txt"] => "2\n",
             _ => throw new InvalidOperationException("unexpected git command")
         };
         using var output = new StringWriter();
-        Assert.Equal(0, PowerShellRatchetCommand.Run([], output, Git, _ => "2\n"));
+        Assert.Equal(0, PowerShellRatchetCommand.Run([], output, Git));
         Assert.Contains("tracked .ps1 count 2", output.ToString());
     }
 
@@ -140,8 +139,7 @@ public sealed class PowerShellRatchetCommandTests
     {
         using var output = new StringWriter();
         Assert.Equal(2, PowerShellRatchetCommand.Run(args, output,
-            (_, _) => throw new Exception("must not call git"),
-            _ => throw new Exception("must not read files")));
+            (_, _) => throw new Exception("must not call git")));
     }
 
     [Fact]
@@ -149,13 +147,12 @@ public sealed class PowerShellRatchetCommandTests
     {
         using var output = new StringWriter();
         Assert.Equal(1, PowerShellRatchetCommand.Run([], output,
-            (_, _) => throw new InvalidOperationException("missing base"),
-            _ => throw new Exception("must not read files")));
+            (_, _) => throw new InvalidOperationException("missing base")));
         Assert.Contains("missing base", output.ToString());
         output.GetStringBuilder().Clear();
         Assert.Equal(1, PowerShellRatchetCommand.Run([], output,
-            (_, args) => args[0] == "rev-parse" ? Path.GetTempPath() : Paths(1),
-            _ => throw new IOException("missing ceiling")));
+            (_, args) => args[0] == "show" ? throw new IOException("missing ceiling")
+                : args[0] == "rev-parse" ? Path.GetTempPath() : Paths(1)));
         Assert.Contains("missing ceiling", output.ToString());
     }
 
@@ -164,8 +161,7 @@ public sealed class PowerShellRatchetCommandTests
     {
         using var output = new StringWriter();
         Assert.Equal(1, PowerShellRatchetCommand.Run([], output,
-            (_, _) => throw new System.ComponentModel.Win32Exception("git did not start"),
-            _ => throw new Exception("must not read files")));
+            (_, _) => throw new System.ComponentModel.Win32Exception("git did not start")));
         Assert.Contains("git did not start", output.ToString());
     }
 
@@ -175,5 +171,29 @@ public sealed class PowerShellRatchetCommandTests
         using var output = new StringWriter();
         Assert.Equal(0, Program.Run(["powershell-ratchet", "--help"], output));
         Assert.Contains("--base REF", output.ToString());
+    }
+}
+
+public sealed class PowerShellRatchetIndexTests : GitRepoTestBase
+{
+    [Theory]
+    [InlineData("2\n", "1\n", 1)]
+    [InlineData("1\n", "2\n", 0)]
+    [InlineData("1\n", null, 0)]
+    public void Staged_ceiling_controls_the_result_despite_unstaged_edits_or_deletion(
+        string stagedCeiling, string? workingCeiling, int expected)
+    {
+        Commit("Add scripts and ceiling", ("a.ps1", ""), ("b.ps1", ""),
+            ("quality/powershell-ceiling.txt", "2\n"));
+        Git("rm", "b.ps1");
+        var path = Path.Combine(Repo, "quality", "powershell-ceiling.txt");
+        File.WriteAllText(path, stagedCeiling);
+        Git("add", "quality/powershell-ceiling.txt");
+        if (workingCeiling is null) File.Delete(path);
+        else File.WriteAllText(path, workingCeiling);
+        using var output = new StringWriter();
+
+        Assert.Equal(expected, Program.Run(["powershell-ratchet", "--repo", Repo, "--base", "main"], output));
+        Assert.Contains(expected == 0 ? "ceiling 1" : "lower the ceiling to 1", output.ToString());
     }
 }

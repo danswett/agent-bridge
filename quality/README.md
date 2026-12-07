@@ -31,10 +31,11 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
 `.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
-`quality/powershell-ceiling.txt` is one integer line, initially 100 at main
-`fdf305db41d6d4faebc33b6c21a0818b2a1b9318`. Stage script deletions and lower that
-ceiling to the new count in the same change. Counts above or below the ceiling fail;
-raising both count and ceiling also fails against the merge base with `--base`
+`quality/powershell-ceiling.txt` is one integer line, initially 98 at main
+`b7dc830cf468e4a47c4cea98929d432f4143bdf4`. Stage script deletions and the lowered
+ceiling together: both the script count and ceiling come from the Git index, so
+unstaged ceiling edits or deletion do not affect the result. Counts above or below
+the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
 (default `origin/main`). A base without a ceiling uses its actual tracked count.
 Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
 failure, and 2 is invalid arguments. The command only reads local git and files:

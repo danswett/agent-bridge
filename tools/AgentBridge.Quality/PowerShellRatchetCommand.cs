@@ -16,10 +16,10 @@ static class PowerShellRatchetCommand
 
     [QualityCommand("powershell-ratchet", Usage)]
     internal static int Run(IReadOnlyList<string> args, TextWriter output) =>
-        Run(args, output, ChangedFiles.Git, File.ReadAllText);
+        Run(args, output, ChangedFiles.Git);
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output,
-        Func<string, string[], string> git, Func<string, string> readFile)
+        Func<string, string[], string> git)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -40,7 +40,7 @@ static class PowerShellRatchetCommand
             var tracked = Paths(git(root, ["ls-files", "-z"]));
             if (!tracked.Contains(CeilingPath, StringComparer.Ordinal))
                 throw new FormatException($"powershell-ratchet: {CeilingPath} must be tracked.");
-            var ceiling = ParseCeiling(readFile(Path.Combine(root, "quality", "powershell-ceiling.txt")));
+            var ceiling = ParseCeiling(git(root, ["show", $":{CeilingPath}"]));
             var mergeBase = git(root, ["merge-base", "--", options.GetValueOrDefault("--base") ?? "origin/main", "HEAD"]).Trim();
             var baseline = Paths(git(root, ["ls-tree", "-r", "--name-only", "-z", mergeBase]));
             var baseCount = CountScripts(baseline);
