@@ -168,6 +168,30 @@ public sealed class GroupHeaderTests : IDisposable
         Assert.Equal(("Work · 0", true, 0f), (empty.Text, empty.Empty, empty.Angle));
     }
 
+    [Fact]
+    public void A_collapsed_header_marks_waiting_rows_first_then_unread_ones_and_an_expanded_one_marks_nothing()
+    {
+        var waiting = new GroupHeader("g", "Work", 3, 2, false, Unread: true);
+        Assert.Equal(("Work · 3", "2 need you", false), (waiting.Title, waiting.Mark, waiting.Dot));
+        var unread = new GroupHeader("g", "Work", 3, 0, false, Unread: true);
+        Assert.Equal(("", true, "Work · 3 · unread"), (unread.Mark, unread.Dot, unread.Text));
+        var open = new GroupHeader("g", "Work", 3, 2, true, Unread: true);
+        Assert.Equal(("", false, "Work · 3"), (open.Mark, open.Dot, open.Text));
+    }
+
+    [Fact]
+    public async Task A_collapsed_group_with_news_in_a_folded_row_shows_the_dot()
+    {
+        await using var local = Host();
+        var main = Show(local, null, ("a", false), ("b", false));
+        var work = main.CreateGroup("Work");
+        main.MoveToGroup(Card(main, "b"), work);
+        main.SetGroupCollapsed(work, true);
+        Assert.False(Assert.Single(Card(main, "a").GroupHeaders).Unread);
+        local.Sessions.Upsert(Make.Session("b") with { Activity = new() { Response = "Later.", ResponseTurn = "reply-1" } });
+        Assert.True(Assert.Single(Card(main, "a").GroupHeaders).Dot);
+    }
+
     // The markup the headers are drawn from: a Disclosure button heard by name and state, on the row, and at the list's end.
     [Fact]
     public void The_header_is_a_named_disclosure_button_used_on_rows_and_at_the_list_end()
@@ -181,6 +205,13 @@ public sealed class GroupHeaderTests : IDisposable
         Assert.Equal("OnToggle", (string?)button.Attribute("Click"));
         Assert.Equal("{x:Bind Header.Text, Mode=OneWay}", (string?)button.Attribute("AutomationProperties.Name"));
         Assert.Equal("{x:Bind Header.Expanded, Mode=OneWay}", (string?)button.Attribute("IsExpanded"));
+        var view = Load("GroupHeaderView.xaml").Descendants().ToList();
+        var mark = view.Single(e => (string?)e.Attribute("Text") == "{x:Bind Header.Mark, Mode=OneWay}");
+        Assert.Equal("{ThemeResource AbNeedsText}", (string?)mark.Attribute("Foreground"));
+        Assert.Contains(view, e => e.Name.LocalName == "StatusGlyphView" && (string?)e.Attribute("Visibility") == "{x:Bind local:Ui.Show(Header.Marked), Mode=OneWay}");
+        Assert.Contains(view, e => e.Name.LocalName == "Ellipse" && (string?)e.Attribute("Visibility") == "{x:Bind local:Ui.Show(Header.Dot), Mode=OneWay}");
+        Assert.Contains(view, e => e.Name.LocalName == "MenuFlyoutItem" && (string?)e.Attribute("Click") == "OnRename");
+        Assert.Contains(view, e => e.Name.LocalName == "MenuFlyoutItem" && (string?)e.Attribute("Click") == "OnDelete");
         Assert.Contains(Load("SessionRow.xaml").Descendants(), e => (string?)e.Attribute("ItemsSource") == "{x:Bind Card.GroupHeaders, Mode=OneWay}");
         Assert.Contains(Load("SessionsPage.xaml").Descendants(), e => (string?)e.Attribute("ItemsSource") == "{x:Bind ViewModel.TrailingGroupHeaders, Mode=OneWay}");
     }
