@@ -80,6 +80,7 @@ public class CatalogTests
     // catalog runs the whole ring (#487). CI's plan job also forces ring 2 for these, apart from it.
     [Theory]
     [InlineData("tools/AgentBridge.Quality/ChangedFiles.cs")]
+    [InlineData("tools/AgentBridge.QualityBootstrap/Bootstrap.cs")]
     [InlineData("tests/AgentBridge.Quality.Tests/SelectorTests.cs")]
     [InlineData("quality/catalog.yml")]
     [InlineData(".github/workflows/ci.yml")]
