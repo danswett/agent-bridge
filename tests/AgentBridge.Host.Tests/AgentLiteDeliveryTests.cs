@@ -496,6 +496,21 @@ public sealed class AgentLiteDeliveryTests
         static string Utc(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    [Fact]
+    public async Task An_overdue_memory_only_ack_names_its_deferral_without_doubled_punctuation()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+        using var lane = Composition(f);
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.Clock.Advance(TimeSpan.FromSeconds(31));
+        var since = f.Clock.GetUtcNow().UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var replay = await ((ILiteReplayQuery)f.Build(composition: lane)).QueryAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteKind.Pending, $"Memory only; not durable acceptance; deferred: busy since {since}"), (replay.Outcome, replay.Code));
+        Assert.Empty(f.Typed);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

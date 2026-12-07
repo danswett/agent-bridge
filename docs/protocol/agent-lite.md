@@ -174,8 +174,9 @@ A durable `queued` acknowledgement's `code` is `accepted; typing at next safe po
 (messaging audit item 6): admission, not a stall. Once the item is more than 30 s old,
 an authenticated same-ID reoffer's acknowledgement adds `; deferred: <reason> since <UTC time>`
 (`yyyy-MM-ddTHH:mm:ssZ`) when the lane knows why it waits: `busy`, `composerNotEmpty` or
-`screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the park), or
-`lane-stopped` (the host stopped lane delivery; it outranks the others). The outcome is unchanged;
+`screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the lane or a doorbell ahead of it parked), or
+`lane-stopped` (the host stopped lane delivery; it outranks the others). A memory-only `pending` acknowledgement gets the same suffix
+after its own code. The outcome is unchanged;
 mailbox-filed mail keeps its own `Mailbox: …` code, and a receipt probe still answers the state alone.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed

@@ -337,7 +337,7 @@ public sealed class LiteDeliver(
     }
 
     static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
-        ? $"{status.Reason}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
+        ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
         : status.Reason))
     {
         Outcome = status.State switch

@@ -560,6 +560,28 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Single(typed);
     }
 
+    // Audit item 6: typed work behind a ringing doorbell never gets a readiness verdict, so once the ring parks its overdue status
+    // must name the park; before, it read "accepted" with no deferral for as long as the ring stayed parked.
+    [Fact]
+    public async Task Typed_work_overdue_behind_a_parked_doorbell_names_lane_parked_since_the_ring_parked()
+    {
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        doors.Close(target);
+        var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromSeconds(10));
+        Parked(rig);
+        var parkedAt = rig.Lane.ReadDeferral(S)!.Since;
+        time.Advance(TimeSpan.FromSeconds(21));
+        var status = rig.Lane.Query(id, S, new("peer"));
+        Assert.True(status.Overdue);
+        Assert.Equal(new DeliveryDeferral("lane-parked", parkedAt), status.Deferral);
+        Assert.Empty(typed);
+    }
+
     // #5968 P1: a doorbell runs outside delivery admission, so a prepared stop must fence its keys and its own-prefix Enter.
     [Fact]
     public async Task A_prepared_stop_types_no_doorbell_and_presses_no_own_prefix_enter_until_its_lease_ends()

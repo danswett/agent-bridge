@@ -208,9 +208,11 @@ internal sealed partial class DeliveryLaneScheduler
     internal const string QueuedText = "accepted; typing at next safe point";
     static readonly TimeSpan OverdueAfter = TimeSpan.FromSeconds(30);
 
-    // Called under sync. A parked lane names its park; otherwise only a readiness verdict observed within its lifetime counts.
+    // Called under sync. A parked lane or doorbell names its park; otherwise only a readiness verdict observed within its lifetime counts.
+    // Dispatch stops at a ringing doorbell before any readiness verdict, so without the ring park typed work behind it read as plain "accepted".
     DeliveryDeferral? LaneDeferral(string session) =>
         parked.TryGetValue(session, out var entry) ? new("lane-parked", entry.Deferral.Since) :
+        RingParked(session) is { } ring ? new("lane-parked", ring.Since) :
         deferrals.GetValueOrDefault(session) is { Reason: { } why } seen && time.GetElapsedTime(seen.Observed) <= ObservationLifetime
             ? new(why == "other" ? "screenUnreadable" : why, seen.Since) : null;
 
