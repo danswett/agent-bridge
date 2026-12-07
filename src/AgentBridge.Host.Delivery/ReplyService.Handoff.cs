@@ -55,9 +55,26 @@ public sealed partial class ReplyService
         return remaining.Length == 0;
     }
 
-    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority)
+    // Tests only: runs between opening the transcript and validating it in the unrecorded-handoff fence.
+    internal Action? TranscriptOpened;
+
+    // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
+    // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
+    // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
+    static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
+        && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
+        && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
+
+    // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text, read back exactly,
+    // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
+    // before the one Enter so a late record never gets a second submit.
+    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority,
+        Func<bool>? unrecorded = null)
     {
-        string? owned = write.TextWritten is int length && length > 0 && length <= words.Length
+        string? owned = unrecorded is not null
+            ? write.Status == InjectionStatus.Typed && write.TextWritten == words.Length && words.Length > 0
+                && write.TextFingerprint == InjectionResult.Fingerprint(words) ? words : null
+            : write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
         var reason = "composer-unverified";
         // Readiness comes from this recovery's fresh screen and live state; the original send's readiness read a pre-paste screen.
@@ -65,6 +82,8 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
+            // Latched before any busy or claim return: an advance later truncated away still relinquishes.
+            if (unrecorded?.Invoke() == false) { owned = null; }
             var key = Guid.Parse(request.Request);
             if (!gate.TryClaim(session.Id, key)) { return reason; }
             try
@@ -80,6 +99,9 @@ public sealed partial class ReplyService
                     { owned = null; return reason; }
                     if (owned is null || !Holds(box.Content, owned))
                     { if (owned is not null) { reason = "foreign-draft"; } owned = null; return reason; }
+                    // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
+                    if (unrecorded is not null && !Exact(box, owned)) { owned = null; return reason; }
+                    if (unrecorded?.Invoke() == false) { owned = null; return reason; }
                     if (box.Working || !Current(true)) { return reason; }
                     var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
@@ -89,7 +111,7 @@ public sealed partial class ReplyService
                         new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns),
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
-                    ])]) { Proceed = () => Current(true) ? null : "recovery authority changed" };
+                    ])]) { Proceed = () => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null };
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request.Request}"); }
                     return reason;

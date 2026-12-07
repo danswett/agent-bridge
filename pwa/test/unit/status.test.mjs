@@ -12,6 +12,20 @@ const said = (fields) => {
 };
 
 const delegate = (id, fields = {}) => ({ id, kind: 'background', name: `Delegate ${id}`, status: 'working', ...fields });
+test('queued count and diagnostic oldest age are shared header facts without changing status precedence', () => {
+  for (const status of ['idle', 'working', 'waiting', 'errored']) {
+    const s = session({ status, queueDeferral: { pendingCount: 3, oldestAgeSeconds: 120 } });
+    assert.match(sessionStatus(s).text, /3 queued, oldest 2m/);
+    assert.equal(sessionStatus(s).rule, sessionStatus(session({ status })).rule);
+  }
+  for (const oldestAgeSeconds of [undefined, null, -1]) {
+    assert.equal(said({ queueDeferral: { pendingCount: 1, oldestAgeSeconds } }).text, 'Idle · 1 queued');
+  }
+  for (const pendingCount of [undefined, null, 0, -1, 1.5]) {
+    assert.equal(said({ queueDeferral: { pendingCount, oldestAgeSeconds: 120 } }).text, 'Idle');
+  }
+});
+
 test('lane parking shows an error and queued count until drained', () => {
   for (const laneError of ['composer-unverified', 'foreign-draft']) {
     const parked = session({ status: 'errored', queueDeferral: { laneError, pendingCount: 3 } });

@@ -51,7 +51,10 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
     static string Label(string sender) => Uri.EscapeDataString(sender);
 
     static string State(MailboxEntry e) => (e.State, e.Reason) switch
-    { ("mailboxed", _) => "unread", ("dropped", "ttl") => "expired", ("dropped", "purged") => "purged", (var s, _) => s };
+    {
+        ("mailboxed", _) => "unread", ("dropped", "ttl") => "expired", ("dropped", "purged") => "purged",
+        ("dropped", "target-ended") => "targetEnded", ("dropped", "account-changed") => "accountChanged", (var s, _) => s,
+    };
 
     // Counts per class and sender, then metadata per message: never a body.
     InboxPersonReply Show(string session, Func<MailboxEntry, bool> selected)
