@@ -40,7 +40,7 @@ public static class AgentLaunchRequestCheck
         try
         {
             var launch = request.Deserialize<LaunchRequest>(ProtocolJson.Options)!;
-            return LaunchProtocol.Check(launch);
+            return LaunchProtocol.Check(launch) ?? LaunchProtocol.CheckEndWhenIdle(launch);
         }
         catch (JsonException)
         {

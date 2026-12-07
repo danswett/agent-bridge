@@ -20,6 +20,7 @@ The receiving host distinguishes three occupied-composer cases:
 | Evidence | Action and visible result |
 |---|---|
 | Proven own interrupted single-member attempt and execution | At the next existing safe point, finish with one fenced Enter; log `lane recovered` only after observed acceptance. Then permit eligible followers once that handoff is settled. |
+| Own whole handoff whose Enter went unrecorded (owner decision 2026-12-06) | One more fenced Enter, claimed once, only while one drawn row shows exactly the reserved words and the transcript never advanced; otherwise no keys and `composer-unverified` ([conditions](../message-delivery.md)). |
 | Proven foreign draft | No submit, deletion or typing. Keep deferring; roster and PWA card show `lane parked: foreign draft` and the episode's original time. Preserve the existing normalized activity/error; the draft does not itself create an agent error. |
 | Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Publish `state: errored` and error `{kind: not-responding, category: other, code: lane-parked, reason: composer-unverified, since: <episode time>}`. PWA session card and machine view show the error and `clear the input box at the machine`. |
 
@@ -183,7 +184,13 @@ adapter evidence can bind prefix acceptance before implementing latch release.
 
 Reserve the recovery claim before Enter, keyed to the original injection attempt and
 execution. A possible Enter, timeout, process replacement, failed post-key
-journal write or unknown acceptance never permits a second Enter.
+journal write or unknown acceptance never permits a second Enter. The one
+exception is the owner-approved Copilot Enter (OWNER DECISION 2026-12-06 15:1x PT:
+"the host may press ONE more Enter on its OWN fully typed text ONLY when the composer
+holds EXACTLY its reserved words, after a transcript re-check, claimed once per attempt"):
+a whole handoff whose Enter went but whose prompt was never recorded, pressed once only
+while one drawn row shows exactly those words and the transcript has never advanced;
+its exact conditions are in [message delivery](../message-delivery.md).
 Concurrent recovery and normal drain cannot claim the same slot.
 `lane recovered` is emitted once for the settled attempt, not each heartbeat.
 Logs contain opaque request/target IDs, fixed reasons and counts only.

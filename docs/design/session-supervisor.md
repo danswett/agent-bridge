@@ -241,6 +241,14 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
    independent timers or executors. Test unknown evidence as KEEP before effects.
+   The first cut, `SessionEvidenceGatherer`, is evidence only and not wired or
+   activated: one shared interval and one shared per-tick deadline read every
+   listed session, publish an immutable snapshot through `SessionHealthState`, and
+   leave failed, empty or overrunning reads Unknown. A read still running from an
+   earlier tick is counted as pending, never stacked; it takes no action. Each read
+   has its own cancellation source, and an overrun or caller cancellation reaches
+   each through an independent `CancelAsync`, so a blocking callback cannot hold
+   another read, the tick or the caller.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

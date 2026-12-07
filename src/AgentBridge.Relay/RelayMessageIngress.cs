@@ -5,9 +5,10 @@ namespace AgentBridge.Relay;
 
 // Put-only custody. Delivery controls stay unsupported until durable host admission is wired.
 public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster,
-    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog)
+    ILogger<RelayMessageIngress> log, ILogger<RelayMessageQueue> queueLog, IRelayMessageAdmissionLog? admissions = null)
 {
     readonly RelayMessageQueue? queue = store is null ? null : new(store, queueLog);
+    readonly IRelayMessageAdmissionLog admissions = admissions ?? new LoggedRelayMessageAdmissions(log);
 
     public static IRosterStore? CreateStore(RelayMessageOptions options) => !options.Enabled ? null :
         options.Store ?? new AzureRosterStore(new RosterOptions
@@ -46,7 +47,9 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
         catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or TimeoutException or
             HttpRequestException or Azure.RequestFailedException or Azure.Identity.AuthenticationFailedException or OperationCanceledException)
         { error = "unavailable"; }
-        if (error is not null) { log.LogWarning("Relay message ingress refused: {Code}", error); }
+        // One record per answered put. A cancelled or unexpected failure propagates with no reply
+        // and no record: its outcome is unknown, and the sender's retry with the same request records it.
+        admissions.Record(new(account, device, host, request, RelayMessageAdmission.Classify(receipt, error)));
         var result = new Dictionary<string, object?>
         {
             ["t"] = "message-result", ["host"] = host, ["request"] = request,
