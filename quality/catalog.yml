@@ -88,6 +88,7 @@ no_test_paths:
   - .gitignore
   - LICENSE
   - tools/design-mockups/**     # renders reference images only; nothing ships or tests from it
+  - tools/lab/forms-soak/*.md  # archived rig documentation and first-run evidence only
   - ops/**                      # SRE plan, runbooks, KQL and read-only operator probes; nothing ships from it
   - .github/dependabot.yml      # schedules update PRs; each PR's own changes select its tests
   - .github/CODEOWNERS          # who reviews what; CI's plan runs the whole ring for .github/ anyway
@@ -634,7 +635,7 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: red-minutes-script
+  - id: red-minutes
     validation_plan: native
     kind: unit
     ring: 0
@@ -643,8 +644,8 @@ suites:
     # the cancelled-run rule, on a fixed run list. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/red-minutes.ps1, quality/test-red-minutes.ps1]
-    command: pwsh -NoProfile -File quality/test-red-minutes.ps1
+    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
     where: ci.yml light
     status: exists
 
@@ -753,9 +754,10 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/revert-culprit.ps1, quality/test-revert-culprit.ps1, quality/main-red.ps1, quality/red-minutes.ps1, quality/rerun-known-flakes.ps1, .github/workflows/revert-culprit.yml]
-    command: pwsh -NoProfile -File quality/test-revert-culprit.ps1
-    where: ci.yml light; revert-culprit.yml
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/RevertCulprit.cs, tools/AgentBridge.Quality/RevertCulpritCommand.cs, tools/AgentBridge.Quality/GitPush.cs, tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RevertCulpritTests.cs, tests/AgentBridge.Quality.Tests/RevertCulpritCommandTests.cs, tests/AgentBridge.Quality.Tests/GitPushTests.cs, .github/workflows/revert-culprit.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RevertCulprit|FullyQualifiedName~GitPushTests"
+    where: ci.yml product; revert-culprit.yml
     status: exists
 
   - id: beta-acceptance
@@ -772,21 +774,6 @@ suites:
     command: gh workflow run beta-acceptance.yml --ref <branch>
     where: beta-acceptance.yml accept, report
     status: partial
-  - id: forms-soak-scripts
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # The forms soak rig's redaction checks and a syntax check of its stub server (#1138). The rig
-    # itself, which needs a console, the host's injector and the Copilot CLI, is run by hand on a
-    # lab machine and is not part of this suite.
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/lab/forms-soak/**]
-    command: pwsh -NoProfile -File tools/lab/forms-soak/Test-Redaction.ps1; node --check tools/lab/forms-soak/stub-mcp.js
-    where: ci.yml light
-    status: exists
-
   - id: relay-container
     validation_plan: native
     kind: packaging
