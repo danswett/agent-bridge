@@ -226,6 +226,17 @@ Ingress checks capsule framing, commits before returning a receipt, and refuses
 subscribe/ack. It does not authenticate encrypted sender evidence or advertise
 `agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
 sender status, successor routing and worker lifecycle wiring remain deferred.
+An inert receipt-query handler now reads sender-authorized mailbox receipts,
+including failed-expiry outcomes and permanent `expired-retention` tombstones.
+Responses include target host/request correlation; non-owners see only unknown.
+The current v2 reader accepts only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention` records. Reads of `delivered-to-session` and non-expiry
+failures (`queue-bound`, `target-ended`, `revoked`, `key-unavailable`) are deferred
+with their terminal-outcome writers and schema support; seeded records with those
+states currently return storage `unavailable`, not a receipt. The schema has no
+stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
+configured retention duration. Admission refusals are not stored failure receipts.
+Production receipt-query dispatch remains deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

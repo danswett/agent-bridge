@@ -110,21 +110,21 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
-        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong;
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
         public int Submits;
         public Action? AfterPaste;
-        public Action? BeforeInject;
+        public Action? BeforeInject, AfterInject, Attached;
         bool pasted;
         bool working;
         string[] Rows()
         {
             var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
             var columns = Width - 4;
-            var lines = shown.Length == 0 ? new[] { "" } : Enumerable.Range(0, (shown.Length + columns - 1) / columns)
-                .Select(i => shown.Substring(i * columns, Math.Min(columns, shown.Length - i * columns))).ToArray();
+            var lines = shown.Split('\n').SelectMany(part => part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
+                .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
                 working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
@@ -143,6 +143,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                 return Task.FromResult(new InjectionResult(beforeEnter == "worker-interrupted" ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, beforeEnter == "worker-screen"
                     ? AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged : "worker unavailable; try again"));
             if (plan.Proceed?.Invoke() is { } why) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, why));
+            // While the worker starts and attaches; then its Final, asked before the (one) send of a handoff plan (#5993).
+            Attached?.Invoke();
+            if (plan.Final?.Invoke() is { } stop) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}"));
             foreach (var send in plan.Sends)
             {
                 var rows = Rows();
@@ -169,12 +172,15 @@ public sealed partial class DeliveryLaneSchedulerTests
                     {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
                         return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
                     Submits++;
+                    // The Enter went but Copilot kept the text and recorded nothing (SRE incident, Dec 6 14:23).
+                    if (SwallowEnter) { SwallowEnter = false; continue; }
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
                             ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;
                     Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }
+            AfterInject?.Invoke();
             return Task.FromResult(evidence.Apply(new(InjectionStatus.Typed, "")));
         }
         public string? Active() => null;
