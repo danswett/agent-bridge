@@ -1,3 +1,5 @@
+using System.Text.Json;
+using AgentBridge.HomeAssistant;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Protocol;
@@ -39,6 +41,18 @@ public sealed class HostSettingsTests : IDisposable
         Assert.True(With("{ \"permissions\": { \"remoteApproval\": true } }").Settings.RemoteApproval);
         Assert.Equal((new HostSettings(false), (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
     }
+
+    // Clear and send (#804): nothing clears a box from another device unless replies.clearAndSend is exactly "confirm".
+    [Theory]
+    [InlineData("{}", "off")]
+    [InlineData("{ \"replies\": {} }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"confirm\" } }", "confirm")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"off\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"always\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": true } }", "off")]
+    [InlineData("{ \"replies\": \"confirm\" }", "off")]
+    public void Clear_and_send_is_off_unless_the_policy_is_exactly_confirm(string json, string expected) =>
+        Assert.Equal(expected, With(json).Settings.ClearAndSend);
 
     [Fact]
     public void Escaped_approvals_are_confirmed_from_the_folder_trust_devices_until_a_list_of_their_own_replaces_them()
@@ -204,6 +218,23 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("{}", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"same-person"}}""", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"scope":"everyone"}}""", "off", true)]
+    [InlineData("""{"agentMessaging":false}""", "off", true)]
+    public void The_view_reports_the_effective_agent_messaging_scope_and_an_unknown_value_reads_off(string text, string scope, bool invalid)
+    {
+        var (settings, _) = With(text);
+        var view = System.Text.Json.JsonSerializer.SerializeToElement(HostControl.Settings(settings, null), ProtocolJson.Options);
+
+        Assert.Equal(scope, view.GetProperty("agentMessagingScope").GetString());
+        Assert.Equal(invalid, settings.AgentMessagingProblems.Count > 0);
+    }
+
+    [Theory]
     [InlineData("{}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":false}}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":true}}", true)]
@@ -348,6 +379,43 @@ public sealed class HostSettingsTests : IDisposable
         Assert.True(HostSettings.Load(folder).Settings.RestoreOnStart);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_person_can_set_console_visibility_and_unset_it_without_changing_other_settings(bool hidden)
+    {
+        With("""{"push":{"enabled":false},"launch":{"defaultAgent":"claude"}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.hiddenConsole", hidden ? "true" : "false"));
+        using (var written = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Assert.Equal(hidden, written.RootElement.GetProperty("launch").GetProperty("hiddenConsole").GetBoolean());
+        }
+        var settings = HostSettings.Load(folder).Settings;
+        Assert.Equal(hidden, settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+
+        Assert.Equal(0, Run("config", "unset", "launch.hiddenConsole"));
+        using var unset = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.False(unset.RootElement.GetProperty("launch").TryGetProperty("hiddenConsole", out _));
+        settings = HostSettings.Load(folder).Settings;
+        Assert.True(settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+    }
+
+    [Fact]
+    public void A_non_boolean_console_visibility_is_refused_without_changing_the_file()
+    {
+        With("""{"push":{"enabled":false},"launch":{"hiddenConsole":false}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+
+        Assert.Equal(1, Run("config", "set", "launch.hiddenConsole", "yes"));
+        Assert.Contains("Not written: launch.hiddenConsole is not true or false", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
@@ -360,13 +428,14 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
 
-        // Set at the machine, checked as serve would read it: on without an address is not written.
+        // The generic setter cannot bypass the audited connection control.
         File.Delete(Path.Combine(folder, HostSettings.FileName));
-        Assert.Equal(1, Run("config", "set", "homeAssistant.enabled", "true"));
-        Assert.Contains("Not written", Said);
+        Assert.Equal(2, Run("config", "set", "homeAssistant.enabled", "true"));
+        Assert.Contains("ha on", Said);
         Assert.Equal(0, Run("config", "set", "homeAssistant.baseUrl", "http://ha.test:8123"));
-        Assert.Equal(0, Run("config", "set", "homeAssistant.enabled", "true"));
         Assert.Equal(0, Run("config", "set", "homeAssistant.disposable", "true"));
+        HaTokenStore.Save(folder, "fixture-ha-token");
+        Assert.Equal(0, HaCommands.Run(["ha", "on"], folder, () => null, new StringWriter(), new StringWriter(), true, () => null));
         var ha = HostSettings.Load(folder).Settings.HomeAssistant;
         Assert.True(ha is { Enabled: true, Disposable: true });
         Assert.Equal(new Uri("http://ha.test:8123"), ha.BaseUrl);
@@ -400,15 +469,37 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Fact]
-    public void Remote_agent_messaging_is_off_and_all_targets_refused_without_a_file_or_a_setting()
+    public void Remote_agent_messaging_is_own_account_without_a_file_or_a_key_and_all_targets_stay_refused()
     {
-        Assert.Equal(AgentMessagingSettings.Default, With(null).Settings.AgentMessaging);
-        Assert.Equal(("off", false), (AgentMessagingSettings.Default.Remote, AgentMessagingSettings.Default.AllowAllTargets));
-        Assert.Empty(AgentMessagingSettings.Default.AllowAllTargetSessions);
-        // An upgrade or install that writes other sections never turns it on.
-        var settings = With("""{ "devBox": { "keepAwake": true } }""").Settings;
-        Assert.False(settings.AgentMessaging.RemoteEnabled);
-        Assert.Empty(settings.AgentMessagingProblems);
+        var absent = With(null).Settings.AgentMessaging;
+        Assert.Equal((true, false), (absent.RemoteEnabled, absent.AllowAllTargets));
+        Assert.Empty(absent.AllowAllTargetSessions);
+        foreach (var text in new[] { """{ "devBox": { "keepAwake": true } }""", """{ "agentMessaging": null }""", """{ "agentMessaging": {} }""", """{ "agentMessaging": { "remote": null } }""" })
+        {
+            var settings = With(text).Settings;
+            Assert.True(settings.AgentMessaging.RemoteEnabled, text);
+            Assert.False(settings.AgentMessaging.AllowAllTargets, text);
+            Assert.Empty(settings.AgentMessagingProblems);
+        }
+        // The default never opens allow-all: that takes remote set to own-account by a person.
+        var listed = With("""{ "agentMessaging": { "allowAllTargets": true, "allowAllTargetSessions": ["11111111-1111-1111-1111-111111111111"] } }""").Settings.AgentMessaging;
+        Assert.Equal((true, false), (listed.RemoteEnabled, listed.AllowAllTargets));
+    }
+
+    [Fact]
+    public void An_explicit_off_or_a_config_json_that_cannot_be_read_is_never_the_default_on()
+    {
+        Assert.False(With("""{ "agentMessaging": { "remote": "off" } }""").Settings.AgentMessaging.RemoteEnabled);
+        Assert.False(With("""{ "agentMessaging": { "allowAllTargetSessions": ["", true] } }""").Settings.AgentMessaging.RemoteEnabled);
+        foreach (var text in new[] { "{ not json", """{ "version": 99 }""", """{ "load": false }""" })
+        {
+            var (settings, problem) = With(text);
+            Assert.NotNull(problem);
+            Assert.False(settings.AgentMessaging.RemoteEnabled, text);
+        }
+        File.Delete(Path.Combine(folder, HostSettings.FileName));
+        Directory.CreateDirectory(Path.Combine(folder, HostSettings.FileName));
+        Assert.False(HostSettings.CurrentAgentMessaging(folder).RemoteEnabled);
     }
 
     [Theory]

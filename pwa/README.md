@@ -19,6 +19,11 @@ The Sessions header's New session action is a filled plus-only button at every w
 pointer. Its accessible name and tooltip remain "New session"; removing the visible
 label leaves room for the sort menu in the iPad's wide layout.
 
+Session list rows add a line for the host-reported queued count and oldest diagnostic age,
+using the same wording as the session header. Errored and lane-parked sessions have
+a badge; pending questions keep their existing status. Missing ages stay absent,
+and stale rows show connection state instead of live lane figures.
+
 It shows sessions, their activity and their pending questions, answers those questions
 (`session.answer`), replies to sessions (`session.reply`) with files and images
 (`attachment.*`), ends them (`session.stop`), starts and resumes them (`session.launch`),
@@ -29,6 +34,11 @@ once, and shows each machine's updates with Check, Install and Check all, per
 [v1-launch.md](../docs/protocol/v1-launch.md), [v1-usage.md](../docs/protocol/v1-usage.md) and
 [v1-update.md](../docs/protocol/v1-update.md).
 Larger files come next.
+
+On hosts offering `sessions.window.show`, a session's Details includes **Show window**.
+It shows that console on its host machine, not in the browser; stale sessions cannot
+be acted on. The status reports connection failures, refusals and windows that became
+visible but could not take foreground focus. No terminal output is streamed.
 
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
@@ -71,12 +81,13 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/groups.js` | Groups helpers over the existing `SessionOrder` (#2073): `new Groups(order)` validates a name without writing and counts the current unpinned live rows, including empty groups. Create, rename, delete and membership stay on `SessionOrder` and its existing storage key. Both use `validateGroupName`: trimmed 1-40 Unicode code points, unique ignoring case, with `GroupNameError` (`RangeError`) codes `length` and `duplicate`. `validateName(name, groupId)` excludes that group for rename |
 | `js/status.js` | What a session says about itself: [ui.md](../docs/design/ui.md) §2.2's rules, as its glyph, its words, the colour role of the words, and the glyph's accessible name (§9). Rules 1-6 first match wins, 8 refining 4, and 7 (an agent driving) as an overlay. Pure, and tested rule by rule in `test/unit/status.test.mjs` |
 | `js/attribution.js` | Who said what (#176): the main agent's own response and reasoning, never a delegate's (`activity.source` and `activity.own`, [v1-sessions.md](../docs/protocol/v1-sessions.md) Activity), and the delegates as a card lists them: running first, then idle, each under its parent, with its glyph and words, and the finished folded apart; the delegates one started, at any depth; the conversation's "Started N delegates" and "Delegate *name* reported back" lines; the words "Ask main agent to stop it" puts in the reply box; and a host's background counts where it lists none. Pure, and tested in `test/unit/attribution.test.mjs` |
-| `js/prompt-origin.js` | A prompt the person didn't type (#489, [ui.md](../docs/design/ui.md) §6.4): who sent it (`activity.userMessageFrom`: a schedule, an agent, or other; absent is the person), its label line's words and spoken name, its label cleaned and cut to 64 bytes, its hidden characters as escapes, and `PromptMemory`, which folds a schedule's repeat ("same as last time") and dates a prompt by its turn. Pure, and tested in `test/unit/prompt-origin.test.mjs` |
+| `js/prompt-origin.js` | A prompt the person didn't type (#489, [ui.md](../docs/design/ui.md) §6.4): who sent it (`activity.userMessageFrom`: a schedule, an agent, or other; absent is the person, unless the text is a strict relay envelope, which shows as an unverified sender and never as the agent), its label line's words and spoken name, its label cleaned and cut to 64 bytes, its hidden characters as escapes, and `PromptMemory`, which folds a schedule's repeat ("same as last time") and dates a prompt by its turn. Pure, and tested in `test/unit/prompt-origin.test.mjs` |
 | `js/needs-you.js` | The Needs you lane (#165): one entry per pending question across the machines shown, oldest first; what each says (title, machine, agent, age, first line or an approval's whole prompt, a delegate by name) and offers (Approve once and Deny, open the session, or answer at the machine); and the app badge with its count |
 | `js/answers.js` | An answer as the form holds it, as the request sends it, and checked first: `checkAnswer` mirrors the C# `Answers.Check` case for case, with its wording |
 | `js/answer-service.js` | Sending answers, one outcome each: a fresh request UUID per answer, resent with the **same** request after a lost response or a reconnect; how far each has got where the machine says (`sessions.progress`: received, typed, queued) |
 | `js/ui/receipt.js` | The receipt of a reply or an answer (#600, #617): its words at each stage, the quiet window, the dwell, the stalls and what a screen reader hears. The timing is tested on a mocked clock in `test/unit/receipt.test.mjs` |
 | `js/ui/copy-feedback.js` | What a Copy button says after a press (#1279): "Copied" or "Couldn't copy" for the standard linger, then nothing; used by the ID row in Details. Tested in `test/unit/copy-feedback.test.mjs` and `test/details-copy.spec.mjs` |
+| `js/ui/history-view.js`, `app.css` | Scheduled and Notification prompts use a compact label/Show prompt header, with a two-line preview and full text collapsed by default. Every assistant reply stays visible at normal reading size under its own prompt, in turn order. Reply updates retain an unchanged history prompt's disclosure and keyboard focus; changed prompts start collapsed. Follows [Conversation](../docs/design/ui.md#64-conversation) and [Creative's prompt-only collapse rule](https://github.com/danswett/agent-bridge/issues/2144#issuecomment-6808616382), unchanged. Replay, keyboard and light/dark accessibility coverage lives in `test/history.spec.mjs`. |
 | `js/timing.js` | Timing marks for each answer and reply (#600), kept on this device only: tap, each send, each progress stage and the outcome as `performance` marks and measures, with the machine's own `timings` beside them |
 | `js/replies.js` | A reply checked before it goes: `checkReply` mirrors the C# `Replies.Check`, with its wording |
 | `js/reply-service.js` | Sending replies: `answer-service.js` with `session.reply`, one reply on its way per session, its files sent first |
@@ -84,6 +95,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/sent-attachments.js`, `js/ui/sent-message.js` | Sent bubbles, latest and earlier: staged attachment references become name-only chips above the words (#1785 slice 1). Names come from the staged basename without its random prefix; unnamed pastes say Pasted image. No path, thumbnail, open action, file read or new delivery |
 | `js/stop-service.js` | Ending sessions: `answer-service.js` with `session.stop`, one press on its way per session, the second press carrying the first's token |
 | `js/launch.js` | Launching: the tolerant readers of `launch.options` and a launch's result (an unknown outcome is `unconfirmed`), and `checkLaunch`, which mirrors the C# `LaunchProtocol.Check` with its wording; folder-trust questions and their answers (`launch.trust`) |
+| `js/inbox.js`, `js/ui/inbox-view.js` | A session's inbox in Details (#5891, the person verbs of #5868), shown only where the machine offers `inbox.person` (`?demo=1&inbox=1`): Show inbox lists each queued message's sender, state, class and age, never a body; Spill to a file and Purge each wait for a confirmation and say what the machine did, or why it did not. The host offers it on its local pipe only, so no machine offers it here yet |
 | `js/move.js`, `js/ui/move-view.js` | A session moving to another machine (#1715, ui.md 6.6.2): the move contract's five steps (`MoveTelemetry`, [v1-machine-load.md](../docs/protocol/v1-machine-load.md)) as done, in progress, failed or not reached, in words and icons; "Moving from X to Y" under the header, "Moving to Y" on the row, a failure with its reason and the original still answerable, and "Moved to Y" with Go to it (no target until the new session's id is known). Machine names come from the data and no session content is shown. Fed by a fake step stream (`?demo=1&move=ok` or `move=fail`) until the host sends the real events |
 | `js/transfer.js` | Signed commands: bringing a session from another machine (the account's other machines' sessions, `sessions.transfer.serve`, and the command this device signs for the one a session is on, [v1-transfer.md](../docs/protocol/v1-transfer.md)), and answering a folder-trust question (`launch.trust:trust` or `:quit`, for the machine asking it), held to the host's by shared test vectors |
 | `js/launch-options-cache.js` | The last `launch.options` each machine gave, kept in memory with when it came and why the last ask failed. Online machines are asked one at a time in the background, so the Start a session form opens at once with its choices and their age. A machine is asked again only on a data event (it reconnects, the panel is opened, or a launch is refused or fails), never on a timer (#1511). The host still checks every launch itself (#1527) |
@@ -124,6 +136,16 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `design/tokens.css`, `design/sprite.svg` | Generated by `tools/design-gen` from `/design` ([design/README.md](../design/README.md)); never edit them. The colour roles and surfaces as `--ab-*` custom properties (light, dark and forced colours), the glyphs and icons as symbols, and `@font-face` for Slipgates Sans and Slipgates Mono, whose WOFF2s and licences (licensed separately under SIL OFL 1.1, not this project's AGPL) `tools/build-site.mjs` copies from `/design/fonts` into the site's `design/fonts/`. `app.css` takes every colour from them |
 | `icon.svg`, `icons/*.png` | The app icon (ui.md §7, [brand.md](../docs/design/brand.md) §6), generated by `tools/design-gen` too: the favicon and the manifest's `any` icons (the Windows tile), its maskable icons at 192 and 512, its `monochrome` icons at 192 and 512 (the maskable icon's mark alone, white on transparency, for Android's themed icons), and the 180 px `apple-touch-icon`. The offline shell holds them all. Notifications show `icons/icon-192.png`, with `icons/badge-96.png` as the badge Android draws in the status bar (the native 24 px mark, as the Android client's `ic_stat_slipgates`) |
 
+Periodic UI clocks pause while the document is hidden or on `pagehide` and refresh once
+on return, including a persisted `pageshow` or a visible `visibilitychange`. Launch
+probes and jumps keep their own visibility handling (#3156). Glyphs, spinners and
+running motion pause too; hidden updates do not start transient motion. Paused motion
+resumes even if its target was detached and reconnected. The sessions timing report,
+sign-in banner refresh and stop confirmation countdown already used visibility-aware
+clocks. One-shot busy/linger deadlines remain one-shot, and sign-in codes still expire
+out of sight. Focused fake-clock coverage is in `test/hidden-work.spec.mjs`, with
+lifecycle regressions in `test/unit/hidden-work.test.mjs` and `test/unit/ticker.test.mjs`.
+
 The offline shell omits Mono's unused 500-weight pair and the bundled brand source module
 (#2479). All ten font files and their CSS declarations still ship unchanged: no glyphs
 are subset, and a medium face can be fetched on demand. The eight used faces stay
@@ -158,6 +180,7 @@ a session panel in full (agent, the whole folder path, the repository root it ap
 agent's own warning); with `launch.trust` and where the machine allows it (`answerable`), Trust
 and Quit answer it with `launch.trust.answer` and a command this device signs for that choice.
 Otherwise it says to answer at the machine, and how to allow it there (or approve this device).
+A launch left waiting (`wasAskingAt`) says only that, with the machine and when it was asking, and offers no answer.
 A machine that does not take launches now (read-only, agent-ha-bridge) still shows a waiting
 question, read-only. It is asked for one again when it reconnects, and on updates at most every
 30 seconds. With every machine shown it is offered only when no machine takes launches, and then
@@ -469,6 +492,10 @@ not sent, the files stay, and Send starts over); a blob already sealed for a rep
 not go is reused, so only what is missing is sent again. A relay refusal (over the daily
 allowance, too many at once, too large) says so in words and keeps the file in the box.
 Small files keep to the channel even then: nothing is stored, and nothing extra can fail.
+The host's 100 MiB limit also caps an advertised larger limit. If the relay's limit falls
+after a file was picked, Send reports the new limit before requesting a new upload.
+A retry with a reusable blob still asks the machine to acknowledge the attachment,
+even if the relay's limit has since fallen.
 
 Without the blob store, each file is at most 256 KiB. An image over that, as most phone
 photos and screenshots are, is redrawn as a JPEG at most 2048 px on a side, then smaller,
@@ -527,6 +554,15 @@ browser that renewed it, is caught up. **Turn off notifications** tells a machin
 (`push.unsubscribe`) and unsubscribes the browser; other machines learn it from the push
 service (410) at their next push. Signing out unsubscribes too, so an account's machines
 never notify a device signed in as someone else.
+
+Below the button, **filters** choose what this device is told (kept on this device and sent
+to each machine with the subscription, so the machine filters before it sends and the worker
+never has to drop a push): *Questions waiting for my answer* (on), *Every turn in pinned
+sessions* (on), *Every turn in all sessions* (off; it covers pinned) and *Delivery failures*
+(off; a count only, at most one per minute, always visible). Changing a filter or pinning or
+unpinning a session registers again with the machines shown. The pinned set (ids only, no
+order) is the one thing about pins that leaves the device. See
+[`push.subscribe`](../docs/protocol/v1-sessions.md#pushsubscribe).
 
 On an iPhone or iPad, web push exists only for the app added to the Home Screen and
 opened from there; in a Safari tab the panel says how to add it. Where the permission was

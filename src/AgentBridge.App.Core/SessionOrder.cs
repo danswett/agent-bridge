@@ -5,6 +5,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.App.Core;
 
 public enum SessionSort { Yours, Recent, Machine }
+public enum SessionOrderFailure { None, LoadFailed, SaveFailed }
 
 // One live session as the list sees it: which machine it is on, by the machine's key.
 public sealed record OrderEntry(string Machine, Session Session)
@@ -65,6 +66,10 @@ public sealed class SessionOrder
         public List<string> Pinned { get; set; } = [];
         public List<string> Order { get; set; } = [];
         public Dictionary<string, string?> SeenTurns { get; set; } = [];
+        public GroupRecordSet GroupRecords { get; set; } = new();
+        public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
+        public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
+        public string? GroupDeviceTag { get; set; }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -77,14 +82,48 @@ public sealed class SessionOrder
     {
         this.path = path;
         this.time = time ?? TimeProvider.System;
-        state = Load(path, out var usable);
-        Usable = usable;
+        state = Load(path, out var failure);
+        Failure = failure;
+        if (!Usable) { state.Sort = SessionSort.Recent; }
+        if (!Guid.TryParseExact(state.GroupDeviceTag, "N", out _)) { state.GroupDeviceTag = Guid.NewGuid().ToString("N"); }
+        state.GroupRecords ??= new();
+        state.CollapsedGroups ??= [];
+        Groups = new(state.GroupRecords.Groups ??= [], state.GroupRecords.Membership ??= [], state.GroupListed ??= [],
+            state.GroupDeviceTag, this.time, Save, key =>
+            {
+                if (!IsPinned(key)) { state.Order.Remove(key); state.Order.Insert(0, key); }
+            }, members =>
+            {
+                var moved = state.Order.Where(members.Contains).ToList();
+                state.Order.RemoveAll(members.Contains);
+                state.Order.InsertRange(0, moved);
+            }, () => shownSessions);
+    }
+
+    public SessionGroups Groups { get; }
+
+    // Collapse is this device's (session-order-roaming.md §3): kept in the local file beside the order, never in the group registers.
+    public bool IsGroupCollapsed(string id) => state.CollapsedGroups.Contains(id) && Groups.Items.Any(g => g.Id == id);
+
+    public void SetGroupCollapsed(string id, bool collapsed)
+    {
+        if (!Groups.Items.Any(g => g.Id == id)) { throw new ArgumentOutOfRangeException(nameof(id), "Group does not exist."); }
+        state.CollapsedGroups.Remove(id);
+        if (collapsed) { state.CollapsedGroups.Add(id); }
+        Save();
     }
 
     public static string KeyOf(string machine, string session) => $"{machine}\n{session}";
 
     // Whether the order can be kept. When it can't, the list is Most recent.
-    public bool Usable { get; private set; }
+    public bool Usable => Failure == SessionOrderFailure.None;
+    public SessionOrderFailure Failure { get; private set; }
+    public string? FailureMessage => Failure switch
+    {
+        SessionOrderFailure.LoadFailed => "Your order couldn't be loaded. Restart the app to try again.",
+        SessionOrderFailure.SaveFailed => "Your order couldn't be saved. Most recent is shown instead.",
+        _ => null,
+    };
 
     public SessionSort Sort
     {
@@ -97,16 +136,16 @@ public sealed class SessionOrder
         }
     }
 
-    static State Load(string? path, out bool usable)
+    static State Load(string? path, out SessionOrderFailure failure)
     {
-        usable = true;
+        failure = SessionOrderFailure.None;
         State? s = null;
         try
         {
             if (path is not null && File.Exists(path)) { s = JsonSerializer.Deserialize<State>(File.ReadAllText(path), Json); }
         }
         catch (JsonException) { s = null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { usable = false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failure = SessionOrderFailure.LoadFailed; }
         s ??= new State();
         s.Pinned = (s.Pinned ?? []).Where(k => k is not null).Distinct(StringComparer.Ordinal).ToList();
         var pins = s.Pinned.ToHashSet(StringComparer.Ordinal);
@@ -151,11 +190,12 @@ public sealed class SessionOrder
     // shows(machine): whether a machine is shown, for the Ended group. settled(machine): whether a
     // machine has sent its whole list. Its sessions are placed only then, all together, newest
     // first: a snapshot arrives one session at a time, and placing each as it came would put them
-    // in reverse. Until then they show at the top, newest first.
-    public Arrangement Arrange(IReadOnlyList<OrderEntry> entries, Func<string, string?>? nameOf = null, Func<string, bool>? shows = null, Func<string, bool>? settled = null)
+    // in reverse. Until then they show at the top, newest first. knownLive: the unfiltered known-live
+    // rows for membership retention, independently of the rows shown and counted.
+    public Arrangement Arrange(IReadOnlyList<OrderEntry> entries, Func<string, string?>? nameOf = null, Func<string, bool>? shows = null, Func<string, bool>? settled = null, IReadOnlyList<OrderEntry>? knownLive = null)
     {
         foreach (var e in entries) { Observe(e.Machine, e.Session, snapshot: settled?.Invoke(e.Machine) == false); }
-        PlaceNew(entries.Where(e => settled?.Invoke(e.Machine) ?? true).ToList(), entries);
+        PlaceNew(entries.Where(e => settled?.Invoke(e.Machine) ?? true).ToList(), entries, knownLive ?? entries, settled);
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var unplaced = entries.Where(e => !placed.Contains(e.Key)).ToList();
         unplaced.Sort(Newer);
@@ -194,12 +234,12 @@ public sealed class SessionOrder
 
     // Sessions never placed go to the top of the unpinned rows, once; a session seen for the
     // first time starts read. all: every session shown, which the trim never forgets.
-    void PlaceNew(IReadOnlyList<OrderEntry> entries, IReadOnlyList<OrderEntry> all)
+    void PlaceNew(IReadOnlyList<OrderEntry> entries, IReadOnlyList<OrderEntry> all, IReadOnlyList<OrderEntry> liveEntries, Func<string, bool>? settled)
     {
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var fresh = entries.Where(e => !placed.Contains(e.Key)).ToList();
         fresh.Sort(Newer);
-        var changed = fresh.Count > 0;
+        var changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0;
         state.Order.InsertRange(0, fresh.Select(e => e.Key).Distinct(StringComparer.Ordinal));
         foreach (var e in all)
         {
@@ -218,25 +258,51 @@ public sealed class SessionOrder
         if (changed) { Save(); }
     }
 
-    List<string>? GroupOf(string key) => shownPinned.Contains(key, StringComparer.Ordinal) ? shownPinned : shownSessions.Contains(key, StringComparer.Ordinal) ? shownSessions : null;
+    List<string>? GroupOf(string key) => shownPinned.Contains(key, StringComparer.Ordinal) ? shownPinned
+        : shownSessions.Contains(key, StringComparer.Ordinal) ? shownSessions.Where(k => Groups.GroupOf(k) == Groups.GroupOf(key)).ToList() : null;
 
-    // Whether a row on screen can move by one (-1 up, 1 down) within its group: not a row its machine
-    // hasn't finished sending, nor past one.
+    // Whether a row on screen can move by one (-1 up, 1 down): within its group, or at the group's
+    // edge across it (Crossing); not a row its machine hasn't finished sending, nor past one.
     public bool CanMove(string key, int delta)
     {
         if (Sort != SessionSort.Yours || GroupOf(key) is not { } g || pending.Contains(key)) { return false; }
         var i = g.IndexOf(key) + delta;
-        return i >= 0 && i < g.Count && !pending.Contains(g[i]);
+        if (i >= 0 && i < g.Count) { return !pending.Contains(g[i]); }
+        return Crossing(key, delta) is not null;
     }
 
-    // Moves a row past its neighbour on screen. Rows remembered for sessions not shown keep
-    // their places relative to each other.
+    // Moves a row past its neighbour on screen, or across its group's edge. Rows remembered for
+    // sessions not shown keep their places relative to each other.
     public bool Move(string key, int delta)
     {
         if (!CanMove(key, delta)) { return false; }
         var g = GroupOf(key)!;
-        Insert(key, g[g.IndexOf(key) + delta], delta > 0);
+        var i = g.IndexOf(key) + delta;
+        if (i >= 0 && i < g.Count) { Insert(key, g[i], delta > 0); return true; }
+        var (id, anchor, after) = Crossing(key, delta)!.Value;
+        Groups.SetGroup(key, id);
+        if (anchor is not null) { Insert(key, anchor, after); }
         return true;
+    }
+
+    // Where an unpinned row goes past the edge of its group: the sections run each group in turn,
+    // then Sessions (no group), and Pinned is never one of them. Down lands at the top of the next
+    // open section, up at the foot of the previous one; a collapsed group is passed over. Null at
+    // the first and last places, for a pinned row, or when the row it would land beside is pending.
+    (string? Group, string? Anchor, bool After)? Crossing(string key, int delta)
+    {
+        if (IsPinned(key)) { return null; }
+        var sections = Groups.Items.Select(g => (string?)g.Id).Append(null).ToList();
+        for (var s = sections.IndexOf(Groups.GroupOf(key)) + delta; s >= 0 && s < sections.Count; s += delta)
+        {
+            var id = sections[s];
+            if (id is not null && IsGroupCollapsed(id)) { continue; }
+            var members = shownSessions.Where(k => Groups.GroupOf(k) == id).ToList();
+            if (members.Count == 0) { return (id, null, false); }
+            var anchor = delta > 0 ? members[0] : members[^1];
+            return pending.Contains(anchor) ? null : (id, anchor, delta < 0);
+        }
+        return null;
     }
 
     // A drag: the row goes before (or after) the target row, and into the target's group, so a
@@ -244,6 +310,7 @@ public sealed class SessionOrder
     public bool Place(string key, string target, bool after)
     {
         if (Sort != SessionSort.Yours || key == target || GroupOf(key) is null || GroupOf(target) is null || pending.Contains(key) || pending.Contains(target)) { return false; }
+        if (!IsPinned(key) && !IsPinned(target) && Groups.GroupOf(key) != Groups.GroupOf(target)) { return false; }
         Insert(key, target, after);
         return true;
     }
@@ -285,10 +352,10 @@ public sealed class SessionOrder
         seenDirty = true;
     }
 
-    // Writes what MarkSeen noted, if anything: every few seconds and when the app quits.
+    // Writes seen turns and exact group listing times: every few seconds and when the app quits.
     public void Flush()
     {
-        if (seenDirty) { Save(); }
+        if (seenDirty || Groups.ListingDirty) { Save(); }
     }
 
     // A session a host removed has ended.
@@ -318,17 +385,22 @@ public sealed class SessionOrder
     void Save()
     {
         seenDirty = false;
-        if (!Usable || path is null) { return; }
+        Groups.Saved();
+        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
+        // A failed read left fallback state, not the person's saved order. Never overwrite it.
+        if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, JsonSerializer.Serialize(state, Json));
+            Failure = SessionOrderFailure.None;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // An order that can't be kept would be lost at the next start, so the list says Most
-            // recent rather than pretend.
-            Usable = false;
+            // recent rather than pretend. Recovery enables Your order without selecting it.
+            state.Sort = SessionSort.Recent;
+            Failure = SessionOrderFailure.SaveFailed;
         }
     }
 }
