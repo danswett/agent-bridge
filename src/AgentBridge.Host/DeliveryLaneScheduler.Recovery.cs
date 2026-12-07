@@ -4,7 +4,11 @@ internal sealed partial class DeliveryLaneScheduler
 {
     internal string[] PendingTargets()
     {
-        lock (sync) { return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id)).ToArray(); }
+        lock (sync)
+        {
+            return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id)).Union(Mailbox?.Owing() ?? [])
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? []).ToArray();
+        }
     }
 
     internal void Restore(IEnumerable<DeliveryQueueItem> payloads,
