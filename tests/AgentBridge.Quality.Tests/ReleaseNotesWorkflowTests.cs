@@ -6,6 +6,7 @@ public sealed class ReleaseNotesWorkflowTests
 {
     [Theory]
     [InlineData("app-full.yml", "app")]
+    [InlineData("app-full.yml", "sign")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "sign")]
     public void Packaging_gathers_and_renders_the_same_pinned_snapshot_before_using_notes(string workflow, string job)
@@ -33,6 +34,7 @@ public sealed class ReleaseNotesWorkflowTests
 
     [Theory]
     [InlineData("app-full.yml", "app")]
+    [InlineData("app-full.yml", "sign")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "sign")]
     public void The_native_tool_is_built_before_notes_with_the_same_signing_admission(string workflow, string job)
@@ -41,7 +43,7 @@ public sealed class ReleaseNotesWorkflowTests
         var build = steps.FindIndex(s => Field(s, "run")?.TrimEnd() == "dotnet build tools/AgentBridge.Quality -c Release");
         var notes = steps.FindIndex(s => Field(s, "run")?.Contains("release-notes gather", StringComparison.Ordinal) == true);
         Assert.True(build >= 0 && notes > build);
-        Assert.Equal(job == "sign" ? "env.APP_SIGNING == 'true'" : null, Field(steps[build], "if"));
+        Assert.Equal(workflow == "ci.yml" && job == "sign" ? "env.APP_SIGNING == 'true'" : null, Field(steps[build], "if"));
         Assert.Equal(Field(steps[build], "if"), Field(steps[notes], "if"));
         Assert.Null(Field(steps[build], "continue-on-error"));
         if (job == "sign")
