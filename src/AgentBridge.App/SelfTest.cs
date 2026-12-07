@@ -103,6 +103,7 @@ static partial class SelfTest
         CheckFonts(window, Check);
             await CheckInlineMono(window, Check);
             await CheckCodeBlocks(window, Check, outFile);
+            await CheckMarkdownTables(window, Check, outFile);
             await CheckUnparsableMarkdown(window, Check);
             // Written down first: without its fix, the next check ends the process (0xC000027B).
             await Write(outFile, result, checks, failures, "a word too long for WinUI's text layout");

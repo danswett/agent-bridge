@@ -1347,6 +1347,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   centred in the pane once the pane is wider than the measure, as the PWA's is; it follows the
   pane's width as it changes, a divider being dragged included (§5.2). The scroll bar is at the
   pane's edge, not the column's.
+- **Wide tables (#490):** scroll horizontally inside their own block, never the conversation
+  column. Tab and Shift+Tab reach the scroller even without links; Left and Right scroll it.
+  Windows shows its horizontal scrollbar; the PWA keeps a semantic table inside a named,
+  focus-visible scroll region. Cell-width caps and a new cell-wrapping layout remain deferred.
 - **A list of blocks** (#765): the response's top-level blocks (a paragraph, a heading, a list,
   a table, a code block, a quote, a rule) are the items of a virtualised list, so only those near
   the viewport are laid out and a live resize re-wraps those alone. Everything else in the column
@@ -1379,10 +1383,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     keeps Shift and the arrows, and with caret browsing every arrow). A key with Alt is left to the
     window, and one pressed in a text input or a control that uses it (a combo box, a slider, a
     list of its own) to that control, Ctrl+Home and Ctrl+End included. Tab and Shift+Tab stop at
-    every link and Copy button in order, a block not
+    every link, Copy button and table scroller in order, a block not
     fully in view included, laid out or not: it is brought into view with its start at the leading
     edge (at once, without animation, so under reduced motion as well), and focus goes to its first
-    stop (its last, going back), whether that is a link or a Copy button; a block fully in view
+    stop (its last, going back), whether that is a link, Copy button or table scroller; a block fully in view
     doesn't move; a block with none is passed. That holds when Tab or
     Shift+Tab wraps round the window too: when nothing after the response is a stop, Shift+Tab from
     the window's first control goes to the response's last block with a stop, laid out or not. A

@@ -1622,8 +1622,9 @@ summary {
 .md-copy-buffer { position: fixed; top: 0; left: -9999px; width: 1px; height: 1px; padding: 0; border: 0; font-size: 16px; }
 .md blockquote { border-left: 3px solid var(--ab-stroke2); padding-left: 10px; color: var(--ab-text2); margin-left: 0; }
 .md hr { border: 0; border-top: 1px solid var(--ab-stroke2); }
-.md-table { overflow-x: auto; }
-.md table { border-collapse: collapse; font-size: .9rem; }
+.md-table { max-width: 100%; overflow-x: auto; }
+.md-table:focus-visible { outline: 2px solid var(--ab-bridge); outline-offset: -2px; }
+.md table { width: max-content; border-collapse: collapse; font-size: .9rem; }
 .md th, .md td { border: 1px solid var(--ab-stroke2); padding: 4px 8px; text-align: left; vertical-align: top; }
 .md .al-c { text-align: center; }
 .md .al-r { text-align: right; }
