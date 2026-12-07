@@ -64,6 +64,8 @@ For [old-host detection](https://github.com/danswett/agent-bridge/issues/5899),
 and `compatible`, `outdated` or `unknown` in text and JSON. The connected source
 host's build or the CLI's own build, whichever is newer, is the conservative
 minimum for its verb set; automatic placement uses its own executing build.
+If the source hello omits its build or supplies an unreadable one, listing uses
+the CLI baseline and warns on stderr that the source host build is unknown.
 Release versions compare numerically, treating
 three-component versions as revision zero and ignoring build metadata; a
 prerelease is below the corresponding stable release. Development builds keep

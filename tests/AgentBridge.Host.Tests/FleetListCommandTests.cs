@@ -117,26 +117,42 @@ public sealed class FleetListCommandTests
         Assert.Equal(expected, code); Assert.Empty(output.ToString()); Assert.NotEmpty(error.ToString());
     }
 
-    [Fact, Trait("Category", "Network")]
-    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter()
+    [Theory, Trait("Category", "Network")]
+    [InlineData("0.1.10000.0", true)]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("invalid", true)]
+    [InlineData(42, true)]
+    [InlineData("999999999999.0.0", true)]
+    [InlineData(null, false)]
+    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter(object? version, bool json)
     {
         using var f = new Fixture();
         Directory.CreateDirectory(Path.Combine(f.Root, "default"));
         using var output = new StringWriter(); using var error = new StringWriter();
+        var known = version is "0.1.10000.0";
+        var machine = new Dictionary<string, object> { ["id"] = A };
+        if (version is not null) { machine["hostVersion"] = version; }
         await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "default")), (_, op, _) =>
             Task.FromResult<object?>(op switch
             {
-                Ops.Hello => new HelloResult(ProtocolJson.Version, new(A, "fake-source", "windows", "0.1.10000.0"), []),
+                Ops.Hello => new { protocol = ProtocolJson.Version, machine },
                 "fleet.list" => Page([], [new { machine = B, state = "online", complete = true,
                     health = new { hostVersion = new { value = "0.1.9999.0", observedAt = DateTimeOffset.UtcNow } } }]),
                 _ => new { }
             }));
-        Assert.Equal(0, await FleetListCommands.RunAsync(["fleet", "list", "--json"], f.Root, output, error,
+        Assert.Equal(0, await FleetListCommands.RunAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"], f.Root, output, error,
             endpoint => LocalClient.ConnectAsync(endpoint), "fixture-token"));
-        using var row = JsonDocument.Parse(output.ToString());
-        Assert.Equal("outdated", row.RootElement.GetProperty("buildStatus").GetString());
-        Assert.Equal("0.1.10000.0", row.RootElement.GetProperty("minimumHostVersion").GetString());
-        Assert.Empty(error.ToString());
+        var minimum = known ? "0.1.10000.0" : AgentBridge.Host.Fleet.FleetHostBuild.LocalVersion;
+        if (json)
+        {
+            using var row = JsonDocument.Parse(output.ToString());
+            Assert.Equal(known ? "outdated" : "compatible", row.RootElement.GetProperty("buildStatus").GetString());
+            Assert.Equal(minimum, row.RootElement.GetProperty("minimumHostVersion").GetString());
+        }
+        else { Assert.Contains("minimum=" + minimum, output.ToString()); Assert.Contains(B, output.ToString()); }
+        if (known) { Assert.Empty(error.ToString()); }
+        else { Assert.Contains("source host build unknown", error.ToString()); Assert.Contains(minimum, error.ToString()); }
     }
 
     [Fact]

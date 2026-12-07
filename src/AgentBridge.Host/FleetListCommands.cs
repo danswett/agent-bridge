@@ -51,8 +51,14 @@ public static partial class FleetListCommands
         try
         {
             var hello = await request(Ops.Hello, null);
-            var minimum = FleetHostBuild.Minimum(hello.TryGetProperty("machine", out var host) && host.TryGetProperty("hostVersion", out var version)
-                ? version.GetString() ?? throw new InvalidDataException("missing minimum host build") : FleetHostBuild.LocalVersion);
+            var minimum = FleetHostBuild.LocalVersion;
+            if (hello.TryGetProperty("machine", out var host))
+            {
+                var sourceVersion = host.TryGetProperty("hostVersion", out var version) && version.ValueKind == JsonValueKind.String
+                    ? version.GetString()! : "";
+                if (FleetHostBuild.Numeric(sourceVersion) is not null) { minimum = FleetHostBuild.Minimum(sourceVersion); }
+                else { error.WriteLine($"fleet list: source host build unknown; minimum={minimum} (CLI baseline)"); }
+            }
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
             await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });

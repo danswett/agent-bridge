@@ -35,7 +35,7 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
 
     static bool Prerelease(string value) => value.Split('+')[0].Contains('-');
 
-    static Version? Numeric(string value)
+    internal static Version? Numeric(string value)
     {
         if (!MachineHealth.IsVersion(value) || !Version.TryParse(value.Split('-', '+')[0], out var version)) { return null; }
         return new(version.Major, version.Minor, version.Build, Math.Max(0, version.Revision));
