@@ -533,7 +533,7 @@ public sealed partial class HaConnector
         // same publish again rather than finding it used with nothing done.
         var drive = p.Drive;
         var armed = usable ? await ArmReplyAsync(p, attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), ct,
-            principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text, rid: rid, sender: sender) : 0;
+            principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text, rid: rid, ackSender: sender) : 0;
         if (armed is null) { p.Reply.Handle(stamp); return CardRead.Taken; }
         var generation = armed.Value;
         if (!usable || images.Count + files.Count != requested)
@@ -603,12 +603,12 @@ public sealed partial class HaConnector
     static (ReplyResult, bool) Failure(string why) => (new ReplyResult(AnswerOutcome.Refused, why), true);
 
     async Task<long?> ArmReplyAsync(Published p, string by, DateTimeOffset now, CancellationToken ct,
-        string? principal = null, string? words = null, bool wordsToCome = false, string? rid = null, string? sender = null)
+        string? principal = null, string? words = null, bool wordsToCome = false, string? rid = null, string? ackSender = null)
     {
         try { return p.Drive.ArmDriver(by, now, principal, words, wordsToCome); }
         catch (PromptAttributionCapacityException e)
         {
-            if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
+            if (rid is not null) { p.Reply.Ack = MakeAck(rid, ackSender, "refused"); }
             await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = e.Message }, ct);
             log($"Home Assistant connector refused a reply to {p.SessionId[..Math.Min(8, p.SessionId.Length)]}: attribution capacity");
             return null;
