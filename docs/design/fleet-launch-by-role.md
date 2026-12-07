@@ -46,10 +46,12 @@ rebind plus durable accounting, replay fencing and the existing dispatch gates.
 
 `FleetRoleAccounting`, the first slice of [5586](https://github.com/danswett/agent-bridge/issues/5586), is an inert
 receiver-owned store under an exclusive file lock. Each flushed staged snapshot is committed by digest in launch
-history, whose head its first snapshot anchors, then promoted; restart recovers an audited staged update and never
-resets missing, changed, rolled-back or unanchored state, and the first-grant rebind keeps the digest. Accounting also
-refuses adopted (unproven) history, launch history without its head, and any duplicate or gap in the combined gate
-sequence above the retained floor, so restoring one stream cannot refund a confirmed launch. Pending and
+history, whose head its first snapshot anchors, then promoted; restart recovers an audited staged update, refuses
+missing, changed or unanchored state, and the first-grant rebind keeps the digest. Accounting also refuses adopted
+(unproven) history, launch history without its head, any duplicate or gap in the combined gate sequence above the
+retained floor, and an append that leaves either stream unverified, so restoring one stream alone cannot refund a confirmed
+launch. A coordinated restore of the store, launch history and its head to an earlier commit is not detected (rows
+carry no gate sequence); binding commits to independently retained rollback evidence must land before activation. Pending and
 started launches hold live capacity, confirmed targets keep hourly spend after exit, and only proven no-start refunds
 both. Caller and payload bindings fence replay. Backwards time refuses; refusals record the clock at most once a minute
 and exact replays write nothing. Subjects are hashed. The 4096-request/4-MiB store keeps 256 bytes per pending launch

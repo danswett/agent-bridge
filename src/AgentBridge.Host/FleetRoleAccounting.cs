@@ -113,7 +113,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             if (!audit.Append(new("local", row.Request.ToString("D"), row.Principal, row.Chain,
                 "fleet.role.accounting", Hash(bytes), result.Problem == "none" ? row.State : result.Problem)
                 { RoleAuthorization = new(LaunchProtocol.Launch, row.CallerRole, "unknown", row.Role,
-                    row.Target?.Session, null, null) }))
+                    row.Target?.Session, null, null) }) || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
             { throw new IOException("accounting audit unavailable"); }
             Step?.Invoke(2);
             File.Move(PathFor("pending"), PathFor("bin"), overwrite: true);
@@ -131,6 +131,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
     {
         long retained = 0; bool adopted = false, anchored = false;
         // Adopted history is unproven and per-stream chains miss a one-stream rollback: require the launch anchor and one gated sequence.
+        // Presence suffices here: Run's preceding Verify(launch: true) already rejected an invalid or mismatched launches.head.
         var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, unproven) => (retained, adopted, anchored) =
             (floor, unproven, File.Exists(Path.Combine(audit.Profile, AgentAuditLog.FolderName, "launches.head"))));
         var latest = rows.LastOrDefault(r => r.Action == "fleet.role.accounting");

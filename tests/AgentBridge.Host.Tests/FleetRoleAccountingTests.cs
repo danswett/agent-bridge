@@ -59,8 +59,7 @@ public sealed class FleetRoleAccountingTests : IDisposable
         Assert.Equal("none", Store().Confirm(request.Request, Target).Problem);
         var replay = Store().Reserve(Caller, request, Binding(), Policy);
         Assert.Equal("duplicate", replay.Problem);
-        Assert.Equal("started", replay.Reservation!.State);
-        Assert.Equal(Target, replay.Reservation.Target);
+        Assert.Equal(("started", Target), (replay.Reservation!.State, replay.Reservation.Target));
         Assert.Equal("binding", Store().Reserve(Caller, request, Binding('b'), Policy).Problem);
         Assert.Equal("binding", Store().Reserve(Caller with { Subject = Caller.Subject with { Credential = "AQEBAQEBAQEBAQEBAQEBAQ" } },
             request, Binding(), Policy).Problem);
@@ -71,12 +70,10 @@ public sealed class FleetRoleAccountingTests : IDisposable
     [Fact]
     public void Clock_rollback_refuses_even_replay_and_refusals_but_not_exact_replays_advance_the_high_water_mark()
     {
-        var request = Request();
-        var start = clock.GetUtcNow();
+        var (request, start) = (Request(), clock.GetUtcNow());
         var policy = Policy with { LivePerMachine = 2 };
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), policy).Problem);
-        var other = Caller with { Subject = Caller.Subject with { Session = Target.Session } };
-        Assert.Equal("none", Store().Reserve(other, Request(), Binding(), policy).Problem);
+        Assert.Equal("none", Store().Reserve(Caller with { Subject = Caller.Subject with { Session = Target.Session } }, Request(), Binding(), policy).Problem);
         var backwards = Store(time: new FixedClock(start.AddSeconds(-1)));
         Assert.Equal("clock", backwards.Reserve(Caller, request, Binding(), policy).Problem);
         Assert.Equal("clock", backwards.NoStart(request.Request).Problem);
@@ -106,8 +103,7 @@ public sealed class FleetRoleAccountingTests : IDisposable
         var one = Admit();
         // Four pending rows would fill this limit exactly, leaving none of them room to change state.
         var limit = (int)(one + 3 * (Admit() - one));
-        Admit(limit);
-        Admit(limit);
+        Admit(limit); Admit(limit);
         Assert.InRange(admitted.Count, 2, 3);
         Assert.All(admitted.Select((id, i) => confirm
             ? Store(limit: limit).Confirm(id, new(Guid.NewGuid().ToString("D"), new(100 + i, DateTimeOffset.UnixEpoch)))
@@ -117,8 +113,7 @@ public sealed class FleetRoleAccountingTests : IDisposable
     [Fact]
     public void One_registered_session_and_process_can_bind_only_one_request()
     {
-        var first = Request();
-        var second = Request();
+        FleetRoleRequest first = Request(), second = Request();
         var policy = Policy with { LivePerMachine = 2, LaunchesPerCallerPerHour = 2 };
         Assert.Equal("none", Store().Reserve(Caller, first, Binding(), policy).Problem);
         Assert.Equal("none", Store().Reserve(Caller, second, Binding(), policy).Problem);
@@ -220,17 +215,19 @@ public sealed class FleetRoleAccountingTests : IDisposable
     }
 
     [Fact]
-    public void An_unwritable_audit_or_a_second_receiver_lock_refuses_before_admission()
+    public void An_unwritable_or_concurrently_torn_audit_or_a_second_receiver_lock_refuses_admission()
     {
         Assert.True(Audit().Bootstrap());
         var broken = new AgentAuditLog(folder, clock, messages.Add) { DeviceKey = key,
             OpenAppendStream = (_, _) => throw new UnauthorizedAccessException("fixture audit failure") };
         Assert.Equal("accounting-unavailable", new FleetRoleAccounting(broken, clock)
             .Reserve(Caller, Request(), Binding(), Policy).Problem);
-        using (var held = new FileStream(Path.Combine(folder, "fleet-role-accounting.lock"),
-            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        using (var held = new FileStream(Path.Combine(folder, "fleet-role-accounting.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         { Assert.Equal("accounting-unavailable", Store().Reserve(Caller, Request(), Binding(), Policy).Problem); }
         Assert.Equal("none", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
+        // Another writer tearing launch history after the commit append must not leave admission reported as success.
+        Assert.Equal("accounting-unavailable", Store(s => { if (s == 1) { File.AppendAllText(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName),
+            "launches-*.jsonl").Single(), "{"); } }).Reserve(Caller, Request(), Binding(), Policy with { LivePerMachine = 2, LaunchesPerCallerPerHour = 2 }).Problem);
     }
 
     [Fact]
