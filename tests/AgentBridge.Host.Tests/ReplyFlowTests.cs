@@ -156,6 +156,49 @@ public sealed class ReplyFlowTests : IAsyncLifetime
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task A_persons_reply_cannot_inherit_an_older_agents_words_even_before_takeback(bool newerAgent)
+    {
+        var driver = drivers.For(Id);
+        driver.ArmAgent(DateTimeOffset.UtcNow, "older", "continue", "Older agent");
+        UserMessageFrom? duringTyping = UserMessageFrom.Agent;
+        injector.OnInject = plan =>
+        {
+            Fixture.Append(events, Prompt(plan.Sends[0].Text));
+            source.RefreshAsync().GetAwaiter().GetResult();
+            duringTyping = source.Get(Id)!.Activity.UserMessageFrom;
+            if (newerAgent) { driver.ArmAgent(DateTimeOffset.UtcNow, "newer", "next report", "Newer agent"); }
+        };
+        var channel = await OpenAsync();
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal("delivered", (await ReplyAsync(channel, "continue", request)).Outcome);
+        await source.RefreshAsync();
+        Assert.Null(duringTyping);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        Assert.Equal(newerAgent ? "newer" : null, driver.Principal);
+        var generation = driver.Generation;
+        Assert.Equal("delivered", (await ReplyAsync(channel, "continue", request)).Outcome);
+        Assert.Equal(generation, driver.Generation);
+        Assert.Single(injector.Plans);
+    }
+
+    [Fact]
+    public async Task A_persons_reply_that_sent_no_keys_does_not_suppress_an_older_agents_prompt()
+    {
+        var driver = drivers.For(Id);
+        driver.ArmAgent(DateTimeOffset.UtcNow, "older", "continue", "Older agent");
+        injector.Result = new InjectionResult(InjectionStatus.NothingTyped, "nothing sent");
+        var channel = await OpenAsync();
+        Assert.Equal("refused", (await ReplyAsync(channel, "continue")).Outcome);
+        Fixture.Append(events, Prompt("continue"));
+        await source.RefreshAsync();
+        Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal("Older agent", source.Get(Id)!.Activity.UserMessageLabel);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task Envelope_sender_survives_both_HA_adapters_but_not_wire_spoofing(bool files)
     {
         using var store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "sender-staging") }, sweep: false);
@@ -949,8 +992,12 @@ public sealed class ReplyFlowTests : IAsyncLifetime
     public async Task A_reply_to_a_session_that_has_gone_is_stale_and_types_nothing()
     {
         var ch = await OpenAsync();
+        var knownDrivers = Assert.IsType<ConcurrentDictionary<string, SessionDriver>>(typeof(SessionDrivers)
+            .GetField("drivers", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(drivers));
+        var driverCount = knownDrivers.Count;
 
         Assert.Equal(("stale", "the session has ended"), await ReplyAsync(ch, "hello", id: "00000000-0000-4000-8000-000000000000"));
+        Assert.Equal(driverCount, knownDrivers.Count);
         f.Processes.Exit(AgentKind.Copilot, 100);
         Assert.Equal(("stale", "the session's process has ended"), await ReplyAsync(ch, "hello"));
         Assert.Empty(injector.Plans);

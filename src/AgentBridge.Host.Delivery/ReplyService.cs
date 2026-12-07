@@ -617,7 +617,7 @@ public sealed partial class ReplyService : ISessionReplier
             timeline.InjectStart();
             try
             {
-                request.KeysGoing?.Invoke();
+                if (BeforeKeys(request.KeysGoing) is { } refusal) { return Done(refusal); }
                 result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
                     await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
             }
@@ -929,8 +929,11 @@ public sealed partial class ReplyService : ISessionReplier
                 described.Add(keys.Describe());
                 timeline.InjectStart();
                 // Once, with the typing slot held and every fence passed, just before the first key (the Copilot path's call).
-                if (!sent) { keysGoing?.Invoke(); }
-                try { result = await injector.InjectAsync(pid, keys); }
+                try
+                {
+                    if (!sent && BeforeKeys(keysGoing) is { } refusal) { return Done(refusal); }
+                    result = await injector.InjectAsync(pid, keys);
+                }
                 catch (Exception e)
                 {
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
@@ -1244,6 +1247,16 @@ public sealed partial class ReplyService : ISessionReplier
     {
         log($"{what}: {e.GetType().Name}: {e.Message}");
         return DeliveryReasons.CouldNotDeliver;
+    }
+
+    ReplyResult? BeforeKeys(Action? callback)
+    {
+        try { callback?.Invoke(); return null; }
+        catch (PromptAttributionCapacityException e)
+        {
+            log($"reply refused before typing: attribution capacity: {e.Message}");
+            return Refused(e.Message);
+        }
     }
 
     static ReplyResult Refused(string reason) => new(AnswerOutcome.Refused, reason);

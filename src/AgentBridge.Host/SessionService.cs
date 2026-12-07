@@ -835,10 +835,18 @@ public sealed class SessionService
         var (watch, progress) = Watch(request.Progress);
         if (replies is null) { return new ReplyResult(AnswerOutcome.Refused, "this host does not take replies; reply at the machine"); }
         var takeBack = BeginTakeBack(request.Id, request.Request);
+        SessionDriver? driver = null;
+        long? expectation = null;
+        request = request with { KeysGoing = () =>
+        {
+            driver = Drivers?.For(request.Id);
+            expectation = driver?.ExpectPersonReply(Time.GetUtcNow(), request.Text ?? "");
+        } };
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
         var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        if (result.KeyDisposition == ReplyKeyDisposition.NoKeysSent && expectation is { } token) { driver?.CompleteReply(token, null); }
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
             push?.Replied(channel.PeerId, request.Id);

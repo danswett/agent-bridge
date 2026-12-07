@@ -11,18 +11,30 @@ public sealed partial class SessionDriver
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
-    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label);
+    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label, bool IsAgent);
+    long personExpectation;
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
     readonly Dictionary<string, (bool IsAgent, string? Label)> promptAttributions = new(StringComparer.Ordinal);
 
-    void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
+    void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label, bool isAgent = true)
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
         expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
         if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new PromptAttributionCapacityException(); }
-        expectedPrompts.Add(new(nextGeneration, now, words, label));
+        expectedPrompts.Add(new(nextGeneration, now, words, label, isAgent));
+    }
+
+    // Competing person words must be visible before typing, without taking a newer driver's arm.
+    public long ExpectPersonReply(DateTimeOffset now, string text)
+    {
+        lock (gate)
+        {
+            var token = --personExpectation;
+            ExpectPrompt(token, now, Collapse(text), null, isAgent: false);
+            return token;
+        }
     }
 
     internal (bool IsAgent, string? Label)? AttributionFor(string turn)
@@ -66,7 +78,7 @@ public sealed partial class SessionDriver
                     && groups.Count(g => MatchesNormalized(g.Key, matches[0].Text)) == 1)
                 {
                     var match = matches[0];
-                    if (match.From is null or UserMessageFrom.Agent)
+                    if (group.First().IsAgent && match.From is null or UserMessageFrom.Agent)
                     {
                         var label = group.First().Label;
                         attributed.Add((match.Turn, label));

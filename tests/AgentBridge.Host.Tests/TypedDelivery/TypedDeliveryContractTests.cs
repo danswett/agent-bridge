@@ -67,6 +67,37 @@ public sealed class TypedDeliveryContractTests
         Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
     }
 
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_full_attribution_queue_refuses_the_real_Lite_replier_before_any_key(AgentKind agent)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, agent);
+        var drivers = new SessionDrivers();
+        await using var source = fixture.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var driver = drivers.For(id);
+        for (var i = 0; i < HistoryLimits.Kept; i++) { driver.ArmAgent(fixture.Time.GetUtcNow(), "older", "pending " + i, "Older"); }
+        var generation = driver.Generation;
+        var console = new ComposerConsole(agent, transcript, ComposerFault.None);
+        var logs = new List<string>();
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true }, logs.Add);
+        var deliver = new LiteDeliver([], source, replier, console, logs.Add, fixture.Time) { Drivers = drivers };
+        var principal = new AgentPrincipal("sender", "add", "session", "instance", "credential", "copilot", "launcher");
+        var request = Guid.NewGuid().ToString();
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "account", "grant", [], principal,
+            new("root", 0, null, 0, 1, []), new(null, default, null), "message", new("account", "host", id, null), "", 0, 0), []);
+        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest { Id = id, Request = request, Text = Body }, envelope, default);
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition));
+        Assert.Equal(generation, driver.Generation);
+        Assert.Empty(console.HostTyped);
+        Assert.Empty(console.Recorded);
+        Assert.Contains(logs, line => line.Contains("attribution", StringComparison.OrdinalIgnoreCase));
+    }
+
     // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
     // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
     [Theory]

@@ -681,7 +681,19 @@ public sealed partial class HaConnector
             if (armed is null) { p.Reply.HandledPress = press.Value; p.Reply.PendingPress = null; return; }
             generation = armed.Value;
         }
-        else if (text is { } words) { drive.Expect(words, generation); }
+        else if (text is { } words)
+        {
+            try { drive.Expect(words, generation); }
+            catch (PromptAttributionCapacityException e)
+            {
+                drive.CompleteReply(generation, null);
+                await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = e.Message }, ct);
+                log("Home Assistant connector refused a reply: attribution capacity");
+                p.Reply.HandledPress = press.Value;
+                p.Reply.PendingPress = null;
+                return;
+            }
+        }
         try { await TransientAsync(p, "Sending...", [], ct); }
         catch { drive.CompleteReply(generation, null); throw; }
         p.Reply.HandledPress = press.Value;

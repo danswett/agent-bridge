@@ -24,9 +24,10 @@ public sealed class AgentMessageAttributionTests
         AssertReply(false, historyReload: true);
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_full_attribution_queue_refuses_only_that_reply_and_keeps_serving_other_sessions(bool box)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_full_attribution_queue_refuses_only_that_reply_and_keeps_serving_other_sessions(bool box, bool person)
     {
         using var f = new Fixture();
         var id = Guid.NewGuid().ToString();
@@ -57,7 +58,7 @@ public sealed class AgentMessageAttributionTests
         if (box)
         {
             ha.Type(SessionEntities.Reply(node), "refused");
-            connector.Observe(ha.Press(SessionEntities.Submit(node), "agent-user"));
+            connector.Observe(ha.Press(SessionEntities.Submit(node), person ? "person-user" : "agent-user"));
         }
         else { connector.Observe(ha.SendFromCard(node, "refused", driver: "agent", rid: "full")); }
         connector.Observe(ha.SendFromCard(HaContract.NodeId(other), "still served", driver: "agent"));
@@ -65,7 +66,7 @@ public sealed class AgentMessageAttributionTests
         await connector.TickAsync();
         await connector.DeliveredAsync();
         Assert.Equal(other, Assert.Single(replies).SessionId);
-        Assert.Equal(generation, drivers.For(id).Generation);
+        Assert.Equal(person ? generation + 1 : generation, drivers.For(id).Generation);
         Assert.Contains(ha.To(HaContract.Topics(node).ActivityState), p => p.Payload == "Reply NOT sent");
         Assert.Contains(ha.To(HaContract.Topics(node).ActivityAttributes), p => p.Payload.Contains("Too many pending agent prompt attributions", StringComparison.Ordinal));
         if (!box)

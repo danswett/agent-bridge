@@ -297,8 +297,11 @@ public class DriverTests
 
     // Read in one refresh, an agent's reply and the person's prompt typed after it: the latest is
     // the person's, and the words the reply was sent with say it is not the agent's.
-    [Fact]
-    public async Task A_persons_prompt_read_with_an_agents_reply_in_one_refresh_is_the_persons()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_persons_prompt_read_with_an_agents_reply_in_one_refresh_is_the_persons(bool identical, bool delayedWords)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -312,11 +315,15 @@ public class DriverTests
         drivers.For(Id).ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), Principal);
         drivers.For(Id).Expect("the agent's words");
         await Until(source, s => s.Driver == DriverKind.Agent);
-        Fixture.Append(events, Copilot.User("the agent's words", 10), Copilot.TurnStart(11), Copilot.User("mine, typed meanwhile", 12));
+        var words = identical ? "the agent's words" : "mine, typed meanwhile";
+        drivers.For(Id).ArmDriver(SessionDrivers.Human, f.Time.GetUtcNow(), words: delayedWords ? null : words, wordsToCome: delayedWords);
+        if (delayedWords) { drivers.For(Id).Expect(words); }
+        Fixture.Append(events, Copilot.User("the agent's words", 10), Copilot.TurnStart(11));
+        if (!identical) { Fixture.Append(events, Copilot.User(words, 12)); }
         await source.RefreshAsync();
 
         var s = source.Get(Id)!;
-        Assert.Equal(("mine, typed meanwhile", (UserMessageFrom?)null), (s.Activity.UserMessage, s.Activity.UserMessageFrom));
+        Assert.Equal((words, (UserMessageFrom?)null), (s.Activity.UserMessage, s.Activity.UserMessageFrom));
     }
 
     [Theory]
