@@ -481,7 +481,7 @@ jobs:
           dotnet --info
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
-      # below gets --configfile), written by quality/nuget-mirror.ps1 (New-AbCiNuGetConfig, NuGetMirrorTests): the
+      # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
       # runner's mirror (AGENT_BRIDGE_NUGET_SOURCE in its .env) must be https://packagefeedproxy.microsoft.io/... with
       # no user info, port or query; it is the only package and audit source, with no fallback folder; and every
       # package must carry a nuget.org repository signature, so the mirror serves nuget.org's own bytes or nothing
@@ -490,9 +490,9 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
-          . ./quality/nuget-mirror.ps1
-          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
-          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - name: Choose what to test
         # The whole solution when the whole ring runs (a change to the solution, a workflow or
@@ -904,9 +904,9 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
-          . ./quality/nuget-mirror.ps1
-          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
-          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
       - name: vpk, in a folder of this job's own
@@ -1548,19 +1548,19 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
       - name: .NET for the native Quality command callers
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
       - name: Restore native Quality dependencies from main's product cache
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
           key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
           restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
       - name: dotnet build tools/AgentBridge.Quality -c Release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release

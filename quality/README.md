@@ -2016,6 +2016,9 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   activation and a success/RunId contract require a separate reviewed change. Native guard
   and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
   `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
+  The verdict job uses `lab-nightly-gate --verdict` (see `--help`) to read only both roles'
+  result.json files, emitting JSON and exit 0 only for pass; fail/invalid exit 1, bad inputs
+  exit 2 without a verdict. It grants no execution clearance and ignores audio reports.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its

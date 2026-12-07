@@ -145,7 +145,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/fixtures/watchdog-logs.ps1` | Synthesize hang/crash/sequence evidence | Retry fixtures | QA native fixture builders, preserve killed-vs-crashed cases | [4956][i4956] | not started |
 | `quality/lab/agent-sim.ps1` | Simulated agent transcript/hook driver | Beta acceptance and fixtures | QL native simulator, never fake product acceptance | [4956][i4956] | not started |
 | `quality/lab/beta-acceptance.ps1` | Published-installer acceptance harness | `beta-acceptance.yml` | QL native harness; incomplete stages must remain NOT RUN | [4956][i4956] | not started |
-| `quality/lab/nightly-verdict.ps1` | Bind both held lab roles to one cut/relay | `lab-nightly.yml` | QL native verdict, preserve lab holds | [4956][i4956] | not started |
+| `quality/lab/nightly-verdict.ps1` | Bind both held lab roles to one cut/relay | `lab-nightly.yml` | `lab-nightly-gate --verdict`, preserve lab holds | [4956][i4956] | source deleted; native caller in this cut ([5732](https://github.com/danswett/agent-bridge/issues/5732)); no activation |
 | `quality/lab/provision.ps1` | Nonexecuting clean-VM resource plan | Lab runner draft and fixtures | QL native planner, no provisioning permission implied | [4956][i4956] | not started |
 | `quality/lab/release-gate.ps1` | Refuse held lab release verification | `lab-release-verify.yml` | QL native fail-closed gate | [4956][i4956] | not started |
 | `quality/lab/release-verify.ps1` | Bind nightly outcome to requested release | `lab-release-verify.yml` | QL native release evidence binding | [4956][i4956] | not started |

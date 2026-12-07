@@ -1,9 +1,10 @@
+using System.Diagnostics;
 using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
 // ci.yml product's NuGet mirror (#4218): only a self-hosted (ab-ci) leg restores through the runner's mirror, with
-// the config quality/nuget-mirror.ps1 writes (NuGetMirrorTests); every hosted leg's restore is as before, and a
+// the native config, byte-identical to quality/nuget-mirror.ps1 (NuGetMirrorTests); every hosted restore is as before, and a
 // self-hosted leg's NuGet packages never share a cache key with the hosted Windows leg's.
 public class CiNuGetMirrorTests
 {
@@ -64,8 +65,69 @@ public class CiNuGetMirrorTests
         foreach (var (_, step) in readers)
         {
             Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));
-            Assert.Contains("New-AbCiNuGetConfig", Scalar(step, "run"), StringComparison.Ordinal);
+            Assert.Contains("nuget-mirror-config --mode ab-ci", Scalar(step, "run"), StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData("product")]
+    [InlineData("app")]
+    public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string name)
+    {
+        var steps = Steps((YamlMappingNode)Jobs().Children[new YamlScalarNode(name)]);
+        var mirror = Assert.Single(steps, s => (Scalar(s, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal));
+        var run = Scalar(mirror, "run")!;
+        Assert.Equal("runner.environment == 'self-hosted'", Scalar(mirror, "if"));
+        Assert.Equal("pwsh", Scalar(mirror, "shell"));
+        Assert.Null(Scalar(mirror, "continue-on-error"));
+        Assert.Contains("[guid]::NewGuid()", run);
+        Assert.Contains("dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg", run);
+        Assert.DoesNotContain("$env:AGENT_BRIDGE_NUGET_SOURCE", run);
+        Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
+        Assert.Contains("\"RestoreConfigFile=$cfg\", \"NUGET_MIRROR_CONFIG=$cfg\"", run);
+        Assert.True(run.IndexOf("exit $LASTEXITCODE", StringComparison.Ordinal) < run.IndexOf("Add-Content", StringComparison.Ordinal));
+        Assert.DoesNotContain(steps, s => (Scalar(s, "run") ?? "").Contains("nuget-mirror.ps1", StringComparison.Ordinal));
+        Assert.All(steps.Where(s => s != mirror && (Scalar(s, "run") ?? "").Contains("dotnet ", StringComparison.Ordinal)),
+            s => Assert.True(steps.IndexOf(mirror) < steps.IndexOf(s)));
+
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var project = File.ReadAllText(Path.Combine(root, "tools", "AgentBridge.QualityBootstrap", "AgentBridge.QualityBootstrap.csproj"));
+        Assert.DoesNotContain("PackageReference", project);
+        Assert.Contains("NugetMirrorConfigCommand.cs", project);
+    }
+
+    [Theory]
+    [InlineData("product")]
+    [InlineData("app")]
+    [Trait("Category", "Process")]
+    public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string name)
+    {
+        var steps = Steps((YamlMappingNode)Jobs().Children[new YamlScalarNode(name)]);
+        var run = Scalar(Assert.Single(steps, s => (Scalar(s, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal)), "run")!;
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var start = new ProcessStartInfo("pwsh")
+            {
+                WorkingDirectory = ChangedFiles.RepoRoot(AppContext.BaseDirectory),
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            start.Environment["RUNNER_TEMP"] = folder;
+            start.Environment["GITHUB_ENV"] = Path.Combine(folder, "exports");
+            start.Environment["AGENT_BRIDGE_NUGET_SOURCE"] = "https://packagefeedproxy.microsoft.io/feed";
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                "function dotnet { $global:LASTEXITCODE = 2 }\n" + run })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            Assert.True(process.ExitCode == 2, await output + await error);
+            Assert.Empty(Directory.GetFileSystemEntries(folder));
+        }
+        finally { Fixture.Delete(folder); }
     }
 
     [Fact]
