@@ -20,6 +20,8 @@ internal sealed partial class MailboxStore
     // DPAPI adds a header well under this to each blob, so the charged size bounds the stored size.
     const int BlobOverhead = 1024;
     static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    // A closed message is kept, and its expiry summarized, only inside the retention window.
+    internal DateTimeOffset RetainedSince => time.GetUtcNow() - Retention;
     static readonly Regex SessionId = new(@"\A[A-Za-z0-9-]{1,64}\z", RegexOptions.CultureInvariant);
     readonly DeliveryJournal journal;
     readonly Func<DeliveryQueueItem, bool> save;

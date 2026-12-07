@@ -174,7 +174,10 @@ verified typed evidence; neither changes. New records:
   class and id (`owner`, `system` or `agent`, from the ingress principal, never from text),
   priority, account and the exact target incarnation (session, PID and start time), flushed at
   acceptance.
-- `read`: a terminal state with mailbox-read evidence (page token), distinct from typed `delivered`.
+- `read`: a terminal state with mailbox-read evidence (the page token, `through`, `more` and a
+  short keyed hash of the page text, an HMAC with the journal key so the journal never holds a
+  guessable digest of bodies), distinct from typed `delivered`. `reported` stamps the same
+  evidence on a `dropped reason=ttl` entry the page summarized; it is not a state change.
   `read-part` records progress through a message served in parts, against its `parts` record
   (section 3); neither is terminal.
 - `ring`, `ring-settled` and `ring-retired` (section 1): doorbell state only, never message state.
@@ -298,7 +301,11 @@ reader's process emitted the page; downstream receipt by the model is not proven
 dies before commit, the messages stay unread and are shown again later. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
-(7 days, or less under the cap). **Q7** accepts this boundary.
+(7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
+restart: it is rebuilt from its journal evidence and returned only if its text hashes to what was
+served, so a page another page partly committed is refused, never changed. After a restart
+`--page last` names the newest committed page that read a message, and is refused if that page
+cannot be rebuilt; an uncommitted page is not kept, and its messages stay unread.
 
 **What the sender sees.** The journal state is the source. An agent sender learns it through the
 existing same-UUID query where its client has one; a person sees it in the sending app, whose
@@ -342,7 +349,8 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages
   existed, as a count per sender only; their bodies stay hidden from the agent, and a person can
   still `show` them. An expiry that leaves nothing unread types no doorbell; its counts appear on
-  the session's next read.
+  the session's next read. The summary covers only expiries inside the 7-day retention window,
+  and each is reported once: the commit journals it `reported`, so a restart does not repeat it.
 
 ## 5. Fallback and migration
 
