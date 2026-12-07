@@ -128,6 +128,43 @@ public class RelayMessageAdmissionTests
     }
 
     [Fact]
+    public async Task A_previous_relay_writer_can_never_strip_evidence_so_it_reads_back_as_legacy()
+    {
+        var store = new Store(); var (app, ingress, records) = await Start(store);
+        await using var _ = app;
+        await new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance).AcceptAsync("7", T, Offer(Guid.NewGuid(), "a"));
+        // A previous-version replica reads the mailbox, then this relay commits a put with evidence.
+        var inFlight = (await store.Inner.ReadAsync(Mailbox, default))!;
+        var request = Guid.NewGuid();
+        Assert.Equal("queued", (await Admit(ingress, records, Put(request))).State);
+        var custody = (await store.Inner.ReadAsync(Mailbox, default))!;
+
+        // Its stale conditional write misses, its retry refuses the document, and a rollback cannot rewrite it.
+        Assert.False(await PreviousRelayRewriteAsync(store.Inner, inFlight));
+        Assert.False(await PreviousRelayRewriteAsync(store.Inner, custody));
+        Assert.Equal(custody.Body, (await store.Inner.ReadAsync(Mailbox, default))!.Body);
+        Assert.NotNull((await Stored(store, request))!["Evidence"]);
+        Assert.Equal("queued", (await Admit(ingress, records, Put(Guid.NewGuid(), "b"))).State);
+
+        // Evidence in a document the previous relay can rewrite was never fenced, so it is not custody.
+        var fenced = (await store.Inner.ReadAsync(Mailbox, default))!;
+        var document = JsonNode.Parse(fenced.Body)!; document["Version"] = 2;
+        Assert.NotNull(await store.Inner.WriteAsync(Mailbox, JsonSerializer.SerializeToUtf8Bytes(document), fenced.ETag, default));
+        Assert.Equal("unavailable", (await Admit(ingress, records, Put(Guid.NewGuid(), "c"))).Error);
+    }
+
+    // The previous relay's codec: its entry has no Evidence member, and any non-version-2 document is unavailable.
+    sealed record PreviousEntry(Guid Request, string TargetHost, string SenderHost, string Principal, string Session,
+        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null);
+    sealed record PreviousDocument(int Version, List<PreviousEntry> Entries);
+    static async Task<bool> PreviousRelayRewriteAsync(IRosterStore store, StoredRoster snapshot)
+    {
+        var document = JsonSerializer.Deserialize<PreviousDocument>(snapshot.Body);
+        if (document is not { Version: 2, Entries: not null }) { return false; }
+        return await store.WriteAsync(Mailbox, JsonSerializer.SerializeToUtf8Bytes(document), snapshot.ETag, default) is not null;
+    }
+
+    [Fact]
     public async Task Foreign_account_evidence_is_refused_before_expiry_or_retention_rewrites_the_mailbox()
     {
         var store = new Store(); var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
