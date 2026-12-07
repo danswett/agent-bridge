@@ -241,6 +241,10 @@ public sealed class DeliveryDispatchPumpTests
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
         f.Idle = true; f.Empty = true; f.Clock.Advance(TimeSpan.FromSeconds(2));
         await f.Pump.WhenIdleAsync();
+        // Audit item 3: keys went, so the lane stays parked until an empty composer read that began after the park.
+        Assert.Single(f.Sent);
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        await f.Pump.WhenIdleAsync();
         Assert.Equal(["t", "t"], f.Sent);
         Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(second, "t", new("agent"))!.State);
         Assert.DoesNotContain(first.ToString(), f.SentText[1]);
@@ -269,14 +273,18 @@ public sealed class DeliveryDispatchPumpTests
         };
         var first = f.Offer(); await f.Pump.WhenIdleAsync();
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        // Past the typed-unconfirmed park (audit item 3): only the worker proof decides what follows.
+        f.Clock.Advance(TimeSpan.FromSeconds(4));
         var offered = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
         await f.Pump.WhenIdleAsync();
         Assert.Equal(exited ? 2 : 1, f.Sent.Count);
         Assert.Equal(exited ? DeliveryOfferState.Pending : DeliveryOfferState.Refused, offered.State);
         Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(first, "t", new("agent"))!.State);
+        if (exited) { Assert.Null(f.Lane.DeliveryStopped); }
         if (!exited)
         {
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
+            Assert.Equal("worker", f.Lane.DeliveryStopped?.Reason);
             await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
             Assert.Single(f.Sent);
@@ -292,6 +300,8 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)) };
         var old = f.Offer(); await f.Pump.WhenIdleAsync();
+        // Past the typed-unconfirmed park (audit item 3), so "t" may type again once the worker proof allows.
+        f.Clock.Advance(TimeSpan.FromSeconds(4)); await f.Pump.WhenIdleAsync();
         Task? proof = worker switch
         {
             "unknown" => null,
@@ -410,6 +420,8 @@ public sealed class DeliveryDispatchPumpTests
         var original = f.Offer();
         await f.Pump.WhenIdleAsync();
         Assert.Contains(f.Logs, line => line.Contains("lane pump failed (IOException)"));
+        var since = f.Clock.GetUtcNow();
+        Assert.Equal(("pump-exception", since), f.Lane.DeliveryStopped);
         Assert.Equal(DeliveryOfferState.Pending, f.Lane.Status(original, "t", new("agent"))!.State);
         var writes = f.Writes;
         f.Flag = false; f.Flag = true;
@@ -419,8 +431,41 @@ public sealed class DeliveryDispatchPumpTests
         await using var replacement = new Fake(f.Sessions);
         Assert.Equal(DeliveryOfferState.Refused, replacement.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
         Assert.Equal(0, replacement.Opens);
+        Assert.Equal(("pump-exception", since), replacement.Lane.DeliveryStopped);
         Assert.Empty(f.Sent);
         Assert.Empty(replacement.Sent);
+    }
+
+    // A lane doubt that already cleared must not back-date a later pump crash.
+    [Fact]
+    public async Task A_pump_crash_after_a_cleared_worker_doubt_is_stamped_when_it_crashed()
+    {
+        await using var f = new Fake { Idle = false, BeforeHandoff = () => throw new IOException("replier failed") };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        var worker = new TaskCompletionSource();
+        f.Gate.MarkWorkerUncertain(worker.Task);
+        Assert.Equal("worker", f.Lane.DeliveryStopped?.Reason);
+        worker.SetResult();
+        f.Clock.Advance(TimeSpan.FromMinutes(5)); await f.Pump.WhenIdleAsync();
+        f.Idle = true; f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
+        Assert.Contains(f.Logs, line => line.Contains("lane pump failed (IOException)"));
+        Assert.Equal(("pump-exception", f.Clock.GetUtcNow()), f.Lane.DeliveryStopped);
+    }
+
+    [Fact]
+    public async Task A_journal_failure_after_a_worker_stop_is_reported_as_journal_since_the_first_stop()
+    {
+        await using var f = new Fake();
+        f.Sending = () => { f.Gate.MarkWorkerUncertain(null); return Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)); };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromSeconds(4));
+        f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true); await f.Pump.WhenIdleAsync();
+        var stop = f.Lane.DeliveryStopped;
+        Assert.Equal("worker", stop?.Reason);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.FailWrite = true;
+        try { f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true); } catch (IOException) { }
+        Assert.True(f.Lane.JournalUncertain);
+        Assert.Equal(("journal", stop!.Value.Since), f.Lane.DeliveryStopped);
     }
 
     [Theory]
@@ -469,7 +514,8 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Idle = false };
         var first = f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
-        f.FailWrite = true; f.Idle = true;
+        Assert.Null(f.Lane.DeliveryStopped);
+        f.FailWrite = true; f.Idle = true; var since = f.Clock.GetUtcNow();
         if (ended) { f.Sessions.Change(removed: true); } else { f.Pump.Wake("t"); }
         await f.Pump.WhenIdleAsync();
         if (ended) { Assert.True(f.Lane.HasPending("t")); Assert.Null(f.Lane.Status(first, "t", new("agent"))!.Code); }
@@ -480,6 +526,7 @@ public sealed class DeliveryDispatchPumpTests
         await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
         f.Pump.Wake("other"); await f.Pump.WhenIdleAsync();
         Assert.Empty(f.Sent);
+        Assert.Equal(("journal", since), f.Lane.DeliveryStopped);
     }
 
     [Fact]
