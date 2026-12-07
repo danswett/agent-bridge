@@ -12,7 +12,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--request-id <id>] [--urgent --reason <text>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -43,7 +43,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--profile") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--profile" or "--request-id") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -54,8 +54,10 @@ public static class SendCommands
             var text = values.GetValueOrDefault("--text");
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
+            var requestId = values.GetValueOrDefault("--request-id");
             var priority = urgent ? "urgent" : "normal";
             DeliveryPriorityRequest.Validate(priority, reason);
+            if (requestId is not null && !AgentLiteSender.ValidRequest(requestId)) { throw new ArgumentException(); }
             if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
@@ -190,14 +192,14 @@ public static class SendCommands
                 sent = true;
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
                 // retries carry the first send time. Any other outcome or code is final.
-                // #6036 (exactly-once): LiteDeliver also reports busy after MayHaveBeenSent keys, and every agent.send gets a fresh
-                // request id the receiver cannot deduplicate, so a resend could type the text again. Only a busy the host vouches
+                // #6036 (exactly-once): LiteDeliver also reports busy after MayHaveBeenSent keys; without a supplied request id,
+                // a new agent.send cannot be deduplicated. Even with an id, only a busy the host vouches
                 // nothingSent for is retried; any other is unconfirmed under its own request id (exit 2, do not resend).
                 var firstSent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, sentAt, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, sentAt };
+                    object body = expects ? new { machine, session, text, priority, reason, sentAt, request = requestId, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, sentAt, request = requestId };
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&

@@ -60,6 +60,7 @@ public sealed class SendCommandsTests
                 Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
                 Assert.Equal(text, json.GetProperty("text").GetString());
                 Assert.False(json.TryGetProperty("expectsReply", out _));
+                Assert.False(json.TryGetProperty("request", out _));
             }
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, null,
                 outcome == "off" ? "" : Guid.NewGuid().ToString("D")), ProtocolJson.Options));
@@ -507,6 +508,102 @@ public sealed class SendCommandsTests
         var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Single(lines);
         return JsonDocument.Parse(lines[0]).RootElement.Clone();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_caller_request_id_reaches_the_same_send_op_for_first_send_reoffer_and_new_send(bool byId, bool expects)
+    {
+        var first = Guid.NewGuid().ToString("D");
+        var next = Guid.NewGuid().ToString("D");
+        var correlation = expects ? Guid.NewGuid() : (Guid?)null;
+        var sends = new List<string>();
+        var args = byId ? new[] { "send", "--session-id", FullId, "--text", "hello" } : Normal;
+        if (expects) { args = [.. args, "--expects-reply"]; }
+        foreach (var (request, outcome, exit) in new[] { (first, "queued", 6), (first, "delivered", 0), (next, "pending", 6) })
+        {
+            var calls = new List<string>();
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var receipt = new LiteSendReply(outcome, "host-code", request, correlation);
+            Assert.Equal(exit, await SendCommands.RunAsync([.. args, "--request-id", request],
+                "unused", output, error, "fixture-only", (op, data) =>
+                {
+                    calls.Add(op);
+                    if (op == LiteAgentSend.Op)
+                    {
+                        var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+                        sends.Add(json.GetProperty("request").GetString()!);
+                        Assert.Equal(request, sends[^1]);
+                        Assert.Equal("hello", json.GetProperty("text").GetString());
+                    }
+                    return Task.FromResult(op == FleetList.FindOp ? Found(sessionId: FullId)
+                        : JsonSerializer.SerializeToElement(receipt, ProtocolJson.Options));
+                }));
+            Assert.Equal(byId
+                ? new[] { Ops.Hello, AgentProtocol.Hello, FleetList.FindOp, FleetList.FindOp, LiteAgentSend.Op }
+                : new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
+            Assert.Equal(JsonSerializer.Serialize(receipt, ProtocolJson.Options), SingleReply(output).GetRawText());
+            Assert.Equal("", error.ToString());
+        }
+        Assert.Equal(new[] { first, first, next }, sends);
+    }
+
+    [Theory]
+    [InlineData("--request-id")]
+    [InlineData("--request-id", "")]
+    [InlineData("--request-id", "not-a-uuid")]
+    [InlineData("--request-id", "00000000-0000-0000-0000-000000000000")]
+    [InlineData("--request-id", "0123456789abcdef0123456789abcdef")]
+    [InlineData("--request-id", "01234567-89AB-CDEF-0123-456789ABCDEF")]
+    [InlineData("--request-id", " 01234567-89ab-cdef-0123-456789abcdef ")]
+    [InlineData("--request-id", FullId, "--request-id", FullId)]
+    public async Task Invalid_or_duplicate_request_ids_never_connect(params string[] tail)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync([.. Normal, .. tail], "unused", output, error,
+            "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        Assert.Equal("invalidArgument", SingleReply(output).GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task A_replay_refusal_with_a_caller_request_id_preserves_the_host_code_and_legacy_exit()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, "--request-id", request],
+            "unused", output, error, "fixture-only", (_, _) => Task.FromResult(
+                JsonSerializer.SerializeToElement(new LiteSendReply("refused", "replay", request), ProtocolJson.Options))));
+        var reply = SingleReply(output);
+        Assert.Equal(("refused", "replay", request),
+            (reply.GetProperty("outcome").GetString(), reply.GetProperty("code").GetString(), reply.GetProperty("request").GetString()));
+    }
+
+    [Fact]
+    public async Task A_vouched_busy_retry_preserves_the_caller_request_id()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--request-id", request],
+            "unused", output, error, "fixture-only", (op, data) =>
+            {
+                if (op == LiteAgentSend.Op)
+                {
+                    sends++;
+                    Assert.Equal(request, JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("request").GetString());
+                }
+                return Task.FromResult(JsonSerializer.SerializeToElement(sends == 1
+                    ? new LiteSendReply("refused", "busy", request, NothingSent: true)
+                    : new LiteSendReply("delivered", null, request), ProtocolJson.Options));
+            }, busyRetryDelay: _ => Task.CompletedTask));
+        Assert.Equal(2, sends);
+        Assert.Equal(request, SingleReply(output).GetProperty("request").GetString());
     }
 
     [Theory]
