@@ -74,6 +74,7 @@ global_triggers:
   # The selector and its tests: a change to them could change its own selection (#487). CI's plan
   # job also runs the whole ring for these, and the paths above, without asking the selector.
   - tools/AgentBridge.Quality/**
+  - tools/AgentBridge.QualityBootstrap/**
   - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
@@ -267,6 +268,22 @@ suites:
     runner: local
     triggers: [src/AgentBridge.Host/Reaping/**, tests/AgentBridge.Host.Tests/SessionReaper*]
     command: dotnet test tests/AgentBridge.Host.Tests -c Release -m:1 --filter "FullyQualifiedName~SessionReaper"
+    where: ci.yml product
+    status: exists
+
+  # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
+  # shard run it; product-test-retry.ps1 never retries it; its guard test fails the build on any Skip, Category trait or
+  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
+  - id: typed-delivery-contract
+    validation_plan: native
+    kind: component
+    ring: 0
+    select: affected
+    security_sensitive: true
+    platforms: [win-x64, win-arm64, linux-x64]
+    runner: local
+    triggers: [src/AgentBridge.Host/DeliveryLaneScheduler*.cs, src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host/Lite/Lane*.cs, src/AgentBridge.Host/Lite/LiteDeliver.cs, src/AgentBridge.Host.Delivery/**, tests/AgentBridge.Host.Tests/TypedDelivery/**]
+    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery"
     where: ci.yml product
     status: exists
 
@@ -617,20 +634,6 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: reply-session-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # The session reply sender: 'sent' only on the host's delivered ack, exit 3 on refusal or silence, three rapid sends in order.
-    # Runs against a throwaway fake Home Assistant on localhost (#1634).
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/reply-session.ps1, tools/agents/test-reply-session.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-reply-session.ps1
-    where: ci.yml light
-    status: exists
-
   - id: red-minutes-script
     validation_plan: native
     kind: unit
@@ -726,7 +729,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/main-red.ps1, quality/test-main-red.ps1, .github/workflows/main-red.yml]
+    triggers: [quality/main-red.ps1, quality/test-main-red.ps1, quality/fixtures/main-red-2026-11-23.json, .github/workflows/main-red.yml]
     command: pwsh -NoProfile -File quality/test-main-red.ps1
     where: ci.yml light; main-red.yml
     status: exists

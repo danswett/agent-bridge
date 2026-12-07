@@ -25,6 +25,7 @@ sealed class MergeRuleConfig
     public CopilotWaiverConfig CopilotWaiver { get; set; } = new();
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
+    public OutcomeGuardConfig? OutcomeGuard { get; set; }
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -83,6 +84,7 @@ sealed class MergeRuleConfig
         if (config.CodexWaiver is { } codex && (codex.Switch != "CODEX_WAIVER" || string.IsNullOrEmpty(codex.Description) || codex.Description != codex.Description.Trim()))
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
+        config.OutcomeGuard?.Validate();
         return config;
     }
 
@@ -171,6 +173,10 @@ sealed class CopilotWaiverConfig
 sealed record MainFact(string State, string Reason)
 {
     public IReadOnlyList<string> Alerts { get; init; } = [];
+
+    /// <summary>An error that should pass on its own (a rate limit, a 5xx, a timeout); not part of the generation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Transient { get; init; }
 }
 
 /// <summary>A commit status on the head: GitHub keeps every one posted, newest last by time.</summary>
@@ -206,6 +212,8 @@ sealed record PullRequestFacts(
     RunFact? CodeQlCheck)
 {
     public string Title { get; init; } = "";
+    /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
+    public string Body { get; init; } = "";
     public long? Whole { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
@@ -309,6 +317,8 @@ static class MergeRule
             ? cap.Evaluate(pr, sensitive.Count > 0) : default;
         if (size.Failure is not null)
             failures.Add(size.Failure);
+        if (pr.FullyRead && config.OutcomeGuard?.Evaluate(pr) is { } outcome)
+            failures.Add(outcome);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
         // A file list GitHub cut short could hide a sensitive file, so it counts as one.

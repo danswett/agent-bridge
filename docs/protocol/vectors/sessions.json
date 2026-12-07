@@ -1298,6 +1298,21 @@
     }
   },
   "records": {
+    "RosterFieldObservedAt": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "all-fields",
+          "json": {
+            "state": "2026-10-28T04:22:43.182Z",
+            "name": "2026-10-28T04:25:43.182Z",
+            "sessionRole": "2026-10-28T04:22:43.182Z",
+            "displayRole": "2026-10-28T04:25:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
     "PendingMessage": {
       "direction": "host",
       "valid": [
@@ -1496,6 +1511,30 @@
         }
       ]
     },
+    "LaneDeliveryStop": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "journal",
+          "json": {
+            "value": "journal",
+            "since": "2026-10-28T04:17:43.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "since": "2026-10-28T04:17:43.182Z",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "MachineHealth": {
       "direction": "host-to-host",
       "valid": [
@@ -1508,6 +1547,20 @@
             },
             "updateState": {
               "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        },
+        {
+          "name": "lane-delivery-stopped",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "laneDelivery": {
+              "value": "pump-exception",
+              "since": "2026-10-28T04:17:43.182Z",
               "observedAt": "2026-10-28T04:22:43.182Z"
             }
           }
