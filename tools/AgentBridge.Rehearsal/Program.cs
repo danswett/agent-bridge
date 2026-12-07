@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Rehearsal;
@@ -259,6 +260,24 @@ internal static class Program
                 {
                     var n = SoakDriver.Collect(homes, p.Args[0], Path.GetFullPath(p.Option("--out")!));
                     return n > 0 ? Outcome.Pass($"{n} file(s) in {Path.GetFullPath(p.Option("--out")!)}") : Outcome.Error($"no transcript for {p.Args[0]} under {homes.Home}");
+                }
+            case "console-gate self-test":
+                {
+                    if (!OperatingSystem.IsWindows()) { return Outcome.Error("the console gate drives Windows consoles only"); }
+                    var commands = new Dictionary<AgentKind, string>
+                    {
+                        [AgentKind.Copilot] = p.Option("--copilot") ?? "copilot",
+                        [AgentKind.Claude] = p.Option("--claude") ?? "claude",
+                        [AgentKind.Codex] = p.Option("--codex") ?? "codex",
+                    };
+                    var work = Path.GetFullPath(p.Option("--work") ?? Path.Combine(Path.GetTempPath(), "agent-bridge-console-gate"));
+                    var harness = new ConsoleGateHarness(MachineFacts.Read(), new WindowsConsoleStarter(), new WorkerInjector(Path.GetFullPath(p.Option("--injector")!)), work);
+                    // Ctrl+C cancels instead of ending the process, so the harness still stops the consoles it started.
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+                    Console.CancelKeyPress += onCancel;
+                    try { return await harness.SelfTestAsync(commands, p.Timeout(120), stop.Token); }
+                    finally { Console.CancelKeyPress -= onCancel; }
                 }
             default: throw new UsageException($"unknown command {p.Name}");
         }
