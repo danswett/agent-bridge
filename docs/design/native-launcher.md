@@ -1,6 +1,7 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design only.** No code, setting, permission, grant or rollout changes with this note.
+**Status: design with an internal, unwired S2 scheduling foundation.**
+No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
 (owner direction relayed Dec 3, 2026, 18:45 PT) under the umbrella
 [#5292](https://github.com/danswett/agent-bridge/issues/5292). It extends, and does not replace,
@@ -59,6 +60,22 @@ outlive its parent is in the path.
 ## 4. Design
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
+
+**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
+component, not yet connected to any launch route. It grants exclusive disposable
+turns in admission order, reports one-based waiting positions and queue timestamps,
+and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
+Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
+granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
+nothing until its caller clears the hold. It performs no launch, persistence,
+authorization, configuration, restart recovery or receipt publication.
+Production integration remains dependent on C1's protected intent and S3's slot
+revalidation. That adapter must admit and persist before scheduling, aggregate
+trust/discovery/worktree holds from lifecycle events, recheck authority before
+effects, map timeout to `failed queue-timeout`, and release its turn only when the
+existing start operation relinquishes ownership. Existing production busy
+refusals and all route-specific gates remain unchanged by this foundation.
 
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 

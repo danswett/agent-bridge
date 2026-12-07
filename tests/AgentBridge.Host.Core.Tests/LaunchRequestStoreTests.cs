@@ -1,4 +1,5 @@
 using AgentBridge.Host.Core.Launch;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -116,6 +117,28 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal("session-b", reopened.Get("req-2")!.Session);
         Assert.Equal(EnqueueStatus.Existing, reopened.Enqueue("req-1", "secret prompt text").Status);
         Assert.DoesNotContain("secret prompt text", File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void End_when_idle_survives_a_restart_in_every_state_and_ends_nothing()
+    {
+        var store = Open();
+        foreach (var (id, end) in new[] { ("queued", (bool?)true), ("launching", true), ("launched", false), ("unset", null) })
+        { store.Enqueue(id, id, new LaunchRequest { Request = id, EndWhenIdle = end }); }
+        store.Begin("launching");
+        store.Begin("launched");
+        store.Launched("launched", "session-a");
+
+        var reopened = Open();
+
+        Assert.True(reopened.Get("queued")!.EndWhenIdle);
+        Assert.Equal(LaunchRequestState.Queued, reopened.Get("queued")!.State);
+        // A launch the restart interrupted keeps its policy for the later lifecycle handoff (S6), never relaunched.
+        Assert.True(reopened.Get("launching")!.EndWhenIdle);
+        Assert.Equal("restarted", reopened.Get("launching")!.Code);
+        Assert.False(reopened.Get("launched")!.EndWhenIdle);
+        Assert.Equal("session-a", reopened.Get("launched")!.Session);
+        Assert.Null(reopened.Get("unset")!.EndWhenIdle);
     }
 
     [Fact]
