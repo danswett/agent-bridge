@@ -41,6 +41,7 @@ import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
 import { phoneMedia } from '../phone-viewport.js';
 import { LoadFeed } from '../load-feed.js';
+import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
 
@@ -541,6 +542,12 @@ export class SessionsPage {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
+      },
+      // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
+      inbox: (verb, session) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request(INBOX.op, { verb, session }, { timeoutMs: 15000 });
       },
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),

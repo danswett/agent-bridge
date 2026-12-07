@@ -20,11 +20,12 @@ internal sealed partial class MailboxStore
     // Only still-unread ids are held, under the lock expiry takes: the caller serves exactly the returned ids.
     // Holds are owned by page token: overlapping pages each keep their own, so one page's release never
     // exposes a message another page still serves, and a replay of the same page holds nothing twice.
-    // An overdue id is held only by a replay of the page already serving it, or as the continuation of a
+    // An overdue id is held only by a replay of the page already serving it, as one an unacked page already serves
+    // (`served`, the reader's in-flight set), or as the continuation of a
     // message mid-parts (durable `parts`, so also after restart): expiry may be deferred a millisecond
     // (TtlBatchedNow), and a new page must never serve a fresh one as live meanwhile. An uncertain
     // journal may have landed a read or TTL batch it never applied, so it holds nothing until recovery.
-    internal IReadOnlyList<Guid> Hold(string session, string page, IEnumerable<Guid> ids)
+    internal IReadOnlyList<Guid> Hold(string session, string page, IEnumerable<Guid> ids, IReadOnlySet<Guid>? served = null)
     {
         lock (sessions.GetOrAdd(session, _ => new()))
         {
@@ -33,7 +34,7 @@ internal sealed partial class MailboxStore
             var cutoff = Cutoff();
             var pages = inFlight.GetOrAdd(session, _ => new(StringComparer.Ordinal));
             var own = pages.TryGetValue(page, out var p) ? p : pages[page] = [];
-            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed" && (!Overdue(e, cutoff) || own.Contains(e.Id) || e.Parts))
+            var unread = journal.Mailbox(session).Where(e => e.State == "mailboxed" && (!Overdue(e, cutoff) || own.Contains(e.Id) || e.Parts || served?.Contains(e.Id) == true))
                 .Select(e => e.Id).ToHashSet();
             var held = ids.Where(unread.Contains).Distinct().ToArray();
             own.UnionWith(held);
@@ -47,14 +48,17 @@ internal sealed partial class MailboxStore
     }
 
     // Caller holds the session lock.
-    bool Held(string session, Guid id) => inFlight.TryGetValue(session, out var pages) && pages.Values.Any(p => p.Contains(id));
+    internal bool Held(string session, Guid id) => inFlight.TryGetValue(session, out var pages) && pages.Values.Any(p => p.Contains(id));
+
+    // The reader's served, uncommitted ids for a session (MailboxReader.InFlight); it takes only the reader's gate.
+    internal Func<string, IReadOnlySet<Guid>>? Served { get; set; }
 
     // Caller holds the session lock. A read commit of a held message is its normal release path; a drop is
     // refused, and so is a second TTL batch within one journal millisecond (see TtlBatchedNow). Only a page
     // holding a message may fix its parts, so a parts record never revives an overdue message.
     void RefuseHeldDrops(string session, IReadOnlyList<MailboxChange> changes)
     {
-        if (changes.Any(c => c.State is not ("read" or "parts") && Held(session, c.Id)))
+        if (changes.Any(c => c.State is not ("read" or "parts" or "read-part") && Held(session, c.Id)))
         { throw new InvalidOperationException("A message on a served page is never dropped before its commit."); }
         if (changes.Any(c => c.State == "parts" && !Held(session, c.Id)))
         { throw new InvalidOperationException("Only a page holding a message fixes its parts."); }
@@ -71,6 +75,7 @@ internal sealed partial class MailboxStore
 
     // Owner words never expire; any other unread message is due TTL after host acceptance.
     static bool Overdue(MailboxEntry e, DateTimeOffset cutoff) => e.Class != "owner" && e.Accepted.RecordedAt <= cutoff;
+    internal bool Overdue(MailboxEntry e) => Overdue(e, Cutoff());
 
     DateTimeOffset Cutoff()
     {
@@ -88,7 +93,7 @@ internal sealed partial class MailboxStore
         {
             var cutoff = Cutoff();
             var due = journal.Mailbox(session).Where(e => e.State == "mailboxed" && Overdue(e, cutoff) && !e.Parts && !Held(session, e.Id))
-                .ExceptBy(served(), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
+                .ExceptBy((Served?.Invoke(session) ?? new HashSet<Guid>()).ToArray().Concat(served()), e => e.Id).Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray();
             if ((deferred = due.Length > 0 && TtlBatchedNow(session)) || due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);

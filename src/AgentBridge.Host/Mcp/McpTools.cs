@@ -192,7 +192,7 @@ public static class McpTools
             return answer;
         }
         answer["outcome"] = reply?["outcome"]?.DeepClone();
-        foreach (var key in new[] { "code", "request" })
+        foreach (var key in new[] { "code", "request", "attention" })
         {
             if (reply?[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0) { answer[key] = s; }
         }
