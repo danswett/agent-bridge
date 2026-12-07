@@ -593,8 +593,8 @@ jobs:
             ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
             exit $LASTEXITCODE
           }
-          . ./quality/product-test-retry.ps1
-          exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-retry --target "$env:DOTNET_TARGET" --filter "$env:TEST_FILTER"
+          exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
         # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
