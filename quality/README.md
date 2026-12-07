@@ -1334,7 +1334,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   it from the workflow, as now). Tests that bind a fixed port, a named pipe or a machine-wide mutex name must take a
   per-job name: a clash there is a bug this move exposes, not one to retry.
 * **An ab-ci product test step takes a share of its machine, not all of it** (#4104). Several runners share one machine's
-  cores. On a self-hosted runner only, the native Quality `product-test-retry` command sets
+  cores. The legacy shard helper and native Quality `product-test-retry` command share this cap:
+  on a self-hosted runner only, they set
   `DOTNET_PROCESSOR_COUNT` and `dotnet test -m` to one number N, on the first attempt and the retry: at most N test
   projects run side by side, and each .NET process they start sees N processors, so xunit's default thread count
   follows. It is not a CPU quota: up to N projects of N threads each.
@@ -1346,11 +1347,11 @@ start within about a minute; a queue that grows is the signal to add runners or 
   step of the job is capped by this.
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
-for `product-test-retry`, now called directly by `ci.yml`. The legacy script/tests remain
-for other callers and bounded deletion separately. The command preserves counters, identities,
+for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
+still use the legacy helper; its script/tests remain for bounded deletion separately.
+The reader preserves counters, identities,
 backed xUnit diagnostics and `AllowEmpty` marker; `ProductTrxTests` uses synthetic
-adapter evidence only. It has no production caller yet: retry/shard orchestration,
-command registration, workflow cutover and PowerShell retirement are separate steps.
+adapter evidence only.
 
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`

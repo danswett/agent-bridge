@@ -127,7 +127,7 @@ public class PlanScriptTests
         var context = new Dictionary<string, string?> { ["env.DOTNET_TARGET"] = "selected.slnf", ["matrix.os"] = os };
         Assert.Equal(retry, MergeRuleTests.IfExpression.Evaluate(windows["if"].ToString(), context));
         Assert.Equal(!retry, MergeRuleTests.IfExpression.Evaluate(coverage["if"].ToString(), context));
-        Assert.Contains("exit $LASTEXITCODE", windows["run"].ToString(), StringComparison.Ordinal);
+        Assert.Matches(@"product-test-retry --target[^\r\n]+\r?\n\s*exit \$LASTEXITCODE", windows["run"].ToString());
         Assert.DoesNotContain(". ./quality/product-test-retry.ps1", windows["run"].ToString(), StringComparison.Ordinal);
         Assert.False(windows.Children.ContainsKey("continue-on-error"));
     }
