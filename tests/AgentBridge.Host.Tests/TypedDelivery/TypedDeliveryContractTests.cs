@@ -1,11 +1,14 @@
 using System.Text;
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // OPUS-MESSAGING-RELIABILITY item 1: within one safe point a typed delivery ends recorded (delivered), proven not typed
@@ -30,7 +33,8 @@ public sealed class TypedDeliveryContractTests
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
         new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(a => Shared.Select(f => (a, f)))
             .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion))
-            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion));
+            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion))
+            .Append((AgentKind.Claude, ComposerFault.StaleIdleTurn)).Append((AgentKind.Codex, ComposerFault.StaleIdleTurn));
 
     public static TheoryData<AgentKind, ComposerFault> Meets() => Data(c => !Red.Contains(c));
     public static TheoryData<AgentKind, ComposerFault> RedOnMain() => Data(Red.Contains);
@@ -90,6 +94,55 @@ public sealed class TypedDeliveryContractTests
             Encoding.UTF8.GetString(l).Replace("\"agent\"", "\"owner\""), ProtocolJson.Options)!)];
     }
 
+    // #3973 (busy sends to Claude, #3856): a relay send held in Claude's own queue is recorded delivered only by a root-typed user entry
+    // carrying its own framed words, and only once. An assistant quoting the frame (its tool input even holding {"type":"user"}) or the
+    // person's own words naming the request id are not delivery: either one freed the slot for a second send while the first was queued.
+    [Fact]
+    public async Task A_held_Claude_relay_send_is_recorded_delivered_exactly_once_by_its_own_root_typed_user_entry_and_never_by_a_quotation()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "typed-busy-claude-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        try
+        {
+            var request = Guid.NewGuid().ToString("D");
+            var frame = LiteDeliver.Frame(new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), request, Body);
+            void Append(params object[] rows) => File.AppendAllText(path, string.Concat(rows.Select(r => JsonSerializer.Serialize(r) + "\n")));
+            var taken = new { type = "user", promptSource = "queued", message = new { role = "user", content = frame } };
+            Append(new { type = "user", message = new { role = "user", content = "plan it" } });
+            var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-23T10:00:00Z"));
+            var since = clock.GetUtcNow();
+            var store = new BusyQueueStore(clock);
+            Assert.Equal(BusyQueueStore.Begin.Started, store.TryBegin(request, "agent:SENDER/sess-9", "claude-1"));
+            store.Track(request, path, new FileInfo(path).Length);
+            store.KeysWent(request);
+            store.Settle(request, BusyQueueStore.Queued, null, held: true);
+            Append(new { type = "queue-operation", operation = "enqueue", timestamp = "2026-11-23T10:00:01.000Z", content = frame },
+                new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = frame }, new { type = "tool_use", input = new { type = "user" } } } } },
+                new { type = "user", message = new { role = "user", content = $"what was request {request} about?" } });
+
+            // The watcher's first read is synchronous: only the quotation and the person's words are there, so nothing is recorded.
+            var watch = new BusyQueueWatcher(store, clock).WatchAsync(request);
+            Assert.False(watch.IsCompleted);
+            Assert.Equal((BusyQueueStore.Queued, true), (store.Get(request)!.State, store.Get(request)!.Held));
+            Assert.True(store.SlotHeld("claude-1"));
+            Assert.True(ClaudeQueue.Unconsumed(path, since));   // a restarted host derives the same held slot
+
+            Append(taken);
+            clock.Advance(BusyQueueWatcher.Poll);
+            await watch.WaitAsync(TimeSpan.FromSeconds(30));
+            var delivered = Assert.Single(store.Records());
+            Assert.Equal((BusyQueueStore.Delivered, false), (delivered.State, delivered.Held));
+            Assert.False(store.SlotHeld("claude-1"));
+            Assert.False(ClaudeQueue.Unconsumed(path, since));
+
+            // Exactly once: the same frame taken again changes nothing, and the freed slot admits the next send.
+            Append(taken);
+            await new BusyQueueWatcher(store, clock).WatchAsync(request);
+            Assert.Equal(delivered, Assert.Single(store.Records()));
+            Assert.Equal(BusyQueueStore.Begin.Started, store.TryBegin(Guid.NewGuid().ToString("D"), "agent:SENDER/sess-9", "claude-1"));
+        }
+        finally { File.Delete(path); }
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
@@ -109,8 +162,11 @@ public sealed class TypedDeliveryContractTests
         // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
-        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
-        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
+        // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
+        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
+            : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
             ? Delivered : NothingTyped || Parked;
     }
 

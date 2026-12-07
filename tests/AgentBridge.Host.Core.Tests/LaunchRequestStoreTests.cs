@@ -156,22 +156,59 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal("restarted", record.Code);
     }
 
-    [Fact]
-    public void A_finished_record_is_readable_at_14_minutes_and_pruned_after_the_retention()
+    [Theory]
+    [InlineData(LaunchRequestState.Launched)]
+    [InlineData(LaunchRequestState.Refused)]
+    [InlineData(LaunchRequestState.Failed)]
+    public void A_receipt_and_its_metadata_survive_restart_until_twenty_four_hours_after_completion(LaunchRequestState outcome)
     {
         var store = Open();
-        store.Enqueue("done", "one");
-        store.Begin("done");
-        store.Launched("done", "session-a");
+        var metadata = new AgentBridge.Protocol.LaunchRequest
+        {
+            Request = "done",
+            Claim = "repo/issue",
+            EndWhenIdle = true,
+            DisplayRole = "builder",
+            QueueDeadline = _time.GetUtcNow().AddMinutes(10),
+            FollowingDeadline = _time.GetUtcNow().AddMinutes(20),
+        };
+        var queued = store.Enqueue("done", "one", metadata).Record!;
         store.Enqueue("waiting", "two");
+        _time.Advance(TimeSpan.FromHours(2));
+        Assert.True(store.Begin("done"));
+        Assert.True(outcome switch
+        {
+            LaunchRequestState.Launched => store.Launched("done", "session-a"),
+            LaunchRequestState.Refused => store.Refuse("done", "busy"),
+            _ => store.Fail("done", "failed"),
+        });
+        var receipt = store.Get("done")!;
+        Assert.Equal(outcome, receipt.State);
+        Assert.Equal(queued.QueuedAt.AddHours(2), receipt.ChangedAt);
+        Assert.Equal(metadata.Claim, receipt.Claim);
+        Assert.Equal(metadata.EndWhenIdle, receipt.EndWhenIdle);
+        Assert.Equal(metadata.DisplayRole, receipt.DisplayRole);
+        Assert.Equal(metadata.QueueDeadline, receipt.QueueDeadline);
+        Assert.Equal(metadata.FollowingDeadline, receipt.FollowingDeadline);
 
-        _time.Advance(TimeSpan.FromMinutes(14));
-        Assert.NotNull(store.Get("done"));
+        _time.Advance(TimeSpan.FromHours(23) + TimeSpan.FromMinutes(59));
+        Assert.Equal(receipt, store.Get("done"));
+        store = Open();
+        Assert.Equal(receipt, store.Get("done"));
+        Assert.Contains(receipt, store.All());
+        Assert.Equal(new EnqueueResult(EnqueueStatus.Existing, receipt), store.Enqueue("done", "one", metadata));
+        Assert.Contains("\"claim\"", File.ReadAllText(FilePath));
 
-        _time.Advance(LaunchRequestStore.Retention - TimeSpan.FromMinutes(14));
+        _time.Advance(TimeSpan.FromMinutes(1));
         Assert.Null(store.Get("done"));
-        Assert.Null(Open().Get("done"));
-        Assert.NotNull(store.Get("waiting"));
+        Assert.DoesNotContain(store.All(), r => r.Id == "done");
+        store = Open();
+        Assert.Null(store.Get("done"));
+        Assert.DoesNotContain("\"claim\"", File.ReadAllText(FilePath));
+        Assert.Equal(new EnqueueResult(EnqueueStatus.Used, null), store.Enqueue("done", "one", metadata));
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("done", "changed").Status);
+        Assert.False(store.Begin("done"));
+        Assert.Equal(LaunchRequestState.Queued, store.Get("waiting")!.State);
     }
 
     [Fact]
@@ -302,7 +339,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Single(store.All());
     }
 
-    // #2743: each id launches at most once, durably; the 15 minutes is only how long its outcome
+    // #2743: each id launches at most once, durably; the retention is only how long its outcome
     // is readable (reviewer's probe on #3404).
     [Fact]
     public void A_completed_id_cannot_be_launched_again_after_outcome_retention_and_restart()
@@ -357,7 +394,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         var now = _time.GetUtcNow();
         File.WriteAllText(FilePath, $$"""
             {"version":1,"requests":[
-            {"id":"old","state":"launched","textHash":"{{Hash("one")}}","session":"s-1","queuedAt":"{{now.AddHours(-1):o}}","changedAt":"{{now.AddHours(-1):o}}"},
+            {"id":"old","state":"launched","textHash":"{{Hash("one")}}","session":"s-1","queuedAt":"{{now.AddHours(-25):o}}","changedAt":"{{now.AddHours(-25):o}}"},
             {"id":"recent","state":"refused","textHash":"{{Hash("two")}}","code":"busy","queuedAt":"{{now.AddMinutes(-5):o}}","changedAt":"{{now.AddMinutes(-5):o}}"}]}
             """);
 

@@ -431,7 +431,8 @@ The session-card two-press opt-in and its result rendering remain a following AP
 After `agent.hello`, `launch.status` `{ "request": UUID }` reads the outcome of the caller's own pipe
 `session.launch` by its `request` id: `{ request, state (queued|launching|launched|refused|failed),
 session, code, queuedAt, changedAt, keptUntil }`. `launched` is a started session; `queued` and
-`launching` are pending. A finished record is kept 15 minutes (`keptUntil`). It needs a live
+`launching` are pending. A finished record and its bounded launch metadata are kept 24 hours
+after completion (`keptUntil`). It needs a live
 credential with `read+reply+launch` scope; otherwise, a request id that is not a UUID, a damaged or
 unavailable launch request record, or an id this caller has no kept record of (another caller's id,
 one never sent) is refused. The caller's own id whose outcome has expired is refused `requestUsed`;
