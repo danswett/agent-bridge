@@ -2,10 +2,24 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class FleetFindTests
 {
+    [WindowsTheory("Fleet reads use Windows credential attribution")]
+    [InlineData(Node)]
+    [InlineData("1234567890abcdef")]
+    [InlineData(Uuid)]
+    public async Task Exact_id_lookup_keeps_awaiting_answer_sessions_live_without_weakening_stale_or_ending_fences(string id)
+    {
+        var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, SessionId: Uuid);
+        var result = await Find(Op(DiscoveryMachine("a", row) with { Verified = true }), new { sessionId = id });
+        Assert.Equal("awaitingAnswer", result.GetProperty("session").GetProperty("state").GetString());
+        Assert.False(FleetSessionMatch.Matches(row with { State = "ending" }, id));
+        Assert.False(FleetSessionMatch.Matches(row with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, id));
+    }
+
     static FleetMachine DiscoveryMachine(string machine, params FleetSession[] sessions) =>
         new(machine, true, sessions, HasRegistryRecord: true);
 
@@ -13,7 +27,7 @@ public sealed partial class FleetFindTests
     public async Task Display_role_discovery_without_a_session_id_reads_the_full_scoped_roster()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
+        var row = new FleetSession(Node, "Builder", "errored", Started, DisplayRole: "builder");
         var roster = new DiscoveryRoster(new("account-a", [DiscoveryMachine("a", row)]));
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
         var result = await Find(op, new { displayRole = "builder" });
@@ -60,16 +74,28 @@ public sealed partial class FleetFindTests
     [InlineData("working", 1)]
     [InlineData("waiting", 0)]
     [InlineData("ending", 1)]
+    [InlineData("awaitingAnswer", 1)]
+    [InlineData("errored", 1)]
     public async Task Display_role_discovery_applies_the_exact_optional_state(string state, int expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
         var result = await Find(Op(DiscoveryMachine("a", row,
-            row with { Node = "working", State = "working" }, row with { Node = "ending", State = "ending" })),
+            row with { Node = "working", State = "working" }, row with { Node = "ending", State = "ending" },
+            row with { Node = "question", State = "awaitingAnswer" }, row with { Node = "error", State = "errored" })),
             new { displayRole = "builder", state });
         var candidates = result.GetProperty("candidates").EnumerateArray().ToArray();
         Assert.Equal(expected, candidates.Length);
         Assert.All(candidates, c => Assert.Equal(state, c.GetProperty("state").GetString()));
+        Assert.False(result.TryGetProperty("session", out _));
+    }
+
+    [WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task Display_role_discovery_without_a_state_filter_keeps_awaiting_answer_candidates()
+    {
+        var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, DisplayRole: "builder");
+        var result = await Find(Op(DiscoveryMachine("a", row)), new { displayRole = "builder" });
+        Assert.Equal("awaitingAnswer", Assert.Single(result.GetProperty("candidates").EnumerateArray()).GetProperty("state").GetString());
         Assert.False(result.TryGetProperty("session", out _));
     }
 
@@ -97,6 +123,7 @@ public sealed partial class FleetFindTests
     [InlineData("{\"displayRole\":null}")]
     [InlineData("{\"displayRole\":42}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":\"Idle\"}")]
+    [InlineData("{\"displayRole\":\"builder\",\"state\":\"AwaitingAnswer\"}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":\"Parked\"}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":\"errored \"}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":\"ended\"}")]
@@ -138,5 +165,13 @@ public sealed partial class FleetFindTests
             Find(op, new { displayRole = "builder", account = "account-b" }));
         Assert.Contains(missingScope ? "authenticated account scope" : "changed during discovery", error.Message);
         Assert.Equal(1, roster.Reads);
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
     }
 }

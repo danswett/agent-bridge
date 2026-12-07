@@ -14,6 +14,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
     public string? TerminalHmac { get; init; }
+    public MailboxFields? Mailbox { get; init; }
 }
 
 // Node-bound evidence only: replay metadata, never payloads or key sends.
@@ -61,6 +62,7 @@ public sealed partial class DeliveryJournal : IDisposable
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
+            if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
@@ -91,6 +93,7 @@ public sealed partial class DeliveryJournal : IDisposable
             var lane = (r.Session, seq[0]);
             reserved[lane] = Math.Max(reserved.GetValueOrDefault(lane), long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
         }
+        FinishMailboxReplay();
         VerifyAnchor();
         if (records.Length > 0)
         {
@@ -151,6 +154,9 @@ public sealed partial class DeliveryJournal : IDisposable
     {
         lock (gate)
         {
+            var owner = header.From.StartsWith("owner:", StringComparison.Ordinal);
+            if (Mailed(header.Id, session, owner))
+            { throw Refused(header.Id, session, owner) ? new MailboxDamagedException() : new InvalidOperationException("A mailboxed delivery is never typed."); }
             (header, body) = DeliveryEnvelope.Prepare(header, body);
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);
