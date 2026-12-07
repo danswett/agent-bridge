@@ -119,7 +119,7 @@ public sealed class RerunKnownFlakesTests
     [InlineData("timeout-run", true)] [InlineData("timeout-attempt", false)] [InlineData("timeout-dry", true)]
     [InlineData("mixed", true)] [InlineData("mixed-unknown", false)] [InlineData("mixed-build", false)]
     [InlineData("mixed-winui", false)] [InlineData("cancelled-job", false)] [InlineData("contract-timeout", false)]
-    [InlineData("contract-timeout-escape", false)] [InlineData("timeout-escape", false)]
+    [InlineData("contract-timeout-escape", false)] [InlineData("timeout-escape", false)] [InlineData("contract-failed-mixed", false)]
     [InlineData("wrong-workflow", false)] [InlineData("wrong-event", false)] [InlineData("wrong-branch", false)]
     [InlineData("wrong-repository", false)] [InlineData("green-run", false)] [InlineData("no-jobs", false)]
     public void Offline_scenarios_preserve_rerun_comments_and_evidence(string scenario, bool eligible)
@@ -211,6 +211,7 @@ public sealed class RerunKnownFlakesTests
                 case "contract-timeout": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]"; break;
                 case "contract-timeout-escape": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]\n\x1b[?25l"; break;
                 case "timeout-escape": logs["7"] = "\x1b[?25lstill running"; break;
+                case "contract-failed-mixed": logs["7"] += "\n[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]"; break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
             if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));

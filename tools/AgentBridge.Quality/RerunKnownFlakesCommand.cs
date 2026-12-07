@@ -41,15 +41,15 @@ static class RerunKnownFlakesCommand
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
-    // Why a timed-out job's log keeps the run red, or null. A never-retried contract failure must be
+    // Why a failed or timed-out job's log keeps the run red, or null. A never-retried contract failure must be
     // ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
     internal static string? ContractHold(string log, string job)
     {
         var plain = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
-        if (plain.Contains('\x1b')) return $"job '{job}' timed out with an unreadable log; a never-retried contract failure cannot be ruled out";
+        if (plain.Contains('\x1b')) return $"job '{job}' ended with an unreadable log; a never-retried contract failure cannot be ruled out";
         if (FailedTests(plain).FirstOrDefault(NeverRerun.IsMatch) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
         return Regex.IsMatch(plain, @"(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$")
-            ? $"job '{job}' timed out with an unparsed typed-delivery contract failure line" : null;
+            ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
     }
 
     internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
@@ -125,7 +125,11 @@ static class RerunKnownFlakesCommand
                     Red(Text(j, "conclusion")))) gates.Add("product-complete");
                 var failed = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
                 foreach (var job in jobs.Where(j => Same(Text(j, "conclusion"), "failure") && !gates.Contains(Text(j, "name"))))
-                    failed[Text(job, "name")] = FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]));
+                {
+                    var log = gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]);
+                    if (ContractHold(log, Text(job, "name")) is { } held) return Leave(held);
+                    failed[Text(job, "name")] = FailedTests(log);
+                }
                 foreach (var job in timeouts)
                     if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
                         Text(job, "name")) is { } held) return Leave(held);

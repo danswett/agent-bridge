@@ -176,6 +176,8 @@ foreach ($log in "  Failed $contract(lane: 1) [1 s]`n`e[?25l", "`e[38:5:196mFail
 $xunitLog = '[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]'
 $x = Run-Scenario @{ jobConclusion = 'timed_out'; log = $xunitLog }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*unparsed typed-delivery contract failure*') 'an unparsed contract failure line in a Windows timeout stays red'
+$x = Run-Scenario @{ log = "  Failed A.B.C.Method [1 s]`n$xunitLog" }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*unparsed typed-delivery contract failure*') 'an unparsed contract failure line beside a known flake in a failed job stays red'
 $workflow = Get-Content (Join-Path $PSScriptRoot '..\.github\workflows\rerun-known-flakes.yml') -Raw
 Assert ($workflow -match "workflow_run.conclusion == 'timed_out'") 'the workflow also admits a timed-out CI conclusion'
 

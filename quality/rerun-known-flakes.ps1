@@ -49,14 +49,14 @@ function Get-FailedTests([string]$Log) {
     , [string[]]@($names)
 }
 
-# Why a timed-out job's log keeps the run red, or $null. A never-retried contract failure must be
+# Why a failed or timed-out job's log keeps the run red, or $null. A never-retried contract failure must be
 # ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
 function Get-ContractHold([string]$Log, [string]$Job) {
     $plain = $Log -replace '\x1b\[[0-9;]*[A-Za-z]', ''
-    if ($plain.Contains([char]27)) { return "job '$Job' timed out with an unreadable log; a never-retried contract failure cannot be ruled out" }
+    if ($plain.Contains([char]27)) { return "job '$Job' ended with an unreadable log; a never-retried contract failure cannot be ruled out" }
     $held = @(Get-FailedTests $plain | Where-Object { $_ -match $script:NeverRerun }) | Select-Object -First 1
     if ($held) { return "'$held' (job '$Job') is a never-retried contract test" }
-    if ($plain -match '(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$') { return "job '$Job' timed out with an unparsed typed-delivery contract failure line" }
+    if ($plain -match '(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$') { return "job '$Job' has an unparsed typed-delivery contract failure line" }
     $null
 }
 
@@ -126,6 +126,8 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     $failedByJob = [ordered]@{}
     foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -notin $gateJobs })) {
         $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
+        $held = Get-ContractHold $log $job.name
+        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = $held; Matched = @() } }
         $failedByJob[$job.name] = Get-FailedTests $log
     }
     foreach ($job in $timeouts) {

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using YamlDotNet.RepresentationModel;
 
@@ -92,13 +93,30 @@ static class Completeness
         var ci = Path.Combine(workflowDir, "ci.yml");
         var full = Path.Combine(workflowDir, FullLane.File);
         var mergeRule = Path.Combine(root, "quality", "merge-rule.yml");
-        return Check(catalog, graph, new Inputs(
+        var guard = Path.Combine(root, ContractGuardFile);
+        return [.. Check(catalog, graph, new Inputs(
             File.Exists(slnx) ? SolutionProjects(File.ReadAllText(slnx)) : [],
             workflows,
             ChangedFiles.Tracked(root),
             File.Exists(ci) ? File.ReadAllText(ci) : null,
             File.Exists(full) ? File.ReadAllText(full) : null,
-            File.Exists(mergeRule) ? MergeRuleConfig.Load(mergeRule).MainGreen.Jobs : null));
+            File.Exists(mergeRule) ? MergeRuleConfig.Load(mergeRule).MainGreen.Jobs : null)),
+            .. ContractGuard(File.Exists(guard) ? File.ReadAllText(guard) : null)];
+    }
+
+    internal const string ContractGuardFile = "tests/AgentBridge.Host.Tests/TypedDelivery/TypedDeliveryContractGuardTests.cs";
+
+    // A skipped or tagged guard cannot report itself, so check, which runs on every PR, reads its source (#4791).
+    internal static IEnumerable<Problem> ContractGuard(string? source)
+    {
+        var why = source is null ? "is missing"
+            : !Regex.IsMatch(source, @"\[Fact\]\s*public void TypedDeliveryContractIsNeverSkipped\(\)") ? "lost the plain [Fact] on TypedDeliveryContractIsNeverSkipped"
+            : Regex.IsMatch(source, @"\b(?:Fact|Theory|InlineData|MemberData|ClassData)(?:Attribute)?\s*\([^\]]*\bSkip\s*=") ? "has a skipped test or data row"
+            : Regex.IsMatch(source, @"\bTrait(?:Attribute)?\s*\(") ? "has a Trait, which can take it out of a ring's filter"
+            : Regex.IsMatch(source, @"new SkipException|Assert\.Skip\w*\s*\(|\bSkip\.(?:If|Unless)\s*\(") ? "skips at run time"
+            : Regex.IsMatch(source, @"/\*|^\s*#\s*(?:if|define)\b|\busing\s+\w+\s*=", RegexOptions.Multiline) ? "has a block comment, #if or using alias that can hide a skip"
+            : null;
+        if (why is not null) yield return new("contract-guard", $"{ContractGuardFile} {why}; the typed-delivery contract guard must always run (#4791).");
     }
 
     public static IReadOnlyList<string> SolutionProjects(string slnxXml) =>
