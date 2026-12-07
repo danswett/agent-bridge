@@ -1,4 +1,6 @@
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -438,7 +440,12 @@ public sealed class LaunchRequestStoreTests : IDisposable
     [Fact]
     public void A_pending_intent_survives_a_restart_with_its_prompt_binding_and_authority()
     {
+        if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(_folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute); }
+        File.WriteAllText(FilePath + ".tmp", "a prompt left by an interrupted save");
         QueueWithIntent();
+        Assert.True(PrivateFolder.IsPrivate(_folder));
+        if (!OperatingSystem.IsWindows()) { Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath)); }
 
         var intent = Open().Intent("req-1")!;
 
@@ -576,6 +583,25 @@ public sealed class LaunchRequestStoreTests : IDisposable
         File.WriteAllText(FilePath, File.ReadAllText(FilePath).Replace("\"version\": 2", "\"version\": 1", StringComparison.Ordinal));
 
         Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_version_two_file_without_intents_is_damage_and_kept_exactly(bool empty)
+    {
+        QueueWithIntent();
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!.AsObject();
+        json.Remove("intents");
+        if (empty) { json["intents"] = new JsonArray(); }
+        var damaged = json.ToJsonString();
+        File.WriteAllText(FilePath, damaged);
+
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(store);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(damaged, File.ReadAllText(FilePath));
     }
 
     [Fact]

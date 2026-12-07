@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.Launch;
@@ -279,8 +280,21 @@ public sealed class LaunchRequestStore
 
     void Save()
     {
+        if (_intents.Count > 0) { PrivateFolder.Ensure(Path.GetDirectoryName(_path)!, "the launch request folder", "no launch request is saved"); }
         var partial = _path + ".tmp";
-        using (var stream = File.Create(partial))
+        File.Delete(partial);
+        var stream = PrivateFolder.CreateNew(partial);
+        try
+        {
+            Write(stream);
+            File.Move(partial, _path, overwrite: true);
+        }
+        finally { File.Delete(partial); }
+    }
+
+    void Write(FileStream stream)
+    {
+        using (stream)
         {
             using var w = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true });
             w.WriteStartObject();
@@ -341,7 +355,6 @@ public sealed class LaunchRequestStore
             // On the disk before the rename: a power cut never leaves a zero-filled record.
             stream.Flush(flushToDisk: true);
         }
-        File.Move(partial, _path, overwrite: true);
     }
 
     static string Name(LaunchRequestState state) => state.ToString().ToLowerInvariant();
@@ -435,6 +448,7 @@ public sealed class LaunchRequestStore
                 }
             }
         }
+        if (version == Version && intents.Count == 0) { return null; }
         return (records, used, intents);
     }
 
