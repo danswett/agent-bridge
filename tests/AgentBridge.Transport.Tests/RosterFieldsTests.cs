@@ -542,6 +542,15 @@ public sealed class RosterFieldsTests
         Assert.Contains(AgentBridge.Protocol.MachineHealth.LaneDeliveryCapability, host.Relay.Capabilities);
     }
 
+    // #5656 (native launcher 4.4): a claimed session's row carries its opaque claim key, sent only to a relay that says it takes it.
+    [Fact]
+    public async Task The_relay_advertises_that_it_takes_a_claim_on_a_session_row()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
+    }
+
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
     // any device of the account returns all of them, each machine's session count equal to what that host published.
     [Fact]
