@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"expected exactly --context FILE and --results DIR","Usage":[
+  "  product-shard-gate-offline --context FILE --results DIR",
+  "      Validate local product shards using an explicit JSON context, never the environment.",
+  "      Context has eight string fields: GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,",
+  "      PLAN_RESULT, PRODUCT_SELECTED, WHOLE_RING, PRODUCT_OS (JSON text), PRODUCT_RESULT.",
+  "      Exit 0 accepts evidence, 1 refuses input/evidence, 2 rejects arguments.",
+  ""
+]}
