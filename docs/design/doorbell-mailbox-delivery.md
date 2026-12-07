@@ -350,10 +350,13 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
-  overdue message is held only by a replay of the page already serving it, never by a new page,
+  overdue message is held only by a replay of the page already serving it, or by a page splitting
+  one an unacked page already serves whole, never fresh by a new page,
   even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
   and its durable `parts` record, written only by a page holding it, lets later pages hold it,
-  also after a restart. Ring, read and the sweep all skip the reader's in-flight ids, and a
+  also after a restart. Its sender's revoked authority still drops it between parts (#5966) with
+  the rest of that batch; a later commit of its part is refused `revoked` and the doorbell still
+  rings for the mail left. Ring, read and the sweep all skip the reader's in-flight ids, and a
   binding's pages survive a roster omission shorter than a 30-second grace (one back only after the
   grace still loses them); reads, refused ones too,
   and expiry advance it, so an ended session's page ages out and its messages can expire. A journal left uncertain by a

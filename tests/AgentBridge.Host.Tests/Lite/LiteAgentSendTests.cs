@@ -436,6 +436,164 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Empty(sender.Calls);
         Assert.Empty(AuditLines());
     }
+
+    // S12b (#5658): --expects-reply writes the S12a marker before the sender runs and reports its id. A send proven not to have
+    // left (off, undeliverable, a local refusal) withdraws it; anything that may have been sent keeps it, across a host restart.
+    const string Caller = "11111111-2222-4333-8444-555555555555", Addressee = "01234567-89ab-cdef-0123-456789abcdef";
+    static readonly string Account = new('a', 32);
+    static readonly string Expects = $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","expectsReply":true,"sessionId":"{{Addressee}}"}""";
+
+    Chan SessionCaller()
+    {
+        var chan = new Chan();
+        var token = store.Mint(Caller, "launch-2", 100, Started, AgentProtocol.ScopeRead);
+        store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
+        return chan;
+    }
+
+    Task<object?> Expect(IProtocolChannel channel, ReplyMarkers? markers, string json = "") =>
+        LiteAgentSend.HandleAsync(store, sender, channel, JsonDocument.Parse(json == "" ? Expects : json).RootElement, windows: true, appendAttempt: audit.Append, replies: markers);
+
+    string[] MarkersOnDisk()
+    {
+        var path = Path.Combine(root, "reply-expectations", "markers.json");
+        return !File.Exists(path) ? [] : [.. JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("entries").EnumerateArray()
+            .Select(e => e.GetProperty("marker").GetProperty("correlation").GetString()!)];
+    }
+
+    [Theory]
+    [InlineData(LiteKind.Delivered, true)]
+    [InlineData(LiteKind.Queued, true)]
+    [InlineData(LiteKind.Pending, true)]
+    [InlineData(LiteKind.Unconfirmed, true)]
+    [InlineData(LiteKind.Refused, false)]
+    [InlineData(LiteKind.Off, false)]
+    [InlineData(LiteKind.Undeliverable, false)]
+    public async Task Expects_reply_writes_the_marker_before_sending_and_only_a_proven_not_sent_outcome_withdraws_it(LiteKind kind, bool kept)
+    {
+        var caller = SessionCaller();
+        string[] before = [];
+        sender.Next = new(kind, null, "r") { NothingSent = kind == LiteKind.Refused };
+        sender.BeforeSend = () => before = MarkersOnDisk();
+        using (var markers = new ReplyMarkers(root, () => Account))
+        {
+            var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
+            Assert.Equal(kind.ToString().ToLowerInvariant(), reply.Outcome);
+            var written = Assert.Single(before);
+            Assert.Equal(kept ? Guid.Parse(written) : null, reply.Correlation);
+            Assert.Equal(kind == LiteKind.Refused ? true : null, reply.NothingSent);
+        }
+        using var restarted = new AgentBridge.Host.Delivery.ReplyExpectations(root, TimeProvider.System);
+        if (!kept) { Assert.Empty(restarted.All()); return; }
+        var marker = Assert.Single(restarted.All());
+        Assert.Equal(Guid.Parse(Assert.Single(before)), marker.Correlation);
+        Assert.Equal((Account, Caller, Device, Addressee), (marker.Account, marker.Sender, marker.AddresseeMachine, marker.Addressee));
+        Assert.Equal(new AgentBridge.Host.Core.SessionProcess(100, Started), marker.Incarnation);
+    }
+
+    [Fact]
+    public async Task Expects_reply_keeps_the_marker_when_the_sender_fails_and_the_send_may_have_left()
+    {
+        var caller = SessionCaller();
+        sender.Pending = Task.FromException<LiteOutcome>(new IOException("channel lost"));
+        using var markers = new ReplyMarkers(root, () => Account);
+        await Assert.ThrowsAsync<IOException>(() => Expect(caller, markers));
+        Assert.Single(MarkersOnDisk());
+    }
+
+    [Fact]
+    public async Task Expects_reply_withdraws_a_not_sent_marker_even_when_the_terminal_audit_fails()
+    {
+        var caller = SessionCaller();
+        sender.Next = new(LiteKind.Refused, "credential", "r") { NothingSent = true };
+        var appends = 0;
+        bool Append(AgentAuditEntry entry, string? text) => ++appends == 1;
+        using var markers = new ReplyMarkers(root, () => Account);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LiteAgentSend.HandleAsync(store, sender, caller, JsonDocument.Parse(Expects).RootElement, windows: true, appendAttempt: Append, replies: markers));
+        Assert.Empty(MarkersOnDisk());
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("11234567-89ab-cdef-0123-456789abcdef")]
+    [InlineData("01234567-89AB-CDEF-0123-456789ABCDEF")]
+    [InlineData("noncanonical")]
+    [InlineData("unwired")]
+    [InlineData("account")]
+    public async Task Expects_reply_without_a_bound_sender_addressee_and_store_sends_nothing_and_leaves_no_marker(string problem)
+    {
+        var caller = problem == "noncanonical" ? hello : SessionCaller();
+        var json = problem switch
+        {
+            "missing" => Expects.Replace($",\"sessionId\":\"{Addressee}\"", ""),
+            { Length: 36 } => Expects.Replace(Addressee, problem),
+            _ => Expects,
+        };
+        using var markers = new ReplyMarkers(root, () => problem == "account" ? null : Account);
+        var refused = await Assert.ThrowsAnyAsync<Exception>(() => Expect(caller, problem == "unwired" ? null : markers, json));
+        Assert.StartsWith("refused:", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.Empty(MarkersOnDisk());
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("agent.send is Windows-only")]
+    public async Task Through_the_local_api_expects_reply_reaches_the_marker_store()
+    {
+        using var markers = new ReplyMarkers(root, () => Account);
+        var handler = LocalApi.Handler(null!, null!, null!, credentials: store, lite: sender, audit: audit, replyMarkers: markers);
+        var reply = Assert.IsType<LiteSendReply>(await handler(SessionCaller(), LiteAgentSend.Op, JsonDocument.Parse(Expects).RootElement));
+        Assert.Equal(reply.Correlation?.ToString("D"), Assert.Single(MarkersOnDisk()));
+    }
+
+    // A receiver can refuse after keys may have been typed: deliveryFailed after a fault, or a reply refused with MayHaveBeenSent,
+    // which LiteDeliver reports as a plain busy/notReplyTarget. So every receiver refusal keeps the marker and reads unconfirmed.
+    [Theory]
+    [InlineData(LiteReceiver.DeliveryFailed)]
+    [InlineData(LiteCodes.NotReplyTarget)]
+    [InlineData(LiteCodes.Busy)]
+    public async Task Expects_reply_keeps_the_marker_and_reports_unconfirmed_when_the_receiver_refuses(string code)
+    {
+        var caller = SessionCaller();
+        sender.Next = new(LiteKind.Refused, code, "r");
+        using var markers = new ReplyMarkers(root, () => Account);
+        var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
+        Assert.Equal(("unconfirmed", code), (reply.Outcome, reply.Code));
+        Assert.Null(reply.NothingSent);
+        Assert.Equal(Assert.Single(MarkersOnDisk()), reply.Correlation?.ToString("D"));
+    }
+
+    [Theory]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public async Task Expects_reply_that_is_not_a_boolean_is_refused_before_audit_or_sending(string value)
+    {
+        var caller = SessionCaller();
+        using var markers = new ReplyMarkers(root, () => Account);
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => Expect(caller, markers, Expects.Replace("\"expectsReply\":true", $"\"expectsReply\":{value}")));
+        Assert.StartsWith("refused: badExpectsReply:", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+        Assert.Empty(MarkersOnDisk());
+    }
+
+    [Fact]
+    public async Task Expects_reply_with_a_damaged_marker_file_is_refused_as_unwritable_and_leaves_the_file_alone()
+    {
+        var caller = SessionCaller();
+        var path = Path.Combine(root, "reply-expectations", "markers.json");
+        using (new AgentBridge.Host.Delivery.ReplyExpectations(root, TimeProvider.System)) { }
+        byte[] damaged = "{\"version\":1,\"entries\":[{"u8.ToArray();
+        File.WriteAllBytes(path, damaged);
+        using var markers = new ReplyMarkers(root, () => Account);
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Expect(caller, markers));
+        Assert.StartsWith("refused: replyMarkerUnwritable:", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.Equal(damaged, File.ReadAllBytes(path));
+    }
+
     sealed class Sender : ILiteSender
     {
         public List<(AgentCredential Caller, LiteSendInput Input)> Calls { get; } = [];
