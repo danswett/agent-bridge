@@ -50,6 +50,31 @@ New-Item -ItemType Directory $scratch | Out-Null
 $running = [Collections.Generic.List[object]]::new()
 $jobs = [Collections.Generic.List[object]]::new()
 $failed = 0
+# A job timeout ends this script with no cleanup, so worker output is copied to the log as it is written.
+# Output held until a worker exited hid an already-failed contract test from the timeout rerun (#4791).
+function Write-WorkerOutput($Item, [switch]$Final) {
+    foreach ($stream in $Item.Streams) {
+        try {
+            if (-not $stream.File) {
+                if (-not (Test-Path -LiteralPath $stream.Path)) { continue }
+                $stream.File = [IO.FileStream]::new($stream.Path, 'Open', 'Read', 'ReadWrite, Delete')
+            }
+            # A character split across polls stays in the decoder until its remaining bytes arrive.
+            $bytes = [byte[]]::new(65536); $chars = [char[]]::new(65540)
+            do {
+                $count = $stream.File.Read($bytes, 0, $bytes.Length)
+                $stream.Pending += [string]::new($chars, 0, $stream.Decoder.GetChars($bytes, 0, $count, $chars, 0, $Final -and -not $count))
+            } while ($count)
+            if (-not $stream.Started -and $stream.Pending) { $stream.Pending = $stream.Pending -replace '^\uFEFF'; $stream.Started = $true }
+            $end = if ($Final) { $stream.Pending.Length } else { $stream.Pending.LastIndexOf("`n") + 1 }
+            if ($end) {
+                $stream.Pending.Substring(0, $end) -replace '\r?\n\z' -split '\r?\n' | Out-Host
+                $stream.Pending = $stream.Pending.Substring($end)
+            }
+        }
+        finally { if ($Final -and $stream.File) { $stream.File.Dispose(); $stream.File = $null } }
+    }
+}
 try {
     foreach ($assembly in $selection.Projects.Keys | Sort-Object -CaseSensitive) {
         $choice = @(dotnet $QualityDll shard-filter --plan $Plan --project $assembly --shard $Shard --of $Of)
@@ -85,15 +110,15 @@ try {
             $process = Start-Process (Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })) -ArgumentList @(
                 '-NoProfile', '-NonInteractive', '-File', "`"$PSCommandPath`"", '-JobFile', "`"$($job.File)`""
             ) -WorkingDirectory $PWD.Path -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-            $running.Add([pscustomobject]@{ Process = $process; Out = $out; Err = $err; Summary = (Join-Path $job.Results 'summary.md') })
+            $streams = $out, $err | ForEach-Object { [pscustomobject]@{ Path = $_; File = $null; Decoder = [Text.UTF8Encoding]::new($false).GetDecoder(); Pending = ''; Started = $false } }
+            $running.Add([pscustomobject]@{ Process = $process; Streams = $streams; Summary = (Join-Path $job.Results 'summary.md') })
             $null = $process.Handle
         }
         $null = $running[0].Process.WaitForExit(100)
         foreach ($item in @($running.ToArray())) {
-            if (-not $item.Process.HasExited) { continue }
+            if (-not $item.Process.HasExited) { Write-WorkerOutput $item; continue }
             $item.Process.WaitForExit()
-            Get-Content -LiteralPath $item.Out | Out-Host
-            Get-Content -LiteralPath $item.Err | Out-Host
+            Write-WorkerOutput $item -Final
             if ($env:GITHUB_STEP_SUMMARY -and (Test-Path -LiteralPath $item.Summary)) {
                 Get-Content -LiteralPath $item.Summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
             }
@@ -119,6 +144,7 @@ finally {
         if (-not $item.Process.HasExited) { $item.Process.Kill($true) }
         $item.Process.WaitForExit()
         $item.Process.Dispose()
+        Write-WorkerOutput $item -Final
     }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }

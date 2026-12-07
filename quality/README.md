@@ -375,15 +375,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    that pulled it in. The PR summary shows that table, so a reviewer can see what didn't
    run and why.
 7. **GitHub mechanics:** ci.yml's `plan` job checks the catalog, then runs the selector through
-   `quality/plan.ps1`: ring 1 on a pull request and on `main`, and on a draft the fast ring
-   (`-FastRing`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
+   `agent-bridge-quality plan`: ring 1 on a pull request and on `main`, and on a draft the fast ring
+   (`--fast-ring`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
-   Native port (caller cutover deferred): `agent-bridge-quality plan --base REF --head REF
+   Native caller: `agent-bridge-quality plan --base REF --head REF
    --jobs product,ha-integration,app,app-installer,light` preserves the wrapper's outputs and
    summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
-   `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. The script and CI callers remain unchanged.
+   `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
+   command with the same job outputs, narrowing, platform exclusions and failure propagation.
+   `quality/plan.ps1` remains only as the legacy parity oracle; it is no longer called by CI.
 
    **Main: finish the running push, replace only the pending push.** First attempts share
    `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
@@ -442,7 +444,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
-   `-Narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
+   `--narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
    packages or installers. App source and dependencies, packaging inputs, shared build roots,
    ci.yml's packaging/SBOM steps and `install-trivy` still select both jobs. Selection covers
    the entire range since the CI/released common ancestor when that base is known, so earlier
@@ -755,6 +757,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
      Quality's Dec 8 band decision changes config values only, not evaluator code.
+   - **Delivery outcome guard (#4791):** `outcome_guard` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read head that touches a guarded delivery file (lane scheduler, dispatch pump,
+     Lite lanes, replies, submit guard) unless it also changes a test under
+     `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
+     An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -939,12 +946,21 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      so an earlier success doesn't stand; a hold label, read with the open list, still fails it.
      When the open list itself stops partway, no head gets success from that run: a held pull
      request on it could be among the unread.
+   - When main's CI can't be read for a reason that passes on its own (a rate limit, primary,
+     secondary or GraphQL's, or a 5xx or timeout), a head keeps its earlier merge-rule verdict
+     from the workflow's poster instead of `error`, and an earlier success is held as `pending`,
+     which still blocks merging. A head with no earlier verdict, or any other read failure,
+     still gets `error`. The run still fails, so no generation is checkpointed.
    - Budget: `GITHUB_TOKEN` has 1,000 GraphQL points an hour for the repository. A run costs
      about one point per page of the open list (twenty-five to a page; a scoped run reads it light,
      a number and a head each, a hundred to a page) plus one per pull request that isn't already
      failing (15 points and 13 REST calls with 25 open on 2026-11-03), plus one REST call for
      main's CI, and prints what it spent. While main is red, every pull request but a
      `fixes-main` one is already failing, so a run costs less.
+     Each command invocation also prints one `GitHub API calls: N.` summary: all GraphQL,
+     REST and status-post attempts across its passes, including recovery probes, failures
+     and gh retries. Coalesced and refused runs report their actual count, including zero;
+     a later invocation starts a new counter. Existing per-pass GraphQL-point/REST diagnostics remain.
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a
@@ -967,7 +983,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
-     Legacy scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
+     Legacy marker-producing full drains also checkpoint completion. Probe reads count in `API`.
      Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
      duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
      unreadable checkpoints promote the next writer to a full drain, giving its own shared head one
@@ -976,6 +992,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Timer/manual writers add `--force-sweep`, retaining unconditional drains and recovery probes.
      Recovery targets sub-minute fresh verdicts; runner/API latency is not a hosted guarantee.
      The workflow ignores both checkpoint states to avoid self-triggering.
+     Sweep marker (`merge-rule-sweep`, on clean evaluator main): completed full judgements
+     record `main=<16 hex> heads=<16 hex>`. Main reuses generation evidence; heads hash
+     open PR metadata, status identities by context/creator and waivers, excluding bookkeeping.
+     `--all --if-changed` starts markers and skips only matching App-owned success younger
+     than an hour (not future) plus completed generation. Legacy red runs narrow only after both complete.
+     Force bypasses skipping. Full drains invalidate prior/unknown evidence and refresh
+     markers, including expired ones, even when main is unreadable. Pending carries no completed fingerprint; dry writes none.
+     Checks/suites/reviews are not fingerprinted; the age bound repairs missed events.
+     Fingerprints cap at 1,000 PRs and newest 100 head statuses; uncertainty always judges.
+     Workflow cron/flag changes remain separate; the workflow already ignores this context.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
@@ -1092,7 +1118,13 @@ Generic mode preserves the raw absolute URI/folder as the sole package and audit
 `ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
 port (including `:443`), query or fragment; it writes the normalized URI, requires the
 three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
-never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+never echo input. `ab-ci-smoke.yml` uses this command in `ab-ci` mode, after the existing
+Quality delivery action verifies the signed executable for the exact checked-out commit.
+Source-build fallback is forbidden there: a restore cannot bootstrap the tool before its
+mirror config exists. A missing/invalid signed artifact fails the smoke; it must be available
+from that commit's `quality-tool.yml` main push before running the self-hosted smoke.
+Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` still use the retained
+PowerShell builders; their callers and the legacy parity tests remain active.
 
 ### CI: speed, runners and what gates main
 
@@ -1137,7 +1169,17 @@ filter language would misread, and every filter under 24,000 characters (Windows
 bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
-whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+whole process tree. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+**The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
+`TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
+even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
+the parser cannot read, also stays red, even beside a known flake. The `typed-delivery-contract` catalog suite
+names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
+in a workflow, or a `quality/` script or config file (never prose), holds a negated filter, a skip or a quarantine. Every negated test-name filter must
+resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails, as does negating one of its trait keys.
+A skipped guard cannot report itself, so `agent-bridge-quality check` (every PR) fails if the guard file is missing,
+loses the plain, uncommented `[Fact]` on `TypedDeliveryContractIsNeverSkipped`, or gains a Skip, a Trait, a runtime skip, a block comment, `#if` or using alias,
+or if a workflow or `quality/` negated test-name filter, literal or same-file variable, matches part of the guard's own name.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
@@ -1273,7 +1315,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
   The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
-  the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
+  native byte-oracle tests still need `plan.ps1`. CI's four planner callers are native;
+  script retirement remains deferred.
   Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
   edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
@@ -1633,8 +1676,15 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Quality proposes; the owner approves. Record the issue, owner and expiry:
   at most seven days, or three days for ARM with a passes-on-rerun check.
   Tests still run and report; there is no automatic skip or quarantine.
-  This guidance approves no active quarantine. The flake record is the `flaky`
+  This guidance by itself approves no quarantine. The flake record is the `flaky`
   label and its issues, one per test, each with its run links and counts.
+  - **Bounded single-test main-red mitigation**, Chief-assigned under the Fleet register:
+    `DiscoveryTests.Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed`
+    is excluded only from `windows-latest` product until **Dec 6, 2026, 02:25 PT**.
+    Owner: Quality; tracker: [CI follow-ups](https://github.com/danswett/agent-bridge/issues/5218).
+    `ci.yml` reports the exclusion and restores gating automatically at expiry.
+    No `Skip` is added: the original test still runs and reports in the nightly hunt.
+    Product retains an independent closed-file false-positive check, not proof of native open-holder detection.
   - **The nightly flake hunt** (`flake-hunt`, ring 3, [flake-hunt.yml](../.github/workflows/flake-hunt.yml),
     #509) finds them before they turn a pull request or `main` red. At about 02:30 PT it runs
     every .NET test project 10 times on `ubuntu-latest`, `windows-latest` and `windows-11-arm`.
@@ -1704,6 +1754,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
+  Each failure has a row in its entry/step-summary table: FLAKE for trusted exact/`class-only` matches,
+  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` is
+  AGGREGATE, as is `product-complete` only beside a failed product leg. `-REPEATED` marks previous-attempt
+  failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
+  since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
+  Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts or clear changed partial payloads before replacing them.
+  Summary write failures warn without suppressing incidents; green retries name the tests that passed.
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named
   in a `tier: post-merge` suite's `tier_jobs` in `catalog.yml` is listed as `Job (post-merge-tier)`. When

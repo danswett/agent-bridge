@@ -5,16 +5,16 @@ export function ago(iso, now = Date.now()) {
   if (!Number.isFinite(t)) { return ''; }
   const s = Math.floor((now - t) / 1000);
   if (s < 10) { return 'just now'; }
-  return `${span(s)} ago`;
+  return `${durationSeconds(s)} ago`;
 }
 
 export function duration(iso, now = Date.now()) {
   const t = Date.parse(iso ?? '');
   if (!Number.isFinite(t)) { return ''; }
-  return span(Math.max(0, Math.floor((now - t) / 1000)));
+  return durationSeconds(Math.max(0, Math.floor((now - t) / 1000)));
 }
 
-function span(s) {
+export function durationSeconds(s) {
   if (s < 60) { return `${s}s`; }
   const m = Math.floor(s / 60);
   if (m < 60) { return `${m}m`; }
