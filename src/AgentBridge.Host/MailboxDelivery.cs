@@ -34,6 +34,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
     internal bool Ringing(string session) => journal.Rings(session).Any(r => r.Pending);
+    internal string? ParkedRing(string session) => ringer.ParkedRing(session);
+    internal string[] RingingSessions() => journal.RingingSessions();
 
     internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code)
     {
@@ -69,7 +71,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
 
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
-    // then rechecks `still` before the ring record and the composer runs it again at paste and Enter.
-    internal bool Ring(DoorbellTarget target, Func<bool> still) =>
-        ringer.Ring(target, position(target.Session), still: still, served: () => served(target.Session)) == "rung";
+    // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter
+    // (#5968). Returns the ringer's closed reason: "rung", "doorbell-parked" (keys unconfirmed), "composer-busy", ...
+    internal string Ring(DoorbellTarget target, Func<bool> paste, Func<bool> enter) =>
+        ringer.Ring(target, position(target.Session), still: paste, served: () => served(target.Session), enter: enter);
 }

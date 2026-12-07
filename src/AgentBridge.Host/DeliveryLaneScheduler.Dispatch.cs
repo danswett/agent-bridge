@@ -213,11 +213,18 @@ internal sealed partial class DeliveryLaneScheduler
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
         {
-            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it). `still` runs under
-            // the mailbox lock before the ring record and again at paste and Enter, so it never takes the scheduler lock.
-            try { return mail.Ring(doorbell, () => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
-                TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot && screen(session) is { Idle: true, Empty: true } &&
-                mail.Authorized(session) && mail.Owed(session, rung: true) == doorbell) ? LaneResult.HandedOff : LaneResult.Waiting; }
+            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it). Neither fence
+            // takes the scheduler lock. `paste` runs under the mailbox lock before the ring record and again right before paste; #5968:
+            // before Enter the composer itself proves a fresh read holds exactly its own text, so `enter` never screens Empty or authority.
+            // A parked result stays visible through RingParked.
+            try
+            {
+                bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
+                    TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
+                return mail.Ring(doorbell, () => Live() && screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
+                    mail.Owed(session, rung: true) == doorbell, () => Live() && mail.Owed(session, rung: true) == doorbell) == "rung"
+                    ? LaneResult.HandedOff : LaneResult.Waiting;
+            }
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
         var attempt = Guid.NewGuid();

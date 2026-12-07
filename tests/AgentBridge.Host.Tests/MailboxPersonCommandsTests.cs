@@ -19,7 +19,7 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     {
         public readonly List<string> Typed = [];
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public DoorbellKeys Type(string session, string text, Func<bool> still) { Typed.Add(text); return Keys; }
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Typed.Add(text); return Keys; }
         public bool SubmitOwnPrefix(string session, string text) => false;
     }
 
@@ -27,7 +27,7 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     {
         journal = new(new byte[32], lines.Add, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => free, logs.Add, time);
-        ringer = new(store, journal, composer, time, logs.Add);
+        ringer = new(store, journal, composer, time, logs.Add, new AgentBridge.Host.Delivery.DeliveryGate(time));
         inbox = new(store, journal, id => id == broken ? throw new IOException("disk") : blobs.GetValueOrDefault(id), _ => served, ringer,
             s => alive && s == S ? (new DoorbellTarget(S, 42, 1234), 7) : null, Path.Combine(folder, "inbox-spill"), () => free, time, logs.Add);
     }

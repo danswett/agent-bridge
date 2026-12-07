@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Delivery;
 
 namespace AgentBridge.Host;
 
@@ -36,8 +37,11 @@ internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 // evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
 internal interface IDoorbellComposer
 {
-    // Re-reads the console and runs `still` (the caller's fence) right before paste and again before Enter; NotTyped: no key landed.
-    DoorbellKeys Type(string session, string text, Func<bool> still);
+    // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
+    // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
+    // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
+    // claim and the typing slot.
+    DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
     bool SubmitOwnPrefix(string session, string text);
 }
 
@@ -50,16 +54,29 @@ internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
 internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty, bool? Unconsumed, DateTimeOffset Since);
 
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
-    Action<string> log)
+    Action<string> log, DeliveryGate gate)
 {
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
     static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24);
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
 
     // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
-    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null, Func<IReadOnlySet<Guid>>? served = null)
+    // #5968: the doorbell takes the session claim and the one typing slot that typed replies use, so no reply interleaves with it;
+    // either busy rings nothing. `still` is the fence before the ring record and at paste; `enter` runs before Enter.
+    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null,
+        Func<IReadOnlySet<Guid>>? served = null, Func<bool>? enter = null)
+    {
+        var claim = Guid.NewGuid();
+        if (!gate.TryClaim(target.Session, claim)) { return "composer-busy"; }
+        if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "composer-busy"; }
+        try { return RingHeld(target, position, manual, still, served, enter ?? (() => true)); }
+        finally { gate.DoneTyping(); gate.Release(target.Session, claim); }
+    }
+
+    string RingHeld(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual, Func<bool>? still, Func<IReadOnlySet<Guid>>? served, Func<bool> enter)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
@@ -81,13 +98,24 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             lastKey[id] = DateTimeOffset.MaxValue;
         }
         var keys = DoorbellKeys.Uncertain;
-        try { if ((keys = composer.Type(target.Session, text, still ?? (() => true))) == DoorbellKeys.Submitted) { return "rung"; } }
+        try { if ((keys = composer.Type(target.Session, text, still ?? (() => true), enter)) == DoorbellKeys.Submitted) { submitted[id] = 0; return "rung"; } }
         finally { lastKey[id] = time.GetUtcNow(); }
         if (keys == DoorbellKeys.NotTyped) // no key landed: retire (unless a target-ended check did), never park; never sighted, it holds no tag
         { lock (store.SessionLock(target.Session)) { if (journal.Rings(target.Session).FirstOrDefault(r => r.Id == id) is { Pending: true } ring) { journal.CloseRing(target.Session, ring, "ring-retired", "not-typed"); } } return "not-current"; }
         // Parked: never re-typed and no timed key retry; only #5527's proof may press Enter for it, once.
         unsure[id] = 0;
         return "doorbell-parked";
+    }
+
+    // #5968: a pending ring whose Enter this process never confirmed (refused, thrown, or recovered after a restart) stays parked
+    // and observed until it settles or retires. Null while its own keys are in flight or once its Enter landed (awaiting sighting).
+    internal string? ParkedRing(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && !submitted.ContainsKey(ring.Id) &&
+                lastKey.GetValueOrDefault(ring.Id) != DateTimeOffset.MaxValue ? ring.Id : null;
+        }
     }
 
     // A consumed user message: it settles at most one ring and changes no message state.
@@ -120,11 +148,22 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
-            if (lane is { Ended: false, Idle: true } && unsure.TryRemove(ring.Id, out _))
+            // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
+            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id))
             {
-                var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                try { keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!); }
-                finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                var claim = Guid.NewGuid();
+                if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
+                if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "doorbell-parked"; }
+                try
+                {
+                    if (unsure.TryRemove(ring.Id, out _))
+                    {
+                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
+                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!)) { submitted[ring.Id] = 0; } }
+                        finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                    }
+                }
+                finally { gate.DoneTyping(); gate.Release(target.Session, claim); }
             }
             return "doorbell-parked";
         }

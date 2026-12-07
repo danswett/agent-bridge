@@ -79,6 +79,19 @@ fence (authority, settings and kill snapshot, process binding, protected prompt,
   consumed user message. The doorbell replaces the ruling's "merged text under 4096 characters".
 - **Other providers** stay idle-only until separately qualified.
 
+**Paste and Enter fences (#5968).** A doorbell takes the session's delivery claim and the one host
+typing slot that typed replies use, around its keys and around any own-prefix Enter, so no reply
+interleaves with it; either busy types nothing. The full fence above (including a positively empty
+composer and the mail authority) is checked at the `ring` record and at paste. Once the doorbell's
+own text is in the composer, the Enter fence is only cancellation, journal and worker uncertainty,
+the target binding and the composer's exact own-text check, never "composer empty", which its own
+text defeats. A refused Enter parks the ring and keeps the session pending and visible with lane error
+`doorbell-parked`; nothing is typed again for it. Parking follows the pending ring itself: any pending
+ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
+after a restart) is parked the same way, and a retired parked ring's state never attaches to its
+replacement. A journal write that fails while the ring is
+checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
+
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an
 exact composer prefix match. Matching the `[ab:inbox` shape is never proof of ownership: a person

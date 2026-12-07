@@ -25,7 +25,7 @@ public sealed class MailboxSenderClassTests : IDisposable
 
     sealed class Composer(List<string> typed) : IDoorbellComposer
     {
-        public DoorbellKeys Type(string session, string text, Func<bool> still) { typed.Add(text); return DoorbellKeys.Submitted; }
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { typed.Add(text); return DoorbellKeys.Submitted; }
         public bool SubmitOwnPrefix(string session, string text) => false;
     }
 
@@ -36,7 +36,7 @@ public sealed class MailboxSenderClassTests : IDisposable
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i, blobs.ContainsKey, id => blobs.Remove(id),
             () => 2L << 30, logs.Add, time);
         reader = new(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => [new(S, new(42, started), "account")], logs.Add);
-        ringer = new(store, journal, new Composer(typed), time, logs.Add);
+        ringer = new(store, journal, new Composer(typed), time, logs.Add, new AgentBridge.Host.Delivery.DeliveryGate(time));
     }
 
     public void Dispose() { journal.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }

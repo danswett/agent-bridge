@@ -324,6 +324,19 @@ public sealed class DeliveryGate
         lock (state) { isTyping = false; }
         typing.Release();
     }
+
+    // #5968: the doorbell's non-blocking take of the one typing slot; false while anyone types or a departure is preparing.
+    public bool TryTypeNow()
+    {
+        if (!typing.Wait(0)) { return false; }
+        lock (state)
+        {
+            Expire();
+            if (exclusion is not null) { typing.Release(); return false; }
+            isTyping = true;
+        }
+        return true;
+    }
 }
 
 // Each request's outcome, by its UUID: a resend gets the first request's outcome (still

@@ -11,6 +11,7 @@ public sealed partial class DeliveryJournal
     readonly Dictionary<string, List<DoorbellRing>> rings = new(StringComparer.Ordinal);
 
     internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
+    internal string[] RingingSessions() { lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.Pending)).Select(p => p.Key)]; } }
 
     // A rejected record may have been a pending ring of any session; doorbells stay parked (recovery is a later leaf).
     internal bool RingsDamaged { get { lock (gate) { return mailboxRejected > 0; } } }

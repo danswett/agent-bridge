@@ -54,6 +54,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             if (parked.TryGetValue(session, out var entry)) { return Pending(session, entry.Deferral); }
+            if (RingParked(session) is { } ring) { return Pending(session, ring); }
             var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
             return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
                 && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)

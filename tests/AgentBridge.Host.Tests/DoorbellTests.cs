@@ -27,7 +27,7 @@ public sealed class DoorbellTests : IDisposable
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof;
         public Action? Before, Pressed;
-        public DoorbellKeys Type(string session, string text, Func<bool> still) { Before?.Invoke(); Typed.Add(text); return Keys; }
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; Pressed?.Invoke(); } return Proof; }
     }
 
@@ -42,7 +42,7 @@ public sealed class DoorbellTests : IDisposable
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, _ => { }));
+        return (store, new(store, journal, composer, time, _ => { }, new AgentBridge.Host.Delivery.DeliveryGate(time)));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -211,7 +211,7 @@ public sealed class DoorbellTests : IDisposable
     }
 
     [Fact]
-    public void A_newer_ring_stays_parked_while_its_own_keys_are_in_flight_or_after_a_journal_write_fails()
+    public async Task A_newer_ring_stays_parked_while_its_own_keys_are_in_flight_or_after_a_journal_write_fails()
     {
         (composer.Keys, composer.Proof) = (DoorbellKeys.Interrupted, true);
         using var journal = Journal(); var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
@@ -219,8 +219,10 @@ public sealed class DoorbellTests : IDisposable
         composer.Before = () => { composer.Before = null; typing.Release(); finish.Wait(); };
         var older = Task.Run(() => ringer.Ring(target, 5)); typing.Wait();
         Assert.Equal("target-ended", ringer.Check(target, new(true, null, null, null, time.GetUtcNow())));
-        composer.Before = () => { finish.Release(); older.Wait(); time.Advance(TimeSpan.FromMinutes(3));
-            Assert.Equal("doorbell-parked", ringer.Check(target, Clear(default))); };
+        // #5968: the older ring holds the shared typing slot, so a newer ring types nothing until its keys finish.
+        Assert.Equal(("composer-busy", 0), (ringer.Ring(target, 6), composer.Typed.Count));
+        finish.Release(); await older;
+        composer.Before = () => { time.Advance(TimeSpan.FromMinutes(3)); Assert.Equal("doorbell-parked", ringer.Check(target, Clear(default))); };
         Assert.Equal("doorbell-parked", ringer.Ring(target, 6));
         full = true;
         Assert.Throws<IOException>(() => store.Accept(Item(), "agent", "normal"));
