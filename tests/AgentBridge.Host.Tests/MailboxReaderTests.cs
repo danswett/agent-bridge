@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -27,7 +28,18 @@ public sealed class MailboxReaderTests : IDisposable
         live.Add(new("s2", new(43, started), "account"));
     }
 
-    public void Dispose() { journal.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    public void Dispose() { journal.Dispose(); restarted.ForEach(j => j.Dispose()); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+
+    // A host restart: a fresh journal replayed from the same lines, a fresh store and a reader with no pages.
+    readonly List<DeliveryJournal> restarted = [];
+    MailboxReader Restart()
+    {
+        var again = new DeliveryJournal(new byte[32], lines.Add, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
+        restarted.Add(again);
+        var fresh = new MailboxStore(folder, again, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
+        return new(fresh, again, id => blobs.GetValueOrDefault(id), i => !revoked.Contains(i.Sender.Id), () => live, logs.Add);
+    }
 
     ProcessAncestry Caller(params PeerProcess[] above) => new([new(900, started, "pwsh.exe"), .. above], true);
     ProcessAncestry InS1 => Caller(new PeerProcess(42, started, "node.exe"));
@@ -202,6 +214,78 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.DoesNotContain("old ", next.Text);
         Assert.Null(reader.Commit("s1", InS1, next.Page!).Refused);
         Assert.DoesNotContain("expired", reader.Read("s1", InS1).Text);
+    }
+
+    [Fact]
+    public void After_a_restart_a_committed_page_replays_unchanged_by_token_and_last_and_its_expiries_are_not_reported_again()
+    {
+        var old = Offer("agent", "old words", sender: "x"); store.Commit("s1", [new(old.Request, "dropped", "ttl")]);
+        Offer("agent", "peer words"); Offer("owner", "boss words");
+        var page = reader.Read("s1", InS1);
+        Assert.Contains("expired from=x count=1\nend page=", page.Text);
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        var empty = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, empty.Page!).Refused);
+        var after = Restart();
+        Assert.Equal((page, page), (after.Replay("s1", InS1, page.Page!), after.Replay("s1", InS1, "last")));
+        Assert.Equal("page", after.Replay("s1", InS1, empty.Page!).Refused);
+        Assert.Null(after.Commit("s1", InS1, page.Page!).Refused);
+        var next = after.Read("s1", InS1);
+        Assert.Contains("No unread messages.", next.Text); Assert.DoesNotContain("expired", next.Text);
+        Assert.Equal(page, after.Replay("s1", InS1, "last"));
+        live[0] = live[0] with { Account = "other" };
+        Assert.Equal(("page", "page"), (after.Replay("s1", InS1, page.Page!).Refused, after.Replay("s1", InS1, "last").Refused));
+    }
+
+    [Fact]
+    public void After_a_restart_a_summary_only_page_stays_reported_and_a_page_another_page_partly_committed_is_refused_not_changed_even_as_last()
+    {
+        var old = Offer("agent", "w", sender: "x"); store.Commit("s1", [new(old.Request, "dropped", "ttl")]);
+        var summary = reader.Read("s1", InS1); Assert.Contains("expired from=x", summary.Text);
+        Assert.Null(reader.Commit("s1", InS1, summary.Page!).Refused);
+        Offer("agent", "one words"); var narrow = reader.Read("s1", InS1);
+        Offer("agent", "two words"); var wide = reader.Read("s1", InS1);
+        Assert.Null(reader.Commit("s1", InS1, narrow.Page!).Refused); Assert.Null(reader.Commit("s1", InS1, wide.Page!).Refused);
+        var after = Restart();
+        Assert.Equal((summary, narrow), (after.Replay("s1", InS1, summary.Page!), after.Replay("s1", InS1, narrow.Page!)));
+        Assert.Equal("page", after.Replay("s1", InS1, wide.Page!).Refused);
+        Assert.DoesNotContain("expired", after.Read("s1", InS1).Text);
+        // The ordinary read cached an empty page; it must not stand in for the newest committed page.
+        Assert.Equal("page", after.Replay("s1", InS1, "last").Refused);
+    }
+
+    [Fact]
+    public void After_a_restart_sender_groups_and_last_follow_the_pages_as_served_and_committed()
+    {
+        Offer("agent", "fenced words", sender: "b", account: "other"); Offer("agent", "a words", sender: "a"); Offer("agent", "b words", sender: "b");
+        var groups = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, groups.Page!).Refused);
+        // Within one journal millisecond the owner page, with the higher seq, commits before the agent page.
+        Offer("agent", "late words"); Offer("owner", new string('"', 24300));
+        var owner = reader.Read("s1", InS1); Assert.True(owner.More); Assert.Null(reader.Commit("s1", InS1, owner.Page!).Refused);
+        var agent = reader.Read("s1", InS1); Assert.Contains("late words", agent.Text); Assert.Null(reader.Commit("s1", InS1, agent.Page!).Refused);
+        var after = Restart();
+        Assert.Equal((groups, agent), (after.Replay("s1", InS1, groups.Page!), after.Replay("s1", InS1, "last")));
+    }
+
+    [Fact]
+    public void Committed_page_evidence_is_keyed_to_the_journal_never_a_plain_digest_of_the_page_text()
+    {
+        Offer("agent", "yes"); var page = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        var evidence = lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!)
+            .Single(r => r.State == "read").Mailbox!.Page!.Split(' ')[3];
+        Assert.NotEqual(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(page.Text!)))[..16], evidence);
+        using var other = new DeliveryJournal(Enumerable.Repeat((byte)1, 32).ToArray(), _ => { }, _ => { });
+        Assert.NotEqual(evidence, other.PageHash(page.Text!));
+        Assert.Equal(page, Restart().Replay("s1", InS1, page.Page!));
+    }
+
+    [Fact]
+    public void Only_expiries_inside_the_seven_day_retention_window_are_summarized()
+    {
+        var old = Offer("agent", "w", sender: "old"); store.Commit("s1", [new(old.Request, "dropped", "ttl")]);
+        time.Advance(TimeSpan.FromDays(7));
+        var recent = Offer("agent", "w", sender: "new"); store.Commit("s1", [new(recent.Request, "dropped", "ttl")]);
+        var text = reader.Read("s1", InS1).Text;
+        Assert.Contains("expired from=new count=1\nend page=", text); Assert.DoesNotContain("from=old", text);
     }
 
     [Theory, InlineData("purged"), InlineData("ttl")]

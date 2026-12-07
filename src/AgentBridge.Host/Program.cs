@@ -548,6 +548,8 @@ async Task<int> ServeAsync(HostHandover handover)
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
     catch (EndpointInUseException e) { Log(e.Message); return 3; }
     finally { Console.CancelKeyPress -= CancelStarting; }
+    var replyClaims = new ReplyClaimLedger(identity.Folder, identity.Key, Log);
+    if (!replyClaims.Initialize()) { return 3; }
     var name = Option("--name") ?? HostConfigFile.ReadName(identity.Folder) ?? $"{Environment.MachineName}{(profile == "default" ? "" : $"/{profile}")}";
     // Instance: this run's own id. A client that lost an outcome sends the request again only to
     // the run that may have acted on it, which remembers the request; never to a fresh one.
@@ -1375,7 +1377,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
 {
     foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
-        ? new WindowsAgentStarter(settings.Launch.HiddenConsole)
+        ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps)
         : new UnsupportedPlatformStarter();
     IAgentHaBridgeProbe probe = new ReadOnlyGate(g5, ReadOnlyReason());
     IConsoleInjector injector = OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens();
