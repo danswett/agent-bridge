@@ -130,6 +130,15 @@ no live relay, installed host, load test, approval answer or capability qualific
 | S12 relay backlog projection, 230-350 | `R/RelayMessageQueue.Backlog.cs`; `R/RelayMessageBacklog.cs`; `TT/RelayMessageBacklogTests.cs` | Depth/oldest include queued relay custody only; host ACK removes relay contribution; host lane is separate; account/session isolation and stale/unavailable fields not zero success | S9/S11; existing partial queue seam; roster publication awaits X3/4892/5238 and [5040](https://github.com/danswett/agent-bridge/issues/5040) scope |
 | S13 exact-session ending, 220-340 | `H/RelayMessageTargetResolver.cs`; `R/RelayMessageOutcomes.cs` (from S9); `TH/RelayMessageTargetResolverTests.cs`; `TT/RelayMessageTargetEndedTests.cs` | Positive ended/incarnation evidence commits visible `target-ended`; offline/unknown/busy never masquerades as ended; lost failure report repeats safely; accepted exact target is never rewritten | S9/S10; OPEN O4 for seat successors; visible failure is the safe supported path until that decision |
 
+S1's existing `message-result` projection is implemented in `RelayMessages`:
+typed queued/host/session/failed receipts retain the operation's account/session
+and require exact host/request correlation. Its strict bounded parser rejects
+duplicate/unknown fields and malformed IDs; unknown, expired retention and storage
+unavailability stay distinct. This is an inert result-only cut of
+[5566](https://github.com/danswett/agent-bridge/issues/5566), not authentication,
+delivery wiring, a new proof schema, or resolution of OPEN O1/O3. Command/control
+contracts remain for the later typed-client cut X0.
+
 The following integration cuts are **owner handoffs after landing**, not permission
 to edit currently reserved files. They are essential: inert seams alone do not meet
 any end-to-end Done-when claim. Full scoped custody must be supplied before execution.
