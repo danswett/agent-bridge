@@ -1,8 +1,14 @@
 #Requires -Version 7
 # Only the disposable published-installer acceptance runner calls this; tests replace the IO.
 function New-BetaProcess($File, $Arguments, $Environment, $Processes) {
+    if ($IsWindows) {
+        $Environment = $Environment.Clone(); $Environment.BETA_CHILD_COMMAND = @{ File = $File; Arguments = @($Arguments) } | ConvertTo-Json -Compress
+        $Arguments = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'beta-child.ps1'))
+        $File = Join-Path $PSHOME 'pwsh.exe'
+    }
     $info = [Diagnostics.ProcessStartInfo]::new($File)
     $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     foreach ($a in $Arguments) { $info.ArgumentList.Add("$a") }
     foreach ($n in $Environment.Keys) { $info.Environment[$n] = $Environment[$n] }

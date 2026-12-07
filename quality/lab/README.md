@@ -55,6 +55,7 @@ ephemeral software test key, identity and process output stay in a unique tempor
 folder outside uploaded artifacts. Commands, readiness and presence have bounded waits;
 presence means the initially empty relay reports exactly one connected device, the
 only host this step starts. Cleanup runs on success, failure and PowerShell cancellation;
+Windows children enter a kill-on-close job before running the target, so orphaned descendants end with their wrapper.
 hard process/job termination still requires the disposable runner to be discarded.
 No host flag moves agent-ha-bridge's registration folders, so the host gets a scratch
 `TMP`/`TEMP` and the step refuses before serving if any exist under

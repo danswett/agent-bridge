@@ -211,13 +211,14 @@ Check 'READY parsing refuses non-loopback endpoints and accepts only the exact r
     Assert ((Read-BetaReady $p) -eq 'http://127.0.0.1:12345') 'valid READY line refused'
 }
 
-Check 'process launch strips job credentials without changing the parent environment' {
+Check 'process launch preserves arguments and strips job credentials without changing the parent environment' {
     $tracked = [Collections.Generic.List[object]]::new()
     $names = 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'
     $fakeEnv = @{}
     foreach ($n in $names) { $fakeEnv[$n] = 'acceptance-test-sentinel' }
     try {
-        $null = Invoke-BetaCommand (Get-Process -Id $PID).Path @('-NoProfile', '-Command', 'exit 0') $fakeEnv $tracked 10
+        $received = Invoke-BetaCommand (Get-Process -Id $PID).Path @('-NoProfile', '-Command', '[Environment]::GetCommandLineArgs() | ConvertTo-Json -Compress; #', '--output=C:\x\y.tar', '-p:A=false', '-nodeReuse:false') $fakeEnv $tracked 10 | ConvertFrom-Json
+        Assert (($received[-3..-1] -join '|') -ceq '--output=C:\x\y.tar|-p:A=false|-nodeReuse:false') 'wrapper changed native arguments'
         foreach ($n in $names) {
             Assert (-not $tracked[0].StartInfo.Environment.ContainsKey($n)) 'child inherited a job credential'
             Assert ($fakeEnv[$n] -eq 'acceptance-test-sentinel') 'caller environment was modified'
@@ -226,20 +227,30 @@ Check 'process launch strips job credentials without changing the parent environ
     finally { foreach ($p in $tracked) { if (-not $p.HasExited) { $p.Kill($true) }; $p.Dispose() } }
 }
 
-Check 'command completion is bounded even when a descendant holds its output pipe open' {
-    $script:pendingOutput = [Threading.Tasks.TaskCompletionSource[string]]::new()
-    function New-BetaProcess($File, $Arguments, $Environment, $Processes) {
-        $stream = [pscustomobject]@{}
-        $stream | Add-Member ScriptMethod ReadToEndAsync { return $script:pendingOutput.Task }
-        $p = [pscustomobject]@{ ExitCode = 0; StandardOutput = $stream; StandardError = $stream }
-        $p | Add-Member ScriptMethod WaitForExit { param($ms) return $true }
-        return $p
+Check 'command deadlines clean descendants even after the command root exits' {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "beta-pipe-test-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory $scratch
+    $runner = ${function:Invoke-BetaCommand}; $script:pipeChild = $null
+    $mark = Join-Path $scratch 'child.pid'
+    $code = "`$p = [Diagnostics.Process]::Start('$((Get-Process -Id $PID).Path.Replace("'", "''"))', '-NoProfile -Command Start-Sleep -Seconds 25'); [IO.File]::WriteAllText('$($mark.Replace("'", "''"))', [string]`$p.Id)"
+    function Assert-BetaIsolation {}
+    function Assert-BetaRegistrations {}
+    function Invoke-BetaCommand($File, $Arguments, $Environment, $Processes, $Seconds = 120) {
+        try { & $runner (Get-Process -Id $PID).Path @('-NoProfile', '-Command', $code) @{} $Processes 10; throw [OperationCanceledException]::new() }
+        finally { if (Test-Path $mark) { $script:pipeChild = Get-Process -Id ([int][IO.File]::ReadAllText($mark)) -ErrorAction SilentlyContinue } }
     }
-    $refused = $false
-    try { Invoke-BetaCommand 'fake' @() @{} @() 0 | Out-Null }
-    catch { $refused = $_.Exception.Message -eq 'acceptance output drain timed out' }
-    finally { $script:pendingOutput.SetResult('') }
-    Assert $refused 'open inherited output pipe bypassed the command deadline'
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-BetaPair 'fake-host' ('a' * 40) $scratch
+        Assert ($r.result -eq 'FAIL' -and $r.detail -match '\((cancelled|(command|output-drain)-timeout)\)$') "unexpected command result: $($r.detail)"
+        Assert ($clock.Elapsed.TotalSeconds -lt 16) 'inherited output pipe bypassed the deadline'
+        Assert (Test-Path $mark) 'the output-holding descendant did not start'
+        if ($IsWindows -and $script:pipeChild) { Assert ($script:pipeChild.WaitForExit(2000)) 'owned descendant survived pairing cleanup after its parent exited' }
+    }
+    finally {
+        if ($script:pipeChild) { $null = $script:pipeChild.WaitForExit(30000); $script:pipeChild.Dispose() }
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
 }
 
 exit ($failures ? 1 : 0)
