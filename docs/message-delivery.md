@@ -54,9 +54,11 @@ to that exact request and incarnation, or a separately authorized person stop.
 No expiry, eviction, routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
 First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
-`send --session-id <full id> --expects-reply` has the host write the marker
+`send --session-id <id> --expects-reply` has the host write the marker
 before delivery and print its `correlation`. Only an agent session caller with
-a full session id and live incarnation may ask; the full id must name the routed node.
+a full session id and live incarnation may ask; the CLI sends the addressee's full
+session id, taking it from the checked `fleet.find` row when given a node id, and
+refuses with `badSessionId` before sending when no full id names the routed node.
 Off, undeliverable or a refusal the sending host made before anything left it
 withdraws the fresh marker. Any receiver refusal (`deliveryFailed`, or `busy`
 or `notReplyTarget` when keys may have been typed), any other outcome or an
