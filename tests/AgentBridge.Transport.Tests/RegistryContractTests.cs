@@ -70,4 +70,83 @@ public sealed class RegistryContractTests
         record["total"] = total;
         Assert.Equal("bad-record", Check(record));
     }
+
+    static string? CheckClaim(JsonNode? claim, bool present = true)
+    {
+        var record = Record();
+        if (present) { record["sessions"]![0]!["claim"] = claim; }
+        return Check(record);
+    }
+
+    [Theory]
+    [InlineData("agent-bridge#5073|builder")]
+    [InlineData("agent-bridge#4567|reviewer|923ad868|gpt")]
+    public void A_fleet_grammar_claim_key_is_accepted(string claim) => Assert.Null(CheckClaim(claim));
+
+    [Fact]
+    public void A_row_without_a_claim_or_with_the_longest_claim_is_accepted()
+    {
+        Assert.Null(CheckClaim(null, present: false));
+        Assert.Null(CheckClaim(new string('k', AgentBridge.Protocol.LaunchClaims.MaxLength)));
+    }
+
+    [Theory]
+    [InlineData("\"\"")]
+    [InlineData("null")]
+    [InlineData("5")]
+    [InlineData("{\"key\":\"agent-bridge#1|builder\"}")]
+    [InlineData("\"agent-bridge#1|builder \"")]
+    [InlineData("\"agent-bridge#1|builder\\nprompt\"")]
+    [InlineData("\"agent-bridge#1|caf\\u00e9\"")]
+    public void A_malformed_claim_refuses_the_whole_record(string raw) =>
+        Assert.Equal("bad-record", CheckClaim(JsonNode.Parse(raw)));
+
+    [Fact]
+    public void An_oversized_claim_refuses_the_whole_record() =>
+        Assert.Equal("bad-record", CheckClaim(new string('k', AgentBridge.Protocol.LaunchClaims.MaxLength + 1)));
+
+    [Fact]
+    public void A_claim_with_a_lone_surrogate_refuses_the_record_rather_than_throwing()
+    {
+        var raw = Record().ToJsonString().Replace("\"id\":", "\"claim\":\"\\uD800\",\"id\":", StringComparison.Ordinal);
+        using var doc = JsonDocument.Parse(raw);
+        Assert.Equal("bad-record", RosterFields.Check(doc.RootElement, "machine", out _, out _, out _));
+    }
+
+    static JsonElement LongestRows(char fill)
+    {
+        var record = Record();
+        record["truncated"] = true; record["total"] = 65; record["sig"] = new string('s', 256);
+        var sessions = record["sessions"]!.AsArray();
+        sessions.Clear();
+        for (var i = 0; i < RosterFields.MaxSessions; i++)
+        {
+            sessions.Add(new JsonObject
+            {
+                ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["name"] = new string(fill, RosterFields.MaxNameLength),
+                ["state"] = "working", ["since"] = DateTimeOffset.UtcNow.ToString("o"), ["sessionId"] = Guid.NewGuid().ToString(),
+                ["sessionRole"] = "one-shot", ["displayRole"] = "reviewer", ["claim"] = new string(fill, AgentBridge.Protocol.LaunchClaims.MaxLength),
+            });
+        }
+        return JsonSerializer.SerializeToElement(record);
+    }
+
+    // A representative fixture, not a guarantee: '~' goes on the wire as one byte.
+    [Fact]
+    public void A_representative_sixty_four_row_record_with_the_longest_claims_names_and_roles_fits_the_record_cap()
+    {
+        var json = LongestRows('~');
+        Assert.Null(new SessionRegistry(TimeProvider.System).Put("acct", "machine", json));
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(json.GetRawText()) <= RosterFields.MaxRecordBytes);
+    }
+
+    // The cap counts the JSON as sent: the default encoder sends '<' as \u003C, six bytes, so the same shape no longer fits.
+    [Fact]
+    public void Escaped_characters_count_against_the_record_cap_so_the_longest_escaped_rows_are_too_large()
+    {
+        var json = LongestRows('<');
+        Assert.Contains("\\u003C", json.GetRawText(), StringComparison.Ordinal);
+        Assert.Null(RosterFields.Check(json, "machine", out _, out _, out _));
+        Assert.Equal("too-large", new SessionRegistry(TimeProvider.System).Put("acct", "machine", json));
+    }
 }

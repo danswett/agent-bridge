@@ -1,3 +1,4 @@
+using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
@@ -55,9 +56,26 @@ public sealed partial class ReplyService
         return remaining.Length == 0;
     }
 
-    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority)
+    // Tests only: runs between opening the transcript and validating it in the unrecorded-handoff fence.
+    internal Action? TranscriptOpened;
+
+    // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
+    // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
+    // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
+    static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
+        && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
+        && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
+
+    // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text, read back exactly,
+    // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
+    // before the one Enter so a late record never gets a second submit.
+    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority,
+        Func<bool>? unrecorded = null)
     {
-        string? owned = write.TextWritten is int length && length > 0 && length <= words.Length
+        string? owned = unrecorded is not null
+            ? write.Status == InjectionStatus.Typed && write.TextWritten == words.Length && words.Length > 0
+                && write.TextFingerprint == InjectionResult.Fingerprint(words) ? words : null
+            : write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
         var reason = "composer-unverified";
         // Readiness comes from this recovery's fresh screen and live state; the original send's readiness read a pre-paste screen.
@@ -65,6 +83,8 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
+            // Latched before any busy or claim return: an advance later truncated away still relinquishes.
+            if (unrecorded?.Invoke() == false) { owned = null; }
             var key = Guid.Parse(request.Request);
             if (!gate.TryClaim(session.Id, key)) { return reason; }
             try
@@ -80,7 +100,12 @@ public sealed partial class ReplyService
                     { owned = null; return reason; }
                     if (owned is null || !Holds(box.Content, owned))
                     { if (owned is not null) { reason = "foreign-draft"; } owned = null; return reason; }
+                    // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
+                    if (unrecorded is not null && !Exact(box, owned)) { owned = null; return reason; }
+                    if (unrecorded?.Invoke() == false) { owned = null; return reason; }
                     if (box.Working || !Current(true)) { return reason; }
+                    // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
+                    string? Fence() => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
                     var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
@@ -89,7 +114,7 @@ public sealed partial class ReplyService
                         new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns),
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
-                    ])]) { Proceed = () => Current(true) ? null : "recovery authority changed" };
+                    ])]) { Proceed = Fence, Final = Fence };
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request.Request}"); }
                     return reason;
@@ -97,6 +122,63 @@ public sealed partial class ReplyService
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
+        };
+    }
+
+    // MSGREL-4B: the Claude/Codex recovery Enter owns only one drawn input row reading exactly the prompt glyph, one
+    // padding space and the whole words, so no wrap, hard newline or trailing space can hide a difference.
+    static bool AgentExact(AgentKind agent, Composer box, string words) => words.Length > 0
+        && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
+        && (agent == AgentKind.Claude
+            ? box.Rows.Count == 3 && box.Rows[1].Text.Trim(' ') is { Length: > 2 } row && row[0] is '>' or '\u276F'
+                && row[1] is ' ' or '\u00A0' && row[2..] == words
+            : box.Rows.Count == 1 && box.Rows[0].Text.Trim(' ') == "\u203A " + words);
+
+    // The Claude/Codex form of ResumeHandoff's unrecorded case (#5977): a lane handoff whose whole words were typed and
+    // whose Enter went with nothing recorded since may press one more fenced Enter, once, while the box shows exactly them.
+    // `confirm` watches the transcript from the original boundary, as the send's own confirmation did.
+    Func<Task<string?>> AgentResumeHandoff(Session session, string requestId, string words, Func<string?> authority, Func<bool> unrecorded,
+        Func<Task<ReplyResult>> confirm)
+    {
+        var agent = session.Agent;
+        string? owned = words.Length > 0 ? words : null;
+        var reason = "composer-unverified";
+        bool Current(bool ready) => authority() is null && (!ready || !gate.HasUncertainWorker
+            && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
+        return async () =>
+        {
+            if (!unrecorded()) { owned = null; }
+            var key = Guid.Parse(requestId);
+            if (!gate.TryClaim(session.Id, key)) { return reason; }
+            try
+            {
+                await gate.WaitToTypeAsync();
+                try
+                {
+                    if (gate.HasUncertainWorker) { return reason; }
+                    ConsoleScreen screen;
+                    try { screen = await injector.ReadScreenAsync(session.ProcessId!.Value); }
+                    catch (Exception e) { log($"could not read the screen for lane recovery {requestId}: {e.GetType().Name}"); owned = null; return reason; }
+                    if (screen.Rows is not { } rows || Find(agent, rows, rows.Count, owned) is not { } box) { owned = null; return reason; }
+                    if (box.Empty) { owned = null; return null; }
+                    if (!Current(false)) { owned = null; return reason; }
+                    if (owned is null || !box.Holds(owned))
+                    { if (owned is not null) { reason = "foreign-draft"; } owned = null; return reason; }
+                    if (!AgentExact(agent, box, owned) || !unrecorded()) { owned = null; return reason; }
+                    var pinned = box.ForHandoff(agent, rows, requireIdle: true);
+                    if (pinned.Checks!.Any(c => !c.Passes(rows)) || !Current(true)) { return reason; }
+                    string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
+                    var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
+                    owned = null;
+                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    log($"lane recovered {requestId}");
+                }
+                finally { gate.DoneTyping(); }
+            }
+            finally { gate.Release(session.Id, key); }
+            // #4791 item 4: the fence held nothing recorded since the boundary up to the Enter, so the agent recording these
+            // words now took that Enter: the send is delivered. Watched after typing is released; unseen leaves it parked.
+            return await confirm() is { Outcome: AnswerOutcome.Delivered, Stage: not ReplyStage.Queued } ? ReplyResult.ResumeDelivered : reason;
         };
     }
 }
