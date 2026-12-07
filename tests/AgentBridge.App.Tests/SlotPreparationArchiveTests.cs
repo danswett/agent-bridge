@@ -1,8 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
-using System.Reflection;
-using AgentBridge.App.Core;
 using Xunit;
 
 public sealed partial class SlotPreparationTests
@@ -18,9 +16,9 @@ public sealed partial class SlotPreparationTests
     [InlineData("ASSETS~12/resource.dat")]
     public void Console_devices_and_short_name_aliases_are_not_safe_payload_paths(string name)
     {
-        // Check before extraction: a failed guard must not open a console device.
-        var safe = typeof(SlotPreparation).GetMethod("SafeRelative", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.Equal(false, safe.Invoke(null, ["lib/app/" + name]));
+        MakePackage(extra: "lib/app/" + name);
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("unsafe archive entry", failure.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -33,7 +31,8 @@ public sealed partial class SlotPreparationTests
         try
         {
             CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
-            Assert.Throws<InvalidDataException>(ReadPayload);
+            var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+            Assert.Contains("unsafe archive entry", failure.Message, StringComparison.Ordinal);
         }
         finally { CultureInfo.CurrentCulture = previous; }
     }
@@ -42,7 +41,7 @@ public sealed partial class SlotPreparationTests
     [InlineData("entries")]
     [InlineData("file-size")]
     [InlineData("expanded-size")]
-    public void Archive_limits_are_enforced_before_creating_staging(string limit)
+    public void Oversized_archives_are_rejected_before_reading_payloads(string limit)
     {
         MakePackage();
         if (limit == "entries")
@@ -64,8 +63,8 @@ public sealed partial class SlotPreparationTests
             }
             File.WriteAllBytes(Package, bytes);
         }
-        Assert.Throws<InvalidDataException>(ReadPayload);
-        Assert.False(Directory.Exists(Root));
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("Slot archive exceeds", failure.Message, StringComparison.Ordinal);
     }
 
 }

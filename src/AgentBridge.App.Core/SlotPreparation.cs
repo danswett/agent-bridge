@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace AgentBridge.App.Core;
@@ -30,7 +29,7 @@ public static class SlotPreparation
             { throw new InvalidDataException("Slot archive exceeds the expanded size limits."); }
             expanded += entry.Length;
             var path = entry.FullName.TrimEnd('/');
-            if (!SafeRelative(path) || !names.Add(path)
+            if (!SlotPayloadRules.SafeRelative(path) || !names.Add(path)
                 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0
                 || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
             { throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}"); }
@@ -56,15 +55,7 @@ public static class SlotPreparation
                 || (runtimeTarget is not null && runtimeTarget != target))
             { throw new InvalidDataException("Slot runtime closures must target the same Windows architecture."); }
             runtimeTarget = target;
-            foreach (var library in deps.RootElement.GetProperty("targets").GetProperty(target).EnumerateObject())
-            foreach (var group in library.Value.EnumerateObject().Where(g => g.Name is "runtime" or "native" or "resources" or "runtimeTargets"))
-            foreach (var asset in group.Value.EnumerateObject())
-            {
-                if (group.Name == "runtimeTargets" && asset.Value.GetProperty("rid").GetString() != target.Split('/')[^1]) { continue; }
-                var name = asset.Name.Split('/')[^1];
-                if (name == "_._") { continue; }
-                Require(files, group.Name == "resources" ? asset.Value.GetProperty("locale").GetString() + "/" + name : name);
-            }
+            foreach (var asset in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) { Require(files, asset.Name); }
         }
         return (files, "AgentBridgeApp/" + actualVersion);
     }
@@ -74,11 +65,6 @@ public static class SlotPreparation
         if (!files.TryGetValue(name.Replace('/', Path.DirectorySeparatorChar), out var entry) || entry.Length == 0)
         { throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}."); }
     }
-
-    static bool SafeRelative(string path) => path.Length > 0 && !path.Contains('\\')
-        && path.Split('/').All(p => p.Length > 0 && p is not "." and not ".." && !p.EndsWith('.')
-            && !p.EndsWith(' ') && !p.Any(c => c < 32 || "<>:\"|?*~".Contains(c))
-            && !Regex.IsMatch(p, @"\A(?:CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3])(?:\.|\z)", RegexOptions.IgnoreCase));
 
     sealed class PayloadStream(ZipArchiveEntry entry) : Stream
     {

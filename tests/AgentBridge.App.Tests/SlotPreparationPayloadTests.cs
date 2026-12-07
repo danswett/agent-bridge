@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Security.Cryptography;
 using AgentBridge.App.Core;
 using Xunit;
 
@@ -15,19 +14,16 @@ public sealed partial class SlotPreparationTests : IDisposable
         "Assets/AgentBridge.ico", "Assets/AgentBridge.png", "Assets/Fonts/SlipgatesSans.ttc",
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll", "dependency.dll"];
-    string Root => Path.Combine(temp, "install");
     string Package => Path.Combine(temp, "release.nupkg");
-    PackageDigest Digest => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Package))));
-    string Slot => Path.Combine(Root, "slots", $"{Version}-{Digest.Hex.ToLowerInvariant()}");
 
-    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version)
+    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version, string? deps = null)
     {
         using var zip = ZipFile.Open(Package, ZipArchiveMode.Create);
         foreach (var name in Required.Append("Assets/nested/resource.dat").Where(n => n != omit))
         {
             using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + name).Open());
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
-                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
+                ? deps ?? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
                 : "verified " + name);
         }
         using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
@@ -58,8 +54,8 @@ public sealed partial class SlotPreparationTests : IDisposable
     public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
     {
         MakePackage(extra: entry);
-        Assert.Throws<InvalidDataException>(ReadPayload);
-        Assert.False(Directory.Exists(Slot));
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("unsafe archive entry", failure.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -73,13 +69,24 @@ public sealed partial class SlotPreparationTests : IDisposable
 
     [Theory]
     [MemberData(nameof(MissingFiles))]
-    public void Incomplete_payloads_never_become_slots(string missing)
+    public void Incomplete_payloads_are_rejected(string missing)
     {
         MakePackage(omit: missing);
-        Assert.Throws<InvalidDataException>(ReadPayload);
-        Assert.False(Directory.Exists(Slot));
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("missing or empty " + missing, failure.Message, StringComparison.Ordinal);
     }
     public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
+
+    [Theory]
+    [InlineData(Version)]
+    [InlineData(" v0.2.0+build ")]
+    public void Complete_acyclic_runtime_dependencies_accept_matching_release_identities(string manifestVersion)
+    {
+        MakePackage(manifestVersion: manifestVersion,
+            deps: """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"other":"1.0"}},"other/1.0":{"runtime":{"dependency.dll":{}}}}}}""");
+
+        ReadPayload();
+    }
 
     [Theory]
     [InlineData("AgentBridge", false)]
@@ -103,7 +110,6 @@ public sealed partial class SlotPreparationTests : IDisposable
         var failure = Assert.Throws<InvalidDataException>(ReadPayload);
 
         Assert.Contains(cyclic ? "Cyclic runtime dependency" : "Missing runtime dependency: Missing", failure.Message, StringComparison.Ordinal);
-        Assert.False(Directory.Exists(Slot));
     }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);

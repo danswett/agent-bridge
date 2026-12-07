@@ -221,6 +221,10 @@ relative slot/version in `root\active-slot.json` is the activation commit point 
 both stable app and host launchers. C prepares complete validated slots **without
 activation**. Never rewrite a running slot or equate directory appearance with activation.
 
+Slot payloads and closed hostw bundles share `SlotPayloadRules`: declared runtime
+dependencies must exist and be acyclic, and archive device-path rejection is
+culture-invariant. Every required runtime asset must be present and nonempty.
+
 D must first prove atomic pointer publication on Windows (candidate: `ReplaceFileW`
 for an existing pointer; initial publication and crash durability need separate proof),
 read-once slot pinning, and legacy migration/recovery. Keep legacy `root\current`

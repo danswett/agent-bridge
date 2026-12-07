@@ -3,9 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.App.Core;
 
-// The two pure rules a prepared slot payload and the closed hostw bundle share: which relative paths are safe,
-// and which runtime assets a deps.json requires. Moved verbatim from SlotPreparation so the bundle verifier and the
-// slot preparation can land as separate pull requests (#2869); no behaviour change.
+// Shared by prepared slot payloads and closed hostw bundles.
 internal static class SlotPayloadRules
 {
     internal static IEnumerable<(string Name, byte Type)> RuntimeAssets(JsonElement deps, string target)
@@ -48,5 +46,5 @@ internal static class SlotPayloadRules
     internal static bool SafeRelative(string path) => path.Length > 0 && !path.Contains('\\')
         && path.Split('/').All(p => p.Length > 0 && p is not "." and not ".." && !p.EndsWith('.')
             && !p.EndsWith(' ') && !p.Any(c => c < 32 || "<>:\"|?*~".Contains(c))
-            && !Regex.IsMatch(p, @"\A(?:CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3])(?:\.|\z)", RegexOptions.IgnoreCase));
+            && !Regex.IsMatch(p, @"\A(?:CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3])(?:\.|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
 }
