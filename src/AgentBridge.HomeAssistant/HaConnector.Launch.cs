@@ -848,6 +848,11 @@ public sealed partial class HaConnector
         }, CancellationToken.None));
     }
 
+    // The card's note and the request's published outcome note for a finished launch: only the reason reaches
+    // Home Assistant, never the result's code. Started: the note goes, as it does once the daemon sees the session register.
+    public static string LaunchNote(LaunchResult result) => result.Outcome == LaunchOutcome.Started ? ""
+        : result.Reason ?? (result.Outcome == LaunchOutcome.Failed ? "Launch failed." : "Launch refused.");
+
     // What came of each launch: the card's note and the request's outcome.
     async Task LaunchesDoneAsync(DateTimeOffset now, CancellationToken ct)
     {
@@ -878,8 +883,7 @@ public sealed partial class HaConnector
                     ["resumed"] = with.Resume is not null,
                 };
             }
-            // Started: the note goes, as it does once the daemon sees the session register.
-            var note = result.Outcome == LaunchOutcome.Started ? "" : result.Reason ?? (outcome == "failed" ? "Launch failed." : "Launch refused.");
+            var note = LaunchNote(result);
             await LaunchNoteAsync(note, ct, strict: true);
             if (done.RequestId is { } id)
             {
@@ -980,7 +984,7 @@ public sealed partial class HaConnector
     }
 
     // Without the host's record, the latest five, as the daemon keeps. With it, every outcome of
-    // the last 15 minutes (the record's retention) and of any request not finished, newest first,
+    // the last 24 hours (the record's retention) and of any request not finished, newest first,
     // up to what the sensor's attributes can carry (HaContract.LaunchOutcomesPublished).
     void TrimOutcomes()
     {

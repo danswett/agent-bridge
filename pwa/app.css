@@ -1000,8 +1000,8 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 }
 
 /* ---- a session's row (ui.md §6.1) ----
-   Two lines: the glyph on line 1, the title, at most two facts under it, and the age or the new
-   activity dot at the trailing edge. A grid item is min-width:auto, so a long unbroken title or
+   The glyph on line 1, the title, status and location under it, an optional queued-work line,
+   and the age or new activity dot at the trailing edge. A grid item is min-width:auto, so a long unbroken title or
    path would otherwise make the row wider than the screen. */
 .session { position: relative; min-width: 0; border-radius: var(--ab-radius-control); }
 .row-main {
@@ -1017,7 +1017,7 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 .row-title { min-width: 0; font-size: var(--type-row); line-height: var(--type-row-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session.unread .row-title { font-weight: 600; }
 /* Line 2: one line, cut short at its end; a separator never starts it. */
-.row-facts {
+.row-facts, .row-queue {
   min-width: 0; color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -1426,6 +1426,14 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
   border: 0; background: none; color: var(--ab-text); font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); cursor: pointer;
 }
 @media (pointer: coarse) and (not (any-pointer: fine)) { .prompt-toggle { min-height: var(--tap); } }
+/* Automatic turn headers share one line; only their prompt folds, never the reply beneath it. */
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ab-space-2); align-items: center;
+}
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-label { grid-column: 1; grid-row: 1; min-width: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-toggle { grid-column: 2; grid-row: 1; margin-top: 0; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-preview { grid-column: 1 / -1; grid-row: 2; }
+.prompt-origin:is([data-from="schedule"], [data-from="notification"]) > .prompt-full { grid-column: 1 / -1; grid-row: 3; min-width: 0; }
 /* Disclosure (ui.md §5.3): the chevron turns, and what opens settles in a nudge down while its space
    opens at once; closing is at once. The tokens are 0 under reduced motion, so it is instant. */
 .prompt-chevron { color: var(--ab-text2); transition: transform var(--ab-motion-disclosure-exit-duration) var(--ab-motion-disclosure-exit-ease); }
@@ -1614,8 +1622,9 @@ summary {
 .md-copy-buffer { position: fixed; top: 0; left: -9999px; width: 1px; height: 1px; padding: 0; border: 0; font-size: 16px; }
 .md blockquote { border-left: 3px solid var(--ab-stroke2); padding-left: 10px; color: var(--ab-text2); margin-left: 0; }
 .md hr { border: 0; border-top: 1px solid var(--ab-stroke2); }
-.md-table { overflow-x: auto; }
-.md table { border-collapse: collapse; font-size: .9rem; }
+.md-table { max-width: 100%; overflow-x: auto; }
+.md-table:focus-visible:not([data-focus-quiet]) { outline: 2px solid var(--ab-bridge); outline-offset: -2px; }
+.md table { width: max-content; border-collapse: collapse; font-size: .9rem; }
 .md th, .md td { border: 1px solid var(--ab-stroke2); padding: 4px 8px; text-align: left; vertical-align: top; }
 .md .al-c { text-align: center; }
 .md .al-r { text-align: right; }

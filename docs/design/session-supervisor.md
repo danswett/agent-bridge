@@ -145,12 +145,19 @@ After a source restart or clock rollback, the reducer can retain a null state ag
 until the state changes; planning stays blocked. The wiring slice must reconcile
 that evidence discontinuity rather than supply a fabricated age.
 
-**Runtime integration remains outside this slice:** there is no shared supervisor
-scheduler composing this evaluator with verified fact producers and an audited,
-episode-deduplicated probe/notify executor. Nothing starts it or changes the wire
-schema or `fleet.list`'s status `since`/`secondsInState`. Runtime wiring, configuration
-and roster projection await that shared boundary; no second timer, borrowed
-credential or HA fallback. This evaluator can land without activating supervision.
+**Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
+session reaper passes each cycle's verified health facts through the shared dry-run
+planner at a 15-minute threshold on its own cadence, and records the proposed intents
+in its receipt. It performs no probe, mark, notice or end. Until a verified native
+health producer supplies the exact launch and host-run identity, cycles record a
+`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+a cycle without a written receipt discards the prior states, reconciling the
+discontinuity rather than carrying an age across it.
+
+**Runtime execution remains outside this slice:** there is no verified native fact
+producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
+the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
+borrowed credential or HA fallback.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
@@ -234,6 +241,14 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
    independent timers or executors. Test unknown evidence as KEEP before effects.
+   The first cut, `SessionEvidenceGatherer`, is evidence only and not wired or
+   activated: one shared interval and one shared per-tick deadline read every
+   listed session, publish an immutable snapshot through `SessionHealthState`, and
+   leave failed, empty or overrunning reads Unknown. A read still running from an
+   earlier tick is counted as pending, never stacked; it takes no action. Each read
+   has its own cancellation source, and an overrun or caller cancellation reaches
+   each through an independent `CancelAsync`, so a blocking callback cannot hold
+   another read, the tick or the caller.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

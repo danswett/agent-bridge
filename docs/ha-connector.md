@@ -651,27 +651,9 @@ Power-loss durability is not established. Beyond that queue it does not change t
 publish acks, or provide native receipt. Slice a stores it in the host identity folder and drains each node only
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
-**`tools/agents/reply-session.ps1`** is the in-repo sender. Its target is a full session id
-(8-4-4-4-12 hex, either case; its node id is the first 16 hex digits) or the exact
-`agent_bridge_<16 lowercase hex>` node id. A session's name, a folder name, a shortened or undashed
-id, or any other text is not sent (exit 1) before Home Assistant is asked anything: a name is not an
-identity, so none is looked up ([#4745](https://github.com/danswett/agent-bridge/issues/4745)).
-It posts the payload with a rid, waits
-for the reply sensor to show its own stamp (there is one slot per node, so rapid sends can overwrite
-each other), presses Send, then waits for the host's ack for its own rid. It prints `sent to <node>`
-(exit 0) only on `delivered` followed by a turn on the session's status sensor within `-StatusSeconds`
-(default 30): `working`, or the state read just before Send with a newer `last_changed` (a turn that came and
-went between reads). Any other change, such as `agents` to `idle`, is not a turn. A session already `working`
-before Send cannot show the reply by its status, so the ack stands for it, and the output says so. The send lock
-is held through this wait, so another send from the machine cannot start a turn taken for this one's. Exit 5:
-the host said `delivered` but no turn showed (or the status could not be read), so the reply is treated as not
-delivered (#150); check the session before resending. Exit 2: `unconfirmed` (it may have arrived), or a
-`duplicate` ack (the host handled the rid earlier and typed nothing now, so it is never reported as sent). Exit 3: `refused`, or no ack within `-AckSeconds` (default 20); retry with `-Rid` so the
-host drops a duplicate. Exit 1: not sent (bad input or target, no token, Home Assistant unreachable). Exit 4: the reply is
-stuck in the session's input box (#150): refused because text is already typed there, or `unconfirmed` because
-the host typed it but its Enter never went and its words are still in the box. Every later reply is refused
-too, so stop retrying until it is sent or cleared at the machine. Sends from one machine are serialized by a
-lock.
+**Agent sends** use `agent-bridge-host send --session-id <id> --text-file <path|->`, not the retired HA sender.
+Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `delivered`, 6 is `queued`/`pending` (accepted, not delivered), 1 is refusal/off/undeliverable, and 2 is unconfirmed/discarded.
+Never blindly resend an uncertain result or fall back to HA; a missing request after dispatch is uncertainty, not non-delivery. Existing ID-routing and composer protections remain; see [native messaging](design/native-launcher.md).
 
 **The reply card** publishes `{at, text, images: [{id, name, content_type}], files: [{name,
 content_type, b64}], driver?}` (not retained) to `copilot/cli/<node>/replypayload/set`, read
@@ -866,7 +848,7 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   published newest first on `new_session_result`'s `recent`, which is what the bridge's MCP
   `launch_agent_session` reads. The host keeps each request in its launch request store
   (`launch-requests.json` in the host profile folder, #3237): `recent` lists every request it
-  still holds (finished ones for 15 minutes), up to 20 entries and 15,000 bytes so the attribute
+  still holds (finished ones for 24 hours), up to 20 entries and 15,000 bytes so the attribute
   stays under Home Assistant's 16 KiB recorder limit. Without a store (tests, other callers) it
   keeps the newest five, as before. A request published after the press waits for
   its own; one more than 60 s older than the press, or with no publish time, is skipped, words

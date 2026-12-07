@@ -1,6 +1,8 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design only.** No code, setting, permission, grant or rollout changes with this note.
+**Status: design with bounded receipt retention and an internal, unwired S2 scheduling foundation.**
+Section 4.1 notes both implemented sub-slices; the remaining plan is not implemented by them.
+No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
 (owner direction relayed Dec 3, 2026, 18:45 PT) under the umbrella
 [#5292](https://github.com/danswett/agent-bridge/issues/5292). It extends, and does not replace,
@@ -60,6 +62,22 @@ outlive its parent is in the path.
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
 
+**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
+component, not yet connected to any launch route. It grants exclusive disposable
+turns in admission order, reports one-based waiting positions and queue timestamps,
+and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
+Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
+granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
+nothing until its caller clears the hold. It performs no launch, persistence,
+authorization, configuration, restart recovery or receipt publication.
+Production integration remains dependent on C1's protected intent and S3's slot
+revalidation. That adapter must admit and persist before scheduling, aggregate
+trust/discovery/worktree holds from lifecycle events, recheck authority before
+effects, map timeout to `failed queue-timeout`, and release its turn only when the
+existing start operation relinquishes ownership. Existing production busy
+refusals and all route-specific gates remain unchanged by this foundation.
+
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 
 `queued -> starting -> following -> started | waiting-on-person | failed | refused`
@@ -69,8 +87,8 @@ The `LaunchRequestStore` record becomes the queue. One record per principal-scop
 - **Bounded:** the owner-approved defaults (Q5) are 32 queued records per host and a 10-minute queue deadline, both host settings within the existing caps. Beyond the queue bound, refuse `queue-full`. A record still queued at its queue deadline settles `failed` with cause `queue-timeout`. The caller may set a shorter deadline, never exceed the host setting.
 - **Recheck at the slot:** when a record reaches the start turn, the host runs `Still()` again (credential live, grant, policy, kill switch) before starting anything. A failed recheck settles `refused` with that code, for example `kill-switch` or `grant-revoked`. Turning on the kill switch settles every queued record `refused kill-switch` and starts nothing.
 - **Remote slot revalidation (new signed peer exchange, S3).** Today's `FleetGrantLaunch.CheckRemote()` checks target policy against the source's admission-time attestation; it cannot recheck a remote credential. At the slot, the target instead challenges the bound source over the same-account, own-peer-trusted signed relay path. The challenge and answer bind the request id, launch-binding hash, target, grant id/generation and exact subject (source host, session, credential id and process incarnation), plus a fresh single-use nonce and short expiry. The source checks that original credential and caller are still live and permitted now; it never substitutes a successor or sends the credential. The target accepts the answer only for this dispatch attempt, then rechecks its own grant, policy, caps and kill switch immediately before starting. Ended callers refuse `caller-ended`; revoked credentials refuse `policy`. Unavailable, stale, mismatched or unsupported revalidation refuses `unavailable`, with nothing started; the original envelope is never sufficient. Restarted queued work requires a new challenge, not a restored attestation.
-- **Pending intent (new, protected, versioned).** Today's record keeps only a text hash, timestamps and the outcome. Readable outcomes expire after 15 minutes ([LaunchRequestStore.cs:14-35](../../src/AgentBridge.Host.Core/Launch/LaunchRequestStore.cs)), so it cannot resume a launch. Each queued record gains an intent entry in the host's protected profile folder (owner-only ACL, like the store itself). The entry holds the full launch binding, the prompt text, principal, grant id and generation, claim key, `endWhenIdle`, display role, queue deadline and following deadline. The prompt and prompt-bearing full binding are deleted when the record reaches `starting`; their hash and non-prompt identity/authority fields remain. C1 retains those fields beyond receipt expiry until verified no-process/exit proof or S6's durable lifecycle handoff (4.6); it never waits on the supervisor effect adapter. Only after that handoff may a possibly live process's remaining intent be deleted. Admission charges have independent retention (4.7). A damaged intent file is kept as found and refuses new launches, like the store today.
-- **Retained results.** A terminal outcome stays readable for 24 hours (proposed, bounded by the existing 1024 records), not 15 minutes. After that the id is still used and answers `requestUsed`, as today.
+- **Pending intent (new, protected, versioned).** Today's record keeps a text hash, timestamps, the outcome and S1's bounded launch metadata ([LaunchRequestStore.cs](../../src/AgentBridge.Host.Core/Launch/LaunchRequestStore.cs)), but not enough to resume a launch. Each queued record gains an intent entry in the host's protected profile folder (owner-only ACL, like the store itself). The entry holds the full launch binding, the prompt text, principal, grant id and generation, claim key, `endWhenIdle`, display role, queue deadline and following deadline. The prompt and prompt-bearing full binding are deleted when the record reaches `starting`; their hash and non-prompt identity/authority fields remain. C1 retains those fields beyond receipt expiry until verified no-process/exit proof or S6's durable lifecycle handoff (4.6); it never waits on the supervisor effect adapter. Only after that handoff may a possibly live process's remaining intent be deleted. Admission charges have independent retention (4.7). A damaged intent file is kept as found and refuses new launches, like the store today.
+- **Retained results (C1a retention sub-slice, [#5642](https://github.com/danswett/agent-bridge/issues/5642)).** A terminal outcome and its existing bounded metadata stay readable for 24 hours after completion, bounded by the existing 1024 records. Both survive a store reopen and are pruned together at that boundary; the file catches up on its next write or reopen. After that the id is still used and answers `requestUsed`, as today. Queued records do not expire by age. This implements receipt retention only: protected full pending intent, prompt deletion at `starting` and non-prompt lifecycle handoff remain C1/S6 work, not implemented by this sub-slice.
 - **Restart (owner-approved Q1):** a record that never reached `starting` is re-queued in its original order, subject to the full recheck and its original deadline. Admission charges and live reservations are restored before any new admission (4.7). A record that reached `starting` or `following` is settled `failed restarted` and never relaunched, as today ([LaunchRequestStore.cs:70](../../src/AgentBridge.Host.Core/Launch/LaunchRequestStore.cs)). Its process may still exist, so its claim is kept (4.4). An ended local or remote caller refuses `caller-ended`; remote callers and credentials require fresh source revalidation even after either host restarts.
 - **The queue is on the target host only.** An offline target still refuses with the local exit codes. The source never queues a remote launch and never falls back to HA ([fleet-grants.md](fleet-grants.md), G9 limits).
 - **No polling inside the host:** the queue is driven by start-turn release and lifecycle events, not timers, apart from the deadline check.

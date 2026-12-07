@@ -117,6 +117,23 @@ Adopt all three below, with **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**:
    registry/resolver design due 10:30 PT. Until rollout, retain current transport,
    messaging and custody protections; this is not a helper implementation or launch grant.
 
+## Build conventions
+
+Engineering conventions recorded Dec 6, 2026 (Chief S37, 14:25 PT). The Fleet register
+still controls; these restate how to build within it.
+
+- **Native first.** A new fleet or host capability is an `agent-bridge-host` verb, setting
+  or MCP tool. Add no new slipgates-fleet PowerShell: that repo is thin glue being retired
+  ([#3237](https://github.com/danswett/agent-bridge/issues/3237), [#5568](https://github.com/danswett/agent-bridge/issues/5568); owner Dec 4, 17:51 PT, [register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md#native-fleet-commands)).
+- **Carry rule.** Refresh a published head with a plain `git merge origin/main`; never rebase
+  or force-push it (register, Nov 12 22:25 PT). On shared seams keep main's side. Stop and
+  report a design conflict, or a merge that takes the PR over its size cap.
+- **Retries.** A retry never latches scheduler or shared-gate uncertainty as a result, and
+  an unchanged retry changes nothing. An admission refusal is not a journal failure
+  ([#5940](https://github.com/danswett/agent-bridge/pull/5940), [#5930](https://github.com/danswett/agent-bridge/issues/5930)).
+- **Fix packets.** A fix packet restates the exact head it fixes. Batch its fixes into one
+  push; the new head voids earlier receipts, so it needs fresh reads (AGENTS.md rule 5).
+
 ## Readiness and review evidence
 
 Use [AGENTS.md's current merge requirements](../AGENTS.md#pull-requests). Copilot
@@ -200,6 +217,32 @@ Archive old coordination snapshots with their cutoffs, keep their history and
 links, and explicitly supersede old authority instructions during a handoff.
 Do not remove the old tracker until all active rows have a verified destination;
 a Project-permission failure is not an empty queue or a completed migration.
+
+## Test waits and load flakes
+
+Under load, a short wall-clock wait can fail even when the code is correct. Establish the failure's cause before choosing a
+pattern; do not assume load is the cause or raise a bound to make a test pass. Choose the wait by what drives it:
+
+- **A clock in the code under test drives it** (a poll, a retry, a budget): use a fake or stepped clock instead of wall time.
+  With a manually advanced `FakeTimeProvider`, `task.WaitAsync(bound, fakeTime)` preserves the original bound, but expires only
+  when the test advances time. Keep an independent wall-clock deadlock guard for a stalled test.
+  `PollClock` advances itself to the next timer: do not attach a new timeout timer to the running clock, which can run that
+  timeout out before the handoff completes. Use the fixture's clock-progress helper, such as
+  `LaunchFlowTests.WaitWhileClockRunsAsync`, instead.
+- **A plain handoff drives it** (a task completing, a signal the code under test raises): await that event itself
+  (`TaskCompletionSource`, `ManualResetEventSlim`), retaining the existing deadlock guard rather than adding sleeps or polling.
+- **A teardown that deletes files** first waits for its owned process to exit before deleting its image. Bounded cleanup retries
+  may handle transient sharing failures; preserve the final deletion assertion, surface exhaustion and propagate other errors.
+- **A wait that is a product API's own timeout** (`SecureChannel.RequestAsync`'s default 15 s, a `Patience` passed to a request or
+  an open) has no event to await without a product change. Name it in the PR body; the owner decides. Do not raise it meanwhile.
+  Owner-exception candidates, seen failing under load and left as they are: the reply wait in
+  `AnswerFlowTests.A_pre_filled_default_kept_is_delivered_once_however_often_the_request_is_resent` (the default 15 s) and in
+  `RemoteAuthorizationTests.Relay_answers_audit_the_channel_device_and_relay_origin_not_payload_claims` (`Patience`, 10 s).
+
+The family to move to these patterns instead of fixing one flake at a time: the per-class `Patience` (10 s, and 90 s in the migration
+tests) in the Host.Tests and App.Tests classes, `SecureChannel.RequestAsync`'s default 15 s timeout, and literal `WaitAsync` bounds
+in tests/AgentBridge.Host.Tests. Report a flake on [#2558](https://github.com/danswett/agent-bridge/issues/2558) with the test name
+and message.
 
 ## Commands and code for the owner
 

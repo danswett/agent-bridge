@@ -71,6 +71,19 @@ the holds, even if a final fence suppresses all typing. Holds may then persist
 without a process action; they are not rolled back because an earlier uncertain
 recovery may already depend on them.
 
+Errored sessions with error/not-responding attention and locally lane-parked idle
+or working sessions use this same recovery gate. Stop reads include the live local
+lane error without replacing discovered questions or changing delivery eligibility;
+clearing that error fences further recovery immediately. Roster `errored` and
+`parked` states remain discoverable, but roster state alone never authorizes an end.
+Recovery never types `/exit` into a parked lane; it uses the safely bound tree path
+instead. A lane error arriving at the injector fence suppresses typing and leaves
+the operation unconfirmed with its recovery holds retained.
+The same injector fence also refuses an ordinary idle end if a lane error appears
+after its initial safety read; it does not submit that draft or escalate to recovery.
+If the typing wait times out instead, the pre-termination check refuses that lane
+error too, so an ordinary end never terminates a parked lane.
+
 ## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
@@ -92,6 +105,20 @@ recovery may already depend on them.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. Input must be UTF-8, with an optional BOM that is not prompt text.
+Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
+
+`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is only
+stored on the host's request record; nothing ends a session yet (S13 in
+[native-launcher.md section 7](native-launcher.md#7-slice-plan)). With display role
+`lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
+also exits 2.
 
 ```json
 {
@@ -133,6 +160,29 @@ emits a structured `bad-argument` refusal (exit 2) without contacting the host.
   `session` is resolved **only among sessions launched under the same `grant`** (the
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
+
+## Batch end payload contract (preparatory)
+
+[Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),
+under [native batch end](https://github.com/danswett/agent-bridge/issues/5511):
+`FleetEndBatchRequest` strictly reads `{"sessions":["<id>", "..."]}`.
+There must be 1 to 200 targets in order, each a nonzero canonical lowercase UUID
+or nonzero 16-lowercase-hex short identity accepted by the single-end CLI.
+Duplicates, full/short aliases and colliding short prefixes refuse with a clear
+reason. Unknown, duplicate or wrong-case properties and non-string IDs refuse.
+The immutable parsed request owns its target snapshot.
+
+Each `FleetEndBatchResult` strictly carries `session`, `outcome` and, only for
+`refused`, a required `reason`: a 1-64-character lowercase kebab-case code.
+The only outcomes are `ended`, `already-ended`, `refused` and `unproved`.
+Uncertainty is never converted to proof; malformed or unknown results refuse
+parsing. A collection may mix all four states without hiding a refused target.
+
+This slice adds no CLI, pipe operation, authentication envelope, routing,
+execution or retry behavior. The existing single-end command and wrapper mapping
+below remain unchanged until the later batch slices wire the contract. Those
+slices must apply the same idle/protection, provenance, grant, audit and kill
+checks separately to every target; parsing grants no authority or confirmation.
 
 ## Output shapes
 

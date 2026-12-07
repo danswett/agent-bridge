@@ -103,6 +103,7 @@ static partial class SelfTest
         CheckFonts(window, Check);
             await CheckInlineMono(window, Check);
             await CheckCodeBlocks(window, Check, outFile);
+            await CheckMarkdownTables(window, Check, outFile);
             await CheckUnparsableMarkdown(window, Check);
             // Written down first: without its fix, the next check ends the process (0xC000027B).
             await Write(outFile, result, checks, failures, "a word too long for WinUI's text layout");
@@ -197,6 +198,20 @@ static partial class SelfTest
                 Check(main.Selected == openBefore && openBefore != moving, $"leaves the open session open while another row moves and takes focus ({main.Selected?.Id ?? "none"})");
             }
             else { Check(false, "finds a row that can move down"); }
+            // A row moved from its menu into a collapsed group folds away, and the group's header takes keyboard focus (#1618 G6).
+            if (Rows(window).Select(r => r.Card).FirstOrDefault(c => c is { Row: not null, Pinned: false } && c != main.Selected && c.Question is null) is { } folding)
+            {
+                var group = main.CreateGroup($"Self-test {Guid.NewGuid():N}"[..18]);
+                main.SetGroupCollapsed(group, true);
+                folding.WantsRowFocus = true;
+                folding.Row!.MoveToGroup(group);
+                bool OnHeader() => Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is FrameworkElement f && AutomationProperties.GetAutomationId(f) == "GroupHeader-" + group;
+                var onHeader = await Until(OnHeader, TimeSpan.FromSeconds(5));
+                Check(onHeader && !main.Sessions.Contains(folding), $"gives keyboard focus to a collapsed group's header when a row moves into it ({FocusedName(window)})");
+                main.DeleteGroupAndFocus(group);
+                await Task.Delay(300);
+            }
+            else { Check(false, "finds a row to move into a collapsed group"); }
             // Keyboard focus put on a row by itself opens nothing (SingleSelectionFollowsFocus is
             // off); once an arrow key has moved it there, the row with focus is opened.
             var ordered = Rows(window).OrderBy(Top).ToList();
@@ -757,8 +772,7 @@ static partial class SelfTest
         else { check(false, "finds Needs you and a second session to scroll the list to"); }
     }
 
-    // Send feedback (#738), from Settings and from the tray's menu: both open the one dialog that
-    // says feedback isn't available yet, and nothing offers to send. The tray's menu is Win32's
+    // Send feedback (#738), from Settings and from the tray's menu. The tray's menu is Win32's
     // and can't be clicked here, so its choice goes through the same dispatch (TrayIcon.Run) and
     // the same action the app gives the tray, from a window hidden in the notification area.
     static async Task CheckFeedbackEntry(MainWindow window, Action<bool, string> check)
@@ -766,14 +780,18 @@ static partial class SelfTest
         ContentDialog? Dialog() => VisualTreeHelper.GetOpenPopupsForXamlRoot(window.RootElement.XamlRoot)
             .Select(p => p.Child).OfType<UIElement>()
             .SelectMany(c => c is ContentDialog d ? (IEnumerable<ContentDialog>)new[] { d } : Find<ContentDialog>(c))
-            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackUnavailable");
+            .FirstOrDefault(d => AutomationProperties.GetAutomationId(d) == "FeedbackDialog");
         async Task Unavailable(string from)
         {
             var opened = await Until(() => Dialog() is not null, TimeSpan.FromSeconds(5));
             var dialog = Dialog();
-            check(opened && dialog is { Title: "Send feedback", Content: "Feedback isn't available in the Windows app yet.", CloseButtonText: "Close", PrimaryButtonText: "", SecondaryButtonText: "" },
+            check(opened && dialog is { Title: "Send feedback", CloseButtonText: "Close" }
+                && ById<TextBlock>(dialog, "FeedbackAvailability")?.Text == AgentBridge.App.Core.Feedback.FeedbackSenderFactory.UnavailableText
+                && ById<Button>(dialog, "FeedbackSend")?.Visibility == Visibility.Collapsed,
                 $"says feedback is unavailable without offering a send, from {from}");
-            dialog?.Hide();
+            if (dialog is not null && ById<Button>(dialog, "FeedbackClose") is { } close)
+            { ((IInvokeProvider)new ButtonAutomationPeer(close).GetPattern(PatternInterface.Invoke)).Invoke(); }
+            else { check(false, $"finds Close feedback from {from}"); dialog?.Hide(); }
             check(await Until(() => Dialog() is null && !window.FeedbackOpen, TimeSpan.FromSeconds(5)), $"closes the feedback dialog opened from {from}");
         }
 

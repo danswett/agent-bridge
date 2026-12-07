@@ -55,6 +55,8 @@ public class CatalogTests
     [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
     [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
     [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
+    [InlineData("tools/AgentBridge.Quality/RedMinutesCommand.cs", "red-minutes")]
+    [InlineData("tests/fixtures/red-minutes/runs.json", "red-minutes")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]
@@ -63,6 +65,8 @@ public class CatalogTests
     // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
     [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
     [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "lab-nightly")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "lab-nightly")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
     {
         var root = AppContext.BaseDirectory;
@@ -80,6 +84,7 @@ public class CatalogTests
     // catalog runs the whole ring (#487). CI's plan job also forces ring 2 for these, apart from it.
     [Theory]
     [InlineData("tools/AgentBridge.Quality/ChangedFiles.cs")]
+    [InlineData("tools/AgentBridge.QualityBootstrap/Bootstrap.cs")]
     [InlineData("tests/AgentBridge.Quality.Tests/SelectorTests.cs")]
     [InlineData("quality/catalog.yml")]
     [InlineData(".github/workflows/ci.yml")]
@@ -94,6 +99,21 @@ public class CatalogTests
 
         Assert.Equal("full", selection.Mode);
         Assert.Equal(catalog.Suites.Where(s => s.Ring <= 1).Select(s => s.Id), Fixture.Ids(selection));
+    }
+
+    [Theory]
+    [InlineData("tools/lab/forms-soak/README.md")]
+    [InlineData("tools/lab/forms-soak/results-first-run.md")]
+    public void Archived_forms_soak_evidence_selects_link_checks_without_running_the_retired_rig(string file)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        var selection = selector.Select([file], ring: 1);
+
+        Assert.Equal("docs-only", selection.Mode);
+        Assert.Equal(["ha-callsite-guard", "docs-links"], Fixture.Ids(selection));
+        Assert.Empty(selection.Unclaimed);
     }
 
     [Fact]

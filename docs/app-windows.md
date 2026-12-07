@@ -87,7 +87,13 @@ less of what the app was handling than a full dump (a stack can still hold the v
 says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, and a freeze that goes on is dumped once. Everything the watchdog does, the beats
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
-again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
+again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and every element holding a pointer capture, by type and `x:Name` only
+(never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+Capture holders are searched for in the window's and the open popups' visual trees, since a holder is often neither focused nor a popup root (a pane divider
+being dragged); the search stops after 4,096 elements (or 64 holders) and then says how many it searched, so an incomplete answer never reads as "none".
+The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
+escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
 the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
 slice; recovery UI and the existing feedback submission remain separate work.
@@ -95,8 +101,8 @@ slice; recovery UI and the existing feedback submission remain separate work.
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No production caller, recovery consent/send UI or ordinary feedback activation is added;
-the Windows app still collects and sends nothing from its feedback dialog.
+No recovery production caller or recovery consent/send UI is added.
+Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
 
@@ -486,6 +492,28 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 
 ### Updates: Velopack, one version for app and host
 
+**Session survival boundary** ([restart-survival issue](https://github.com/danswett/agent-bridge/issues/5314)):
+the app's planned `HostManager.StopAsync` uses the host pipe, then may end its
+recorded launcher PID and profile logon task after a bounded wait. Fake-process
+tests pin those requests and targets, not the OS effects on job descendants.
+The existing Windows session-job release test pins breakaway permission and
+absence of kill-on-close; it is a real-process test, not a fake restart proof.
+A fresh `SessionSource.StartAsync` discovers live sessions before returning.
+Fake Copilot, Claude and Codex process bindings reappear with the same session
+and fleet node ids; incomplete discovery retains already discovered rows, but
+a new host does not blindly restore remembered roster rows.
+
+`PackageProcesses.Others` only refuses conflicting package profiles; it does
+not select processes to terminate. Agent images/arguments inside `current`
+do not make them another profile. `PackageHandoff` passes package/root arguments
+to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
+the external updater's termination scope or explain an incident.
+The [message-delivery contract](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)
+also distinguishes recovered durable lane payloads (fresh authority required)
+from memory-only busy-Claude receipts, watches and slots. Forgetting the latter
+does not prove loss of a prompt already held by Claude; no replay is authorized.
+These fake-only pins are not installed-host/update qualification.
+
 **Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
 `UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
 respawn. Its adapter must track the actual apply operation, including delegated workers,
@@ -677,6 +705,12 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+  The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
+  PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
+  It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
+  non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
+  It neither loads nor executes code nor validates signatures or release admission.
+  Existing PowerShell packaging callers remain unchanged.
 * **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
   what installs unasked, Install between turns and the host's version heal, goes only inside
   the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
@@ -1213,6 +1247,17 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive `agent-bridge-quality app-asset-name` query resolves `channel --runtime win-x64`
+  (or `--channel win`), `name --channel win --type Full --version 0.1.600`, and
+  `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
+  Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
+  and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Package versions require nonempty dot-separated prerelease/build identifiers, preserved
+  as supplied.
+  Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
+  (exit 2) for invalid input. The command self-registers before global catalog option parsing;
+  no app project, assembly, catalog, PowerShell, rename or network is needed. Existing
+  PowerShell callers and packaging/publishing behavior remain unchanged.
   The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
   --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
   case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
@@ -1500,10 +1545,14 @@ arriving after a restart. The app needs no restart-on-failure and nothing more t
 Explorer's startup list, so a `Run` entry is enough for it. Either can be turned off in
 Settings, and stays off. Closing the window keeps the app in the notification area; its
 menu opens the window, quits it (which leaves the host running), or offers Send feedback
-(#738). Send feedback, there and at the top of Settings, opens one dialog saying feedback
-isn't available in the Windows app yet, with only Close: nothing is collected or sent, and
-there is no plaintext fallback until the encrypted upload lands. The self-test opens it from
-both (the tray's choice through `TrayIcon.Run`, from a hidden window).
+(#738). Send feedback, there and at the top of Settings, opens the same review/send dialog:
+a note, optional PNG screenshot, expandable "What's included" with exact redacted payload,
+and an off-by-default session-turns choice naming the selected session. It says "encrypted
+on this device, processed automatically"; nothing uploads until Send. Failed offers manual
+Try again where permitted; Sent, TooLarge and Refused remain visible. Without a recipient
+key or accepting relay it shows "Sending feedback isn't available right now" and Close only,
+gathering nothing. Close cancels and clears the draft; no plaintext fallback or offline queue.
+The self-test opens it from Settings and the tray (`TrayIcon.Run`, from a hidden window).
 
 An elevated app (for example one started by an elevated installer) never starts the host
 directly: the host would be elevated too, unable to type into ordinary consoles and

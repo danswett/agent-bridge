@@ -16,7 +16,7 @@ public sealed record CopilotInputState(bool Readable, bool Asking, long ScannedT
 // for timings only: a prompt is never matched by time.
 public sealed record CopilotPrompt(long Offset, string Content, IReadOnlyList<string>? Attachments = null, DateTimeOffset? At = null);
 
-public sealed record CopilotPromptsSince(IReadOnlyList<CopilotPrompt> Prompts, bool SessionEnded, long ScannedTo);
+public sealed record CopilotPromptsSince(IReadOnlyList<CopilotPrompt> Prompts, bool SessionEnded, long ScannedTo, bool Readable = true);
 
 // Whether a question or a permission prompt holds a session's input, where typed words would
 // answer it and Enter accept it. The whole transcript counts: a subagent's question stops
@@ -155,8 +155,8 @@ public static class CopilotPrompts
     {
         var prompts = new List<CopilotPrompt>();
         var ended = false;
-        var scannedTo = Jsonl.Lines(path, from, skipFirst: false, Line) ?? from;
-        return new CopilotPromptsSince(prompts, ended, scannedTo);
+        var scannedTo = Jsonl.Lines(path, from, skipFirst: false, Line);
+        return new CopilotPromptsSince(prompts, ended, scannedTo ?? from, scannedTo is not null);
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {

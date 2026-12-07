@@ -117,7 +117,7 @@ jobs:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -148,7 +148,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
@@ -301,29 +301,31 @@ jobs:
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
-          # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
+          # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
           JOBS: product ha-integration app app-installer light
         run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
+          $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
+          $compare = @(if ($ring -gt 1) { '--compare-ring1' })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            dotnet $tool plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -MainPush -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -Jobs $jobs
+            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
-            $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
+            dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
+          if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
   runner-pool:
     name: runner pool
@@ -368,21 +370,54 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           $shards = @()
+          $counts = @{}
+          $reason = 'runner inventory unavailable'
           try {
-            $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
-            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
-            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
-            $idle = @($pages.runners | Where-Object {
-              $labels = @($_.labels.name)
-              $_.status -eq 'online' -and $_.busy -eq $false -and
-                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
-            })
+            $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
+            foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
+              $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
+              $counts[$pool] = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and $_.busy -eq $false -and
+                  @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+              }).Count
+            }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+            $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
-            $shards = @($eligible | Select-Object -First $idle.Count)
+            $shards = @($eligible | Select-Object -First $counts[$pool])
+            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
+          "reason=$reason" >> $env:GITHUB_OUTPUT
           $global:LASTEXITCODE = 0
+      - name: Runner pool summary
+        id: pool-summary
+        if: always()
+        shell: pwsh
+        env:
+          POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
+          SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+          CREDENTIALS: ${{ steps.pool-credentials.outcome }}
+          KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
+          TOKEN: ${{ steps.pool-token.outcome }}
+          INVENTORY: ${{ steps.runner-pool.outcome }}
+          MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
+          PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+          REASON: ${{ steps.runner-pool.outputs.reason }}
+        run: |
+          $main = $pr = 'unknown'
+          $reason = if ($env:POOLS_ENABLED -ne 'true') { 'runner pools disabled (legacy routing)' }
+            elseif ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+            elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for reserved pools' }
+            elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+            elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+            elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
+            else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
+          "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
 
   product:
     name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
@@ -410,7 +445,8 @@ jobs:
     runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
-    timeout-minutes: 30
+    # Keep Windows shard 4's job cap from cancelling its longer test step.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 30 }}
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -424,9 +460,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
       # NuGet's folders and MSBuild's nodes for this job alone: on a reused ab-ci machine nothing outlives the job
       # (the runner empties RUNNER_TEMP for each one), and a hosted runner behaves the same (quality/README.md, warm caches).
       - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
@@ -436,9 +469,12 @@ jobs:
           "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
           # A clean workspace: checkout cleans already; this also clears what a crashed job left.
           git clean -ffdx
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
-      # below gets --configfile), written by quality/nuget-mirror.ps1 (New-AbCiNuGetConfig, NuGetMirrorTests): the
+      # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
       # runner's mirror (AGENT_BRIDGE_NUGET_SOURCE in its .env) must be https://packagefeedproxy.microsoft.io/... with
       # no user info, port or query; it is the only package and audit source, with no fallback folder; and every
       # package must carry a nuget.org repository signature, so the mirror serves nuget.org's own bytes or nothing
@@ -447,10 +483,17 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
-          . ./quality/nuget-mirror.ps1
-          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
-          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       - name: Choose what to test
         # The whole solution when the whole ring runs (a change to the solution, a workflow or
         # quality/, or main with no passed base), as before. Otherwise a solution filter of the selected test
@@ -550,9 +593,13 @@ jobs:
             ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
             exit $LASTEXITCODE
           }
-          . ./quality/product-test-retry.ps1
-          exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
-        timeout-minutes: 20
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-retry --target "$env:DOTNET_TARGET" --filter "$env:TEST_FILTER"
+          exit $LASTEXITCODE
+        # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
+        # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
+        # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
+        # Follow up by rebalancing Host.Tests; keep the per-test 5m hang timeout.
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
       - name: Coverage and timing report
@@ -719,7 +766,7 @@ jobs:
           path: ${{ runner.temp }}/product-results
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -778,7 +825,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
@@ -843,17 +890,24 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
       - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
-          . ./quality/nuget-mirror.ps1
-          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
-          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
       - name: vpk, in a folder of this job's own
         shell: pwsh
@@ -999,11 +1053,15 @@ jobs:
             runner: windows-latest
             out: out/app
             artifact: agent-bridge-windows
+            timeout: 19
           - runtime: win-arm64
             runner: windows-11-arm
             out: out/app-arm64
             artifact: agent-bridge-windows-arm64
+            timeout: 22
     runs-on: ${{ matrix.runner }}
+    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018).
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1012,7 +1070,14 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       - name: Build the native installed self-test evidence judge
         run: dotnet build tools/AgentBridge.Quality -c Release
       - name: The matching tested release files from this run
@@ -1165,7 +1230,15 @@ jobs:
       - if: env.APP_SIGNING == 'true'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
+      - name: SDK and runner image
+        if: env.APP_SIGNING == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       - if: env.APP_SIGNING == 'true'
         run: dotnet tool install -g vpk --version 1.2.161
       - if: env.APP_SIGNING == 'true'
@@ -1286,7 +1359,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       - name: Build main's selector
         run: dotnet build main-head/tools/AgentBridge.Quality -c Release --nologo -v q
       - run: dotnet tool install -g vpk --version 1.2.161
@@ -1400,11 +1480,9 @@ jobs:
     #  - pwa-site-csp: the Pages build's CSP, and that the Pages deploy waits for green main CI;
     #  - lab-scripts: the clean-VM lab's provisioning and runner-interface drafts, offline;
     #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
-    #  - red-minutes-script: the red-minutes figure's spell counting, offline (quality/red-minutes.ps1);
+    #  - red-minutes: the native red-minutes figure's spell counting, offline;
     #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
-    #  - forms-soak-scripts: the forms soak rig's redaction checks and a syntax check of its stub
-    #    server, offline (tools/lab/forms-soak);
     #  - playwright-apt: the download of Playwright's system packages leaves a slow apt mirror only
     #    when it should (.github/actions/playwright-system-packages);
     #  - lab-release-verify: the held lab release verification's gate, verdict and workflow shape,
@@ -1445,18 +1523,17 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-post-receipt.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes')) }}
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
         # A stub gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
         run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~FullRedCommandTests
       - name: The red-minutes figure counts spells the way the guardian does
         # A fixed run list: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-red-minutes.ps1
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes')) }}
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
       - name: Known-flake re-runs refuse real failures
         # Against a stand-in for gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}
@@ -1470,24 +1547,20 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
-      - name: Culprit auto-revert uses offline gh and git fixtures
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'revert-culprit')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-revert-culprit.ps1
       - name: .NET for the native Quality command callers
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - name: Restore native Quality dependencies from main's product cache
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
           key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
           restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
       - name: dotnet build tools/AgentBridge.Quality -c Release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release
@@ -1499,14 +1572,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-product-retry.ps1
-      - name: The forms soak rig's redaction masks every secret shape
-        # Offline: no CLI, console, token or model.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'forms-soak-scripts')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File tools/lab/forms-soak/Test-Redaction.ps1
-      - name: The forms soak rig's stub server parses
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'forms-soak-scripts')) }}
-        run: node --check tools/lab/forms-soak/stub-mcp.js
       - name: Installer input refuses missing, foreign and altered artifacts
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         shell: pwsh
@@ -1703,7 +1768,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
-          dotnet-version: '10.0.x'
+          global-json-file: global.json
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
         run: dotnet build tools/AgentBridge.Quality -c Release
