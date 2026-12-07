@@ -94,10 +94,11 @@ public sealed class AgentLiteSender(
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = Guid.NewGuid().ToString("D");
         long issuedAt = 0;
+        // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
         LiteOutcome Out(LiteKind kind, string? code)
         {
             if (kind == LiteKind.Unconfirmed) { Remember(caller, request, input, issuedAt); }
-            return new(kind, code, request);
+            return new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         }
 
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
@@ -144,17 +145,19 @@ public sealed class AgentLiteSender(
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Out(LiteKind.Refused, LiteReceiver.Off); }
+            // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
-            return ack.Status switch
+            return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null),
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
-                "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
+                // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
+                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
