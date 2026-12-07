@@ -57,7 +57,7 @@ public sealed class LiteKill : ILiteMode
     {
         var checkpoint = ReadEpoch(out var open);
         var inhibited = open < checkpoint || off || latched || held;
-        return settings => ReadEpoch() == checkpoint && !inhibited && !off && !latched && !held
+        return settings => ReadEpoch(out var live) == checkpoint && live == checkpoint && !inhibited && !off && !latched && !held
             && settings.RemoteEnabled && (settings.RemoteKeyOn || checkpoint == 0);
     }
 
