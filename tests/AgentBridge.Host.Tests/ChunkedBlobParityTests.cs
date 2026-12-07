@@ -68,22 +68,35 @@ public sealed class ChunkedBlobParityTests
     {
         var bytes = FileBytes();
         var excessWritten = false;
+        long onDisk = -1;
+        using var f = new Fixture();
+        var incoming = Path.Combine(f.Root, "attachments", "incoming");
         var source = new Source(async (output, ct) =>
         {
             await output.WriteAsync(bytes, ct);
             byte[] excess = [1];
-            switch (write)
+            try
             {
-                case "byte": output.WriteByte(1); break;
-                case "array": output.Write(excess, 0, 1); break;
-                case "span": output.Write(excess.AsSpan()); break;
-                case "async-array": await output.WriteAsync(excess, 0, 1, ct); break;
-                case "async-memory": await output.WriteAsync(excess.AsMemory(), ct); break;
-                case "begin-write": output.EndWrite(output.BeginWrite(excess, 0, 1, null, null)); break;
+                switch (write)
+                {
+                    case "byte": output.WriteByte(1); break;
+                    case "array": output.Write(excess, 0, 1); break;
+                    case "span": output.Write(excess.AsSpan()); break;
+                    case "async-array": await output.WriteAsync(excess, 0, 1, ct); break;
+                    case "async-memory": await output.WriteAsync(excess.AsMemory(), ct); break;
+                    case "begin-write": output.EndWrite(output.BeginWrite(excess, 0, 1, null, null)); break;
+                }
+                excessWritten = true;
             }
-            excessWritten = true;
+            catch (InvalidDataException)
+            {
+                // A throw alone does not prove the byte was kept off disk: a write-then-throw would
+                // also throw, and the store's cleanup would then hide it. Measure the staging file first.
+                await output.FlushAsync(ct);
+                onDisk = new FileInfo(Assert.Single(Directory.GetFiles(incoming, "*.part"))).Length;
+                throw;
+            }
         });
-        using var f = new Fixture();
         using var store = Store(f, source);
         var start = Start(bytes);
         store.Start(Peer, start);
@@ -91,6 +104,7 @@ public sealed class ChunkedBlobParityTests
         await source.Forgotten.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.False(excessWritten);
+        Assert.Equal(bytes.Length, onDisk);
         Assert.Throws<InvalidOperationException>(() => store.Start(Peer, start));
         Assert.Empty(Directory.GetFiles(store.IncomingRoot));
         Assert.Null(store.Claim(Peer, [new AttachmentRef { Id = start.Attachment }]).Claim);

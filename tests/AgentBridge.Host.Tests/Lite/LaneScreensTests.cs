@@ -120,6 +120,7 @@ public sealed class LaneScreensTests
     [Theory]
     [InlineData("interrupt")]
     [InlineData("enqueue")]
+    [InlineData("clear-input")]
     [InlineData("no-background")]
     [InlineData("working")]
     [InlineData("draft")]
@@ -135,6 +136,7 @@ public sealed class LaneScreensTests
         var footer = "Interactive \u00B7 ctrl+c stop agents";
         if (change == "interrupt") footer += " ctrl+c interrupt";
         if (change == "enqueue") footer += " ctrl+q enqueue";
+        if (change == "clear-input") footer = "Interactive \u00B7 ctrl+c clear input \u00B7 ctrl+q enqueue";
         if (change == "shell") footer += " \u00B7 Shell";
         if (change == "vim") footer += " \u00B7 -- NORMAL --";
         string[] rows = [new('\u2500', change == "narrow" ? 79 : 96), change == "draft" ? "\u276F private draft" : "\u276F ",
