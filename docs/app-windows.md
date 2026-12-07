@@ -1255,10 +1255,11 @@ connector's Install button on a machine the dashboard drives.
   case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
   refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
   without activating callers or retiring `build/app-channels.ps1`.
-* **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
-  first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
-  -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
-  `NotesMarkdown` for an installed copy to show after it updates.
+* **Release notes:** `agent-bridge-quality release-notes gather` and `render` produce notes
+  from commits since the latest release, newest first (GitHub's compare API; the commit alone
+  when that cannot be read), and `pack-app.ps1 -ReleaseNotes` packs them
+  (`vpk pack --releaseNotes`), so they are in the feed's `NotesMarkdown` for an installed copy
+  to show after it updates.
   The public GitHub release additionally carries GitHub-generated change notes: merged PRs,
   contributors and the full changelog, without the package notes' 15-commit cap.
   `publish-prerelease.ps1` generates these under its publish lock, comparing the previous
