@@ -124,7 +124,7 @@ public class RelayMessageKeysTests
     public async Task A_host_cannot_publish_another_hosts_key_under_its_own_address()
     {
         var sender = new Peer(Sender);
-        Assert.NotNull(Error(await Send(Keys(sender), sender, Publish())));
+        Assert.Equal("device-unapproved", Error(await Send(Keys(sender), sender, Publish())));
         var host = new Peer(Host);
         Assert.Equal("signature", Error(await Send(Keys(host), host, Publish(signer: "G"))));
         var stale = Publish(); stale["generation"] = new string('a', 32);
@@ -215,6 +215,36 @@ public class RelayMessageKeysTests
         pending.SetResult(roster);
     }
 
+    [Fact]
+    public async Task A_pending_approval_read_ends_at_its_deadline_as_unavailable()
+    {
+        var clock = new FakeTimeProvider(); var pending = new TaskCompletionSource<bool>();
+        var sender = new Peer(Sender) { PendingApproval = pending.Task };
+        var operation = Keys(sender, clock: clock).HandleAsync(JsonSerializer.SerializeToElement(Resolve()));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await operation.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("unavailable", Error(Assert.Single(sender.Replies)));
+        Assert.Equal(0, trusted.Reads);
+    }
+
+    [Fact]
+    public async Task A_roster_result_that_arrives_after_its_deadline_is_unavailable()
+    {
+        var clock = new FakeTimeProvider(); var sender = new Peer(Sender);
+        trusted.OnRead = () => clock.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal("unavailable", Error(await Send(Keys(sender, clock: clock), sender, Resolve())));
+    }
+
+    [Fact]
+    public async Task A_refusal_is_never_sent_after_cancellation()
+    {
+        var host = new Peer(Host); host.Lifetime.Cancel();
+        var control = Publish(); control["t"] = "message-key-rotate";
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Keys(host).HandleAsync(JsonSerializer.SerializeToElement(control)));
+        Assert.Empty(host.Replies);
+    }
+
     sealed class Peer(string device) : IRelayMessagePeer
     {
         public string Account => "7";
@@ -225,8 +255,9 @@ public class RelayMessageKeysTests
         public CancellationToken Disconnected => Lifetime.Token;
         public readonly List<JsonElement> Replies = [];
         public Exception? ApprovalFailure { get; init; }
-        public Task<bool> ApprovedAsync(CancellationToken ct) =>
-            ApprovalFailure is null ? Task.FromResult(Approved) : Task.FromException<bool>(ApprovalFailure);
+        public Task<bool>? PendingApproval { get; init; }
+        public Task<bool> ApprovedAsync(CancellationToken ct) => ApprovalFailure is null
+            ? PendingApproval ?? Task.FromResult(Approved) : Task.FromException<bool>(ApprovalFailure);
         public Task SendAsync(object control, CancellationToken ct)
         { Replies.Add(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
     }
@@ -236,10 +267,11 @@ public class RelayMessageKeysTests
         public RosterVerifier? Current = roster;
         public Task<RosterVerifier?>? Pending;
         public Exception? Fail;
+        public Action? OnRead;
         public int Reads;
         public Task<RosterVerifier?> CurrentAsync(string account, CancellationToken ct)
         {
-            Reads++;
+            Reads++; OnRead?.Invoke();
             Assert.Equal("7", account);
             return Fail is null ? Pending ?? Task.FromResult(Current) : Task.FromException<RosterVerifier?>(Fail);
         }

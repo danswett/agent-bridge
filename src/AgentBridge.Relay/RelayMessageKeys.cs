@@ -59,13 +59,6 @@ public sealed class RelayMessageKeys(RelayTargetKeyStore keys, IRelayMessageRost
         }
         // The key store has already logged its own fixed refusal code.
         catch (RelayKeyException e) { error = e.Code; }
-        // A failed approval or trusted-roster read (or its deadline) is an outage, never evidence that a
-        // host is unapproved. Caller or disconnect cancellation propagates with no reply.
-        catch (Exception e) when (!lifetime.IsCancellationRequested && e is IOException or TimeoutException or
-            InvalidDataException or InvalidOperationException or JsonException or RosterFormatException or
-            HttpRequestException or Azure.RequestFailedException or Azure.Identity.AuthenticationFailedException or
-            OperationCanceledException)
-        { error = Refused("unavailable").Code; }
         var result = new Dictionary<string, object?>
         {
             ["t"] = "message-key-result", ["request"] = request, ["host"] = host, ["error"] = error
@@ -77,22 +70,39 @@ public sealed class RelayMessageKeys(RelayTargetKeyStore keys, IRelayMessageRost
             result["publicKey"] = Convert.ToBase64String(key.PublicKey);
             result["signature"] = Convert.ToBase64String(key.Signature);
         }
+        // Caller or disconnect cancellation propagates with no reply, even for a refusal: a sender
+        // need not observe the token itself.
+        lifetime.Token.ThrowIfCancellationRequested();
         await peer.SendAsync(result, lifetime.Token);
     }
 
     async Task RequireApprovalAsync(CancellationToken ct)
     {
-        if (peer.Kind != "host" || !await peer.ApprovedAsync(ct).WaitAsync(ct)) { throw Refused("not-approved"); }
-        ct.ThrowIfCancellationRequested();
+        if (peer.Kind != "host" || !await BoundedAsync(peer.ApprovedAsync, ct)) { throw Refused("not-approved"); }
     }
 
-    async Task<RosterVerifier> TrustedAsync(CancellationToken ct)
+    async Task<RosterVerifier> TrustedAsync(CancellationToken ct) =>
+        await BoundedAsync(t => roster.CurrentAsync(peer.Account, t), ct) ?? throw Refused("unavailable");
+
+    // An approval or roster source need not observe cancellation: neither may hold the socket, and a result
+    // that lands after its deadline is still late. A failed or late read is an outage, never evidence that
+    // a host is unapproved; caller or disconnect cancellation propagates with no reply.
+    async Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> read, CancellationToken ct)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
-        // A roster source need not observe cancellation; do not let it hold the socket.
-        return await roster.CurrentAsync(peer.Account, timeout.Token).WaitAsync(timeout.Token)
-            ?? throw Refused("unavailable");
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            var result = await read(timeout.Token).WaitAsync(timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or TimeoutException or
+            InvalidDataException or InvalidOperationException or JsonException or RosterFormatException or
+            HttpRequestException or Azure.RequestFailedException or Azure.Identity.AuthenticationFailedException or
+            OperationCanceledException)
+        { throw Refused("unavailable"); }
     }
 
     RelayKeyException Refused(string code)
