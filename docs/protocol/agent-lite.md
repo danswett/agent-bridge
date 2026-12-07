@@ -109,7 +109,7 @@ receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or c
 The authenticated local `agent.send` pipe data also accepts optional `request`,
 a nonempty lowercase UUID in D format. The sender preserves it verbatim in the signed
 envelope and returned outcome, including an `off` outcome when messaging is off or
-unwired; omission still generates a fresh UUID. A present
+unwired and a local `senderRate` refusal; omission still generates a fresh UUID. A present
 null, wrong type or malformed UUID refuses as `badRequest` before auditing or
 sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
 
