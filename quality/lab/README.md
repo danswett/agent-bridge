@@ -82,6 +82,16 @@ hold remain unmet. Invalid values are not echoed. No accepted job/run ID is prod
 The active PowerShell guard, callers and workflow remain unchanged; this is neither
 lab execution permission nor retirement of the source's unreachable accepted path.
 
+`agent-bridge-quality lab-release-gate --help` describes the additive standalone
+[release guard cut](https://github.com/danswett/agent-bridge/issues/4998).
+It requires `--root DIR`, an explicit release tag and first-attempt dispatch context,
+and observes only dependency presence. Valid inputs still return refusal (exit 1):
+contract approval, nightly landing, nightly clearance and release-consumer readiness
+remain source-owned unmet prerequisites. Invalid values refuse with exit 1;
+malformed arguments or an unusable root return exit 2. Supplied values are never
+echoed. No dependency executes, accepted job is produced, or active PowerShell
+guard/workflow caller is changed; the release lab remains HELD.
+
 ## 2. Ownership
 
 - **Engineering** owns `run.ps1`, the scenarios and the run's bounded cleanup.

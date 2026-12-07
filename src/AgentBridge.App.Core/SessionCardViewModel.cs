@@ -255,6 +255,7 @@ public sealed partial class SessionCardViewModel : Observable
     readonly PromptMemory prompts = new();
     PromptMemory.Seen promptSeen;
     bool promptOpen;
+    string? promptTurn;
     // Worked out once an update, not on every binding: it reveals and trims the whole prompt.
     PromptOrigin? prompt;
     public PromptOrigin? Prompt => prompt;
@@ -267,7 +268,8 @@ public sealed partial class SessionCardViewModel : Observable
     public bool HasPromptBy => Prompt?.By is not null;
     // A repeat says so instead of a preview: its words are the last's, which the person has seen.
     public string PromptPreview => Prompt is { Repeat: false } p ? p.Preview : "";
-    public bool HasPromptPreview => Prompt is { Repeat: false } && !promptOpen;
+    public bool HasPromptPreview => Prompt is { Repeat: false, HasText: true } && !promptOpen;
+    public bool HasPromptText => Prompt?.HasText == true;
     public string PromptText => Prompt?.Text ?? "";
     public string PromptAgeText => promptSeen.At is { } at ? Words.Age(at, ctx.Time.GetUtcNow()) : "";
     public bool HasPromptAge => promptSeen.At is not null;
@@ -413,7 +415,8 @@ public sealed partial class SessionCardViewModel : Observable
         }
         promptSeen = prompts.Observe(shown);
         prompt = PromptOrigin.Of(shown, promptSeen.Repeat);
-        if (promptSeen.Fresh) { promptOpen = false; }
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
@@ -427,7 +430,7 @@ public sealed partial class SessionCardViewModel : Observable
         nameof(Response), nameof(HasResponse), nameof(ResponseTruncated), nameof(ResponseDropped), nameof(HasVoice),
         nameof(UserMessage), nameof(HasUserMessage), nameof(UserMessageAbove), nameof(UserMessageBelow),
         nameof(Prompt), nameof(HasPrompt), nameof(PromptIsSchedule), nameof(PromptIsDriven), nameof(PromptIsUnverified), nameof(PromptLabel),
-        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(PromptText),
+        nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(HasPromptText), nameof(PromptText),
         nameof(PromptAgeText), nameof(HasPromptAge), nameof(PromptToggleName), nameof(PromptToggleText), nameof(PromptOpen),
     ];
 

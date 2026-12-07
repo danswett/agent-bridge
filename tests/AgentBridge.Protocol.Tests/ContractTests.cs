@@ -5,6 +5,14 @@ using Xunit;
 
 public class ContractTests
 {
+    [Theory, InlineData(0, false), InlineData(2, true)]
+    public void Queue_depth_is_only_sent_when_nonzero_and_round_trips(int count, bool sent)
+    {
+        var deferral = new QueueDeferral("busy", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 0, false) { PendingCount = count };
+        var json = JsonSerializer.Serialize(deferral, ProtocolJson.Options);
+        Assert.Equal(sent, JsonNode.Parse(json)!.AsObject().ContainsKey("pendingCount"));
+        Assert.Equal(count, JsonSerializer.Deserialize<QueueDeferral>(json, ProtocolJson.Options)!.PendingCount);
+    }
     [Fact]
     public void A_notice_over_budget_keeps_its_identity_for_history_fetch_without_trimming_the_owner_answer()
     {
