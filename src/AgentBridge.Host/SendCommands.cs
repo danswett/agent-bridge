@@ -57,8 +57,8 @@ public static class SendCommands
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
-            // S12b: the host's reply marker names the addressee by full session id, so only that form can expect a reply.
-            if (expects && !(byId && FleetSessionId.IsCanonical(sessionId))) { throw new ArgumentException(); }
+            // S12b: --expects-reply needs the fleet.find row the by-id path reads, which names the addressee's full session id.
+            if (expects && !byId) { throw new ArgumentException(); }
             if (textFile is not null)
             {
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
@@ -126,6 +126,20 @@ public static class SendCommands
                     }
                     machine = target.Machine;
                     session = target.Node;
+                    if (expects)
+                    {
+                        // The host's reply marker names the addressee by full session id: take it from the checked row when a
+                        // short id was given (#5658 regression), and never send one that does not name the routed node.
+                        var full = FleetSessionId.IsCanonical(sessionId) ? sessionId
+                            : found.GetProperty("session").TryGetProperty("sessionId", out var published)
+                                && published.ValueKind == JsonValueKind.String ? published.GetString() : null;
+                        if (FleetSessionId.ForNode(full, session) is null)
+                        {
+                            error.WriteLine("send: refused; badSessionId: fleet.find published no full session id for this node; nothing was sent");
+                            return new("refused", "badSessionId", "");
+                        }
+                        sessionId = full;
+                    }
 
                     // startedAt is the host's published process start: a resume as a new process under the same session ID changes it,
                     // unless it started in the same whole second. A host that publishes none cannot be told apart this way (roster
