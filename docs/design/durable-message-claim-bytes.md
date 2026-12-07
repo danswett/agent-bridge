@@ -4,9 +4,9 @@ Part of [canonical claim bytes](https://github.com/danswett/agent-bridge/issues/
 under [relay custody](https://github.com/danswett/agent-bridge/issues/5062) and
 [agent messaging](https://github.com/danswett/agent-bridge/issues/728).
 
-**Status, Dec 5, 2026 PT: proposed contract; documentation only.**
-This note specifies a language-independent replacement for serializer-dependent
-signing. It changes no implementation, capability, key discovery or authority.
+**Status, Dec 7, 2026 PT: unwired .NET v2 codec, signing and proof implemented.**
+This note specifies the language-independent replacement for serializer-dependent
+signing. It enables no capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
 cross-verify. This is the single proposed claim-byte contract, not another inbox,
 receipt or delivery design. Slices 1 (.NET codec) and 2 (.NET v2 signature and
@@ -54,8 +54,10 @@ Existing v1 foundations remain inert until their owning integration cut explicit
 replaces them; this proposal claims no deployed-v1 migration requirement.
 Any later legacy reader requires separately approved, version-selected handling,
 never dual verification, downgrade fallback, re-signing, resealing or changing a
-retained request. Change the domain/version for any change to fields, order,
-encoding, validation or meaning; do not extend v2 with optional fields.
+retained request. Before v2 ships, this contract includes signed presence markers
+for Credential and Launcher to preserve normal-message eligibility. Afterward,
+change the domain/version for any change to fields, order, encoding, validation
+or meaning; do not extend v2 with more optional fields.
 
 ## Exact byte layout
 
@@ -103,9 +105,9 @@ Principal frame order:
 | 2 | Principal.Add | Canonical unpadded base64url of SHA-256 of the approved sender's 65-byte uncompressed SEC1 ECDH public point; 43 ASCII bytes. |
 | 3 | Principal.Session | 1-128 printable non-space ASCII characters. It remains opaque; do not require a new GUID or friendly name. |
 | 4 | Principal.Instance | Canonical unpadded base64url of exactly 12 bytes; 16 ASCII bytes. |
-| 5 | Principal.Credential | Canonical unpadded base64url of exactly 16 bytes; 22 ASCII bytes. |
+| 5 | Principal.Credential | One presence byte followed, when nonempty, by canonical unpadded base64url of exactly 16 bytes (22 ASCII bytes). See below. |
 | 6 | Principal.Agent | 1-64 printable non-space ASCII characters. |
-| 7 | Principal.Launcher | 1-64 printable non-space ASCII characters. |
+| 7 | Principal.Launcher | One presence byte followed by 0-64 printable non-space ASCII characters. See below. |
 | 8 | Principal.Kind | Exactly `agent`, five ASCII bytes. |
 | 9 | Principal.Identity | Exactly one byte of value zero, the null marker; its length prefix is 1. This is not an empty string, omitted part, ASCII `0` or four-byte zero length. Non-null identities are unsupported. |
 
@@ -113,11 +115,21 @@ Principal.SenderId is computed as Principal.Session for this agent-only profile.
 It is not a separately encoded or caller-controlled field. Its value cannot
 override Session, and no serializer-generated computed property is signed.
 
+Credential and Launcher each retain their existing length-prefixed part. Its
+payload is exactly `00` for absent (logical null), or `01` followed by the ASCII
+value for present. Thus empty is exactly `01`, never absent; `00` with trailing
+bytes, any other marker and an empty part refuse `principal`. Nonempty values
+keep their existing bounds. The legacy launch/grant admission path requires both
+nonempty and well formed; `DurableMessageEligibility` admits normal messages
+with either absent or empty. Both paths sign/prove the same canonical frame:
+presence is authenticated, not synthesized from launch history or permissions.
+
 Printable non-space ASCII means byte values 33 through 126 inclusive.
 `<`, `>`, `&`, apostrophe, quote and backslash are permitted in those text fields
 and remain literal bytes; never HTML-escape or JSON-escape them.
-Reject empty strings, spaces, controls, DEL, Unicode, malformed UTF-8, lone
-surrogates and replacement characters. Do not trim, normalize, case-fold or
+Except the two presence-marked empty values, reject empty strings, spaces,
+controls, DEL, Unicode, malformed UTF-8, lone surrogates and replacement characters.
+Do not trim, normalize, case-fold or
 replace invalid input. The existing ASCII/length bounds are not widened.
 
 Base64url uses only ASCII letters, digits, hyphen and underscore, without padding.
@@ -126,17 +138,20 @@ zero unused bits in the final character. Reject standard-base64 aliases, padding
 and noncanonical spellings. Hashes are encoded text in these frames, not raw
 32-byte parts. Body bytes themselves are not placed in the signing frame.
 
-No logical field is optional. Binding, Principal, DataSha256 and Action must be
-present and non-null. Identity must be explicitly null, represented by its marker.
+Only Credential and Launcher may be logically absent, encoded as above.
+Binding, Principal, DataSha256 and Action must be present and non-null.
+Identity must be explicitly null, represented by its marker.
 Future structured transport parsers must reject duplicate/unknown members and
 missing fields, including defaulted Action, Kind and Binding.Version, before
 constructing records whose constructors supply defaults. JSON object order and
 equivalent legal JSON escapes may vary only in an outer representation:
 they decode to the same complete logical values, never become signing bytes.
 An omitted Identity is invalid, not silently equivalent to explicit null.
+Future wrappers require Credential/Launcher members too: null means absent,
+and must never default to empty.
 
-Independent field bounds sum to 1449 bytes; exact SenderPrincipal derivation
-reduces the reachable maximum to 1360 bytes. Enforce 1360 as the whole-frame
+Independent field bounds sum to 1451 bytes; exact SenderPrincipal derivation
+reduces the reachable maximum to 1362 bytes. Enforce 1362 as the whole-frame
 pre-allocation ceiling, as well as every field and nested-frame bound and equality.
 Check these before hashing, signing, agreement or allocation. Invalid input returns
 a fixed codec refusal, never bytes for a partially filled/default claim.
@@ -181,14 +196,17 @@ Neither host signature nor device proof substitutes for the other.
 Claim.DataSha256 hashes the exact 1-4096 body bytes admitted after decryption:
 no newline, Unicode or display normalization. Verify the opened capsule's entire
 binding equals the signed binding, then preserve all existing current account,
-device approval, kill, exact-incarnation and unexpired/unrevoked grant checks.
+device approval, kill and exact-incarnation checks. The legacy launch/grant path
+also requires its unexpired/unrevoked grant; normal eligibility instead requires
+current live sender and target snapshots, never launch records or tool permissions.
 The codec adds no priority, prompt-answer, launch, renewal or person authority.
 
 ## Replay and ambiguity rules
 
 A valid claim has no issued-at or expiry field. Do not import the lite envelope's
-120-second lifetime or invent a timestamp on this codec. Current grant expiry
-still gates admission and dispatch. Historical signature verification is not
+120-second lifetime or invent a timestamp on this codec. Where the legacy
+launch/grant profile applies, current grant expiry still gates admission and
+dispatch. Historical signature verification is not
 current authorization.
 
 Repeated verification of identical bytes is allowed; the pure admission profile
@@ -232,13 +250,14 @@ The final backslash is one byte, not an escape introducer.
 
 | Vector | Entire frame length | SHA-256 of entire frame, lowercase hexadecimal |
 |---|---|---|
-| C0 | 515 bytes | `2dcbc85cef138a81d709d61f95a70a5be5aa94b37e4ee4fd85765a46989f65b4` |
-| C1 | 501 bytes | `cc1c8e623f495353562386283fddc3868e3d056def640291dd3c58118d4eacf4` |
+| C0 | 517 bytes | `a724eb97f40cc229d6ce645425b169fea798435c171766bf72aca73385873c8a` |
+| C1 | 503 bytes | `5346ec2f069c61b5086cb0cf83386eda5cb3aaf76da0a4464d89701fd055d5c4` |
+| normal (C0 with both launch fields null) | 487 bytes | `a23b34ff8a5577227305823e0dc5fc321a30521aec3fe75f3d055c4b88bce547` |
 
-Both begin with the four bytes `00 00 00 29`, then the 41 admission-label bytes.
+All begin with the four bytes `00 00 00 29`, then the 41 admission-label bytes.
 The Principal.Identity part always ends its nested frame with
-`00 00 00 01 00`. These are prose golden checks, not yet shared machine fixtures
-or evidence of .NET/JavaScript/Swift parity.
+`00 00 00 01 00`. Shared fixtures reproduce these checks in .NET; they are not
+evidence of shipped JavaScript/Swift parity.
 
 Add one shared fixture file under the existing protocol-vector directory,
 including full expected frame hex, hash, nested lengths and explicit null.
@@ -248,7 +267,7 @@ Keep vectors source-controlled, static and common to all languages:
    the expected bytes. Later strict-wrapper slices also test reordered
    outer/nested JSON and equivalent JSON escape spellings against those vectors.
    Serialize-default implementations must fail the golden comparison.
-2. Boundary values for every bounded field, the reachable 1360-byte frame,
+2. Boundary values for every bounded field, the reachable 1362-byte frame,
    and one-byte overages; non-ASCII, whitespace, malformed UTF-8 and invalid
    logical null/empty values refuse. Strict-wrapper slices own
    missing/duplicate/unknown JSON members and omitted defaulted/null fields.

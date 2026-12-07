@@ -34,7 +34,9 @@ public class DurableMessageEligibilityTests
 
         public void Resign()
         {
-            Signature = P256.Normalize(new EcdsaEnvelopeSigner(signer).Sign(DurableMessageAdmission.SigningBytes(Claim)));
+            byte[] frame;
+            try { frame = DurableMessageAdmission.SigningBytes(Claim); } catch (CapsuleException) { return; }
+            Signature = P256.Normalize(new EcdsaEnvelopeSigner(signer).Sign(frame));
             Proof = DurableMessageAdmission.DeviceProof(sender, target.Public, Claim);
         }
         public AdmittedDurableMessage Admit(int version = DurableMessageClaimBytes.SigningVersion) =>
@@ -49,6 +51,32 @@ public class DurableMessageEligibilityTests
         foreach (var sender in new string?[] { "ask", "allowAll", null })
         foreach (var target in new string?[] { "ask", "allowAll", null })
         { yield return [agent, sender, target]; }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Normal_messages_admit_absence_and_bind_it_in_both_signature_and_proof(bool credential)
+    {
+        using var e = new Example();
+        e.Claim = e.Claim with { Principal = e.Claim.Principal with { Credential = null!, Launcher = null! } };
+        e.Resign();
+        Assert.NotNull(e.Admit());
+        var absentProof = e.Proof;
+        e.Claim = e.Claim with { Principal = credential ? e.Claim.Principal with { Credential = "" } : e.Claim.Principal with { Launcher = "" } };
+        e.Refuses("signature");
+        e.Resign(); e.Proof = absentProof;
+        e.Refuses("device-proof");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void Normal_eligibility_also_requires_the_explicit_v2_selector(int version)
+    {
+        using var e = new Example();
+        Assert.Equal("signing-version", Assert.Throws<CapsuleException>(() => e.Admit(version)).Code);
     }
 
     [Theory]

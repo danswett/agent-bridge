@@ -270,6 +270,16 @@ public class DurableMessageAdmissionTests
         e.Resign(); e.Proof = proof; e.Refuses("device-proof");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_launch_grant_profile_refuses_either_missing_launch_field(bool credential)
+    {
+        using var e = new Example();
+        e.Claim = e.Claim with { Principal = credential ? e.Claim.Principal with { Credential = null! } : e.Claim.Principal with { Launcher = null! } };
+        e.Resign(); e.Refuses("principal");
+    }
+
     [Fact]
     public void Relay_connect_challenge_cannot_supply_a_durable_sender_proof()
     {

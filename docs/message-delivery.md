@@ -286,6 +286,11 @@ any other value refuses as `signing-version` before parsing, so nothing falls ba
 The hostSign signs exactly the canonical v2 frame from `DurableMessageClaimBytes.Encode`
 ([durable-message-claim-bytes.md](design/durable-message-claim-bytes.md)); the codec's own
 fixed refusals pass through. A v1 signature or proof never admits. The existing
+v2 frame signs explicit Credential/Launcher presence: null is distinct from empty.
+`DurableMessageEligibility.Admit` also takes the explicit v2 selector and admits
+normal live sessions without those launch fields or a grant; the legacy
+`DurableMessageAdmission.Admit` still requires both fields and its current grant.
+No launch metadata is synthesized. The existing
 `Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
 with SHA-256 of that frame as salt/nonce. HKDF info is `Framing.F` of
 `agent-bridge durable message device proof v2`, account, sender-host and target-host
