@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -14,12 +13,7 @@ internal sealed class FleetMachineIndex(ImmutableArray<FleetMachine> machines)
         var ids = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
         for (var i = 0; i < machines.Length; i++)
         {
-            foreach (var session in machines[i].Sessions)
-            {
-                if (!FleetSessionMatch.Matches(session, session.Node)) { continue; }
-                Add(session.Node, i);
-                if (FleetSessionId.ForNode(session.SessionId, session.Node) is { } uuid) { Add(uuid, i); }
-            }
+            foreach (var id in FleetSessionIndex.Get(machines[i].Sessions).LiveIds) { Add(id, i); }
         }
         return ids;
 
