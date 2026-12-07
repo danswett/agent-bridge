@@ -31,7 +31,8 @@ public sealed class TypedDeliveryContractTests
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
         new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(a => Shared.Select(f => (a, f)))
             .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion))
-            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion));
+            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion))
+            .Append((AgentKind.Claude, ComposerFault.StaleIdleTurn)).Append((AgentKind.Codex, ComposerFault.StaleIdleTurn));
 
     public static TheoryData<AgentKind, ComposerFault> Meets() => Data(c => !Red.Contains(c));
     public static TheoryData<AgentKind, ComposerFault> RedOnMain() => Data(Red.Contains);
@@ -183,8 +184,11 @@ public sealed class TypedDeliveryContractTests
         // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
-        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
-        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
+        // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
+        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
+            : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
             ? Delivered : NothingTyped || Parked;
     }
 

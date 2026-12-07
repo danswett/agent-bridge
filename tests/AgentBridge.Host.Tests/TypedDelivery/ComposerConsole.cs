@@ -5,8 +5,9 @@ using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 
 // DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
-// suggestions follow the person's own settings.
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen }
+// suggestions follow the person's own settings. StaleIdleTurn is a transcript that already reads idle while the screen
+// still shows the turn's interrupt footer (#5922).
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
@@ -26,10 +27,10 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public int Lag { get; set; }
 
     bool armed = fault != ComposerFault.None;
-    bool working, picker, unreadable;
+    bool working, picker, unreadable, turn = fault == ComposerFault.StaleIdleTurn;
     int second = 20, lagging, undrawn;
 
-    public void Settle() => working = picker = unreadable = false;
+    public void Settle() => working = picker = unreadable = turn = false;
 
     // The next reads show the box half drawn, as a redraw after a turn does.
     public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
@@ -43,7 +44,10 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them. Claude's dim
     // suggestion is drawn as plain text because ConsoleScreen carries no cell attributes, so the worker cannot tell it from
     // typed words: the console's legacy attributes have no faint bit to return.
-    string[] Rows(string? drawn = null)
+    string[] Rows(string? drawn = null) =>
+        turn && Draw(drawn) is var rows ? [.. rows[..^1], rows[^1] + " · esc to interrupt"] : Draw(drawn);
+
+    string[] Draw(string? drawn)
     {
         var lines = (drawn ?? Box).Split('\n');
         if (agent == AgentKind.Claude)
@@ -158,7 +162,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             return;
         }
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
-        if (Box.Length == 0) { return; }
+        // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
+        if (Box.Length == 0 || turn) { return; }
         Recorded.Add(Box);
         Fixture.Append(transcript, agent switch
         {
