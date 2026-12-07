@@ -105,7 +105,7 @@ public sealed class SignInTests(ITestOutputHelper output)
             Assert.Equal(0, h.Clock.Repeating);
             phase = "dispose harness";
         }
-        catch (Exception error) when (error is Xunit.Sdk.XunitException or TimeoutException)
+        catch (Exception error) when (error is Xunit.Sdk.XunitException)
         {
             output.WriteLine(error.ToString());
             throw;
@@ -670,13 +670,6 @@ public sealed class SignInTests(ITestOutputHelper output)
             if (replaying is not null) { await replaying; }
             Assert.True(phone.HeldToken.IsCancellationRequested);
             Assert.Equal(0, phone.PendingSends);
-        }
-        catch (TimeoutException)
-        {
-            output.WriteLine($"{elapsed.Elapsed}: done={phone.Done.Task.IsCompleted}; disposing={h.Factory.Process.Disposing.Task.IsCompleted}; "
-                + $"blocked={phone.SendBlocked.Task.IsCompleted}; finished={phone.SendFinished.Task.IsCompleted}; "
-                + TestTimeoutDiagnostics.Describe());
-            throw;
         }
         finally { phone.ReleaseSends.TrySetResult(); }
     }
