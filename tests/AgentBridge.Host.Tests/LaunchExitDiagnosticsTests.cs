@@ -15,8 +15,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Failed, result.Outcome);
         Assert.Contains("exit code 42", result.Reason); Assert.Contains("runtime resolution failed", result.Reason);
         Assert.Contains(logged, line => line.Contains("exit code 42") && line.Contains("runtime module missing"));
-        Assert.All(logged, line => Assert.DoesNotContain('\n', line));
-        await fake.Released.Task.WaitAsync(Patience);
+        Assert.All(logged, line => Assert.DoesNotContain('\n', line)); await fake.Released.Task.WaitAsync(Patience);
     }
 
     [Fact]
@@ -47,9 +46,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
-        spec = new StartSpec("fixture.exe", ["-", ".", "/"], app);
-        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime"), LaunchExitDiagnostics.PrivateOutput(spec));
-        Assert.Contains("file-not-found app.dll /runtime", result);
+        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/"], app);
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime\n!@#$%^&*\n)(*&"), LaunchExitDiagnostics.PrivateOutput(spec));
+        Assert.Contains("file-not-found app.dll /runtime", result); Assert.DoesNotContain("!@#$%^&*", result); Assert.DoesNotContain(")(*&", result);
     }
 
     [Theory]
@@ -96,7 +95,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("cobaltwillow", 6)]
     [InlineData("!@#$%^&*", 4)]
     [InlineData("!@#$%^&*()[]{}:;<>?", 15, "API_KEY", 16)]
+    [InlineData("!@#$%^&*()[]{}  token", 21, "API_KEY", 16)]
     [InlineData("orchard7", 4, "PWD")]
+    [InlineData("orchard7", 4, "ACCESS_KEY")]
     public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split, string suffix = "API_KEY", int columns = 0)
     {
         var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_{suffix}";
@@ -108,7 +109,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             if (columns > 0) { output = Snapshot($"{value[..split]}\n{value[split..]}\n\nnormal failure", columns); }
             var result = LaunchExitDiagnostics.Describe((5, output),
                 LaunchExitDiagnostics.PrivateOutput(new("fixture.exe", [], app)));
-            Assert.DoesNotContain(value, result?.Replace("\n", "").Replace(" ", ""), StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(value.Split(' ')[0], result?.Replace("\n", "").Replace(" ", ""), StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("cobalt", result); Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
         }
@@ -137,6 +138,8 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]
     [InlineData("prefixprivatewordsuffix", "privateword", 16, "privateword")]
     [InlineData("Bearer orchard7 rejected by server", "orchard7", 0, "Check bearer authentication")]
+    [InlineData("authentication failed for eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "eyJzdWIiOiJmaXh0dXJlIn0")]
+    [InlineData("authentication failed for eyJhbGciOiJIUzI1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "adQssw5c", 30)]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
         output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";
@@ -184,10 +187,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         exchange = SessionConsole.ExchangeAsync(second, plan, _ => { }, CancellationToken.None, captureExit: true);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bootstrap = Task.Run(() => SessionConsole.Run(name, _ => identity, diagnostics: async ct =>
-        {
-            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, ""); }
-            finally { cancelled.TrySetResult(); }
-        }));
+        { try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, ""); } finally { cancelled.TrySetResult(); } }));
         await exchange.WaitAsync(Patience);
         second.Dispose();
         await cancelled.Task.WaitAsync(Patience);
@@ -196,18 +196,14 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(); var observing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         exchange = SessionConsole.ExchangeAsync(timed, plan, _ => { }, CancellationToken.None, captureExit: true);
         bootstrap = Task.Run(() => SessionConsole.Run(name, _ => identity, diagnostics: async ct =>
-        {
-            observing.SetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, "");
-        }, time: time));
+        { observing.SetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, ""); }, time: time));
         await exchange.WaitAsync(Patience); await observing.Task.WaitAsync(Patience);
         string? Preflight() => AgentBridge.App.Core.PackageProcesses.Others(app, "default", 1, null, bootstrap.IsCompleted ? [] : [new(identity.ProcessId, "agent-bridge-host", Path.Combine(app, "agent-bridge-host.exe"), "agent-bridge-host.exe --session-console fixture") { StartedAt = identity.StartedAt }]);
         Assert.NotNull(Preflight()); time.Advance(TimeSpan.FromSeconds(20));
         Assert.Equal(0, await bootstrap.WaitAsync(Patience)); Assert.Null(Preflight());
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task Diagnostics_keep_only_twenty_lines_and_four_KiB_of_UTF8(bool wide)
     {
         var output = wide ? new string('\u754c', 6000) + "\nlast failure"
@@ -228,8 +224,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     }
     async Task<(LaunchResult, Exiting)> Exit(string output, string prompt = "", string model = "")
     {
-        starter.Registers = false;
-        starter.ExitsAtOnce = true;
+        starter.Registers = false; starter.ExitsAtOnce = true;
         var fake = new Exiting(starter, output);
         var launcher = Launcher(Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } } }),
             wait: TimeSpan.FromSeconds(4), starterOverride: fake);
