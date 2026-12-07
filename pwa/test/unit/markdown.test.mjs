@@ -358,6 +358,18 @@ const fakeDocument = () => {
 };
 const textNodes = (n) => (n.text !== undefined ? [n.text] : n.children.flatMap(textNodes));
 const elements = (n) => (n.text !== undefined ? [] : [n, ...n.children.flatMap(elements)]);
+test('a table has a named keyboard scroll stop without losing its table cells or admitting input attributes', () => {
+  const page = toDom(parseMarkdown('| Label | Description |\n|---|---|\n| Result | Read every last word. |'), fakeDocument());
+  const region = elements(page).find((e) => e.attrs.class === 'md-table');
+  assert.equal(region.attrs.tabindex, '0');
+  assert.equal(region.attrs.role, 'region');
+  assert.equal(region.attrs['aria-label'], 'Scrollable table');
+  assert.deepEqual(elements(region).filter((e) => e.tag === 'td').map((e) => textNodes(e).join('')),
+    ['Result', 'Read every last word.']);
+  const [untrusted] = toDom([{ tag: 'div', attrs: { tabindex: '1', role: 'button', onclick: 'evil()' } }], fakeDocument()).children;
+  assert.deepEqual(untrusted.attrs, {});
+});
+
 const cardOf = (message) => renderMarkdown(message, fakeDocument(), { approval: true });
 const cardNotes = (card) => elements(card).filter((e) => e.attrs.class === 'md-note').map((e) => textNodes(e).join(''));
 const cardText = (card) => elements(card).filter((e) => e.attrs.class === 'md-literal').map((e) => textNodes(e).join(''));

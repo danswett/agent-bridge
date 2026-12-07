@@ -6,9 +6,9 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public static class FleetListCommands
+public static partial class FleetListCommands
 {
-    public const string Usage = "agent-bridge-host fleet list [--json] [--profile <name>]";
+    public const string Usage = "agent-bridge-host fleet list [--display-role <lead|builder|reviewer|helper> [--state <working|waiting|idle|ending|agents|shell|errored|parked>]] [--json] [--profile <name>]";
     internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines, FleetNameIndex<JsonElement> Names);
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
@@ -19,12 +19,19 @@ public static class FleetListCommands
         Func<LocalEndpoint, Task<LocalChannel>>? connect, string? token)
     {
         var rest = args.ToList();
-        var p = rest.IndexOf("--profile");
+        var p = -1;
+        for (var i = 2; i < rest.Count; i++)
+        {
+            if (rest[i] is "--display-role" or "--state") { i++; continue; }
+            if (rest[i] != "--profile") { continue; }
+            if (p >= 0) { error.WriteLine("usage: " + Usage); return 2; }
+            p = i++;
+        }
         var profile = p < 0 ? "default" : rest.ElementAtOrDefault(p + 1);
-        if (profile is null || !Identity.IsValidProfile(profile) || p >= 0 && rest.LastIndexOf("--profile") != p)
+        if (profile is null || !Identity.IsValidProfile(profile))
         { error.WriteLine("usage: " + Usage); return 2; }
         if (p >= 0) { rest.RemoveRange(p, 2); }
-        if (!Valid(rest)) { error.WriteLine("usage: " + Usage); return 2; }
+        if (Parse(rest) is null) { error.WriteLine("usage: " + Usage); return 2; }
         try
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
@@ -36,13 +43,10 @@ public static class FleetListCommands
         { return SessionsFindCommands.Report("connect", e, rest.Contains("--json"), output, error, "fleet list"); }
     }
 
-    static bool Valid(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "fleet", "list" })
-        || args.SequenceEqual(new[] { "fleet", "list", "--json" });
-
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>> request)
     {
-        if (!Valid(args)) { error.WriteLine("usage: " + Usage); return 2; }
+        if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return 2; }
         var stage = Ops.Hello;
         try
         {
@@ -52,6 +56,16 @@ public static class FleetListCommands
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
             await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+            if (options.DisplayRole is not null)
+            {
+                stage = FleetList.FindOp;
+                var data = new Dictionary<string, object> { ["displayRole"] = options.DisplayRole, ["include"] = "content" };
+                if (options.State is not null) { data["state"] = options.State; }
+                var reply = await request(FleetList.FindOp, data);
+                stage = "fleet.find response";
+                WriteDiscovery(reply, options, output);
+                return 0;
+            }
             stage = FleetList.Op;
             var snapshot = await ReadAsync(request);
             var byMachine = snapshot.Sessions.ToLookup(s => SessionsFindCommands.Text(s, "machine"), StringComparer.Ordinal);
@@ -104,9 +118,7 @@ public static class FleetListCommands
             foreach (var machine in reply.GetProperty("machines").EnumerateArray())
             {
                 var id = SessionsFindCommands.Text(machine, "machine");
-                if (!Wire.IsDeviceId(id) || SessionsFindCommands.Text(machine, "state") is not ("online" or "offline")
-                    || machine.GetProperty("complete").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                { throw new InvalidDataException("invalid fleet machine"); }
+                ValidateMachine(machine);
                 machines.TryAdd(id, machine.Clone());
             }
             foreach (var row in reply.GetProperty("sessions").EnumerateArray())
@@ -140,5 +152,13 @@ public static class FleetListCommands
             cursor = SessionsFindCommands.Text(info, "next");
             if (index + 1 >= count || !cursors.Add(cursor)) { throw new InvalidDataException("invalid fleet cursor"); }
         }
+    }
+
+    static void ValidateMachine(JsonElement machine)
+    {
+        if (!Wire.IsDeviceId(SessionsFindCommands.Text(machine, "machine"))
+            || SessionsFindCommands.Text(machine, "state") is not ("online" or "offline")
+            || machine.GetProperty("complete").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        { throw new InvalidDataException("invalid fleet machine"); }
     }
 }
