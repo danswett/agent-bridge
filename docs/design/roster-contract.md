@@ -39,6 +39,13 @@ Completeness is scoped to the requested machine/page/index key, never every mach
 An absent, gated, unsupported, stale, conflicting or partial value is unknown,
 not zero, false, finished, permission or proof of absence.
 
+The native reader's `FleetDecisionFields` applies this rule to its bounded field
+allow-list, preserving explicit known false/zero separately from unavailable values.
+Machine `sessionsByState` uses the closed-state/error fences below; legacy display
+rows are unchanged and cannot supply missing decision observations. This reader
+does not add producers, relay admission for the future observation/error schema,
+durable error storage, activation binding, or any effect eligibility.
+
 | Consumer / decision | Additional exact roster inputs; refusal behavior |
 |---|---|
 | Reaper: detect unhealthy/stuck/recycle-needed sessions, escalate rather than end on a health threshold | `state`, `since`, `secondsInState`, `lastActivityAt`, `lastReplyAt`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse`, `errorSupport`, `error`, `lastTool`, `turn`, `lastProgressAt`, `wait`; notify the exact `launch.leadSessionId` / `launch.leadActivationId` pair, or resolve `launch.leadRoleId` through its current verified seat/session `roleBinding` and the routing fences below. Missing execution binding is unknown; errored/unknown state never allows ending by default. |
