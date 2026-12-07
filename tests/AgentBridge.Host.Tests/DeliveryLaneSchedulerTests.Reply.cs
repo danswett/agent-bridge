@@ -67,14 +67,17 @@ public sealed partial class DeliveryLaneSchedulerTests
         var result = await scheduler.DeliverNextAsync(id);
         if (beforeEnter == "oversize")
         {
+            // #5875: the head is refused once with a code and nothing typed; widening never revives it.
             Assert.Equal(LaneResult.Waiting, result);
-            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Pending, scheduler.Query(request, id, sender).State));
+            Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (scheduler.Query(ids[0], id, sender).State, scheduler.Query(ids[0], id, sender).Code));
+            Assert.Equal(DeliveryOfferState.Pending, scheduler.Query(ids[1], id, sender).State);
             Assert.Empty(console.Text);
             Assert.Equal(0, console.Submits);
             console.Width = 1000;
             await screens.RefreshAsync(id);
             Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
-            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State));
+            Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(ids[1], id, sender).State);
+            Assert.Equal(DeliveryOfferState.Refused, scheduler.Query(ids[0], id, sender).State);
             return;
         }
         var safe = beforeEnter is "" or "aged" or "top" or "urgent-working" or "urgent-working-race";
@@ -107,21 +110,21 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
-        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong;
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
         public int Submits;
         public Action? AfterPaste;
-        public Action? BeforeInject;
+        public Action? BeforeInject, AfterInject;
         bool pasted;
         bool working;
         string[] Rows()
         {
             var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
             var columns = Width - 4;
-            var lines = shown.Length == 0 ? new[] { "" } : Enumerable.Range(0, (shown.Length + columns - 1) / columns)
-                .Select(i => shown.Substring(i * columns, Math.Min(columns, shown.Length - i * columns))).ToArray();
+            var lines = shown.Split('\n').SelectMany(part => part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
+                .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
                 working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
@@ -166,12 +169,15 @@ public sealed partial class DeliveryLaneSchedulerTests
                     {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
                         return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
                     Submits++;
+                    // The Enter went but Copilot kept the text and recorded nothing (SRE incident, Dec 6 14:23).
+                    if (SwallowEnter) { SwallowEnter = false; continue; }
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
                             ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;
                     Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }
+            AfterInject?.Invoke();
             return Task.FromResult(evidence.Apply(new(InjectionStatus.Typed, "")));
         }
         public string? Active() => null;

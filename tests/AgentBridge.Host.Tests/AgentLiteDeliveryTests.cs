@@ -32,6 +32,8 @@ public sealed class AgentLiteDeliveryTests
     }
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Req = "22222222-2222-2222-2222-222222222222";
     static readonly string[] EmptyBox = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"];
+    // What a screen read sees for EmptyBox: the same empty composer, roomy enough for any ReplyText-sized send (#5876 reads it at send time).
+    static readonly string[] RoomyEmptyBox = [EmptyBox[0], .. ComposerOf(204, 89)];
 
     // Synthetic isolation keeps delivery-mechanism tests separate from production launch-record admission.
     sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector, ILiteLaunches
@@ -69,6 +71,7 @@ public sealed class AgentLiteDeliveryTests
         int reads;
         public readonly List<ReplyRequest> Typed = []; public readonly List<string> Log = [];
         public ReplyRequest? LastReply;
+        public int? ComposerBudget; public string[]? ComposerScreen;
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
@@ -136,6 +139,7 @@ public sealed class AgentLiteDeliveryTests
             OnReply?.Invoke();
             OnWait?.Invoke(request.Text!);
             if (request.StillCurrent?.Invoke() == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale, "changed") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
+            if (ComposerBudget is { } budget && request.LimitHandoff?.Invoke(budget) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "too large") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
@@ -151,7 +155,7 @@ public sealed class AgentLiteDeliveryTests
         {
             OnReadScreen?.Invoke();
             if (Interlocked.Increment(ref reads) == 2) { ReplyScreenRead.TrySetResult(); }
-            return Task.FromResult(new ConsoleScreen(Rows, null));
+            return Task.FromResult(new ConsoleScreen(ComposerScreen ?? (Rows == EmptyBox ? RoomyEmptyBox : Rows), null));
         }
     }
     static VerifiedEnvelope Envelope(string text, string request = Req, string target = Target, string sender = "SENDER", string session = "sess-9")
@@ -334,7 +338,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(lane.HasPending(Target));
     }
 
-    static string[] BackgroundScreen(string footer) => [new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
+    // Rows above keep the viewport realistic: a lane send reads the composer budget from the screen's height (#5876).
+    static string[] BackgroundScreen(string footer) => [.. Enumerable.Repeat("", 40), new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
 
     [Theory]
     [InlineData(1, 0, "Waiting for background agents")]
@@ -1066,15 +1071,16 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task With_the_lane_flag_on_a_Claude_send_stays_on_the_legacy_path_and_never_touches_the_lane()
+    public async Task With_the_lane_flag_on_a_Claude_send_waits_when_its_composer_is_unknown()
     {
         var f = new Fixture { Agent = AgentKind.Claude }; f.Launch(LaunchProtocol.Ask);
-        using var lane = Composition(f);
+        using var lane = Composition(f, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
-        // The legacy path read the composer (the fixture's box is Copilot's layout, so it is not empty to Claude); the lane was never asked.
-        Assert.Equal(LiteCodes.ComposerNotEmpty, result.Code);
-        Assert.Null(result.Outcome);
-        Assert.False(lane.HasPending(Target));
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.True(lane.HasPending(Target));
+        Assert.Empty(f.Typed);
     }
 
     [Fact]
@@ -1215,16 +1221,14 @@ public sealed class AgentLiteDeliveryTests
     [Fact]
     public async Task With_the_lane_flag_on_a_replay_query_to_a_Claude_target_types_nothing()
     {
-        // A query is never a send: with the flag on a Claude target has no lane (it keeps the legacy typing path), so a replay is refused as main does.
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
         var deliver = f.Build(composition: lane);
-        Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
-        Assert.Single(f.Typed);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
         var replay = await ((ILiteReplayQuery)deliver).QueryAsync(Envelope("hi"), "hi", default);
-        Assert.Equal(LiteReceiver.Replay, replay.Code);
+        Assert.Equal(LiteKind.Pending, replay.Outcome);
         Assert.False(replay.Typed);
-        Assert.Single(f.Typed);
+        Assert.Empty(f.Typed);
     }
 
     [Fact]
@@ -1297,9 +1301,10 @@ public sealed class AgentLiteDeliveryTests
                 if (FailWrite) { throw new IOException("full"); }
                 Disk.Add(bytes);
             }, f.Log.Add, replay);
-            Lane = new(Journal, new DeliveryGate(), _ => (f.Status == SessionStatus.Idle, f.Rows == EmptyBox),
+            Lane = new(Journal, new DeliveryGate(), _ => SubmitGuard.Read(f.Get(Target)!, f.Rows),
                 (_, _, _) => throw new InvalidOperationException("legacy dispatch"), n => f.Log.Add(n.Reason), f.Clock)
             {
+                Adapter = _ => f.Agent,
                 BatchDispatch = true,
                 Dispatch = (request, _) =>
                 {
@@ -1315,6 +1320,57 @@ public sealed class AgentLiteDeliveryTests
         public IEnumerable<DeliveryJournalRecord> Records => Disk.Select(bytes =>
             System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!);
         public void Dispose() => Journal.Dispose();
+    }
+
+    static string[] ComposerOf(int width, int height) => [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
+        "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]];
+
+    // #5876 review: the sender kept its first "pending" after the lane refused the head, and a cached size missed a target never read
+    // before. The first oversize send to a cold target reads the composer and is refused at once with the code; nothing is queued or typed.
+    [Fact]
+    public async Task The_first_oversize_send_to_a_cold_target_is_refused_tooLargeToVerify_at_send_time()
+    {
+        var f = new Fixture { ComposerBudget = 600, ComposerScreen = ComposerOf(64, 13) }; f.Launch(LaunchProtocol.Ask);
+        var reads = 0; f.OnReadScreen = () => reads++;
+        using var r = new LaneRig(f);
+        var big = new string('x', 2000);
+        var refused = await r.Send(big);
+        Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
+        Assert.Equal(1, reads);
+        Assert.DoesNotContain(r.Records, record => record.Header.Id == Req && record.State == "enqueued");
+        Assert.Equal("tooLargeToVerify", (await r.Send(big)).Code);
+        Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+    }
+
+    // A window that shrank since the last delivery is read afresh and refuses at send time; one widened again delivers, never refused from an old size.
+    [Fact]
+    public async Task A_shrunk_window_refuses_an_oversize_send_at_send_time_and_a_widened_one_delivers_it()
+    {
+        const string shrunk = "33333333-3333-3333-3333-333333333333", wide = "44444444-4444-4444-4444-444444444444";
+        var f = new Fixture { ComposerBudget = 4000, ComposerScreen = ComposerOf(204, 23) }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        var big = new string('x', 2000);
+        Assert.Equal(LiteKind.Pending, (await r.Send("hi")).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        (f.ComposerBudget, f.ComposerScreen) = (600, ComposerOf(64, 13));
+        var refused = await r.Send(big, shrunk);
+        Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
+        Assert.DoesNotContain(r.Records, record => record.Header.Id == shrunk && record.State == "enqueued");
+        (f.ComposerBudget, f.ComposerScreen) = (4000, ComposerOf(204, 23));
+        Assert.Equal(LiteKind.Pending, (await r.Send(big, wide)).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        Assert.EndsWith("] " + big, f.Typed[^1].Text);
+    }
+
+    // An unreadable composer is not proof the text is too large: the send stays pending, as a zero budget waits in the lane.
+    [Fact]
+    public async Task An_unreadable_composer_never_refuses_a_send_at_send_time()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        f.OnReadScreen = () => throw new IOException("unreadable");
+        using var r = new LaneRig(f);
+        Assert.Equal(LiteKind.Pending, (await r.Send(new string('x', 2000))).Outcome);
     }
 
     [Fact]
@@ -1342,10 +1398,14 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
     }
 
-    [Fact]
-    public async Task A_busy_relay_offer_is_pending_and_idle_dispatch_preserves_fifo_and_verified_sender()
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_busy_relay_offer_is_pending_and_idle_dispatch_preserves_fifo_and_verified_sender(AgentKind agent)
     {
-        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : agent == AgentKind.Codex ? CodexBox : EmptyBox,
+            Status = SessionStatus.Working, BusyQueue = true }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
         Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
         Assert.Equal(LiteKind.Pending, (await r.Send("second", "33333333-3333-3333-3333-333333333333")).Outcome);
@@ -1965,31 +2025,25 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true, Stage = stage, Outcome = outcome }; f.Launch(LaunchProtocol.Ask);
         return f;
     }
-    // Option 2 (owner decision on #3866, #3828 design "Busy sends to Claude"): with laneDelivery on, a Claude target keeps the legacy
-    // busy-queue typing path while claudeBusyQueue is on; Copilot stays on the lane; nothing changes with the flag off.
-    [Fact]
-    public async Task With_the_lane_on_and_the_flag_on_a_busy_claude_is_typed_on_the_legacy_path_and_the_lane_never_sees_it()
+    static readonly string[] CodexBox = ["\u203A Ask Codex to do anything", "", "  ? for shortcuts"];
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_lane_holds_Claude_until_idle_regardless_of_the_legacy_busy_queue_switch(bool busyQueue)
     {
-        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; f.Launch(LaunchProtocol.Ask);
-        using var r = new LaneRig(f);
-        Assert.Equal(new LiteDelivery(true, null), await r.Send());
-        Assert.False(Assert.Single(f.Typed).RequireIdle);
-        Assert.Empty(r.Records);
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = busyQueue }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, realScreens: true);
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        f.Status = SessionStatus.Idle; await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.True(Assert.Single(f.Typed).RequireIdle);
+        Assert.True(f.Typed[0].RequireEmptyBox);
     }
     [Fact]
-    public async Task With_the_lane_on_and_the_flag_off_a_claude_is_still_refused_not_a_reply_target_with_no_keys()
-    {
-        foreach (var status in new[] { SessionStatus.Idle, SessionStatus.Working })
-        {
-            var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = status }; f.Launch(LaunchProtocol.Ask);
-            using var r = new LaneRig(f);
-            Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await r.Send());
-            Assert.Empty(f.Typed);
-            Assert.Empty(r.Records);
-        }
-    }
-    [Fact]
-    public async Task With_the_lane_on_the_flag_does_not_move_a_copilot_off_the_lane_and_a_claude_keeps_every_legacy_guard()
+    public async Task The_lane_holds_a_Claude_draft_and_refuses_a_question_before_keys()
     {
         var copilot = new Fixture { Status = SessionStatus.Working, BusyQueue = true }; copilot.Launch(LaunchProtocol.Ask);
         using var c = new LaneRig(copilot);
@@ -1997,21 +2051,25 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(copilot.Typed);
         var draft = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> /clear", .. ClaudeBox.Skip(2)], Status = SessionStatus.Working, BusyQueue = true }; draft.Launch(LaunchProtocol.Ask);
         using var d = new LaneRig(draft);
-        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await d.Send());
+        Assert.Equal(LiteKind.Pending, (await d.Send()).Outcome);
+        draft.Status = SessionStatus.Idle;
+        Assert.Equal(LaneResult.Waiting, await d.Lane.DeliverNextAsync(Target));
         var asking = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true, Asking = true }; asking.Launch(LaunchProtocol.Ask);
         using var q = new LaneRig(asking);
         Assert.Equal(new LiteDelivery(false, "busy"), await q.Send());
         Assert.Empty(draft.Typed.Concat(asking.Typed));
     }
     [Fact]
-    public async Task With_the_lane_on_a_claude_is_typed_the_same_words_as_without_it()
+    public async Task A_Claude_lane_send_keeps_the_escaped_words_and_verified_attribution()
     {
         const string words = "ｆｉｌｅ check"; // fullwidth letters, which the lane's journal normalisation would fold
         var plain = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; plain.Launch(LaunchProtocol.Ask);
         Assert.True((await Send(plain, words)).Typed);
         var lane = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; lane.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(lane);
-        Assert.True((await r.Send(words)).Typed);
+        Assert.Equal(LiteKind.Pending, (await r.Send(words)).Outcome);
+        lane.Status = SessionStatus.Idle;
+        await r.Lane.DeliverNextAsync(Target);
         Assert.Equal(Assert.Single(plain.Typed).Text, Assert.Single(lane.Typed).Text);
     }
     [Fact]
@@ -2176,12 +2234,13 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
     }
     [Fact]
-    public async Task A_claude_session_is_not_offered_to_the_lane_whose_handoff_is_copilots_alone()
+    public async Task An_idle_Claude_session_uses_the_lane_handoff_once()
     {
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
-        Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await r.Send());
-        Assert.Empty(f.Typed);
+        Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
     }
     [Fact]
     public async Task An_unknown_session_is_refused_with_nothing_typed()

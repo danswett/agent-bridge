@@ -32,7 +32,7 @@ public sealed class LiteDeliver(
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
-    // The host's lane (S4): flag-gated, Copilot targets only. Unset or off, delivery is the legacy idle-typing path.
+    // Unset or off, delivery keeps the legacy path.
     internal LaneComposition? Composition { get; init; }
     // The pump that drains Composition; held so S6 can stop it. Nothing else reads it.
     internal DeliveryDispatchPump? Pump { get; init; }
@@ -87,10 +87,9 @@ public sealed class LiteDeliver(
             if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.GetForDelivery(id); }
         }
         if (Lane is null) { Resolve(); }
-        // The host lane (S4) carries Copilot targets only, and only while the flag is on; a Claude send, or flag off, stays on the legacy idle-typing path.
         // A refused journal fails closed here, never to legacy typing.
         var lane = Lane;
-        if (lane is null && Composition is { } composition && (session is null || session.Agent == AgentKind.Copilot))
+        if (lane is null && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
         {
             var resolved = composition.Resolve();
             if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
@@ -98,14 +97,14 @@ public sealed class LiteDeliver(
             if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
             lane = resolved.Scheduler;
         }
-        // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
+        // A query is never a send: without a lane a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, int? budget = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -146,7 +145,7 @@ public sealed class LiteDeliver(
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
-        if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
+        if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
         if (stillAllowed is { } listed && FleetFence?.Invoke(id, body.Principal.Machine) is { } fleet) { stillAllowed = () => listed() || fleet(); }
@@ -154,14 +153,11 @@ public sealed class LiteDeliver(
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
-        var busyQueue = session.Agent == AgentKind.Claude && BusyQueueOn();
-        // Copilot and Claude only; Codex and unknown stay refused. The lane's handoff is Copilot's alone (the replier refuses it for Claude).
-        if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude) || session.ProcessId is not { } pid || lane is not null && session.Agent != AgentKind.Copilot && !busyQueue)
+        var busyQueue = lane is null && session.Agent == AgentKind.Claude && BusyQueueOn();
+        if (!SubmitGuard.Supports(session.Agent) || session.ProcessId is not { } pid ||
+            lane is null && session.Agent == AgentKind.Codex)
         { return Refused(LiteCodes.NotReplyTarget); }
-        // Owner option 2 (#3866): with laneDelivery on, a Claude keeps this legacy busy-queue typing path, with its own legacy text, guards and replier;
-        // only Copilot goes through the lane. Without claudeBusyQueue a Claude stays refused with the lane on, as before.
-        if (lane is not null && session.Agent == AgentKind.Claude) { safe = Escape(text); }
-        if (lane is not null && session.Agent == AgentKind.Copilot)
+        if (lane is not null)
         {
             if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
             { return Refused(LiteCodes.NotReplyTarget); }
@@ -172,11 +168,15 @@ public sealed class LiteDeliver(
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
-                source.GetForDelivery(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
+                source.GetForDelivery(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&
+                (incarnation is null || source.ProcessOf(id) == incarnation) &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
+            // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (0) never does. Offer rechecks every fence after this await.
+            var budget = await ComposerBudgetAsync(pid, ct);
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
@@ -419,6 +419,13 @@ public sealed class LiteDeliver(
             return read.Readings(session);
         }
         catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
+    }
+
+    // The readable composer budget as the lane's handoff sizes it (CopilotInputBoxReader.Budget); 0 when the box cannot be read now.
+    async Task<int> ComposerBudgetAsync(int pid, CancellationToken ct)
+    {
+        try { return (await injector.ReadScreenAsync(pid, ct)).Rows is { } rows && SubmitGuard.ReadCopilot(rows).Box is { } box ? CopilotInputBoxReader.Budget(box) : 0; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return 0; }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.

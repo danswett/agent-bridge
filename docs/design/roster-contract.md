@@ -408,6 +408,15 @@ Pages preserve snapshot/content/project/usage/credential fences; revocation and
 account change invalidate projections/cursors immediately. Ended sessions leave
 live indices promptly, retaining only T tombstones; idle rows remain discoverable.
 
+The current name-index cut keeps host-local reverse keys with committed name writes,
+and probes only matching session IDs for liveness. Saved labels remain available
+for same-session resume but a removed session is not a live match. Immutable roster
+collections reuse their name index; replacement collections rebuild it, and mutable
+custom collections are never cached. Native list-page assembly indexes names as rows
+are accepted, preserving duplicate candidates and existing completeness/content gates.
+This removes subsequent name scans, not the legacy CLI's full list-page read; it
+does not add name-based send authority or implement cut 12b's delivery re-fence.
+
 Latest [18:46 PT requirement][single-authority] is stricter than the issue body's
 initial <1-second list target: **p95 <300 ms is a failing acceptance gate** for
 indexed lookup, aggregate, each <=60,000-byte page, and full `Get-FleetList`
