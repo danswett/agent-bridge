@@ -35,6 +35,10 @@ public static partial class LiteAgentSend
         var session = Field(data, "session");
         var text = Field(data, "text");
         var priority = DeliveryPriorityRequest.Read(data);
+        string? request = null;
+        if (data.TryGetProperty("request", out var id) &&
+            (id.ValueKind != JsonValueKind.String || !AgentLiteSender.ValidRequest(request = id.GetString())))
+        { throw new ArgumentException("refused: badRequest: request must be a nonempty lowercase UUID in D format"); }
         // Each agent.send is a new sealed envelope (signed lifetime at most two minutes), so a tool that retries a busy send over
         // minutes may pass the time of its FIRST request and keep it on every retry (#4435). Optional, additive, and only for ordering
         // and display: Unix seconds, at most two minutes ahead and a day old, else ignored (the send goes as if none was given).
@@ -75,7 +79,7 @@ public static partial class LiteAgentSend
             throw new ArgumentException("refused: badSessionId: expectsReply needs the addressee's full sessionId for this session; nothing was sent");
         }
         if (expects && replies is null) { throw new InvalidOperationException("refused: replyUnavailable: this host keeps no reply markers; nothing was sent"); }
-        // This local attempt id is not the relay request id, which the sender creates later.
+        // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
         bool written;
@@ -93,7 +97,7 @@ public static partial class LiteAgentSend
             }
         }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -104,11 +108,11 @@ public static partial class LiteAgentSend
         // before the terminal audit so its failure cannot keep one. The reply carries the id exactly while the marker remains.
         // Any receiver refusal may follow typed keys (a delivery fault, a MayHaveBeenSent refusal reported as busy), so it keeps
         // the marker and reads unconfirmed: never resend. Marker expiry is a follow-up; until then busy refusals leave markers.
-        if (correlation is { } id)
+        if (correlation is { } marker)
         {
             if (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused, NothingSent: true })
             {
-                try { if (replies!.NotSent(id)) { correlation = null; } }
+                try { if (replies!.NotSent(marker)) { correlation = null; } }
                 catch (Exception) { }
             }
             else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
@@ -144,5 +148,5 @@ public static partial class LiteAgentSend
 public sealed class LiteOffSender : ILiteSender
 {
     public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
-        Task.FromResult(new LiteOutcome(LiteKind.Off, null, ""));
+        Task.FromResult(new LiteOutcome(LiteKind.Off, null, AgentLiteSender.ValidRequest(input.Request) ? input.Request! : ""));
 }
