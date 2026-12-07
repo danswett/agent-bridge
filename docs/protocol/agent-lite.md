@@ -112,13 +112,14 @@ means `unconfirmed`, not a second typing attempt. No native Ctrl+Q is authorized
 `agent-bridge-host send --machine <device-id> --session <node-id> --text <text> --urgent --reason <text>` uses the caller's `AGENT_BRIDGE_TOKEN`; normal sends omit both urgent flags. The pipe's `agent.send` and authenticated host-channel request carry `priority` (`normal|urgent`) and `reason`. The receiver validates after envelope verification: channel-authenticated fields request priority, never grant it. The signed principal selects the capability; urgent reasons must be nonblank and at most 256 characters. At the receiving machine, a person runs `agent-bridge-host grants priority issue <principal> <hourly:1-3> <minutes:1-1440> [--profile <name>]` and types the displayed digest in an unredirected console; `grants priority revoke <id>` uses the same confirmation. The principal is exactly `<sender-device-id>/<sender-session-id>` (or the authenticated script principal). Both mutations use the grants person/desktop ancestry guard, refuse credentialed callers, and act on the running host's own priority journal, bound to its account, device and profile. No independent writer or launch grant is created. The journal audits issuance, revocation, requests, consumption and demotion. Limits are at most three urgent sends per rolling hour and 24 hours of capability life; existing overlapping-capability and final-dispatch checks still apply.
 Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation. With lane delivery enabled for Copilot, Claude or Codex, admitted urgent uses the fenced empty-composer Enter steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt. Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success. Exit codes follow the [product send command contract](#product-send-command-partial-urgent-slice) above. This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
 
-### Queueable relay adapter (Phase 1 wired, default off)
+### Queueable relay adapter (Phase 1 wired, on for fresh installs)
 
 The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
 `DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
 `Program` supplies the shared delivery gate to `LiteComposition`, which creates
 one composition, pump and notice sink, with shutdown wiring for that host run.
-`agentMessaging.laneDelivery` is **default off**; enabling is a separate owner act.
+`agentMessaging.laneDelivery` is **off by default in code**; a fresh install turns it on
+([host-config.md](../host-config.md), #5883), and an upgrade keeps its stored value.
 The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
 an unreadable setting leaves it off. An enabled lane whose journal cannot open
 refuses the send, never falls back to legacy typing.
@@ -356,12 +357,21 @@ sender-status propagation/reconnect handling, and Fleet's wait are separate rema
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
-   mode off. A machine offline at the kill learns it at its next lite send, so run the kill there as well.
+   mode off. A machine offline at the kill learns it at its next lite exchange, including a message received
+   while already off: the trusted peer's higher epoch is saved before the mode check or envelope processing.
+   A lower epoch never re-enables it. Untrusted peers' epochs are ignored and logged, even while off.
 3. One machine only: set `agentMessaging.remote` (or `agentMessaging.scope`) to `off`; it holds from the next message, and the
    default never overrides an explicit `"off"` in either key.
 4. Turning back on takes a person at that machine setting `agentMessaging.remote` to `own-account`. Nothing remote
    can, and after a recorded kill removing the key (`config unset`) does not either, nor does `agentMessaging.scope`
    (even `same-person`): that explicit `remote` value is the only thing that does.
+
+Verification while on is the receiver's acceptance boundary. A kill before that boundary refuses `off`;
+an accepted delivery may finish and acknowledge `delivered` after the flip. A sender still waiting when
+its mode turns off returns `unconfirmed` with reason `mode switched off`, including when the acknowledgement
+itself carries the newer kill epoch. The next sender call returns `off` without opening a channel.
+An off receiver may acknowledge a refusal before verifying a request id; that still reports `refused: off`,
+not an unreadable acknowledgement, unless its epoch first switches the sender off.
 
 **Roll back at once** on any one of: more than 1 percent of messages late or lost; p99 delivery over 250 ms for
 10 minutes; the relay down for more than 2 minutes; or any message delivered to the wrong session. Then tell the

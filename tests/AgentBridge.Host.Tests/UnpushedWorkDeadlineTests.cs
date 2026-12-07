@@ -1,0 +1,205 @@
+using System.Diagnostics;
+using AgentBridge.Host;
+using Xunit;
+
+public sealed class UnpushedWorkDeadlineTests
+{
+    sealed class GitProcess : UnpushedWork.IGitProcess
+    {
+        public Task<string> Output { get; init; } = Task.FromResult("");
+        public Task<string> Error { get; init; } = Task.FromResult("");
+        public Task Exited { get; init; } = Task.CompletedTask;
+        public int ExitCode { get; init; }
+        public bool Killed { get; private set; }
+        public bool Disposed { get; private set; }
+        public void Kill() => Killed = true;
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public void A_spent_deadline_refuses_before_starting_git()
+    {
+        var expired = false;
+        Assert.True(UnpushedWork.Pending("fixture", null, TimeSpan.Zero, () => expired = true,
+            startGit: _ => throw new Xunit.Sdk.XunitException("git must not start")));
+        Assert.True(expired);
+    }
+
+    [Fact]
+    public void An_overdue_finite_budget_is_not_the_infinite_wait_sentinel()
+    {
+        Assert.False(UnpushedWork.WaitForGit(Task.CompletedTask, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(5001)));
+        Assert.True(UnpushedWork.WaitForGit(Task.CompletedTask, Timeout.InfiniteTimeSpan, TimeSpan.FromMilliseconds(5001)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_git_descendant_holding_either_pipe_is_refused_at_the_deadline(bool holdsError)
+    {
+        var held = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var git = new GitProcess
+        {
+            Output = holdsError ? Task.FromResult("") : held.Task,
+            Error = holdsError ? held.Task : Task.FromResult(""),
+        };
+        try { AssertExpired(git); }
+        finally { held.SetResult(""); }
+    }
+
+    [Fact]
+    public void A_git_still_running_at_the_deadline_is_killed_and_disposed()
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var git = new GitProcess { Exited = held.Task };
+        try { AssertExpired(git); }
+        finally { held.SetResult(); }
+    }
+
+    static void AssertExpired(GitProcess git)
+    {
+        var expired = false;
+        Assert.True(UnpushedWork.Pending("fixture", null, TimeSpan.FromMilliseconds(10), () => expired = true,
+            startGit: _ => git, elapsed: () => TimeSpan.Zero));
+        Assert.True(expired);
+        Assert.True(git.Killed);
+        Assert.True(git.Disposed);
+    }
+
+    [Fact]
+    public void Completed_git_tasks_return_clean_without_reporting_a_deadline()
+    {
+        var processes = new List<GitProcess>();
+        Assert.False(UnpushedWork.Pending("fixture", null, TimeSpan.FromMilliseconds(10),
+            deadlineExpired: () => throw new Xunit.Sdk.XunitException("completed git must not expire"),
+            startGit: info =>
+            {
+                var git = new GitProcess { Output = Task.FromResult(info.ArgumentList.Contains("rev-list") ? "0" : "") };
+                processes.Add(git);
+                return git;
+            }, elapsed: () => TimeSpan.Zero));
+        Assert.Equal(4, processes.Count);
+        Assert.All(processes, git => { Assert.False(git.Killed); Assert.True(git.Disposed); });
+    }
+
+    [Fact]
+    public void Every_git_call_spends_the_same_overall_budget()
+    {
+        var elapsed = TimeSpan.Zero;
+        var calls = 0;
+        var expired = false;
+        var processes = new List<GitProcess>();
+        Assert.True(UnpushedWork.Pending("fixture", null, deadlineExpired: () => expired = true,
+            startGit: _ =>
+            {
+                calls++;
+                elapsed += TimeSpan.FromSeconds(3);
+                var git = new GitProcess();
+                processes.Add(git);
+                return git;
+            }, elapsed: () => elapsed));
+        Assert.Equal(2, calls);
+        Assert.True(expired);
+        Assert.False(processes[0].Killed);
+        Assert.True(processes[1].Killed);
+        Assert.All(processes, git => Assert.True(git.Disposed));
+    }
+
+    [Fact]
+    public void An_infinite_budget_allows_all_git_calls_after_the_normal_deadline()
+    {
+        var calls = 0;
+        Assert.False(UnpushedWork.Pending("fixture", null, Timeout.InfiniteTimeSpan,
+            deadlineExpired: () => throw new Xunit.Sdk.XunitException("no deadline"),
+            startGit: info =>
+            {
+                calls++;
+                return new GitProcess { Output = Task.FromResult(info.ArgumentList.Contains("rev-list") ? "0" : "") };
+            }, elapsed: () => TimeSpan.FromHours(1)));
+        Assert.Equal(4, calls);
+    }
+
+    [Fact]
+    public void A_failed_git_exit_is_pending_without_reporting_a_deadline()
+    {
+        var git = new GitProcess { ExitCode = 1 };
+        Assert.True(UnpushedWork.Pending("fixture", null,
+            deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
+            startGit: _ => git, elapsed: () => TimeSpan.Zero));
+        Assert.False(git.Killed);
+        Assert.True(git.Disposed);
+    }
+
+    [Fact]
+    public void A_failed_pipe_is_pending_and_cleans_up_git()
+    {
+        var git = new GitProcess { Error = Task.FromException<string>(new IOException("failed pipe")) };
+        Assert.True(UnpushedWork.Pending("fixture", null,
+            deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
+            startGit: _ => git, elapsed: () => TimeSpan.Zero));
+        Assert.True(git.Killed);
+        Assert.True(git.Disposed);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task The_git_deadline_does_not_wait_for_a_busy_thread_pool()
+    {
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        start.ArgumentList.Add(typeof(AgentBridge.Host.Tests.Program).Assembly.Location);
+        start.ArgumentList.Add("unpushed-work-deadline-child");
+        using var child = Process.Start(start)!;
+        try
+        {
+            var error = child.StandardError.ReadToEndAsync();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.True(child.ExitCode == 0, await error);
+        }
+        finally
+        {
+            if (!child.HasExited) { child.Kill(entireProcessTree: true); }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    public static int WithBusyThreadPool()
+    {
+        if (!ThreadPool.SetMinThreads(1, 1) || !ThreadPool.SetMaxThreads(1, 1)) { return 1; }
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var finished = new ManualResetEventSlim();
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            entered.Set();
+            try { release.Wait(); }
+            finally { finished.Set(); }
+        });
+        try
+        {
+            if (!entered.Wait(TimeSpan.FromSeconds(5))) { return 1; }
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var git = new GitProcess { Exited = held.Task };
+            var expired = false;
+            try
+            {
+                // Exercise the synchronous finite wait with the only pool worker held; no real git or timer races.
+                Assert.True(UnpushedWork.Pending("fixture", null, TimeSpan.FromMilliseconds(10), () => expired = true,
+                    startGit: _ => git, elapsed: () => TimeSpan.Zero));
+                Assert.True(expired);
+                Assert.True(git.Killed);
+                Assert.True(git.Disposed);
+            }
+            finally { held.SetResult(); }
+            return finished.IsSet ? 1 : 0;
+        }
+        finally
+        {
+            release.Set();
+            if (!finished.Wait(TimeSpan.FromSeconds(5))) { throw new TimeoutException("The child worker did not stop."); }
+        }
+    }
+}
