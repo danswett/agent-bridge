@@ -4,7 +4,8 @@ Status: proposed, design only (R8b, Nov 23, 2026 PT). No code, workflow, Worker 
 deployment is made or authorized by this document. Sensitive: update trust and the release path; two
 independent model families through Quality.
 
-The current-state sections below describe the Nov 23 proposal baseline, not a deployment report.
+This entire document, including its options and rollout plan, records the Nov 23 proposal baseline.
+It is not a report of current source, deployment or remaining implementation work.
 
 Tracking: the owner's ask, "we should be able to update the CDN immediately on a new release", under
 [#2225](https://github.com/danswett/agent-bridge/issues/2225) (releases and updates); the relay is
