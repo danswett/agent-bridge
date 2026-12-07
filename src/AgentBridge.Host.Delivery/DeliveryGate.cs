@@ -327,13 +327,14 @@ public sealed class DeliveryGate
 
     // #5968: the doorbell's non-blocking take of the one typing slot; false while anyone types, a departure is preparing,
     // or a stop is preparing or holds its lease (a doorbell may run outside delivery admission, so the stop must fence it here).
+    // #5979: also false while a failed injector's worker may still be sending keys, or the journal is uncertain.
     public bool TryTypeNow()
     {
         if (!typing.Wait(0)) { return false; }
         lock (state)
         {
             Expire();
-            if (exclusion is not null || stopping is not null) { typing.Release(); return false; }
+            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
             isTyping = true;
         }
         return true;

@@ -21,7 +21,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     Action? onMode;
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing;
+    long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -38,7 +38,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     sealed class FakeComposer : IDoorbellComposer
     {
         public readonly List<string> Typed = [];
-        public Action? OnType; // after the ring record, before the fence at paste
+        public Action? OnType, OnPaste; // OnType: after the ring record, before the fence at paste; OnPaste: after paste, before the Enter fence
         public bool Holding, RefuseEnter; // Holding: its own pasted line sits in the composer, so a fresh read is not empty
         public string? Foreign; // someone else's draft: as the real composer, Enter is never pressed unless the line is only its own
         public int Prefixed;
@@ -48,6 +48,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             if (!paste()) { return DoorbellKeys.NotTyped; }
             Holding = true;
             Typed.Add(text);
+            OnPaste?.Invoke();
             if (RefuseEnter || Foreign is not null || !enter()) { return DoorbellKeys.Interrupted; }
             Holding = false;
             return DoorbellKeys.Submitted;
@@ -83,6 +84,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
             Adapter = _ => agent,
+            TargetFailure = _ => failure,
             Mailbox = mail,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
@@ -424,5 +426,51 @@ public sealed class MailboxDeliveryTests : IDisposable
         }
         Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
         Assert.Equal(1, composer.Prefixed);
+    }
+
+    // #5979 P1: a failed injector's worker may still be sending keys once it lets go of the typing slot, so the doorbell's own-prefix
+    // Enter waits until that worker is proven gone, and never runs while the shared gate's journal is uncertain.
+    [Fact]
+    public async Task No_own_prefix_enter_is_pressed_while_a_failed_injector_worker_may_still_type_or_the_journal_is_uncertain()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        composer.Foreign = null;
+        var worker = new TaskCompletionSource();
+        rig.Gate.MarkWorkerUncertain(worker.Task);
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(0, composer.Prefixed);
+        worker.SetResult();
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
+        rig.Gate.MarkJournalUncertain();
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
+    }
+
+    // #5979: the Enter fence itself, failing after the doorbell's own paste, refuses Enter and parks the ring.
+    [Theory]
+    [InlineData("cancelled")]
+    [InlineData("worker")]
+    [InlineData("target")]
+    public async Task A_fence_that_fails_after_the_doorbells_own_paste_refuses_enter_and_parks_the_ring(string cause)
+    {
+        var rig = Open();
+        Offer(rig);
+        using var cancel = new CancellationTokenSource();
+        composer.OnPaste = () =>
+        {
+            if (cause == "cancelled") { cancel.Cancel(); }
+            else if (cause == "worker") { rig.Gate.MarkWorkerUncertain(new TaskCompletionSource().Task); }
+            else { failure = "target-ended"; }
+        };
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S, cancel.Token));
+        Assert.Single(composer.Typed);
+        Assert.True(composer.Holding);
+        failure = null;
+        Parked(rig);
+        Assert.Contains(S, rig.Lane.PendingTargets());
     }
 }
