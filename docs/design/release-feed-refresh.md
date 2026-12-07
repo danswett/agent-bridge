@@ -4,6 +4,8 @@ Status: proposed, design only (R8b, Nov 23, 2026 PT). No code, workflow, Worker 
 deployment is made or authorized by this document. Sensitive: update trust and the release path; two
 independent model families through Quality.
 
+The current-state sections below describe the Nov 23 proposal baseline, not a deployment report.
+
 Tracking: the owner's ask, "we should be able to update the CDN immediately on a new release", under
 [#2225](https://github.com/danswett/agent-bridge/issues/2225) (releases and updates); the relay is
 [#927](https://github.com/danswett/agent-bridge/issues/927). Related: the halt policy's relay renewal,
@@ -73,8 +75,12 @@ at the edge and then checks that the relay serves the new newest tag.
   is a Worker change, deployed by the Cloudflare session, and the claim that a purge clears a Cache API entry
   under a zone-host key is **not yet proven**: one live check by that session settles it.
 - The publisher (the release train, and `ci.yml`'s publish job while it exists) runs the step last: purge
-  `releases?per_page=10&page=1` and any other size a client pins; poll the relay until its newest release is
-  the one just published, within a bounded wait (about a minute), and **fail the run loudly** if it is not.
+  the exact canonical cache-key URLs, including
+  `https://releases.slipgates.com/repos/danswett/agent-bridge/releases?per_page=10&page=1` and every other
+  size/page a client pins. The scheme, host, path and normalized `per_page`/`page` query string must match
+  the Worker's key byte for byte. Poll until the newest release's `id` and `tag_name` match the publication
+  just completed, within a bounded wait (about a minute), and **fail the run loudly** if they do not.
+  A later publication's different release is not success for this run.
   A failed refresh never unpublishes a release.
 - The next request after the purge makes the Worker fetch from GitHub, so the new copy is GitHub's own list
   at `Age: 0`: no new trust is placed in CI or in the relay.
@@ -104,6 +110,9 @@ does not make the relay current, so on its own it only moves the staleness.
   Worker's copy then ages up to the one-hour `Age` bound and the policy cannot renew from it. Only B (or an
   open per-IP window) helps there. The design keeps that distinction: A fixes a person's stale answer, B would
   extend the fallback's life under a GitHub outage.
+- A purge also deletes the stale-on-error copy. If the next GitHub refresh fails, that data centre returns
+  502 instead of its old list, making the halt fallback unavailable there until a refresh succeeds.
+  Polling and failing loudly expose this window; they do not restore the deleted copy.
 - Every client bound above is unchanged by A. A halt can still hide for up to the relay grace on a
   compromised or stale relay, as the owner accepted on Nov 22 (#3778); a purge never lengthens that.
 
@@ -112,7 +121,9 @@ does not make the relay current, so on its own it only moves the staleness.
 1. Cloudflare session: prove the purge clears an entry keyed on the zone host in every data centre (curl a
    few PoPs through `cf-cache-status` and `Age`), then redeploy the Worker with the zone-keyed cache key.
 2. A publish-time step in the train that purges, polls and fails loudly (a workflow change, delivered to
-   Quality as a patch like the others). `ci.yml`'s publish job gets the same step until it is removed.
+   Quality as a patch like the others). This plan accepts the possible 502 window after deleting the stale
+   copy; the step must report it as a failure, not claim that polling preserves availability.
+   `ci.yml`'s publish job gets the same step until it is removed.
 3. A first dry run after a real release, comparing the time to the new tag at the relay with today's.
 
 ## Risks and open questions
@@ -123,5 +134,6 @@ does not make the relay current, so on its own it only moves the staleness.
 - Whether the owner wants B at all; whether the Worker should get the optional read-only token regardless (an
   owner decision, #927).
 - A purge only helps if the release list GitHub returns already shows the new release; the publish step runs
-  after the release is published, never before.
+  after the release is published, never before. Even then GitHub may refuse the post-purge fetch, leaving no
+  stale fallback and a 502 window; this is an availability trade-off, not solved by purge-on-publish.
 - None of this changes what a person sees when GitHub and the relay both fail. That is #3553's wording work.
