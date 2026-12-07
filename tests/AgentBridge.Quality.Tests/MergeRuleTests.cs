@@ -2703,15 +2703,113 @@ public partial class MergeRuleTests
     // The pause before an old unreadable run is read once more costs nothing here.
     static MergeRuleTests() => MergeRuleCommand.UnreadableRetryAfter = TimeSpan.Zero;
 
-    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]", IReadOnlyDictionary<long, string>? jobsByRun = null)
+    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]", IReadOnlyDictionary<long, string>? jobsByRun = null, string? mainCommits = null)
     {
-        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: mainRuns, unreadableRuns: unreadable, unreadableTimes: times, planRecords: plans, annotations: annotations, jobsByRun: jobsByRun);
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: mainRuns, unreadableRuns: unreadable, unreadableTimes: times, planRecords: plans, annotations: annotations, jobsByRun: jobsByRun, mainCommits: mainCommits);
         var config = WriteConfig(recordFrom: recordFrom);
         try
         {
             var output = new StringWriter();
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, utcNow: () => MainNow);
             return (Assert.Single(github.Posted), output.ToString());
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    static string CommitHistory(params long[] runs) =>
+        JsonSerializer.Serialize(runs.Select(run => new { sha = Sha(run) }));
+
+    [Theory]
+    [InlineData("startup_failure", "success", "success")]
+    [InlineData("success", "success", "success")]
+    [InlineData("startup_failure", "failure", "failure")]
+    public void A_main_tip_without_jobs_uses_the_newest_earlier_plan_without_changing_its_verdict(string tip, string earlier, string expected)
+    {
+        var runs = MainRunsAged(MainNow, (9, "completed", tip, 1, 10), (8, "completed", earlier, 1, 30), (7, "completed", "success", 1, 60));
+
+        var (posted, output) = JudgeMain(runs, new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8, 7));
+
+        Assert.Contains($" {expected} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("Main: ci.yml run 8 (attempt 1) on c800000", output, StringComparison.Ordinal);
+        Assert.Contains($"using CI plan from commit {Sha(8)}", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Main: ci.yml run 7 ", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(9, true)]
+    [InlineData(10, false)]
+    public void Main_plan_fallback_counts_ten_commits_including_those_without_a_CI_run(int distance, bool within)
+    {
+        var runs = MainRunsAged(MainNow, (111, "completed", "startup_failure", 1, 10), (111 - distance, "completed", "success", 1, 30));
+
+        var (posted, output) = JudgeMain(runs, new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [111] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(Enumerable.Range(102, 10).Reverse().Select(id => (long)id).ToArray()));
+
+        Assert.Contains(within ? " success merge-rule " : " error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains(within ? $"using CI plan from commit {Sha(111 - distance)}" : "CI job list has no plan", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Main_plan_fallback_with_no_plan_anywhere_keeps_the_existing_error()
+    {
+        var runs = MainRunsAged(MainNow, (9, "completed", "startup_failure", 1, 10), (8, "completed", "startup_failure", 1, 30));
+        var empty = """{"total_count":0,"jobs":[]}""";
+
+        var (posted, output) = JudgeMain(runs, new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [9] = empty, [8] = empty }, mainCommits: CommitHistory(9, 8));
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("""[{"sha":"invalid"}]""")]
+    [InlineData("""[{"sha":"c800000000000000000000000000000000000000"}]""")]
+    public void Main_plan_fallback_requires_valid_history_anchored_at_the_jobless_tip(string commits)
+    {
+        var (posted, output) = JudgeMain(MainRunsAged(MainNow, (9, "completed", "startup_failure", 1, 10), (8, "completed", "success", 1, 30)),
+            new Dictionary<long, string>(), jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: commits);
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("timed_out")]
+    [InlineData("mystery")]
+    [InlineData(null)]
+    public void Main_plan_fallback_does_not_hide_other_failed_or_unknown_jobless_conclusions(string? conclusion)
+    {
+        var (posted, output) = JudgeMain(MainRunsAged(MainNow, (9, "completed", conclusion, 1, 10), (8, "completed", "success", 1, 30)),
+            new Dictionary<long, string>(), jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8));
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_main_tip_with_a_plan_never_reads_fallback_commit_history()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns((9, "completed", "success", 1)));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
+            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains("Main: ci.yml run 9 (attempt 1) on c900000", output.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain(github.RestPaths, path => path.Contains("/commits?", StringComparison.Ordinal));
+            Assert.DoesNotContain("using CI plan from commit", output.ToString(), StringComparison.Ordinal);
         }
         finally
         {
@@ -3971,7 +4069,7 @@ public partial class MergeRuleTests
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head),
             mainRuns: MainRuns((6, status, status == "completed" ? "success" : null, 1), (5, "completed", older, 1)),
-            jobsByRun: new Dictionary<long, string> { [6] = """{"total_count":0,"jobs":[]}""" });
+            jobsByRun: new Dictionary<long, string> { [6] = """{"total_count":0,"jobs":[]}""" }, mainCommits: CommitHistory(6, 5));
         var config = WriteConfig();
         try
         {
@@ -4349,9 +4447,10 @@ public partial class MergeRuleTests
     {
         string[]? pages = list is null ? ["""{"total_count":9,"jobs":[{"id":1,"name":"plan"}]}""", """{"total_count":9,"jobs":[]}"""] : null;
 
-        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, raw: list is null ? null : new() { [6] = list }, pages: pages);
+        var (posted, output) = JudgeRealMain(new() { [5] = ProductRun() }, raw: list is null ? null : new() { [6] = list }, pages: pages);
 
         Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.DoesNotContain("unexpected commit history read", output, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -5334,7 +5433,7 @@ public partial class MergeRuleTests
 
     static readonly string RelyNone = $"base={Sha(1)} relied-parent=none";
 
-    sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null) : IGitHub
+    sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null, string? mainCommits = null) : IGitHub
     {
         public bool RespectLightQueries { get; init; } = true;
         public List<string> Posted { get; } = [];
@@ -5462,6 +5561,8 @@ public partial class MergeRuleTests
         JsonDocument RestCore(string path)
         {
             restPaths.Add(path);
+            if (path.Contains("/commits?sha=", StringComparison.Ordinal))
+                return JsonDocument.Parse(mainCommits ?? throw new InvalidOperationException("unexpected commit history read"));
             if (path.Contains("/git/ref/heads/", StringComparison.Ordinal))
             {
                 if (MainError is not null) throw new InvalidOperationException(MainError);

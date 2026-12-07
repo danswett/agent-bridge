@@ -791,6 +791,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      evidence decides, subject to the finished-run holds and reliance checks below. A
      replaced pending run with no jobs proves nothing and is passed over; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
+     **A completed `startup_failure` or `success` tip run with no jobs uses the newest earlier
+     run with a plan within ten commits, including the tip.** Discovery reads the tip's
+     commit history, so a commit without any CI run still consumes the bound. Discovery
+     output names the full first commit with a plan; the normal judgement below may pass
+     over that run if it is unfinished or not product evidence. Its jobs and reliance record are judged normally: an earlier
+     failure still blocks, and no plan in the window keeps `CI job list has no plan`.
+     A nonempty job list missing `plan` remains malformed and errors; a relied-on parent
+     with no usable evidence is never made green by this discovery fallback. A jobless run
+     whose creation time is missing or invalid still errors, even with readable older CI.
      **A run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
@@ -816,7 +825,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      an older one, like a run still going, but a run that is red by its own jobs holds main red. A run with no record relied on nothing only
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
      run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
-     unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
+     unreadable one, or a run with no `plan` job outside the jobless-tip discovery above is an error, as unreadable jobs are.
      **The record is read from the attempt that ran plan (#4780).** A failed-jobs-only re-run lists a copy of the plan
      job it didn't run again, with a new id and attempt, the same start, end and runner, and no annotations, so the judge reads the earliest
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
@@ -826,7 +835,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
      only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
-     required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
+     required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
      `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
@@ -881,8 +890,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      succeeds, even if a later attempt or newer run of that job is only infra-only or a skipped
      retry: older runs are read back to its last real result, and a success there (or earlier in the
      same run) stops the lookup. The arm64 waiver applies to that result as to the latest one.
-     Unreadable history, plan or product data fails closed without fallback, with one exception: a main run whose jobs stay unreadable past
-     the grace and aren't a failure is skipped and named (above). No usable run in
+     Unreadable history, plan or product data fails closed. The exceptions above are bounded
+     discovery past a jobless tip, and a main run whose jobs stay unreadable past
+     the grace and aren't a failure being skipped and named. No usable run in
      the bounded history also holds with an explicit reason. The fix itself gets the `fixes-main`
      label (`main_green.exempt_labels`) from Quality, since labels take triage
      rights: it skips this check and nothing else, the independent review included. CI finishing
