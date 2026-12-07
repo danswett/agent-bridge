@@ -868,7 +868,7 @@ session. Hence these rules, which apply to A and B:
 | Field | Source | Notes |
 |---|---|---|
 | `attention {kind}` | existing pending question, subagent ask or attention state; forms and pending asks map to `question`, approvals and other waits to `unknown`, nothing pending to `none` | Trust and permission mappings need a reviewed source; never guessed. |
-| `openAsks` | the count of asks the host holds pending (0 or 1 for a session's own question; subagent questions roll up) | A current count, not history. |
+| `openAsks` | a pending question's `Question.Waiting` count, at least 1; otherwise a `WaitingOn` subagent wait counts as 1, and no pending source counts as 0 | A current count, not history; no other subagent rollup. |
 | `observedAt` | the host's evaluation time for the row | Recomputed at each republish (the existing 20 s heartbeat); kept out of the identical-content check. |
 
 What Option A enables: observing pending asks without reading their text. The shadow's `owner-tap-needed` class also depends on its accepted
