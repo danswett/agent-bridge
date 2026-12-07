@@ -173,8 +173,13 @@ a positive version, the Chief class, the policy and its signer. An active roster
 its own framing label, with the person-command signer checks (no host, probation, held or host-key-colliding
 signer, presence proof). `FleetRoleAuthorization.ReadAccount` refuses a missing, older than 30 seconds,
 future-confirmed, foreign-account, malformed or unsigned read, and any version below the highest this host run
-has verified. `Dispatch` is the effect fence: it rereads after any queue and refuses a kill, a local or host
+has verified. The fence binds that version to a digest of the authenticated signed body (not the signature).
+Conflicting bodies at the same version latch that version refused, including replays of either body;
+only a strictly higher verified version clears the conflict.
+`Dispatch` is the effect fence: it rereads after any queue and refuses a kill, a local or host
 off switch, or any version other than the admitted one, then audits `fleet.role.dispatch` with that version.
+The future adapter must also reread the local policy and host switch after the queue at this fence;
+passing their admission snapshots to `Dispatch` is not a dispatch-time check.
 Still separate work: the relay-backed account store and its durable version mark, the app/phone setting,
 and the adapter that wires admission and dispatch. Nothing is activated or exposed to ingress.
 

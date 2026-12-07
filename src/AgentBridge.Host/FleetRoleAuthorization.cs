@@ -112,19 +112,22 @@ internal static class FleetRoleAuthorization
             || p.IssuedAt > read.ConfirmedAt.AddSeconds(PersonCommand.SkewSeconds)) { return "policy"; }
         // The same signer rules as a person command: a host, a device on probation or held, or one whose sign key
         // collides with a host key is never person authority.
-        if (p.By is null || p.Sig is null || p.Uv is { AuthenticatorData: null } or { ClientDataJson: null } or { Signature: null }
-            || roster.State.ActiveAdd(p.By) is not { } add
+        if (p.By is null || p.Sig is null || p.Uv is { AuthenticatorData: null } or { ClientDataJson: null } or { Signature: null })
+        { return "person-proof"; }
+        var signed = p.Signed();
+        if (roster.State.ActiveAdd(p.By) is not { } add
             || roster.Graph[add].Body.Device is not { IsPerson: true, Sign: { } key } device
             || roster.OnProbation(add) || roster.Held.Contains(p.By) || roster.SignerKeyCollides(add)
-            || P256.ReadDer(p.Sig) is not { } der || !P256.IsLowS(der.S) || !P256.Verify(key, p.Signed(), p.Sig)
-            || PresenceProof.Check(p.Signed(), device, Presence.RoleCommand, p.Uv) is not null) { return "person-proof"; }
-        if (!fence.Observe(p.Version)) { return "policy-version"; }
+            || P256.ReadDer(p.Sig) is not { } der || !P256.IsLowS(der.S) || !P256.Verify(key, signed, p.Sig)
+            || PresenceProof.Check(signed, device, Presence.RoleCommand, p.Uv) is not null) { return "person-proof"; }
+        if (!fence.Observe(p.Version, signed)) { return "policy-version"; }
         verified = p;
         return null;
     }
 
     // The effect fence: the adapter calls this after any queue, just before the process starts or the end is signalled,
-    // with the version admission read. A kill or any other person change takes a new version, so a request queued under
+    // with freshly reread local/host switches, never their admission snapshots, and the version admission read.
+    // A kill or any other person change takes a new version, so a request queued under
     // the old one refuses rather than outliving the decision it was admitted under.
     internal static FleetRoleDecision Dispatch(FleetRoleCaller caller, FleetRoleRequest request, long admitted,
         FleetRoleLaunchPolicy local, bool hostAllowed, Func<FleetRoleAccountRead?> read, RosterVerifier? roster,

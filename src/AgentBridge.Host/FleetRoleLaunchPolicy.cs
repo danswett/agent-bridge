@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Protocol;
 using AgentBridge.Roster;
@@ -25,21 +26,31 @@ public sealed record FleetRoleAccountPolicy(string Account, long Version, string
 // confirmed that record current. The adapter must take ConfirmedAt from the authenticated store reply, never a cache.
 public sealed record FleetRoleAccountRead(FleetRoleAccountPolicy? Policy, DateTimeOffset ConfirmedAt);
 
-// The highest account policy version this receiver has verified. A lower one is a replayed or rolled-back record, never
-// the person's current decision. It lives for the host run; a durable mark belongs to the account store adapter.
+// Conflicting signed bodies at the highest version fail closed until a higher verified version arrives.
+// This lives for the host run; a durable mark belongs to the account store adapter.
 internal sealed class FleetRoleAccountFence
 {
     readonly Lock gate = new();
     long highest;
+    byte[]? highestDigest;
+    bool conflicted;
 
     internal long Highest { get { lock (gate) { return highest; } } }
 
-    internal bool Observe(long version)
+    internal bool Observe(long version, ReadOnlySpan<byte> signedBody)
     {
+        var digest = SHA256.HashData(signedBody);
         lock (gate)
         {
             if (version < highest) { return false; }
+            if (version == highest)
+            {
+                conflicted |= !digest.AsSpan().SequenceEqual(highestDigest);
+                return !conflicted;
+            }
             highest = version;
+            highestDigest = digest;
+            conflicted = false;
             return true;
         }
     }

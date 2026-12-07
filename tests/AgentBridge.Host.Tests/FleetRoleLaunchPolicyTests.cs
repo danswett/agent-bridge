@@ -23,9 +23,82 @@ public sealed class FleetRoleLaunchPolicyTests
 
     static FleetRoleDecision Dispatch(Func<FleetRoleAccountRead?> read, RosterVerifier? roster, FleetRoleAccountFence fence,
         FleetRoleLaunchPolicy? local = null, bool hostAllowed = true, List<AgentAuditEntry>? audit = null, bool auditable = true,
-        Func<DateTimeOffset>? clock = null) =>
-        FleetRoleAuthorization.Dispatch(Caller, new(Guid.NewGuid(), LaunchProtocol.Launch, "builder"), admitted: 1,
+        Func<DateTimeOffset>? clock = null, long admitted = 1) =>
+        FleetRoleAuthorization.Dispatch(Caller, new(Guid.NewGuid(), LaunchProtocol.Launch, "builder"), admitted,
             local ?? On, hostAllowed, read, roster, fence, clock ?? (() => Now), e => { audit?.Add(e); return auditable; });
+
+    [Fact]
+    public void Conflicting_signed_bodies_latch_the_version_refused_until_a_higher_verified_version()
+    {
+        var w = new World(); w.Genesis(); w.Add("P", "G", "P", "G"); w.Confirm("cP", "G", "P", "P");
+        var roster = w.Verifier();
+        var fence = new FleetRoleAccountFence();
+        var enabled = Signed(w, 1, On);
+        var current = enabled;
+        var audit = new List<AgentAuditEntry>();
+        FleetRoleDecision Queued(long admitted = 1) => Dispatch(() => new(current, Now), roster, fence,
+            audit: audit, admitted: admitted);
+        Assert.Null(FleetRoleAuthorization.ReadAccount(new(current, Now), roster, fence, Now, out _));
+        Assert.Equal(new(true, "none"), Queued());
+        current = Signed(w, 1, On);
+        Assert.Equal(new(true, "none"), Queued());
+        current = Signed(w, 1, On with { Enabled = false }, "P");
+        Assert.False(Queued().Allowed);
+        current = enabled;
+        Assert.Equal(new(false, "policy-version"), Queued());
+        current = Signed(w, 2, On) with { Sig = [0x30, 0x00] };
+        Assert.Equal(new(false, "person-proof"), Queued());
+        current = enabled;
+        Assert.Equal(new(false, "policy-version"), Queued());
+        current = Signed(w, 2, On);
+        Assert.Null(FleetRoleAuthorization.ReadAccount(new(current, Now), roster, fence, Now, out _));
+        Assert.Equal(new(false, "policy-version"), Queued());
+        Assert.Equal(new(true, "none"), Queued(2));
+        current = enabled;
+        Assert.Equal(new(false, "policy-version"), Queued());
+        Assert.Equal(2, fence.Highest);
+        Assert.All(audit.Where(e => e.Outcome == "refused"), e =>
+        {
+            Assert.Equal("fleet.role.dispatch", e.Action);
+            Assert.Contains(e.Reason, new[] { "policy-version", "person-proof" });
+        });
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("missing")]
+    [InlineData("wrong-policy")]
+    [InlineData("wrong-role")]
+    [InlineData("malformed")]
+    [InlineData("null-field")]
+    [InlineData("none")]
+    public void Policy_presence_is_bound_to_the_signed_body_and_refusals_are_audited(string proof)
+    {
+        var w = new World(); w.Genesis();
+        w.Add("P", "G", "P", "G", kind: "pwa", presence: proof == "none" ? Presence.None : Presence.WebAuthn);
+        w.Confirm("cP", "G", "P", "P");
+        var roster = w.Verifier();
+        var record = Signed(w, 1, On, "P");
+        var body = proof == "wrong-policy" ? (record with { Policy = On with { LivePerMachine = 7 } }).Signed() : record.Signed();
+        var uv = RosterFixture.Authenticate(Presence.Challenge(proof == "wrong-role" ? Presence.RoleVeto : Presence.RoleCommand, body));
+        record = record with { Uv = proof switch
+        {
+            "missing" or "none" => null,
+            "malformed" => new([], [], []),
+            "null-field" => uv with { ClientDataJson = null! },
+            _ => uv
+        } };
+        var fence = new FleetRoleAccountFence();
+        var reason = proof == "valid" ? null : "person-proof";
+        Assert.Equal(reason, FleetRoleAuthorization.ReadAccount(new(record, Now), roster, fence, Now, out var verified));
+        Assert.Equal(proof == "valid" ? record : null, verified);
+        Assert.Equal(proof == "valid" ? 1 : 0, fence.Highest);
+        var audit = new List<AgentAuditEntry>();
+        Assert.Equal(new(proof == "valid", reason ?? "none"), Dispatch(() => new(record, Now), roster, fence, audit: audit));
+        var entry = Assert.Single(audit);
+        Assert.Equal(("fleet.role.dispatch", proof == "valid" ? "allowed" : "refused", reason ?? "none"),
+            (entry.Action, entry.Outcome, entry.Reason));
+    }
 
     [Fact]
     public void A_queued_launch_dispatches_only_while_the_person_signed_version_it_was_admitted_under_is_current()
