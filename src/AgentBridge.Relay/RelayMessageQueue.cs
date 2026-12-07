@@ -157,7 +157,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             throw new RelayQueueException("unavailable");
         }, ct);
 
-    async Task<(StoredRoster? Stored, Document Document)> ReadDocumentAsync(string name, CancellationToken ct)
+    async Task<(StoredRoster? Stored, Document Document)> ReadDocumentAsync(string name, string account, CancellationToken ct)
     {
         var stored = await store.ReadAsync(name, ct);
         if (stored is null) { return (null, new(2, [])); }
@@ -176,8 +176,9 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 (e.State is DeliveredToHost or FailedExpired ? e.TerminalAt is null : e.TerminalAt is not null) ||
                 (e.State == Queued ? e.Capsule is not { Length: > 0 and <= MaxCapsuleBytes } ||
                     Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null) ||
-                (e.Evidence is not null && (!Binds(e.Evidence, e.SenderHost) || e.Evidence.Account is not
-                    { Length: > 0 and <= 20 } || e.Evidence.Account.Any(c => c is < '0' or > '9'))))
+                // Evidence is bound to the account whose document holds it; a moved entry is not custody. This
+                // is checked here so a foreign entry fails closed before expiry or retention rewrites anything.
+                (e.Evidence is not null && (!Binds(e.Evidence, e.SenderHost) || e.Evidence.Account != account)))
             { throw new InvalidDataException(); }
         }
         return (stored, document);
@@ -190,11 +191,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         var legacy = "messages/v1/" + Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(account + "\n" + host.ToLowerInvariant())));
         if (await store.ReadAsync(legacy, ct) is not null) { throw new RelayQueueException("migration-required"); }
-        var mailbox = await ReadAsync(name, ct);
-        // Evidence is bound to the account whose document holds it; a moved entry is not custody.
-        if (mailbox.Document.Entries.Any(e => e.Evidence is { } evidence && evidence.Account != account))
-        { throw new InvalidDataException(); }
-        return mailbox;
+        return await ReadAsync(name, account, ct);
     }
 
     async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)

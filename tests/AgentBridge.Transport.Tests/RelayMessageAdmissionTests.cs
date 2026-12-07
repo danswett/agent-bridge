@@ -128,6 +128,36 @@ public class RelayMessageAdmissionTests
     }
 
     [Fact]
+    public async Task Foreign_account_evidence_is_refused_before_expiry_or_retention_rewrites_the_mailbox()
+    {
+        var store = new Store(); var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, clock,
+            messageTtl: TimeSpan.FromMinutes(1), receiptRetention: TimeSpan.FromMinutes(1));
+        var evidence = new RelayMessageEvidence("7", H, RelayMessageEvidence.HostSocketRoster);
+        var queued = Guid.NewGuid(); var retired = Guid.NewGuid();
+        await queue.AcceptAsync("7", T, Offer(queued, "a"), evidence);
+        await queue.AcceptAsync("7", T, Offer(retired, "b"), evidence);
+        await queue.AcknowledgeAsync("7", T, retired);
+
+        var stored = (await store.Inner.ReadAsync(Mailbox, default))!;
+        var document = JsonNode.Parse(stored.Body)!;
+        document["Entries"]!.AsArray().Single(e => e!["Request"]!.GetValue<Guid>() == queued)!["Evidence"]!["Account"] = "8";
+        Assert.NotNull(await store.Inner.WriteAsync(Mailbox, JsonSerializer.SerializeToUtf8Bytes(document), stored.ETag, default));
+        var (writes, before) = (store.Inner.Writes, document.ToJsonString());
+        // Both the queued TTL and the retired entry's retention have elapsed, so a read would rewrite the document.
+        clock.Advance(TimeSpan.FromMinutes(2));
+
+        foreach (var read in new Func<Task>[]
+        {
+            () => queue.PendingAsync("7", T), () => queue.LookupAsync("7", T, H, "agent:sender", queued),
+            () => queue.AcknowledgeAsync("7", T, queued), () => queue.AcceptAsync("7", T, Offer(Guid.NewGuid(), "c"), evidence),
+        })
+        { Assert.Equal("unavailable", (await Assert.ThrowsAsync<RelayQueueException>(read)).Code); }
+        Assert.Equal(writes, store.Inner.Writes);
+        Assert.Equal(before, JsonNode.Parse((await store.Inner.ReadAsync(Mailbox, default))!.Body)!.ToJsonString());
+    }
+
+    [Fact]
     public async Task A_failed_or_uncertain_commit_never_reports_acceptance_and_its_retry_is_idempotent()
     {
         var store = new Store { Fail = true }; var (app, ingress, records) = await Start(store);
