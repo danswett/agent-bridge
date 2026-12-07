@@ -32,6 +32,12 @@ public sealed class ProductShardGateCommandTests
     [InlineData("attempt-zero", 1, InvalidRow)]
     [InlineData("attempt-overflow", 1, InvalidRow)]
     [InlineData("current-attempt", 0, Complete)]
+    [InlineData("row-null", 1, InvalidRow)]
+    [InlineData("row-array", 1, InvalidRow)]
+    [InlineData("wrong-coordinate", 1, InvalidRow)]
+    [InlineData("wrong-shard-shape", 1, InvalidRow)]
+    [InlineData("wrong-run-shape", 1, InvalidRow)]
+    [InlineData("arm-extra-shard", 1, InvalidRow)]
     public void Every_planned_leg_and_only_the_exact_arm_failure_waiver_must_be_proven(string scenario, int exit, string text)
     {
         var env = EnvironmentValues();
@@ -73,13 +79,20 @@ public sealed class ProductShardGateCommandTests
                             case "attempt-zero": row["attempt"] = 0; break;
                             case "attempt-overflow": row["attempt"] = "9223372036854775808"; break;
                             case "missing-field": row.Remove("sha"); break;
+                            case "wrong-coordinate": row["os"] = "foreign"; break;
+                            case "wrong-shard-shape": row["shard"] = new[] { 1 }; break;
+                            case "wrong-run-shape": row["run"] = new { value = "123" }; break;
                         }
                     }
                     if (scenario == "current-attempt") row["attempt"] = "2";
                     if (os == "windows-11-arm" && scenario is "arm-failure" or "arm-result-success" or "arm-cancelled")
                         row["status"] = scenario == "arm-cancelled" ? "cancelled" : "failure";
+                    if (os == "windows-11-arm" && scenario == "arm-extra-shard") row["shard"] = 2;
                     var slot = Directory.CreateDirectory(Path.Combine(folder, (index++).ToString())).FullName;
-                    File.WriteAllText(Path.Combine(slot, "result.json"), scenario == "malformed" ? "{" : JsonSerializer.Serialize(row));
+                    File.WriteAllText(Path.Combine(slot, "result.json"), scenario switch
+                    {
+                        "malformed" => "{", "row-null" => "null", "row-array" => "[]", _ => JsonSerializer.Serialize(row)
+                    });
                 }
             if (scenario == "extra") File.WriteAllText(Path.Combine(folder, "result.json"), "{}");
             Check(folder, env, exit, text);
@@ -99,6 +112,9 @@ public sealed class ProductShardGateCommandTests
     [InlineData("PRODUCT_OS", "[\"ubuntu-latest\",\"ubuntu-latest\"]", "Missing or duplicate product OS plan.")]
     [InlineData("PRODUCT_OS", "[\"Ubuntu-latest\"]", "Unknown product OS.")]
     [InlineData("PRODUCT_OS", "[\"foreign\"]", "Unknown product OS.")]
+    [InlineData("PRODUCT_OS", "{}", "Unknown product OS.")]
+    [InlineData("PRODUCT_OS", "null", "Missing or duplicate product OS plan.")]
+    [InlineData("PRODUCT_OS", "{", InvalidRow)]
     public void Missing_identity_or_selection_cannot_turn_into_a_skipped_success(string key, string value, string message)
     {
         var env = EnvironmentValues();
@@ -132,6 +148,94 @@ public sealed class ProductShardGateCommandTests
         Assert.Equal(2, Program.Run(["product-shard-gate", "--results", "a", "--results", "b"], output));
     }
 
+    [Fact]
+    public void Offline_dispatch_has_help_and_rejects_missing_duplicate_or_unknown_arguments()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["product-shard-gate-offline", "--help"], output));
+        Assert.Contains("product-shard-gate-offline --context FILE --results DIR", output.ToString(), StringComparison.Ordinal);
+        foreach (string[] args in new string[][] {
+            [], ["--results", "a"], ["--context", "a"], ["--context", "a", "--context", "b"],
+            ["--context", "a", "--results"], ["--context", "a", "--results", "--help"],
+            ["--context", "a", "--repo", "b"], ["--context", " ", "--results", "b"],
+            ["--context", "a", "--results", "b", "--results", "c"] })
+            Assert.Equal(2, Program.Run(["product-shard-gate-offline", .. args], output));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("missing")]
+    [InlineData("number")]
+    [InlineData("boolean")]
+    [InlineData("null-field")]
+    [InlineData("array")]
+    [InlineData("unknown")]
+    [InlineData("duplicate")]
+    [InlineData("case")]
+    [InlineData("surrogate")]
+    public void Offline_context_refuses_unsupported_shapes_without_echoing_input(string scenario)
+    {
+        var env = EnvironmentValues();
+        env["PRODUCT_SELECTED"] = "false"; env["PRODUCT_RESULT"] = "skipped";
+        var json = JsonSerializer.Serialize(env);
+        json = scenario switch
+        {
+            "missing" => JsonSerializer.Serialize(env.Where(p => p.Key != "GITHUB_SHA").ToDictionary()),
+            "number" => json.Replace("\"GITHUB_RUN_ID\":\"123\"", "\"GITHUB_RUN_ID\":123", StringComparison.Ordinal),
+            "boolean" => json.Replace("\"PRODUCT_SELECTED\":\"false\"", "\"PRODUCT_SELECTED\":true", StringComparison.Ordinal),
+            "null-field" => json.Replace("\"PRODUCT_RESULT\":\"skipped\"", "\"PRODUCT_RESULT\":null", StringComparison.Ordinal),
+            "array" => json.Replace("\"WHOLE_RING\":\"false\"", "\"WHOLE_RING\":[]", StringComparison.Ordinal),
+            "unknown" => json[..^1] + ",\"private-value\":\"do-not-echo\"}",
+            "duplicate" => json[..^1] + ",\"GITHUB_RUN_ID\":\"do-not-echo\"}",
+            "case" => json.Replace("GITHUB_SHA", "github_sha", StringComparison.Ordinal),
+            "surrogate" => json.Replace("\"PLAN_RESULT\":\"success\"", "\"PLAN_RESULT\":\"\\ud800\"", StringComparison.Ordinal),
+            _ => scenario
+        };
+        CheckOffline(json, "unused", 1, "Invalid product shard context.");
+    }
+
+    [Fact]
+    public void Offline_context_accepts_skipped_work_without_reading_or_inheriting_ci_environment()
+    {
+        var env = EnvironmentValues();
+        env["PRODUCT_SELECTED"] = "false"; env["PRODUCT_RESULT"] = "skipped";
+        CheckOffline(JsonSerializer.Serialize(env), Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")),
+            0, "No product work was selected.");
+    }
+
+    [Fact]
+    public void Offline_context_io_failures_are_explicit_and_safe()
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            foreach (var path in new[] { folder, Path.Combine(folder, "missing-context.json") })
+            {
+                using var output = new StringWriter();
+                Assert.Equal(1, Program.Run(["product-shard-gate-offline", "--context", path, "--results", folder], output));
+                Assert.Equal("Cannot read product shard context." + Environment.NewLine, output.ToString());
+            }
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
+    static void CheckOffline(string json, string results, int exit, string text)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var context = Path.Combine(folder, "context.json");
+            File.WriteAllText(context, json);
+            using var output = new StringWriter { NewLine = "\n" };
+            Assert.Equal(exit, Program.Run(["product-shard-gate-offline", "--results", results, "--context", context], output));
+            Assert.Equal(text + "\n", output.ToString());
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
     static Dictionary<string, string?> EnvironmentValues() => new()
     {
         ["PLAN_RESULT"] = "success",
@@ -149,5 +253,6 @@ public sealed class ProductShardGateCommandTests
         using var output = new StringWriter { NewLine = "\n" };
         Assert.Equal(exit, ProductShardGateCommand.Run(["--results", folder], output, key => env.GetValueOrDefault(key)));
         Assert.Equal(text + "\n", output.ToString());
+        CheckOffline(JsonSerializer.Serialize(env), folder, exit, text);
     }
 }
