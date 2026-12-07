@@ -408,6 +408,17 @@ Pages preserve snapshot/content/project/usage/credential fences; revocation and
 account change invalidate projections/cursors immediately. Ended sessions leave
 live indices promptly, retaining only T tombstones; idle rows remain discoverable.
 
+Native `fleet.list` cut 10a bounds each page by both 60,000 response bytes and
+256 session rows. The first request may use `page: {"size": N}` for an integer
+from 1 through 256; omission uses 256. Machine groups split when either bound
+requires it; this is not a fleet/session publication cap. Continuations send
+only `page: {"cursor": "<next>"}`: supplying `size` again is refused. The existing
+15-second connection/credential-bound snapshot fixes row membership, ordering
+and content projection, so insertions/removals between pages neither skip nor
+repeat rows; a new first request sees the new roster. Byte limits can yield fewer
+than the requested rows. Existing account, freshness and revocation fences remain.
+Aggregate caching and lossless publisher sharding are separate cuts.
+
 The current name-index cut keeps host-local reverse keys with committed name writes,
 and probes only matching session IDs for liveness. Saved labels remain available
 for same-session resume but a removed session is not a live match. Immutable roster
