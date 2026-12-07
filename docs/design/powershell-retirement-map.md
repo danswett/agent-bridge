@@ -151,10 +151,13 @@ Native admission gates alone do not replace the harness or its negative tests.
 
 `reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
 
+The first two paths and their catalog caller are retired by [5568](https://github.com/danswett/agent-bridge/issues/5568);
+the counts above remain the pinned December 5 inventory, not current installed state.
+
 Owner: native ID messaging caller cutover [4950][i4950]; repo-event wake
 retirement [4952][i4952]. Existing surfaces are host `send --session-id`,
 `sessions find --session-id`, and Quality `wake-watch`.
-The retained reply helper is an HA path: do not confuse it with a native send
+The retired reply helper was an HA path: do not confuse it with a native send
 or the canonical interim Fleet sender. Preserve correlated uncertainty,
 no blind resend and composer protection. [Native launcher][launcher] and
 [3237][i3237] own launch/find/send integration; no names-as-message-identity

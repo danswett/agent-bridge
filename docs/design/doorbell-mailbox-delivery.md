@@ -79,6 +79,30 @@ fence (authority, settings and kill snapshot, process binding, protected prompt,
   consumed user message. The doorbell replaces the ruling's "merged text under 4096 characters".
 - **Other providers** stay idle-only until separately qualified.
 
+**Paste and Enter fences (#5968).** A doorbell takes the session's delivery claim and the one host
+typing slot that typed replies use, around its keys and around any own-prefix Enter, so no reply
+interleaves with it; either busy types nothing. A prepared or held stop lease refuses that typing slot
+too, since a doorbell runs outside delivery admission, and so does a failed injector whose worker may
+still be sending keys, or the gate's journal uncertainty (#5979): a manual `inbox ring` then answers
+`composer-busy` and an own-prefix Enter waits. The full fence above (including a positively empty
+composer and the mail authority) is checked at the `ring` record and at paste. Once the doorbell's
+own text is in the composer, the Enter fence is only cancellation, journal and worker uncertainty,
+the target binding and the composer's exact own-text check, never "composer empty", which its own
+text defeats. A refused Enter parks the ring and keeps the session pending and visible with reason
+`doorbell-parked` (on the fleet wire, lane error `composer-unverified`); nothing is typed again for it.
+Parking follows the pending ring itself: any pending
+ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
+after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
+last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
+the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
+replacement. A journal write that fails while the ring is
+checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
+The ringer itself refuses paste and Enter on any gate or journal doubt, checked last, after each lane's own
+settings fence and immediately before the key; the own-prefix Enter runs the same check after its fresh
+proof read. A ring whose journal flush failed latches the gate before releasing it, and a replaced lane
+pump re-arms a pending proof-window or re-ring look.
+
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an
 exact composer prefix match. Matching the `[ab:inbox` shape is never proof of ownership: a person
@@ -130,7 +154,9 @@ Rules:
   it carries no message, and a read of an already-read range finds nothing unread.
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
-  read resets the backoff. Each goes through the same fences, with the updated range.
+  read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
+  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
+  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
 
@@ -188,6 +214,18 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Existing per-sender rate limits and the TTL bound how fast unread mail can grow.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
+
+**Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
+UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
+`agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a
+held UUID. Owner words are still admitted, within the caps. The person's repair of one session
+journals a `repaired` record bound to a fingerprint chained over all mailbox history up to the last
+rejection (so it binds batch members, positions and order, and a repair moved before that rejection
+cannot match); that session's new routes resume, its held entries stay held, and any other damage
+(even a restored or moved line, whose stamp then names other history) voids every repair. A damage refusal is an admission refusal, never a
+journal fault: an offer is refused before its payload is saved, the lane is not latched uncertain and owner words still deliver. Accepted risks: a UUID hidden by damage may be admitted again (a duplicate), and a blob only a
+rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
+verb is wired with the person gate.
 
 ## 3. The read path
 
@@ -353,6 +391,9 @@ included. It has no TTL or per-sender
 backlog merge yet: those are the separate "4791 backlog policy" follow-up named in PR #5527 and
 #3574 rules 1-2, a prerequisite for fallback-heavy fleets, not delivered by these leaves. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
+Damaged mailbox history refuses a new agent or system UUID to an unrepaired session with
+`mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
+is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
 a proven reader and the mailbox is healthy, the host,

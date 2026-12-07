@@ -33,4 +33,14 @@ public sealed partial class DeliveryJournal
             return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt);
         }
     }
+
+    // #5979 F3: an authentic acceptance binding this target and sender, held or not, so an unavailable outcome waits, never refuses.
+    internal bool MailboxAccepted(Guid request, string target, DeliverySender sender)
+    {
+        lock (gate)
+        {
+            return mailbox.TryGetValue(request.ToString("D"), out var e) && e.Accepted.Session == target &&
+                e.Accepted.Mailbox!.SenderId == sender.Id && (e.Class == "owner") == sender.Owner;
+        }
+    }
 }

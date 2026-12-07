@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 
-// agent-bridge-console-echo <log> [--exit-on <line>] [--show <file>]
+// agent-bridge-console-echo <log> [--exit-on <line>] [--show <file>] [--line-done <event>]
 // agent-bridge-console-echo --args <file> [<argument>...]
 //
 // Writes "ready <pid> <console window>" to <log>, then one line per key event read from
@@ -10,7 +10,7 @@ using System.Text;
 // it is stopped, or, with --exit-on, until that line is typed and Enter pressed, as an agent
 // CLI exits on /exit. With --show, it first writes that file's text to its console, the way
 // an agent CLI draws a prompt. Every line is flushed as it is written, so a test reads them
-// live.
+// live. With --line-done, it signals the named event after logging Enter's key-up.
 //
 // With --args, it writes the arguments it was given after the file, as a JSON array, and
 // exits: a stand-in for an agent CLI being launched, so a test sees exactly what it received.
@@ -46,17 +46,21 @@ internal static unsafe partial class Program
             File.WriteAllText(args[1], System.Text.Json.JsonSerializer.Serialize(args[2..]), new UTF8Encoding(false));
             return 0;
         }
-        if (args.Length is not (1 or 3 or 5)) { return 2; }
-        string? exitOn = null, show = null;
+        if (args.Length is not (1 or 3 or 5 or 7)) { return 2; }
+        string? exitOn = null, show = null, lineDoneName = null;
         for (var i = 1; i < args.Length; i += 2)
         {
             switch (args[i])
             {
                 case "--exit-on": exitOn = args[i + 1]; break;
                 case "--show": show = args[i + 1]; break;
+                case "--line-done": lineDoneName = args[i + 1]; break;
                 default: return 2;
             }
         }
+        if (lineDoneName is not null && !OperatingSystem.IsWindows()) { return 2; }
+        using var lineDone = lineDoneName is not null && OperatingSystem.IsWindows()
+            ? EventWaitHandle.OpenExisting(lineDoneName) : null;
         var line = new StringBuilder();
         using var log = new FileStream(args[0], FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
         void Say(string line)
@@ -90,6 +94,7 @@ internal static unsafe partial class Program
                 var r = records[i];
                 if (r.EventType != 1) { continue; }
                 Say(string.Create(CultureInfo.InvariantCulture, $"key {r.KeyDown} {r.VirtualKeyCode} {(int)r.UnicodeChar}"));
+                if (r.KeyDown == 0 && r.VirtualKeyCode == 13 && r.UnicodeChar == '\r') { lineDone?.Set(); }
                 if (r.KeyDown == 0 || exitOn is null) { continue; }
                 if (r.UnicodeChar != '\r') { line.Append(r.UnicodeChar); continue; }
                 if (line.ToString() == exitOn) { Say("exiting"); return 0; }

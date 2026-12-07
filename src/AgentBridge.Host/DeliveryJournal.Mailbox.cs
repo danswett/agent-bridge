@@ -4,10 +4,11 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // Route metadata of a mailbox record (docs/design/doorbell-mailbox-delivery.md, section 2). Absent
-// (null) on every typed record, so historical MACs are unchanged. StartedAt is exact UTC ticks.
+// (null) on every typed record, so historical MACs are unchanged. StartedAt is exact UTC ticks. Damage is
+// the fingerprint of the rejected history an acceptance or repair was made under (#5895), absent while intact.
 public sealed record MailboxFields(string Route, long? M = null, string? Class = null, string? SenderId = null,
     string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null,
-    int? Tag = null, long? First = null, long? Position = null, string? Page = null);
+    int? Tag = null, long? First = null, long? Position = null, string? Page = null, string? Damage = null);
 
 // Parts: a durable `parts` record fixed this message's split (design section 3), so it is mid-parts until read.
 // Page: the committed page that read it or reported its expiry (MailboxReader's evidence), so pages survive a restart;
@@ -34,8 +35,9 @@ public sealed partial class DeliveryJournal
     readonly HashSet<string> held = new(StringComparer.Ordinal);
     int mailboxRejected;
     long mailboxOrder;
-    // A rejected record's UUID is unauthenticated, so the UUID it replaced is unknown: after replay any
-    // rejection refuses every new mailbox or typed route and holds every unread entry.
+    // A rejected record's UUID and session are unauthenticated, so the UUID it replaced is unknown: after
+    // replay any rejection holds every unread entry it may have closed and refuses new agent and system
+    // routes, until the person repairs a session (DeliveryJournal.MailboxRepair.cs). Owner words still pass.
     bool mailboxDamaged;
 
     internal MailboxEntry[] Mailbox(string? session = null)
@@ -44,17 +46,29 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
     {
         lock (gate)
         {
             var id = item.Request.ToString("D");
-            if (held.Contains(id)) { return false; }
-            if (!mailbox.TryGetValue(id, out var e)) { return mailboxDamaged || Find(item.Request) is not null ? false : null; }
+            if (!evenHeld && held.Contains(id)) { return false; }
+            if (!mailbox.TryGetValue(id, out var e))
+            { return senderClass != "owner" && Damaged(item.Target) || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
                 f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
+        }
+    }
+
+    // A retry's body against its authentic mailbox record, held or not (#5979 F3); an unknown UUID never matches.
+    internal bool MailboxBody(Guid request, string body)
+    {
+        lock (gate)
+        {
+            return mailbox.TryGetValue(request.ToString("D"), out var e) &&
+                Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, DeliveryEnvelope.NormalizeBody(body)).Body);
         }
     }
 
@@ -68,7 +82,7 @@ public sealed partial class DeliveryJournal
             var (header, body) = DeliveryEnvelope.Prepare(new(senderClass == "system" ? "system" : item.Sender.From,
                 item.Request.ToString("D"), "m" + m, item.At, priority, 0), item.Body);
             var record = Sealed(item.Target, header, "mailboxed", body, new("mailbox", m, senderClass, item.Sender.Id,
-                item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size));
+                item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
             Apply(AppendMailbox(record));
         }
@@ -104,7 +118,12 @@ public sealed partial class DeliveryJournal
     {
         var batch = r.Mailbox!.Batch;
         var authentic = Authentic(r);
+        Chain(r, authentic);
+        // A live stamp always equals the damage replay has seen at its position; any other came from other history, so it
+        // is a rejection: the record then fails every stamp check and FinishMailboxReplay holds it.
+        if (authentic && r.Mailbox.Damage is { } stamp && stamp != damage) { Rejected(); }
         if (authentic && r.Mailbox.Route == "doorbell" && RingApplies(r)) { ApplyRing(r); }
+        else if (authentic && r.State == "repaired" && batch is null) { ReplayRepair(r); }
         else if (authentic && r.State == "batch-begin" && batch is not null) { openBatches[batch] = []; }
         else if (authentic && batch is not null && r.State != "batch-commit" && openBatches.TryGetValue(batch, out var open))
         { open.Add(r); }
@@ -113,21 +132,25 @@ public sealed partial class DeliveryJournal
         {
             var members = batch is not null && openBatches.Remove(batch, out var m) ? m : [];
             if (authentic && r.State == "batch-commit" && members.Count == r.Header.N && Valid(members)) { members.ForEach(Apply); }
-            else { mailboxRejected++; Hold(members.Select(x => x.Header.Id).Append(r.Header.Id)); }
+            else { Rejected(); Hold(members.Select(x => x.Header.Id).Append(r.Header.Id)); }
         }
     }
 
     void FinishMailboxReplay()
     {
-        // An open batch is a crash cut, unless damage elsewhere may have been its commit record.
-        if (mailboxRejected > 0) { Hold(openBatches.Values.SelectMany(b => b).Select(x => x.Header.Id)); }
         mailboxDamaged = mailboxRejected > 0;
-        // A rejected terminal may have closed any entry, so no unread entry can be trusted as unread.
-        if (mailboxDamaged) { Hold(mailbox.Keys.ToArray()); }
+        // An open batch is a crash cut, unless damage elsewhere may have been its commit record; a rejected
+        // terminal may have closed any entry. Only an entry admitted under exactly this rejected history, so
+        // after every rejected record, is still trusted as unread.
+        if (mailboxDamaged)
+        {
+            Hold(openBatches.Values.SelectMany(b => b).Select(x => x.Header.Id).Concat(mailbox.Keys)
+                .Where(id => mailbox.GetValueOrDefault(Canon(id))?.Accepted.Mailbox!.Damage != damage).ToArray());
+        }
         if (mailbox.Count > 0 || mailboxRejected > 0 || openBatches.Count > 0)
         {
             log($"mailbox replay: messages={mailbox.Count}, uncommitted batches={openBatches.Count}, held={held.Count}" +
-                (mailboxDamaged ? "; damaged history refuses new routes" : ""));
+                (mailboxDamaged ? $"; damaged history refuses agent and system routes, repaired sessions={Repaired()}" : ""));
         }
         openBatches.Clear();
     }
@@ -138,9 +161,24 @@ public sealed partial class DeliveryJournal
         { mailbox[id] = mailbox[id] with { State = "held" }; }
     }
 
-    internal bool Routed(Guid id) { lock (gate) { return Mailed(id.ToString("D")) || Find(id) is not null; } }
+    // The pending-marker sweep knows no session, so damaged history keeps every blob.
+    internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) || Find(id) is not null; } }
 
+    // True when an agent or system offer to this session must be refused for damaged history.
+    internal bool MailboxDamagedFor(string session) { lock (gate) { return Damaged(session); } }
+
+    // An admission refusal, not a journal failure: the lane drops the item without latching uncertainty.
+    internal bool Refuses(string session, DeliveryHeader header)
+    {
+        lock (gate) { return Refused(header.Id, session, header.From.StartsWith("owner:", StringComparison.Ordinal)); }
+    }
+
+    // Host-wide, whatever a session's repair: migration, the restart drop and the mailbox route need every record to be readable.
     internal bool MailboxDamaged { get { lock (gate) { return mailboxDamaged; } } }
+
+    // A held UUID is quarantined for every sender; an unrepaired session refuses all but owner words.
+    internal bool Quarantined(DeliveryQueueItem item, string senderClass)
+    { lock (gate) { return held.Contains(item.Request.ToString("D")) || senderClass != "owner" && Damaged(item.Target); } }
 
     internal bool MailboxOwns(Guid id) { lock (gate) { return Migrated(id.ToString("D")); } }
 
@@ -149,7 +187,9 @@ public sealed partial class DeliveryJournal
     internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
         StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
 
-    bool Mailed(string id) => mailboxDamaged || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
+    bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
+
+    bool Refused(string id, string session, bool owner) => !owner && Damaged(session) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
     static string Canon(string id) => Guid.TryParse(id, out var g) ? g.ToString("D") : id;
@@ -178,7 +218,7 @@ public sealed partial class DeliveryJournal
     {
         if (r.State == "mailboxed")
         {
-            return !Mailed(r.Header.Id) && Guid.TryParseExact(r.Header.Id, "D", out _) &&
+            return !Mailed(r.Header.Id, r.Session, r.Mailbox?.Class == "owner") && Guid.TryParseExact(r.Header.Id, "D", out _) &&
                 r.Mailbox is { M: > 0 and var m, Class: "owner" or "system" or "agent", Size: >= 0 } &&
                 m > mailboxSeq.GetValueOrDefault(r.Session) && r.Header.Seq == "m" + m;
         }
@@ -192,7 +232,7 @@ public sealed partial class DeliveryJournal
         // and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)
