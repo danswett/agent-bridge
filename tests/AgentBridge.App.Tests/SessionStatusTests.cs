@@ -36,6 +36,17 @@ public sealed class SessionStatusTests
         waitingOn: "agent-c204");
 
     [Fact]
+    public void Draft_queue_attention_is_additive_and_only_for_confirmed_draft_blocking()
+    {
+        var s = Session(question: Make.Free()) with
+        { QueueDeferral = new("composerNotEmpty", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 120, true) };
+        Assert.Equal("Waiting on you · Queue blocked by a draft in the input box", Said(s).Text);
+        Assert.Equal(StatusTone.Needs, Said(s).Tone);
+        Assert.Equal("Waiting on you", Said(s with { QueueDeferral = s.QueueDeferral with { DraftBlocked = false } }).Text);
+        Assert.Equal("Waiting on you", Said(s with { QueueDeferral = s.QueueDeferral with { Reason = "busy" } }).Text);
+    }
+
+    [Fact]
     public void Rule_1_the_sessions_own_question_reads_Waiting_on_you_with_the_needs_glyph_in_needs_words()
     {
         var s = Said(Session(question: Make.Free()));

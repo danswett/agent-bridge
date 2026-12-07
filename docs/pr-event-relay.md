@@ -79,7 +79,7 @@ already committed, at most one per recipient and PR (the order barrier below), a
 no event goes out twice, since the new runner never re-sends a `sending` record and the host keeps
 one entry per request id; per-PR order holds, since later events wait behind the open record. As a
 local guard, a runner also abandons a send whose `sending` commit is more than 30 s old, before
-calling `reply-session.ps1`. If it still holds the lease it commits that attempt as `not sent`
+calling `agent-bridge-host send --session-id`. If it still holds the lease it commits that attempt as `not sent`
 (proof nothing went out) and makes a new attempt; if it cannot commit, the open record is an
 unknown outcome to the next runner and follows the `unconfirmed` path (Sending and the outbox).
 
@@ -209,7 +209,11 @@ Message: one line plus a link, for example `PR 2573 head moved 2ea1f1dd -> 77ee2
 comment's first 300 characters as a quote. Times are Pacific.
 
 ## Routing: who owns a PR
-Recipients are resolved by session **name** when sending, never a stored node id (onboarding §1).
+Messages are addressed by session ID, never by name, and never a stored node id (onboarding §1):
+`agent-bridge-host send --session-id` takes no name ([#4745](https://github.com/danswett/agent-bridge/issues/4745)) and
+`fleet.find` looks up IDs only ([agent-operations.md](protocol/agent-operations.md)). Where a rule
+below names a recipient by session name, the relay cannot send to it until the owner line, the teams
+file and the roster carry session IDs; that change comes before sending is switched on.
 Only trusted PRs (see Trust) are routed.
 
 1. An `Owner-Session: <session name>` line in the PR body is authoritative. Builders add it when they
@@ -244,16 +248,16 @@ at 18:25 PT, not 23:04. On start it reads the open PRs' comments once to learn e
 which session; `unadmitted` is a warning that helps Quality, never a gate.
 
 ## Sending and the outbox
-Messages go through `tools/agents/reply-session.ps1` with the agent token, label `pr-relay`, one
+Messages go through `agent-bridge-host send --session-id <id> --text-file <path|->`, one
 event per message, never batched into one turn. Under #2568 they are agent messages: queueable,
 never urgent, and the envelope adds sender, id and receipt time. The request id is derived from the
-event id and recipient, so a retried send is the same request, and the text carries
+event id and recipient in this proposed contract; native send currently accepts no caller-supplied request id, so this relay stays disabled until that dedupe gap closes. The text carries
 `[pr-relay id=<event id>]` so a receiver can ignore a repeat it already saw.
 
 - **One commit.** New outbox entries, each PR's last head, transition number and state, and the
   cursors and ETags that produced them are saved in one conditional write of the state blob. A crash
   before it re-reads the same data; after it, nothing is lost. A send is recorded as `sending` (with
-  recipient and generation) in the blob before `reply-session.ps1` runs.
+  recipient and generation) in the blob before the native send runs.
 - **Dedupe** checks both the outbox and the journal by event id, so a re-read after a crash never
   sends an event already delivered and removed from the outbox.
 - **Outcome per recipient:** `queued` (the #2568 ack, not durable), then `delivered`, `dropped` or
@@ -287,8 +291,8 @@ event id and recipient, so a retried send is the same request, and the text carr
   holding the lease and kept in memory. One installation token (an hour) is reused until 5 minutes
   before expiry; the replaced token is revoked (`DELETE /installation/token`). Until the App exists
   the shared account's token comes from the keyring of the leaseholder's node, in memory only.
-- **HA:** the agent token comes from the environment `reply-session.ps1` already uses; never in the
-  state blob.
+- **Messaging:** the native command reads its agent credential from `AGENT_BRIDGE_TOKEN`; never put it in the
+  state blob or command arguments. Retain the returned JSON `request`, `outcome` and `code`.
 - No token or key is ever printed, logged, journaled or put in a message. Rotation: the owner rotates
   the App key in GitHub's App settings and SRE replaces it in the store; the old key is deleted the
   same day.

@@ -1,8 +1,10 @@
 # Agent usage read: where fleet usage figures come from without Home Assistant (#1405)
 
 **Status: design note. No code changes with it.** Slice S6 of the Home Assistant retirement
-epic (#1396). The fleet's budget governor reads Home Assistant (HA) usage sensors today: the
-Copilot plan percentage and the Codex weekly figure. This note says what replaces them. Every
+epic (#1396); the usage meters are row 9 in fleet `docs/ha-retirement.md`. This note was
+written on the belief that the fleet's budget governor reads Home Assistant (HA) usage sensors
+(the Copilot plan percentage and the Codex weekly figure); the correction in "Status at main" below
+says it does not. This note says what replaces those sensors. Every
 claim was checked against the code at the commit this note was written from; file names are
 given so a reviewer can check them.
 
@@ -142,19 +144,23 @@ estimated **about 250 changed lines (size M), under 400**:
 2. The ten-pair comparison above as a script or test tool that writes the pairs and a verdict.
    About 100 lines.
 
-### Status at main 0416b9d7b (S1 definition of the remaining slice)
+### Status at main 0416b9d7b (the remaining slice)
+
+This status supersedes "Owner summary" and "Code slice needed" above where they disagree.
 
 * **Part 1 landed:** `usage-read` in the rehearsal tool (`tools/AgentBridge.Rehearsal/UsageRead.cs`,
   tests in `UsageReadTests.cs`; #2647, #2656). An MCP usage read also landed (#2824).
-* **Part 2 is the remaining slice, S2 (#1405):** the ten-pair comparison, about 100 lines with
+* **Part 2 is the remaining slice:** the ten-pair comparison, about 100 lines with
   tests-first RED then GREEN, as a rehearsal-tool command that writes the pairs and a verdict
-  under the rules in "How the governor's figures are compared". Part of #1405 and #1396.
+  under the rules in "How the governor's figures are compared". #1405 is closed, so it has no
+  open code issue and no command or verdict format yet; open one first (Part of #1396).
 * **Correction to "Owner summary":** the fleet repo has no code that reads the HA usage sensors.
   The budget governor reads spend from the F1 KPI snapshots (`governor/fleet_governor/core.py`,
   `board_spend`), not from `usage_*` sensors, and the quota watch is fed from the machines
-  directly (fleet #63, #64, #69) and is not built. The sensors are named only in fleet
-  `docs/ha-retirement.md`. So row 14 needs the comparison and this correction, not a consumer
-  switch; a consumer is added later against `usage-read` when the quota watch is built.
+  directly and is not built (fleet #63, #64 and #69 are GitHub API quota issues, not an
+  agent-usage watch). The sensors are named only in fleet `docs/ha-retirement.md`. So row 9
+  (usage meters, slice S6 there; row 14 is other HA uses) needs the comparison and this
+  correction, not a consumer switch; a consumer is added later against `usage-read` when the quota watch is built.
 
 Not in the slice: changing what an agent credential may do, relay reads, new readings, spend,
 and the HA connector. It does not touch `sensitive_paths` (no protocol, relay, auth or token
@@ -168,3 +174,128 @@ change) unless the owner narrows the scope above, which would make it sensitive.
   the comparison above measures the real result.
 * Whether the host classifies a plain scheduled script as an agent or as another caller of the
   user's. Both may call usage, so the result is the same.
+
+## Proposed beta exit contract: project attribution and unknown data
+
+Part of [the usage contract slice](https://github.com/danswett/agent-bridge/issues/4913)
+under [installed-product beta exit](https://github.com/danswett/agent-bridge/issues/4859);
+extends [account usage](https://github.com/danswett/agent-bridge/issues/172).
+**Design and synthetic scenarios only.** This section distinguishes current behavior from
+future requirements. It adds no protocol fields, collectors, telemetry, retention, deployment,
+budget activation or grants, and does not change the private fleet cost collector.
+
+### Current native evidence, not project spend
+
+The baseline here is `UsageReport` / `AgentUsage` / `UsageWindow` and `UsageShare`
+(`src/AgentBridge.Protocol/Usage.cs`), `UsageMerge` (`src/AgentBridge.App.Core/Machines.cs`),
+`UsageViewModel` and `UsageCache` (`src/AgentBridge.App.Core/`), and the three collectors
+under `src/AgentBridge.Host.Core/Usage/`. The [usage protocol](../protocol/v1-usage.md)
+remains the current wire contract. The earlier S6 comparison status is historical:
+`UsageCompare.cs` and `UsageCompareTests.cs` now exist; no comparison run is claimed here.
+
+| Quantity | Evidence available now | Meaning and limit |
+|---|---|---|
+| Allowance percentage | Every reported window's `percent`; provider, account identity, window key, `measuredAt`, source and optional reset bounds | Account allowance used in that provider window, not consumption by a Slipgates session or project |
+| Provider-native measured amount | Copilot `plan`: `used`, `limit`, `unit: AIC`, derived from `premium_interactions` entitlement and remaining | Account-window amounts only. Neither an allocation to sessions nor a price |
+| Claude allowance | Claude Code cache: `session`, `weekly_all`, `weekly_opus` when present; percentages and reset times | No measured amount/unit in these readings. `Session (5h)` is a provider allowance window, NOT a Slipgates session |
+| Codex allowance | App-server or transcript: `primary` / `secondary` percentages, reset times and duration-derived labels | No measured amount/unit here; no start guessed for rolling windows. Keyless transcripts do not identify a fleet-wide account |
+| Actual session consumption | Not present in `UsageReport` | Unknown, even if a session is bound to a project and its provider account is known |
+| Monetary cost | Not present in `UsageReport` | Unsupported/unknown; neither AIC nor an allowance percent supplies a currency or price |
+
+Keep percentage, native amount, actual session consumption and money as separate dimensions.
+Do not sum or average allowance percentages across windows/accounts/providers, convert Claude
+percentages into AIC, invent token counts or prices, or divide an account allowance among
+active sessions, roles or projects. An account-window difference is not session consumption:
+other sessions, external use, resets and delayed readings can explain it.
+
+**Existing display/cache semantics stay unchanged.** One allowance row groups by provider
+(`agent`) and `accountKey`, else case-insensitive `account`; keyless readings stay scoped to
+the original reader host. Clients stamp a host's own readings with that host before merging.
+A reading outranks a failure, then the latest `measuredAt` wins; a newer failure can lend its
+error. Account observations from two hosts are alternatives, never additive consumption.
+The app's existing keyed/keyless transition rules still apply. Stale means older than one
+hour; lapsed windows show `Reset`, not zero or a current percent.
+
+Retain the per-signed-in-account 14-day cache, live-first ties, separate newer failures,
+32-allowance bound and 10-minute future-clock limit. Sign-out deletes retained readings;
+account changes do not reuse another account's cache; forgotten/removed reader devices are
+excluded under the existing roster/presence rules. Offline is not forgotten: an eligible
+cached reading may remain visible with its original age and provenance, not as fresh usage.
+A device that never saw a reading has no figure. None of this is a durable project ledger.
+
+### Minimum future attribution evidence
+
+The names below describe required evidence, **not shipped fields or an ingestion API**.
+Project/session/state identity contracts must be accepted before implementing the binding;
+stable role identity follows [role IDs](role-ids.md), whose design is not rollout authority.
+
+| Evidence | Required binding and provenance |
+|---|---|
+| Attribution | Exact project ID and exact session activation ID; exact stable role ID when a role exists, otherwise explicitly unbound/unknown role. Include account scope, authenticated originating host ID, assignment revision/effective interval and a verifiable reference to the accepted project/session/role assignment |
+| Native observation | Provider and native account identity, metric/window key, amount and unit only if supplied, window/reset bounds when known, original `measuredAt`, original reader host ID, `source`, error and ingestion time kept distinct |
+| Session consumption event | Provider evidence identifying that exact session/activation, stable event ID or monotonic sequence, native metric/unit, delta or cumulative-counter semantics, event interval, reset/baseline and completeness information, plus the attribution revision valid for that interval |
+| Coverage | Which expected session/root sources were readable, absent, offline, stale, unsupported or conflicting, over which interval; accepted source and binding evidence, not a claim that discovery found everything |
+
+Project paths, working directories, host/display names, role labels and model names are not
+identity or proof of assignment. A missing root cannot establish absence of consumption.
+A rename leaves the stable role ID unchanged; a successor is a different session activation
+and needs its own binding. A reassignment splits at the proven effective boundary; if an event
+straddles it without a measured split, that event's project/role attribution is unknown.
+Do not retrospectively assign earlier use from today's binding.
+
+Retain an unbound/unknown bucket with its reason and evidence reference rather than dropping
+unmatched consumption or guessing the project. Conflicting or unverifiable bindings remain
+unknown, not whichever label arrived last. No role name, attribution record, observed amount
+or budget display authorizes any launch, end, message, deployment or other action.
+
+A future aggregator must deduplicate replayed events by authenticated source/account and
+stable event identity; observing the same event on another host does not create another
+charge. Sum only non-overlapping, uniquely attributed session measurements with compatible
+provider/metric/unit and interval semantics. Cumulative counters need a proved baseline and
+reset handling, never summing snapshots; allowance observations never enter that sum.
+Keep different units/providers separate. Show a known subtotal with incomplete coverage as
+**partial**, with the total unknown; never present it as a complete project total.
+An explicit zero needs supported, complete measured evidence for the stated interval.
+Missing attribution or unsupported money is **unknown**, never zero, an inferred allowance
+share, or a zero-valued fallback. Cost needs independently supported billing evidence with
+currency, interval and provenance; this proposal chooses no prices or monetary conversion.
+
+### Synthetic scenario table (acceptance fixtures, not runtime tests)
+
+All identifiers below (`H-A`, `P-A`, `S-A`, `R-A`, `acct-A`, etc.) are deliberately synthetic
+aliases, not valid production IDs or protocol vectors. Numbers are invented examples of
+real native quantity types, not account, host, project or cost data. `t1 < t2` are relative
+observation times; no local roots, prompts, transcripts, credentials or billing data are used.
+Every row expects project/session consumption and money to remain unknown unless separately
+proven by the proposed session-event evidence; an allowance row alone never proves them.
+
+| Scenario / given evidence | Required result |
+|---|---|
+| Same allowance on two hosts: Copilot `acct-A/plan`, same reset; H-A at t1 reads 30%, 300/1000 AIC; H-B at t2 reads 40%, 400/1000 AIC | One allowance row: t2, 40%, 400/1000 AIC, read by H-B; NOT 70% or 700 AIC. No project allocation |
+| Keyless Codex transcript on H-A and H-B | Two host-scoped rows, not one proved shared account or a summed fleet total; preserve keyed/keyless transition rules when keyed evidence arrives |
+| Missing root for expected S-A, or provider never run / no reading seen | Coverage missing with reason; no figure, not zero. P-A's actual consumption total is unknown; any independently known subtotal stays partial |
+| H-A offline, eligible account-cache reading last measured two hours ago | Keep it visibly stale with original reader/time, not current usage. After 14 days exclude it; never replace it with zero |
+| H-A forgotten or signed-in account changes / signs out | Apply existing removal/account-isolation/deletion rules; do not recover its reading from a peer copy or attribute it to the new account |
+| Recent read attempt fails beside an older reading | Retain reading plus newer failure by existing merge rules; show the error when stale or no reading exists. Failure is not zero consumption |
+| Window reset since reading, with no newer measurement | Show `Reset`; current-window allowance and consumption are unknown, not zero or the last window's amount |
+| S-A exists but no proved project binding (even if its account allowance is 40%) | Project attribution unknown/unbound; do not assign it to the current directory, a similarly named project or a share of the 40% |
+| R-A display name changes from `Builder old` to `Builder new`; proved P-A/S-A/R-A IDs unchanged | Same attributed identity, label only changes. Another role with the old name gains neither attribution nor authority |
+| S-B succeeds S-A in R-A, or S-A changes from P-A to P-B | Require distinct activation binding / effective revision. Do not copy S-A's consumption into S-B or reassign history; an unsplittable boundary event stays unattributed |
+| P-A spans Copilot 400/1000 AIC at 40% and Claude `weekly_all` 25% | Separate account-context rows: Copilot AIC amount and Claude window percent. No 65% total, Claude-to-AIC conversion or price; neither row is measured project consumption |
+| Proposed session event E-A is replayed via H-A and H-B; another event has missing/conflicting binding | Count E-A once only if provenance and binding verify; leave the other unbound with reason, mark coverage partial and total unknown. No double-count or silent drop |
+
+### Bounded follow-ups and prerequisites (not enablement)
+
+| Follow-up | Minimum prerequisites and stop condition |
+|---|---|
+| Ingestion and attribution | Accepted P0 project/session/state and role-identity contracts; authenticated assignment provenance and a supported provider per-session source. Define units, replay/reset and missing-root behavior first. Until that source exists, show allowance context only; no new scraping or invented per-session spending |
+| Durable aggregation | Accepted ingestion events plus account-scoped durable-state, idempotency, correction, access, retention/deletion and coverage contracts. No home VM: state must survive any reader/worker leaving, in an approved protected distributed/account service. Until its privacy/storage design is accepted, the existing client cache is not that service |
+| App display | Accepted read model and completeness rules; separate account allowance, native session subtotals, attribution unknowns and unsupported money with source/age/coverage. Keep the existing allowance page/cache behavior; no blended project grand total across incompatible units |
+| Budget enforcement | Verified complete timely measurements, accepted durable state, explicit budget/unit policy and separately authorized person-issued enforcement/grant contracts, including failure/revocation/audit behavior. Unknown/stale/partial usage cannot be asserted within budget or create authority; stay advisory/unavailable until those prerequisites land |
+
+Future ingestion/aggregation can run on any authorized live worker; losing one must expose a
+coverage gap until another resumes from accepted durable state, not reset usage to zero.
+This is a requirement for a later design, not a new running component or storage commitment.
+Preserve current privacy boundaries: no new vendor credentials, raw identity derivation data,
+prompts, transcript contents, local paths or historical backfill are collected by this cut.
+Shipping this note is neither a beta-exit pass nor permission to deploy or auto-budget.

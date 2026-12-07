@@ -7,7 +7,24 @@ worker, the agent-ha-bridge guard (G5), the elevation guard, request memory, and
 `DeliveryGate` shared with `AnswerService`, so an answer and a reply can never type into
 one session at once.
 
+## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
+
+`serve`'s single, non-evicting `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
+including skim/schedule/notification replies, in its profile. Each tail read flushes before publication: session,
+one-based sequence, zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp, never text.
+Replay deduplicates offsets, checks hash/turn/time and detects missing messages on full replay. Unread windows/boundaries/time/text log `transcript-gap`.
+Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not receipts, without blocking display; torn appends are truncated/logged and rebuilt.
+
+Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+
 ## Which agents
+
+The optional host lane uses the shared strict readiness and generation fences for
+all three adapters; Claude normal sends wait for idle even with its legacy busy
+queue enabled. Journaled handoffs never retry Enter, except the one owner-approved
+Copilot Enter in [message delivery](message-delivery.md). Codex's prepared native key is
+Tab, still refused without exact adapter/terminal qualification. See
+[message delivery](message-delivery.md); no capability or flag default changes.
 
 | Agent | Replies | Why |
 |---|---|---|
@@ -136,6 +153,22 @@ box; reply once the turn ends, or widen it"). With the
   CLI's hints hidden (`hideToggleHelp`), the idle footer is drawn empty and a reply to an
   idle session is refused; a turn being cancelled shows no hints either, and is refused.
 
+Host-originated Copilot agent messages have one background-only wait exception
+([delivery scope](https://github.com/danswett/agent-bridge/issues/2568), Nov 30):
+the session has no question, reports running background agents or shells, and the
+safe empty main box's own footer says `Waiting for background agents` or
+`Waiting for background commands`, with `esc stop agents` or `ctrl+c stop agents`
+and no interrupt/edit hint. Counts, a waiting tool call or printed output alone
+never qualify. These footer checks stay on both the text and Enter; a transition
+to generation stops the remaining keys. Once the words are in the box, CLI
+1.0.114-1.0.121 draws the same control as `ctrl+c clear input`, with `ctrl+q enqueue`
+while it is processing; an active turn's `interrupt` still takes its place, so the
+Enter's checks, and the post-paste read, accept that form only while the box holds
+text and still refuse any interrupt or edit hint. Before #4791 the Enter refused it
+and the words stayed unsubmitted in the box. Only the transcript's own new
+`user.message` confirms delivery. Missing confirmation is `unconfirmed`, never
+permission to type again. This is Enter, not native Ctrl+Q queue submission.
+
 Whenever the screen shows exactly one box, refused or not, the reader also describes it
 (`CopilotInputBoxState`, for #804's Clear and send): its rows, its full text and how many
 lines it draws, whether it is in shell mode, its vim mode as the footer shows it (none,
@@ -195,7 +228,11 @@ then the normal guarded reply path runs. Any attempted deletion returns `cleared
 (`text`, host escape `marks`, `truncated: false`), even if later guards refuse the reply.
 It is never logged. Request memory binds replies to the sender and target; clear replay
 additionally requires the same host verification callbacks and still-current person
-intent. A changed authority generation is refused without escrow or progress.
+intent. Before returning cleared escrow, including a settled or in-flight repeat,
+the host-only confirmation callback is rechecked against the saved escaped draft
+digest; a revoked confirmation returns no draft and preserves the key disposition.
+Signed relay clears use their stable authorization's live disclosure check instead.
+A changed authority generation is refused without escrow or progress.
 No live key validation or production enablement is claimed by this foundation.
 
 ## Attachments (Copilot)
@@ -275,17 +312,39 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   permission prompt shows indented options under one rule; an `AskUserQuestion` shows tabs
   between its rules and "Esc to cancel" beneath. Neither is taken for the box. After a turn
   Claude suggests a next prompt in the empty box, as text a screen read cannot tell from
-  typed words, so the box is typed into whatever it shows: words someone left in it would go
+  typed words (sessions the host launches have suggestions turned off:
+  [host-launch.md](host-launch.md#remote-launch-route)), so the box is typed into whatever it shows: words someone left in it would go
   with the reply, and Claude's record of them would leave the reply `unconfirmed`. One
   exception: words starting with `/` or `!` (after whatever shows as nothing) are a command
   held for Enter, which a reply would complete and run. Claude strips invisible characters
   from what it is given and leaves the rest in its box unsent, so a reply `"\u3164/"`
   could leave a bare `/` there ([#448](https://github.com/danswett/agent-bridge/issues/448)).
   A box holding one is refused ("holds a command that a reply would run").
+- Claude's top rule may carry a label
+  ([#4791](https://github.com/danswett/agent-bridge/issues/4791)). The shape is a hypothesis
+  from a person's screenshots of one session, where it looked like the session's name; no such
+  screen has been captured. Only this counts: at the left edge, at least seven `─`, one space,
+  a label of 1 to 60 characters with no box-drawing, block or control character and no white
+  space at either end, one space, then one or more `─` to the end. It counts only as the
+  **top** rule: the bottom is still the lowest unlabeled rule, so a labeled line never closes a
+  box. Under a labeled top, any labeled line below the bottom refuses the screen; under an
+  unlabeled top such a line is ignored. The dialog words refuse from the top rule down, the
+  label included. A box found this way is typed into **only while it is empty** (or shows
+  exactly `Press up to edit queued messages`), whatever `claudeBusyQueue` says, so a suggested
+  prompt in it is refused too. The label is among the rows the first key is held to, so a label
+  that changes in between types nothing. Any other line is not a rule, and the box is not found.
 - Codex 0.165: the last row starting `›` with "? for shortcuts" in the footer below it,
   which Codex shows only while nothing is typed (idle or working; the box's own text is one
   of several placeholders). An approval's first option also starts `›`, but has no such
   footer and ends "Press enter to confirm or esc to cancel".
+
+Journaled lane handoffs hold only the composer and its closing separator exactly.
+Rows from the composer down get case-insensitive dialog checks and, when idle is required,
+interrupt/stop checks, so unrelated output and spinner redraws do not reject a reserved
+handoff. Only input matching the exact reserved prefix (apart from wrapping whitespace)
+is excluded from dialog scanning; borders, labels and surrounding rows remain guarded
+before every write and final submit. Authority, account, process incarnation and turn
+fences remain, and an uncertain handoff never retries Enter or replays text.
 
 Otherwise the reply is `refused` ("input box is not on its screen", for Codex "already
 typed in Codex's input box", or a box holding a command), and nothing is typed.
@@ -302,14 +361,26 @@ arrived as about 300 typed and a `[Pasted text]` block, and one of 4514 lost its
 the host wrote whole, in one `WriteConsoleInput`). Replies, Lite and relay messages alike are therefore
 typed as chunks of at most 100 UTF-16 units (`AgentReply.ChunkUnits`, never ending inside a surrogate
 pair), 40 ms apart (`ChunkPauseMs`), the Enter only on the last. They go to the worker as one plan
-(`agent-bridge-keys 2`, unchanged: each chunk is a `send` with its pause), the screen check on the first
+(`agent-bridge-keys 3`: each chunk is a `send` with its pause), the screen check on the first
 send only. 4500 characters took about 3 s and arrived whole in the probe below. Copilot and Codex are
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
 reply. **Owner-approved CHANGE, Nov 23 (Part of #2568).** The probe is
-`ops/tools/claude-typing-probe.ps1`: synthetic marker text typed into the builder's own session
+`dotnet run --project tools/AgentBridge.Quality -- claude-typing-probe --target-pid <pid> --injector <exe>`:
+synthetic marker text typed into the builder's own disposable session
 without Enter, read back from the screen and cleared; never another person's session. Claude's paste
 detection depends on timing, so a machine that still folds a chunked reply shows it there first.
+Build the injector first with `dotnet build src/AgentBridge.Injector -c Release`.
+Defaults are `--sizes 400,1000,4500 --chunk 100 --pause-ms 40`: each size runs as one
+burst and then paced chunks, waits 800 ms, reports placeholders and visible markers,
+and attempts to clear the box after each probe and on ordinary failures. Forced
+termination or Ctrl+C can leave synthetic text behind; inspect the disposable console.
+Trimmed empty prompt rows are reported as zero markers rather than aborting later probes.
+The native command launches the injector directly,
+with a 120-second deadline per call; it does not launch PowerShell. Offline regression
+tests exercise the plans and screen reader without touching a console.
+Nonzero injector exits are reported on stderr without skipping the remaining probes
+or clear passes; the command then exits 1 instead of silently reporting success.
 
 **Long text (Codex), probed Nov 23 on a fleet machine in an idle Codex session, synthetic text, no Enter, cleared:** it does
 not need chunking. A single burst of 400 characters shows as typed; of 1000, as typed; of 2500 and of 4500, as
@@ -372,7 +443,14 @@ In order, for every reply:
    an unready launch stays refused; there is no timeout release. A window seen ready, or
    registration by an agent that registers only once ready, remains readiness evidence.
    Visible trust/startup questions and open transcript `ask_user`, `permission.requested` or
-   trust questions still refuse replies, even after activity; the checks below still apply.
+   trust questions still refuse replies, even after activity; the checks below still apply. A
+   session whose own transcript shows activity since the launch and has such a question open (a
+   helper's `ask_user` included: it keeps replies refused for as long as it is open, by design,
+   since a typed reply could answer it) is refused with words that say so
+   (`FirstReplyWords.WaitingForAnAnswer`: "is waiting for an answer to a question or permission
+   request, so it can't take a reply yet. Answer that first, then send this again"), never as
+   "still starting" or "never showed it was ready", which a working session was told for minutes
+   (#3538). A stale question a resume left from a killed CLI keeps the old words.
    Owner-approved change ([#3634](https://github.com/danswett/agent-bridge/issues/3634)):
    owner `ask_user` answer "release on any transcript activity", relayed by Chief S10,
    Nov 21, 2026, ~22:30 PT. The attachments are staged (below).
@@ -400,8 +478,8 @@ In order, for every reply:
    With the trust question showing it is `refused` with words for the phone (`FirstReplyWords`):
    answer it first, from the phone where the host allows that for a session it launched
    (#947), else at the machine. With the window unreadable or not drawn yet it is `refused`
-   as "the session is still starting, so it can't take a reply yet. Send it again in a moment"
-   (Creative's words; the clients read it as "The machine refused this reply: {reason}."), and nothing is typed. For a
+   as "the machine could not read the session's screen to tell it is ready for a reply" or "the machine does not see the session's input box yet, so it can't take a reply" (each ending "Send it again in a moment"; they
+   name the check that failed, #3538; the clients read a reason as "The machine refused this reply: {reason}."), and nothing is typed. For a
    launch the bridge follows it names Needs you ("If it asks whether to trust its folder, that shows in Needs you")
    only where remote folder trust is on with a device approved, so a reason never promises a place that is not coming.
    A refused reply stays in the sender's box (only a delivered one comes out), so sending again costs a tap. So a session launched
@@ -502,12 +580,20 @@ reply's words.
 A reply that timed out with its prompt not found (not recorded, or another message recorded)
 keeps its outcome, and the host keeps looking for its prompt, without taking it, for five minutes
 more (`ReplyOptions.LateWatch`, every 5 s), and logs a `late:` line: when it was recorded after
-all, or `not recorded within 300 s more`. `ops/tools/reply-confirm-delays.ps1` reads these lines
+all, or `not recorded within 300 s more`. The native quality CLI's `reply-confirm-delays` reads these lines
 from the host's log, read-only, into the delay from `typed` to `recorded` per agent and state. It
 counts a reply as never recorded only once its late watch is known to be over (its `not recorded`
 line, or a log line 300 s after it with no host `stopped` or start line in between); the rest, still
 watched or not observable (transcript unreadable, host stopped or started within the watch), are
 reported apart.
+
+Run `dotnet run --project tools/AgentBridge.Quality -- reply-confirm-delays` to read every
+profile's `host.log.1` and `host.log` (under `%LOCALAPPDATA%\AgentBridge` on Windows,
+`~/.agent-bridge` elsewhere), or under an absolute `AGENT_BRIDGE_PROFILE_ROOT` override;
+a relative override is refused without falling back. If you redirected the old script with
+`LOCALAPPDATA`, use `--path FILE` for those copied logs instead. Repeat `--path FILE` for
+explicit logs; add `--as-json` for JSON
+instead of the table. Both formats retain the per-agent/state counts, percentiles and timeouts.
 
 ## Messages from other own-agents (AP5-lite, #1353)
 
@@ -522,7 +608,13 @@ tracks legacy lookup reconciliation. The AP5-lite wire target forms and refusal 
 defined by [agent-lite.md](protocol/agent-lite.md#the-plain-limits); that runbook's historical
 HA-fallback wording does not authorize a fallback for ID-first messaging.
 
-`LiteDeliver` types a verified lite message into one idle Copilot session behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no queue and no retry. Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
+`LiteDeliver` types a verified lite message into one idle Copilot session (or one in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllLaunchedTargets` (on when absent, #5884) is on or `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the same guarded background-only wait also counts as ready) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no queue and no retry. Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
+
+An `ask` launch mode is not verified forced-ask isolation. The current launch log cannot
+provide that proof, so this route now refuses `notReplyTarget` with gate reason
+`forcedAskUnproven`, including queued dispatch/recovery. The allow-all grants (the
+exact-id grant above, or `agentMessaging.allowAllLaunchedTargets`, on when absent since
+#5884 with messaging explicitly on) admit only allow-all launches; none is a fallback for `ask`.
 
 Each evaluated gate also logs its name, decision and refusal reason with the target and request id,
 never message text. An allowed gate ends evaluation; otherwise every refusal is recorded.
@@ -540,3 +632,31 @@ That is the unchanged AP5-lite contract, not the mode-capable queue-reply v1 pat
 - **No prefix.** The same escaping applies, and a leading digit or letter gets one leading space so it cannot answer an option prompt.
 
 This is hygiene, not a security boundary: a model may ignore the marker, and a sender's words may still persuade (design/agent-principals.md §6.4).
+
+### What a refused reply shows (#804 slice 2)
+
+A reply refused because a complete, non-shell Copilot box holds words (refusal `Occupied`)
+also returns `input`: the box as the host shows it (hidden characters escaped, host `marks`),
+capped at 500 characters, `truncated`, `mode: "text"`, the SHA-256 `digest` of the whole
+escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. Slice 2 only showed. `clearable` is true only for a person-class reply, for a one-row box that fits whole, to a relay device the policy `replies.clearAndSend` and the approved devices accept (slice 3b below); otherwise false. In slice 2 no key is
+sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode,
+Claude and Codex boxes carry no `input` yet. The signed clear and policy follow in later slices.
+
+### Clear and send is wired (#804 slice 3b)
+
+A reply through the relay from an approved person's device may carry `clear`, the command it signed for the box it was shown
+(`session.reply:clear`, `target.shown` the `input.digest`). The host checks it with `ReplyClearConfirmations` (relay only, device that signed,
+pwa or app kind, approved device, pinned person key, this session, this reply's own request, 5 minutes, and the digest of the box **as read now
+in the typing slot**), then runs the guarded clear of the foundation. `replies.clearAndSend` is `off` by default, so nothing clears until it is `confirm`.
+
+**The draft source is the screen (the owner's option A).** The draft is the box as the typing slot's screen read shows it. The one loss is
+**outer whitespace**: trailing spaces cannot be told from the row's padding, so leading and trailing spaces are not kept. The digest, the text
+a client shows to confirm, and the returned `cleared` text are all that same text, so a person confirms exactly what is deleted as shown. Interior
+spaces are kept. Clear is not offered for a visibly working box; its draft is still shown. Everything else the foundation requires stays: Copilot, person intent, one row, at most 500 escaped characters, rows pinned to
+the keys, two empty reads. The local pipe, MCP, Lite and Home Assistant lose any `clear` and cannot supply a confirmation or a draft.
+
+A byte-identical signed resend on the same current person-pin generation returns the original outcome and `cleared` without another
+clear or reply, including while the first attempt is pending. Fresh ingress/verifier callbacks do not change that identity. The host
+revalidates the pin generation, person intent, policy, device approval and signed command before lookup and before returning draft text;
+revocation or a changed sender, target or wire request discloses no remembered draft.
+An expired signature also discloses nothing; a foreign replay, even with `clear` omitted, does not claim that no earlier keys went or advise a new-request resend.
