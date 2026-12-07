@@ -369,6 +369,25 @@ public sealed class ReplyClearTests
         }
     }
 
+    [Fact]
+    public async Task Another_sender_reusing_a_request_id_is_never_told_the_first_senders_delivery()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        var request = Guid.NewGuid().ToString("D");
+        VerifiedEnvelope From(string machine, string text) => new(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal(machine, "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", Id, null),
+            Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(text))).TrimEnd('=').Replace('+', '-').Replace('/', '_'), 0, 0), []);
+        var launches = new LiteLaunchLog(h.Source.ProcessOf);
+        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [Id] })], h.Source, h.Replier, h, h.Log.Add, h.Clock,
+            _ => () => true, () => "acct");
+        Assert.True((await deliver.DeliverAsync(From("SENDER", "first"), "first", default)).Typed);
+        Assert.False((await deliver.DeliverAsync(From("OTHER", "second"), "second", default)).Typed);
+        Assert.Equal(1, h.Replies);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

@@ -305,10 +305,12 @@ public sealed partial class ReplyService : ISessionReplier
                     (claim, var problem) = attachments!.Claim(peer, refs);
                     if (problem is not null) { return Refused(problem); }
                 }
+                // The injector proved nothing typed: taken before any fallible log, keeping a cleared composer's evidence.
+                void NothingTyped() => track.MayHaveBeenSent = cleared is not null;
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
-                        request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; })
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request);
+                        request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped);
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
                 typed = outcome.Typed!;
@@ -431,7 +433,7 @@ public sealed partial class ReplyService : ISessionReplier
     sealed record Attempt(ReplyResult? Result, Typed? Typed, bool KeysWent = false);
 
     async Task<Attempt> CopilotAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle, Func<bool>? stillCurrent,
-        ReplyRequest request, Action<ClearedComposer> rememberClear)
+        ReplyRequest request, Action<ClearedComposer> rememberClear, Action? nothingTyped = null)
     {
         // The session id names a folder; only the agent's own id shape is accepted.
         if (!Guid.TryParseExact(session.Id, "D", out _)) { return Done(Refused("the session's id is not a Copilot session id")); }
@@ -620,6 +622,7 @@ public sealed partial class ReplyService : ISessionReplier
                 request.KeysGoing?.Invoke();
                 result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
                     await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
+                if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
             }
             catch (Exception e)
             {
@@ -792,7 +795,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -930,7 +933,7 @@ public sealed partial class ReplyService : ISessionReplier
                 timeline.InjectStart();
                 // Once, with the typing slot held and every fence passed, just before the first key (the Copilot path's call).
                 if (!sent) { keysGoing?.Invoke(); }
-                try { result = await injector.InjectAsync(pid, keys); }
+                try { result = await injector.InjectAsync(pid, keys); if (!sent && result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); } }
                 catch (Exception e)
                 {
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);

@@ -299,7 +299,8 @@ public sealed class LiteDeliver(
         };
         try
         {
-            var result = await replier.ReplyAsync(attributed, null, ct);
+            // The verified sender owns its remembered outcome: another sender reusing the request ID is never told it (#5839 review).
+            var result = await replier.ReplyAsync(attributed, peer, ct);
             if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
             else { Delivered(peer, request.Id, sent); }
             return result;

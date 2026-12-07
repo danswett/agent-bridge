@@ -1,6 +1,8 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -27,7 +29,7 @@ public sealed class ReplyKeyHandoffTests : IAsyncLifetime
 
     public async Task DisposeAsync() { await source.DisposeAsync(); fixture.Dispose(); }
 
-    ReplyService Replier(Action<string>? log = null) => new(new DeliveryGate(), source, fixture.Processes,
+    ReplyService Replier(Action<string>? log = null, AttachmentStore? attachments = null) => new(new DeliveryGate(), source, fixture.Processes,
         new Probe(), new Guard(), console, new ReplyOptions
         {
             CopilotHome = fixture.CopilotHome,
@@ -35,19 +37,62 @@ public sealed class ReplyKeyHandoffTests : IAsyncLifetime
             PreRead = false,
             ConfirmTimeout = TimeSpan.FromMilliseconds(100),
             PollInterval = TimeSpan.FromMilliseconds(10),
-        }, log);
+        }, log, attachments);
 
     static ReplyRequest Request() => new() { Id = Target, Request = Guid.NewGuid().ToString("D"), Text = "report" };
+
+    const string Peer = "phone-device";
+    AttachmentStore Store() => new(new AttachmentOptions { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
+
+    static AttachmentRef Upload(AttachmentStore store)
+    {
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        var start = new AttachmentStart { Attachment = Guid.NewGuid().ToString(), Name = "shot.png", Type = "image/png", Size = png.Length,
+            Sha256 = Attachments.Base64Url(SHA256.HashData(png)) };
+        store.Start(Peer, start);
+        Assert.True(store.Chunk(Peer, new() { Attachment = start.Attachment, Offset = 0, Data = Convert.ToBase64String(png) }).Complete);
+        return new() { Id = start.Attachment };
+    }
+
+    static Action<string> FailTypedLog()
+    {
+        var fail = true;
+        return line =>
+        {
+            if (fail && line.StartsWith("typed a reply into", StringComparison.Ordinal))
+            { fail = false; throw new IOException("fixture log unavailable after the injector returned"); }
+        };
+    }
+
+    [Fact]
+    public async Task An_exception_after_typing_an_attachment_reply_keeps_its_staged_copy_and_consumes_the_upload()
+    {
+        using var store = Store();
+        var request = Request() with { Attachments = [Upload(store)] };
+        var replier = Replier(FailTypedLog(), store);
+        var result = await replier.ReplyAsync(request, Peer);
+        Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
+        Assert.Single(Directory.GetFiles(store.StagingRoot));
+        Assert.Equal(0, store.Count);
+        Assert.Equal(result.KeyDisposition, (await replier.ReplyAsync(request, Peer)).KeyDisposition);
+        Assert.Equal(1, console.Calls);
+    }
+
+    [Fact]
+    public async Task A_proven_nothing_typed_keeps_the_upload_for_another_try_even_when_its_log_fails()
+    {
+        using var store = Store();
+        console.Status = InjectionStatus.NothingTyped;
+        var result = await Replier(FailTypedLog(), store).ReplyAsync(Request() with { Attachments = [Upload(store)] }, Peer);
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition));
+        Assert.Empty(Directory.GetFiles(store.StagingRoot));
+        Assert.Equal(1, store.Count);
+    }
 
     [Fact]
     public async Task An_exception_after_typing_without_a_callback_never_proves_no_keys_went()
     {
-        var fail = true;
-        var replier = Replier(line =>
-        {
-            if (fail && line.StartsWith("typed a reply into", StringComparison.Ordinal))
-            { fail = false; throw new IOException("fixture log unavailable after typing"); }
-        });
+        var replier = Replier(FailTypedLog());
         var request = Request();
         var result = await replier.ReplyAsync(request);
         Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
@@ -113,6 +158,7 @@ public sealed class ReplyKeyHandoffTests : IAsyncLifetime
     sealed class Console : IConsoleInjector
     {
         public int Calls;
+        public InjectionStatus Status = InjectionStatus.Typed;
         public Action<int, string>? Typed;
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
             Task.FromResult(new ConsoleScreen(
@@ -124,8 +170,8 @@ public sealed class ReplyKeyHandoffTests : IAsyncLifetime
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             Calls++;
-            Typed?.Invoke(processId, plan.Sends[0].Text);
-            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "fixture"));
+            if (Status == InjectionStatus.Typed) { Typed?.Invoke(processId, plan.Sends[0].Text); }
+            return Task.FromResult(new InjectionResult(Status, "fixture"));
         }
     }
 }
