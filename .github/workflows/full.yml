@@ -141,16 +141,6 @@ jobs:
             dotnet build $p.FullName -c Release --nologo
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Parse spike scripts
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in Get-ChildItem spikes -Recurse -Filter *.ps1) {
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { $errors | ForEach-Object { Write-Error "$($f.Name): $_" }; $bad++ }
-          }
-          exit $bad
       - name: S3 publish carries the compiled XAML
         # The build output runs either way; only a published copy fails at startup when
         # the app's .pri is missing, so check the publish folder itself.

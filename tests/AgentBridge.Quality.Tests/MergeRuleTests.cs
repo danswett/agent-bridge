@@ -1927,8 +1927,8 @@ public partial class MergeRuleTests
                 var output = new StringWriter();
                 Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
                 var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
-                // Includes the merge-rule-sweep marker read on main (#5521).
-                Assert.Equal(run == 0 ? 28 : 26, calls);
+                // Includes the marker read; pending and completion share one SHA checkpoint snapshot.
+                Assert.Equal(run == 0 ? 27 : 25, calls);
                 Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
                 Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
                 Assert.Equal(2 * (run + 1), github.Posted.Count);
@@ -1986,11 +1986,12 @@ public partial class MergeRuleTests
         {
             var output = new StringWriter();
             Assert.Equal(1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
-            // The failed sweep-marker read and its conservative pending marker post count too (#5521).
+            // Unreadable checkpoint budgets cannot safely consume another status slot.
             Assert.Equal("GitHub API calls: 8.", Assert.Single(output.ToString().Split('\n'),
                 line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal)).Trim());
             Assert.Contains(" error merge-rule ", Assert.Single(github.Posted, p => p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
-            Assert.StartsWith($"{MainCommit} pending merge-rule-sweep ", Assert.Single(github.Posted, p => !p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
+            Assert.DoesNotContain(github.Posted, p => !p.StartsWith(Head, StringComparison.Ordinal));
+            Assert.Contains("sweep marker not posted", output.ToString(), StringComparison.Ordinal);
             Assert.Empty(github.Checkpoints);
         }
         finally { File.Delete(config); }
@@ -5339,9 +5340,12 @@ public partial class MergeRuleTests
         public bool RespectLightQueries { get; init; } = true;
         public List<string> Posted { get; } = [];
         public List<(string Sha, string State, string Generation)> Checkpoints { get; } = [];
+        public int? CheckpointLimit { get; init; }
         public string? CurrentRuns { get; set; }
         public string[]? CurrentListed { get; set; }
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
+        public string? OldCheckpointPoster { get; init; }
+        public bool MixedCaseCheckpoints { get; init; }
 
         /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
         public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
@@ -5532,8 +5536,16 @@ public partial class MergeRuleTests
                 return JsonDocument.Parse(annotations);
             }
             if (path.Contains($"/commits/{MainCommit}/statuses", StringComparison.Ordinal))
-                return JsonDocument.Parse(JsonSerializer.Serialize(Checkpoints.AsEnumerable().Reverse().Select(c =>
-                    new { context = "merge-rule-generation", state = c.State, description = c.Generation, creator = new { login = CheckpointPoster } })));
+            {
+                var page = path.Contains("&page=", StringComparison.Ordinal)
+                    ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
+                var history = Checkpoints.Select((c, i) =>
+                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                        state = c.State, description = c.Generation,
+                        creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
+                if (page > 0) history = history.Skip((page - 1) * 100).Take(100);
+                return JsonDocument.Parse(JsonSerializer.Serialize(history));
+            }
             if (failStatuses && path.Contains("/statuses", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             return JsonDocument.Parse(path.Contains("/statuses", StringComparison.Ordinal)
@@ -5543,6 +5555,8 @@ public partial class MergeRuleTests
 
         public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl)
         {
+            if (context == "merge-rule-generation" && CheckpointLimit is { } limit && Checkpoints.Count >= limit)
+                throw new InvalidOperationException("GitHub status limit reached");
             var now = Interlocked.Increment(ref posting);
             lock (this) MaxConcurrentPosts = Math.Max(MaxConcurrentPosts, now);
             try

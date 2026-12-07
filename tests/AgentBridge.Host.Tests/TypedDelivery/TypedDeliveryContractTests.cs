@@ -3,6 +3,7 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Launch;
@@ -33,7 +34,8 @@ public sealed class TypedDeliveryContractTests
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
         new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(a => Shared.Select(f => (a, f)))
             .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion))
-            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion));
+            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion))
+            .Append((AgentKind.Claude, ComposerFault.StaleIdleTurn)).Append((AgentKind.Codex, ComposerFault.StaleIdleTurn));
 
     public static TheoryData<AgentKind, ComposerFault> Meets() => Data(c => !Red.Contains(c));
     public static TheoryData<AgentKind, ComposerFault> RedOnMain() => Data(Red.Contains);
@@ -142,6 +144,34 @@ public sealed class TypedDeliveryContractTests
         finally { File.Delete(path); }
     }
 
+    // #5839: the verified sender owns a remembered outcome. LiteDeliver handed the replier no sender, so another host reusing
+    // the request ID at the same idle target was told the first sender's Delivered and its own words were never typed.
+    [Fact]
+    public async Task Another_verified_sender_reusing_a_request_id_is_never_told_the_first_senders_delivery()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console,         new ReplyOptions { CopilotHome = fixture.CopilotHome,
+                    PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+        var launches = new LiteLaunchLog(source.ProcessOf);
+        launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.AllowAll });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
+            fixture.Time, _ => () => true, () => "acct");
+        var request = Guid.NewGuid().ToString("D");
+        Task<LiteDelivery> From(string machine, string text) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal(machine, "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+        Assert.True((await From("SENDER", Body)).Typed);
+        Assert.False((await From("OTHER", "other words")).Typed);
+        Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
@@ -161,8 +191,11 @@ public sealed class TypedDeliveryContractTests
         // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
-        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
-        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
+        // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
+        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
+            : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
             ? Delivered : NothingTyped || Parked;
     }
 
