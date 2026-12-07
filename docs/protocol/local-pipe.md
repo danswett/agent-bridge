@@ -658,8 +658,13 @@ maps them to `sessions.list`, `session.get`, `session.reply`, `session.launch` a
 `launch.options`; `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). It finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
 Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT`, then
 `AGENT_BRIDGE_PROFILE`, default `default`). `AGENT_BRIDGE_TOKEN` is the credential, sent in
-`agent.hello`. It lists only the tools whose capability `hello` names, and none when no host
-answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
+`agent.hello`. The Node server lists only the tools whose capability `hello` names. The .NET
+server also derives tools from the accepted session principal and scope: `read`, `read+reply`
+and `read+reply+launch` expose `read_inbox` and `get_launch_options`; only `read+reply+launch`
+additionally exposes `launch_agent_session`, `end_agent_session` and `read_launch_result`.
+A script or malformed principal, or missing, unknown or `none` scope, adds none of these tools.
+This discovery changes neither plain `hello` nor the host's per-operation authorization.
+Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
 are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
