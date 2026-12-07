@@ -31,6 +31,19 @@ public class RedMinutesCommandTests
     static double Number(JsonElement report, string name) => report.GetProperty(name).GetDouble();
 
     [Fact]
+    public void Pinned_spell_fixture_matches_the_legacy_script_report()
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+            root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
+        var folder = Path.Combine(root, "tests", "fixtures", "red-minutes");
+        var (exit, text) = Invoke(File.ReadAllText(Path.Combine(folder, "runs.json")), "--hours", "24", "--now", Now);
+        Assert.Equal(0, exit);
+        var expected = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(folder, "expected.json")));
+        Assert.True(JsonElement.DeepEquals(expected, JsonSerializer.Deserialize<JsonElement>(text)), text);
+    }
+
+    [Fact]
     public void Empty_and_success_only_snapshots_have_no_red_or_over_target_fields()
     {
         foreach (var runs in new object[] { Array.Empty<object>(), Run("success", "2026-11-08T00:00:00Z") })

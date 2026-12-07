@@ -40,7 +40,7 @@ static class MergeStallCommand
               60 minutes. Invalid evidence, corrupt/busy/unwritable state exits 2/HOLD.
 
         """;
-    sealed record Snapshot([property: JsonRequired] string Repository,
+    internal sealed record Snapshot([property: JsonRequired] string Repository,
         [property: JsonRequired] bool MergeReady, [property: JsonRequired] DateTimeOffset? LastMergeAt);
 
     [QualityCommand("merge-stall", Usage)]
