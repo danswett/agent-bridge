@@ -753,9 +753,10 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/revert-culprit.ps1, quality/test-revert-culprit.ps1, quality/main-red.ps1, quality/red-minutes.ps1, quality/rerun-known-flakes.ps1, .github/workflows/revert-culprit.yml]
-    command: pwsh -NoProfile -File quality/test-revert-culprit.ps1
-    where: ci.yml light; revert-culprit.yml
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/RevertCulprit.cs, tools/AgentBridge.Quality/RevertCulpritCommand.cs, tools/AgentBridge.Quality/GitPush.cs, tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RevertCulpritTests.cs, tests/AgentBridge.Quality.Tests/RevertCulpritCommandTests.cs, tests/AgentBridge.Quality.Tests/GitPushTests.cs, .github/workflows/revert-culprit.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RevertCulprit|FullyQualifiedName~GitPushTests"
+    where: ci.yml product; revert-culprit.yml
     status: exists
 
   - id: beta-acceptance

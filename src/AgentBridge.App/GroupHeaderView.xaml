@@ -5,9 +5,11 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:AgentBridge.App">
     <!-- A group's header in the Sessions list (ui.md Groups, §5.3 Disclosure): the group's name, its count and how many of its rows
-         need you, heard as expanded or collapsed; Enter and Space press it. An empty group says what to do. -->
+         need you, heard as expanded or collapsed; Enter and Space press it. Collapsed, it marks Needs you first, else the unread dot
+         (G6). Right-click or Shift+F10 renames or deletes the group. An empty group says what to do. -->
     <StackPanel>
         <local:DisclosureButton
+            x:Name="Disclosure"
             HorizontalAlignment="Left"
             MinHeight="32"
             Margin="-4,4,0,0"
@@ -20,6 +22,12 @@
             AutomationProperties.Name="{x:Bind Header.Text, Mode=OneWay}"
             IsExpanded="{x:Bind Header.Expanded, Mode=OneWay}"
             Click="OnToggle">
+            <local:DisclosureButton.ContextFlyout>
+                <MenuFlyout>
+                    <MenuFlyoutItem Text="Rename group..." AutomationProperties.AutomationId="RenameGroup" AutomationProperties.Name="Rename group" Click="OnRename" />
+                    <MenuFlyoutItem Text="Delete group" AutomationProperties.AutomationId="DeleteGroup" Click="OnDelete" />
+                </MenuFlyout>
+            </local:DisclosureButton.ContextFlyout>
             <StackPanel Orientation="Horizontal" Spacing="4">
                 <ContentControl
                     Style="{StaticResource AbIconChevron}"
@@ -35,7 +43,29 @@
                     Style="{StaticResource AbTypeSectionHeader}"
                     Foreground="{ThemeResource AbText2}"
                     AutomationProperties.AccessibilityView="Raw"
-                    Text="{x:Bind Header.Text, Mode=OneWay}" />
+                    Text="{x:Bind Header.Title, Mode=OneWay}" />
+                <local:StatusGlyphView
+                    Size="12"
+                    Margin="4,0,0,0"
+                    VerticalAlignment="Center"
+                    Glyph="{x:Bind NeedsGlyph}"
+                    AutomationProperties.AccessibilityView="Raw"
+                    Visibility="{x:Bind local:Ui.Show(Header.Marked), Mode=OneWay}" />
+                <TextBlock
+                    VerticalAlignment="Center"
+                    Style="{StaticResource AbTypeMeta}"
+                    Foreground="{ThemeResource AbNeedsText}"
+                    AutomationProperties.AccessibilityView="Raw"
+                    Text="{x:Bind Header.Mark, Mode=OneWay}"
+                    Visibility="{x:Bind local:Ui.Show(Header.Marked), Mode=OneWay}" />
+                <Ellipse
+                    Width="6"
+                    Height="6"
+                    Margin="4,0,0,0"
+                    VerticalAlignment="Center"
+                    Fill="{ThemeResource AbBridge}"
+                    AutomationProperties.AccessibilityView="Raw"
+                    Visibility="{x:Bind local:Ui.Show(Header.Dot), Mode=OneWay}" />
             </StackPanel>
         </local:DisclosureButton>
         <TextBlock
