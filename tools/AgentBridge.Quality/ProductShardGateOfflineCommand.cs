@@ -60,6 +60,14 @@ static class ProductShardGateOfflineCommand
             output.WriteLine("Cannot read product shard context.");
             return 1;
         }
-        return ProductShardGateCommand.Run(["--results", options["--results"]], output, key => context.GetValueOrDefault(key));
+        try
+        {
+            return ProductShardGateCommand.Run(["--results", options["--results"]], output, key => context.GetValueOrDefault(key));
+        }
+        catch (InvalidOperationException)
+        {
+            output.WriteLine("Invalid product shard evidence.");
+            return 1;
+        }
     }
 }

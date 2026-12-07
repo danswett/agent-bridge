@@ -42,9 +42,11 @@ fields (including the JSON-encoded OS plan):
 
 The command preserves complete-plan, exact SHA/run, positive older-or-current attempts,
 ARM-only failures and aggregate-result agreement. Exit 0 accepts, 1 refuses unreadable
-or invalid input/evidence, and 2 rejects arguments. This validates supplied claims, not
-their provenance. The environment-driven `product-shard-gate` and all active callers,
-workflow gates, selection and test execution remain unchanged.
+or invalid input/evidence (including malformed Unicode in the nested OS plan or shard
+fields), and 2 rejects arguments. Refusals do not echo malformed Unicode input. This
+validates supplied claims, not their provenance. The environment-driven
+`product-shard-gate` and all active callers, workflow gates, selection and test execution
+remain unchanged.
 
 ### Offline stale-PWA alarm
 

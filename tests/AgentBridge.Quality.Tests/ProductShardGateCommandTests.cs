@@ -197,6 +197,49 @@ public sealed class ProductShardGateCommandTests
         CheckOffline(json, "unused", 1, "Invalid product shard context.");
     }
 
+    [Theory]
+    [InlineData("[\"\\ud800\"]")]
+    [InlineData("[\"\\udc00\"]")]
+    [InlineData("\"\\ud800\"")]
+    public void Offline_context_refuses_malformed_unicode_in_the_nested_plan(string plan)
+    {
+        var env = EnvironmentValues();
+        env["PRODUCT_OS"] = plan;
+        CheckOffline(JsonSerializer.Serialize(env), Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")),
+            1, "Invalid product shard evidence.");
+    }
+
+    [Theory]
+    [InlineData("os")]
+    [InlineData("shard")]
+    [InlineData("status")]
+    [InlineData("sha")]
+    [InlineData("run")]
+    [InlineData("attempt")]
+    public void Offline_context_refuses_malformed_unicode_in_shard_fields_without_echoing_input(string field)
+    {
+        var env = EnvironmentValues();
+        env["PRODUCT_OS"] = "[\"ubuntu-latest\"]";
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            foreach (var shard in Enumerable.Range(1, 4))
+            {
+                var row = new Dictionary<string, string?>
+                {
+                    ["os"] = "ubuntu-latest", ["shard"] = shard.ToString(), ["status"] = "success",
+                    ["sha"] = env["GITHUB_SHA"], ["run"] = env["GITHUB_RUN_ID"], ["attempt"] = "1"
+                };
+                if (shard == 1) row[field] = "do-not-echo";
+                var slot = Directory.CreateDirectory(Path.Combine(folder, shard.ToString())).FullName;
+                File.WriteAllText(Path.Combine(slot, "result.json"), JsonSerializer.Serialize(row)
+                    .Replace("do-not-echo", "do-not-echo\\ud800", StringComparison.Ordinal));
+            }
+            CheckOffline(JsonSerializer.Serialize(env), folder, 1, "Invalid product shard evidence.");
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
     [Fact]
     public void Offline_context_accepts_skipped_work_without_reading_or_inheriting_ci_environment()
     {
