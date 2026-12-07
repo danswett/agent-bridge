@@ -711,14 +711,28 @@ public sealed class HostManagerTests : IAsyncLifetime
         public void Finish() => done.TrySetResult();
     }
 
+    // Task.WaitAsync arms no timeout for a reply already in, as the first hold's quick answer often
+    // was on a slow runner, so waiting for a second timer to be made waited 30 s for one that never
+    // came (main red, windows 4/4). Nor is a timer not yet let go a call still out: the wait is
+    // completed before its timer is disposed. So a call is out while the wait its timer guards,
+    // which Task.WaitAsync hands the timer as its state, has not completed.
     sealed class ProbeCallClock(TimeSpan timeout) : FakeTimeProvider(Make.T0)
     {
-        public readonly TaskCompletionSource SecondCallArmed = Signal();
-        int calls;
+        readonly List<Task> calls = [];
+        TaskCompletionSource? armed;
+        // Once the hold that never answers is in, the one before it has returned, so a call out is it.
+        public Task CallOutArmed()
+        {
+            lock (calls) { return calls.Exists(c => !c.IsCompleted) ? Task.CompletedTask : (armed ??= Signal()).Task; }
+        }
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             var timer = base.CreateTimer(callback, state, dueTime, period);
-            if (dueTime == timeout && Interlocked.Increment(ref calls) == 2) { SecondCallArmed.TrySetResult(); }
+            if (dueTime == timeout)
+            {
+                var call = state as Task ?? throw new InvalidOperationException("Task.WaitAsync no longer hands its timer the wait it guards");
+                lock (calls) { calls.Add(call); armed?.TrySetResult(); }
+            }
             return timer;
         }
     }
@@ -938,7 +952,8 @@ public sealed class HostManagerTests : IAsyncLifetime
         var stop = m.StopAsync();
         try
         {
-            await Task.WhenAll(probe.Waiting.Task, clock.SecondCallArmed.Task).WaitAsync(TimeSpan.FromSeconds(30));
+            await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await clock.CallOutArmed().WaitAsync(TimeSpan.FromSeconds(30));
             if (pipeGone) { await host.StopAsync(); }
             else { clock.Advance(timeout); }
             var e = await Assert.ThrowsAsync<HostBusyException>(() => Within(stop, TimeSpan.FromSeconds(30)));
