@@ -174,9 +174,11 @@ public static class SendCommands
                     }
                 }
                 sent = true;
-                // #5412: an exact busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
-                // retries carry the first send time. An expects-reply send never retries a receiver refusal: it reads
-                // unconfirmed below, as a busy refusal can follow typed keys (#5910). Any other outcome or code is final.
+                // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
+                // retries carry the first send time. Any other outcome or code is final.
+                // #6036 (exactly-once): LiteDeliver also reports busy after MayHaveBeenSent keys, and every agent.send gets a fresh
+                // request id the receiver cannot deduplicate, so a resend could type the text again. Only a busy the host vouches
+                // nothingSent for is retried; any other is unconfirmed under its own request id (exit 2, do not resend).
                 var firstSent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 for (var attempt = 0; ; attempt++)
                 {
@@ -190,8 +192,8 @@ public static class SendCommands
                     if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
                     // A receiver refusal (deliveryFailed, or busy/notReplyTarget after MayHaveBeenSent) can follow keys already typed,
                     // and an older host reports it as plain refused with no marker. Only a host that vouches nothingSent is believed;
-                    // any other refusal is unconfirmed (exit 2, do not resend), keeping its code.
-                    if (expects && response is { Outcome: "refused", NothingSent: not true })
+                    // any other expects-reply refusal, or busy refusal, is unconfirmed (exit 2, do not resend), keeping its code.
+                    if (response is { Outcome: "refused", NothingSent: not true } && (expects || response.Code == LiteCodes.Busy))
                     {
                         error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                         return response with { Outcome = "unconfirmed" };

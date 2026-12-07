@@ -36,7 +36,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
 [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
-It never issues credentials, and retries only a clean `busy` refusal (below). Its JSON preserves the host's outcome:
+It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
 an unconfirmed send or the reserved discarded result below (never automatically
 resend), 8 is `busyExhausted` (still busy after the bounded retries below), and
@@ -92,15 +92,19 @@ in the session-ID form exit 1; the older explicit-machine form retains exit 2.
 Exit 3 is reserved for the fleet script's sender-side outbox, which this command
 does not implement; receiver `queued`/`pending` always exits 6, never 3.
 There is no HA path, fallback or automatic replay on any outcome. The only retry
-(#5412) is a `refused` reply with code exactly `busy` (nothing was typed): the
-command resends the same text at most three more times, 30, 90 and 180 seconds
-apart, each carrying `sentAt` = the first attempt's Unix seconds, and writes one
-stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
-(above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth `busy` ends as `refused` code `busyExhausted` with
-the last request ID, exit 8. Every other outcome or code, including `rate` and
+(#5412) is a `refused` reply with code exactly `busy` that the host vouches
+`nothingSent` for: the command resends the same text at most three more times,
+30, 90 and 180 seconds apart, each carrying `sentAt` = the first attempt's Unix
+seconds, and writes one stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
+(above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth vouched `busy` ends as `refused` code `busyExhausted`,
+exit 8. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
+receiver also reports `busy` after keys that may have been typed (#5910), and each `agent.send` gets a fresh
+request ID the receiver cannot deduplicate, so a resend could type the text twice. Today no receiver
+`busy` carries `nothingSent` (that needs `KeyDisposition.NoKeysSent`, reply-deduplication.md cut 3), so a
+receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or code, including `rate` and
 `senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
-(exit 2) and is not retried. An `--expects-reply` send never retries: there a receiver refusal,
-`busy` included, reads `unconfirmed` (exit 2), since it can follow typed keys (#5910).
+(exit 2) and is not retried. With `--expects-reply`, any receiver refusal the host does not vouch
+`nothingSent` for reads `unconfirmed` (exit 2) the same way.
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.

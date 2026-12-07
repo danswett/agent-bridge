@@ -944,9 +944,15 @@ public sealed class SendCommandsTests
         Assert.Equal(stage == LiteAgentSend.Op ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 
-    // #5412: a busy refusal typed nothing, so send retries it at most three times, 30, 90 and 180 s apart, keeping the first send time.
+    // #5412: a busy refusal the host vouches typed nothing (nothingSent) is retried at most three times, 30, 90 and 180 s apart,
+    // keeping the first send time. Any other busy may follow typed keys, so it is never retried (#6036, exactly-once).
+    static readonly (string, string?, bool?) Vouched = ("refused", "busy", true);
+
+    static Task<(int Exit, List<JsonElement> Sends, List<TimeSpan> Delays, JsonElement Reply, string Error)> Busy(
+        params (string Outcome, string? Code)[] replies) => Busy(replies.Select(r => (r.Outcome, r.Code, (bool?)null)).ToArray());
+
     static async Task<(int Exit, List<JsonElement> Sends, List<TimeSpan> Delays, JsonElement Reply, string Error)> Busy(
-        params (string Outcome, string? Code)[] replies)
+        params (string Outcome, string? Code, bool? NothingSent)[] replies)
     {
         var sends = new List<JsonElement>();
         var delays = new List<TimeSpan>();
@@ -956,9 +962,9 @@ public sealed class SendCommandsTests
         {
             if (op != LiteAgentSend.Op) { return Task.FromResult(Found()); }
             sends.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
-            var (outcome, code) = replies[sends.Count - 1];
+            var (outcome, code, nothingSent) = replies[sends.Count - 1];
             if (outcome == "lost") { throw new IOException("private transport detail"); }
-            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, code, $"00000000-0000-0000-0000-00000000000{sends.Count}"), ProtocolJson.Options));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, code, $"00000000-0000-0000-0000-00000000000{sends.Count}", NothingSent: nothingSent), ProtocolJson.Options));
         }, busyRetryDelay: delay => { delays.Add(delay); return Task.CompletedTask; });
         return (exit, sends, delays, SingleReply(output), error.ToString());
     }
@@ -968,9 +974,9 @@ public sealed class SendCommandsTests
     [InlineData(2, "queued", null, 6)]
     [InlineData(3, "refused", "rate", 1)]
     [InlineData(2, "lost", null, 2)]
-    public async Task Busy_refusals_retry_with_the_first_send_time_until_another_outcome(int busy, string outcome, string? code, int exit)
+    public async Task Vouched_busy_refusals_retry_with_the_first_send_time_until_another_outcome(int busy, string outcome, string? code, int exit)
     {
-        var replies = Enumerable.Repeat(("refused", (string?)"busy"), busy).Append((outcome, code)).ToArray();
+        var replies = Enumerable.Repeat(Vouched, busy).Append((outcome, code, (bool?)null)).ToArray();
         var before = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var run = await Busy(replies);
         Assert.Equal(exit, run.Exit);
@@ -1000,7 +1006,7 @@ public sealed class SendCommandsTests
             if (op == "fleet.find") { return Task.FromResult(++finds > 2 && resumed ? With(Found(), "startedAt", "2026-12-07T10:00:05Z") : Found()); }
             if (op == LiteAgentSend.Op) { sends++; }
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(sends == 1 ? "refused" : "delivered", sends == 1 ? "busy" : null,
-                Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+                Guid.NewGuid().ToString("D"), NothingSent: sends == 1 ? true : null), ProtocolJson.Options));
         }, new StringReader("hello"), busyRetryDelay: _ => Task.CompletedTask);
         Assert.Equal(3, finds);
         Assert.Equal(resumed ? 1 : 0, exit);
@@ -1009,16 +1015,43 @@ public sealed class SendCommandsTests
     }
 
     [Fact]
-    public async Task Four_busy_refusals_end_as_busyExhausted_exit_8()
+    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_exit_8()
     {
-        var run = await Busy(Enumerable.Repeat(("refused", (string?)"busy"), 4).ToArray());
+        var run = await Busy(Enumerable.Repeat(Vouched, 4).ToArray());
         Assert.Equal(8, run.Exit);
         Assert.Equal(4, run.Sends.Count);
         Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
         Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
         Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
-        Assert.Equal("00000000-0000-0000-0000-000000000004", run.Reply.GetProperty("request").GetString());
         Assert.Contains("busyExhausted", run.Error);
+    }
+
+    // #6036: LiteDeliver maps a refusal after MayHaveBeenSent keys to busy, and each agent.send gets a fresh request id the receiver
+    // cannot deduplicate, so resending would type the text again. Without nothingSent it is unconfirmed under its own id.
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    public async Task A_busy_refusal_without_nothingSent_is_not_retried_and_reports_unconfirmed(bool? nothingSent)
+    {
+        var run = await Busy(("refused", "busy", nothingSent));
+        Assert.Equal(2, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
+        Assert.Equal("unconfirmed", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busy", run.Reply.GetProperty("code").GetString());
+        Assert.Equal("00000000-0000-0000-0000-000000000001", run.Reply.GetProperty("request").GetString());
+        Assert.Contains("do not resend", run.Error);
+    }
+
+    [Fact]
+    public async Task A_vouched_busy_retry_stops_at_a_busy_that_may_have_typed_and_never_retypes()
+    {
+        var run = await Busy(Vouched, ("refused", "busy", null), Vouched);
+        Assert.Equal(2, run.Exit);
+        Assert.Equal(2, run.Sends.Count);
+        Assert.Equal([TimeSpan.FromSeconds(30)], run.Delays);
+        Assert.Equal("unconfirmed", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("00000000-0000-0000-0000-000000000002", run.Reply.GetProperty("request").GetString());
     }
 
     [Theory]
