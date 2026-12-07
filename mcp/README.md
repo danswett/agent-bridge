@@ -41,3 +41,5 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
 `test/contract/cases.json` is the language-neutral contract for this server and for the .NET port (docs/design/beta-messaging.md section 5):
 each case names the host's capabilities and principal, the fake host's replies by pipe op, the tool calls, and the expected result or local refusal.
 `test/contract.test.mjs` runs the file against any stdio server command (`SLIPGATES_MCP_COMMAND`, a JSON array; default: this Node server) with a fake host on `AGENT_BRIDGE_PIPE`.
+The fake host returns a protocol-1 hello with a synthetic machine identity and checks the forwarded agent token.
+Unix sockets use a private 0700 directory and 0600 socket; teardown and setup failures remove the fixture directory.

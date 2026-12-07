@@ -6,12 +6,12 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { openHost } from '../src/pipe.mjs';
+import { openHost, PipeClient } from '../src/pipe.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const contract = JSON.parse(readFileSync(path.join(here, 'contract', 'cases.json'), 'utf8'));
@@ -52,13 +52,12 @@ export function matches(actual, want, where = 'value', captures = new Map()) {
 const frame = (value) => { const body = Buffer.from(JSON.stringify(value)); const head = Buffer.alloc(4); head.writeUInt32LE(body.length); return Buffer.concat([head, body]); };
 
 /** A fake host on the local pipe; `seen` holds every op after the hello pair. */
-async function fakeHost(spec) {
+async function fakeHost(spec, token = 'abat1_contract', { tempRoot = os.tmpdir(), createServer = net.createServer } = {}) {
   const id = `slipgates-contract-${process.pid}-${Math.random().toString(36).slice(2)}`;
-  const listen = process.platform === 'win32' ? `\\\\.\\pipe\\${id}` : path.join(os.tmpdir(), `${id}.sock`);
   const seen = [];
   const sockets = new Set();
   const answers = new Map(Object.entries(spec.replies ?? {}));
-  const server = net.createServer((socket) => {
+  const server = createServer((socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => {});
@@ -72,9 +71,10 @@ async function fakeHost(spec) {
         if (request.op !== 'hello' && request.op !== 'agent.hello') seen.push({ op: request.op, data: request.data });
         if (spec.hang?.includes(request.op)) continue;
         if (spec.close?.includes(request.op)) { socket.destroy(); return; }
-        const reply = answers.has(request.op) ? answers.get(request.op)
-          : request.op === 'hello' ? { capabilities: spec.caps ?? [] }
-            : request.op === 'agent.hello' ? (spec.helloError ? { $error: 'refused' } : { principal: spec.principal ?? 'agent:test/1' })
+        const reply = request.op === 'agent.hello'
+          ? (spec.helloError || !token || request.data?.token !== token ? { $error: 'refused' } : { principal: spec.principal ?? 'agent:test/1' })
+          : answers.has(request.op) ? answers.get(request.op)
+            : request.op === 'hello' ? { protocol: 1, machine: { id: '00000000000000000000000000000001', name: 'contract', os: 'test', hostVersion: '0' }, capabilities: spec.caps ?? [] }
               : undefined;
         if (reply === undefined) socket.write(frame({ re: request.id, ok: false, error: 'unknown op' }));
         else if (reply?.$error) socket.write(frame({ re: request.id, ok: false, error: reply.$error }));
@@ -82,19 +82,36 @@ async function fakeHost(spec) {
       }
     });
   });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(listen, () => { server.off('error', reject); resolve(); });
-  });
-  return { env: listen, seen, close: () => new Promise((resolve, reject) => {
-    for (const socket of sockets) socket.destroy();
-    server.close((error) => error ? reject(error) : resolve());
-  }) };
+  const directory = mkdtempSync(path.join(tempRoot, 'sg-contract-'));
+  const listen = process.platform === 'win32' ? `\\\\.\\pipe\\${id}` : path.join(directory, 'host.sock');
+  const close = async () => {
+    try {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve, reject) => {
+        server.close((error) => error && error.code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve());
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
+  try {
+    if (process.platform !== 'win32') chmodSync(directory, 0o700);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(listen, () => { server.off('error', reject); resolve(); });
+    });
+    if (process.platform !== 'win32') chmodSync(listen, 0o600);
+    return { env: listen, directory, seen, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 async function connect(spec, serverCommand = command, makeHost = fakeHost) {
-  const host = spec.hostless ? null : await makeHost(spec.host);
-  const env = { AGENT_BRIDGE_PIPE: host?.env ?? `slipgates-contract-absent-${process.pid}`, AGENT_BRIDGE_TOKEN: spec.host?.token === false || spec.hostless ? '' : 'abat1_contract' };
+  const token = spec.host?.token === false || spec.hostless ? '' : 'abat1_contract';
+  const host = spec.hostless ? null : await makeHost(spec.host, token);
+  const env = { AGENT_BRIDGE_PIPE: host?.env ?? `slipgates-contract-absent-${process.pid}`, AGENT_BRIDGE_TOKEN: token };
   const client = new Client({ name: 'contract', version: '0' });
   const close = async () => { try { await client.close(); } finally { await host?.close(); } };
   try {
@@ -227,4 +244,78 @@ test('contract end cases reject mismatched generated and caller-supplied pipe re
     } } };
     await assert.rejects(runSteps(run, spec), { code: 'ERR_ASSERTION' });
   }
+});
+
+test('contract fake host provides the protocol and machine identity required by the .NET client', async () => {
+  const host = await fakeHost({ caps: ['sessions.read'] });
+  let client;
+  try {
+    const opened = await openHost({ endpoint: host.env });
+    client = opened.client;
+    assert.equal(opened.hello.protocol, 1);
+    assert.equal(typeof opened.hello.machine?.id, 'string');
+    assert.ok(opened.hello.machine.id.length > 0);
+    assert.deepEqual(opened.hello.capabilities, ['sessions.read']);
+  } finally {
+    client?.close();
+    await host.close();
+  }
+});
+
+test('contract fake host owns a private socket directory and removes it on close', async () => {
+  const host = await fakeHost({ caps: [] });
+  try {
+    assert.equal(typeof host.directory, 'string');
+    assert.ok(statSync(host.directory).isDirectory());
+    if (process.platform !== 'win32') {
+      assert.equal(path.dirname(host.env), host.directory);
+      assert.equal(statSync(host.directory).mode & 0o777, 0o700);
+      assert.equal(statSync(host.env).mode & 0o777, 0o600);
+    }
+  } finally {
+    await host.close();
+  }
+  assert.throws(() => statSync(host.directory), { code: 'ENOENT' });
+});
+
+test('contract fake host removes its socket directory when listening fails', async () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'sg-contract-test-'));
+  let unexpected;
+  try {
+    await assert.rejects(async () => {
+      unexpected = await fakeHost({}, 'abat1_contract', { tempRoot, createServer: (onConnection) => {
+        const server = net.createServer(onConnection);
+        server.listen = () => { queueMicrotask(() => server.emit('error', new Error('listen refused'))); return server; };
+        return server;
+      } });
+    }, /listen refused/);
+    assert.deepEqual(readdirSync(tempRoot), []);
+  } finally {
+    await unexpected?.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('contract fake host refuses missing or incorrect forwarded credentials', async () => {
+  const token = 'abat1_fixture';
+  const host = await fakeHost({ principal: 'agent:fixture/1' }, token);
+  const client = await new PipeClient(host.env).connect();
+  try {
+    for (const data of [{}, { token: '' }, { token: 'abat1_wrong' }]) {
+      await assert.rejects(client.request('agent.hello', data), /refused/);
+    }
+    assert.deepEqual(await client.request('agent.hello', { token }), { principal: 'agent:fixture/1' });
+  } finally {
+    client.close();
+    await host.close();
+  }
+});
+
+test('contract all-tools trace rejects a forbidden operation from read_launch_result', async () => {
+  const spec = contract.cases.find((item) => item.name.startsWith('using every tool'));
+  const run = { host: { seen: [] }, client: { callTool: async ({ name }) => {
+    if (name === 'read_launch_result') run.host.seen.push({ op: 'session.stop' });
+    return {};
+  } } };
+  await assert.rejects(runSteps(run, spec), /unexpected pipe op session.stop/);
 });

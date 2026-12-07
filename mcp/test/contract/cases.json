@@ -107,7 +107,8 @@
       "onlyOps": "allOps",
       "steps": [
         { "tool": "list_agent_sessions", "args": {}, "expect": {} }, { "tool": "read_agent_session", "args": { "session_id": "s1" }, "expect": {} },
-        { "tool": "reply_to_agent_session", "args": { "session_id": "s1", "text": "x" }, "expect": {} }, { "tool": "launch_agent_session", "args": {}, "expect": {} },
+        { "tool": "reply_to_agent_session", "args": { "session_id": "s1", "text": "x" }, "expect": {} }, { "tool": "launch_agent_session", "args": { "request": "all-tools" }, "expect": {} },
+        { "tool": "read_launch_result", "args": { "request": "all-tools" }, "expect": {} },
         { "tool": "get_launch_options", "args": {}, "expect": {} }, { "tool": "read_agent_usage", "args": {}, "expect": {} },
         { "tool": "end_agent_session", "args": { "session_id": "$s" }, "expect": {} }] }
   ]
