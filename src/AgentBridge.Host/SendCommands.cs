@@ -91,6 +91,9 @@ public static class SendCommands
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 if (byId)
                 {
+                    var pin = machine;
+                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
+                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
                     var found = await FindAsync();
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
@@ -99,10 +102,51 @@ public static class SendCommands
                         return new("refused", result, "");
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
-                    SessionsFindCommands.Text(found, "fleetScope");
-                    var match = SessionsFindCommands.ReadRoutingMatch(found.GetProperty("session"), sessionId!, machine);
-                    machine = match.Machine;
-                    session = match.Node;
+                    var target = Target(found);
+                    // Roster cut 12b: the first answer can be a cached read, and in the gap the session may move, end, or another
+                    // execution may take over the same node. Deliver only if a fresh read still names the exact same execution.
+                    JsonElement? again;
+                    try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                    catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
+                    if (again is not { } recheck || !Same(recheck))
+                    {
+                        error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
+                        return new("refused", "targetChanged", "");
+                    }
+                    machine = target.Machine;
+                    session = target.Node;
+
+                    (string Scope, string Machine, string Node, string? SessionId, string? Activation) Target(JsonElement reply)
+                    {
+                        var scope = SessionsFindCommands.Text(reply, "fleetScope");
+                        var row = reply.GetProperty("session");
+                        var match = SessionsFindCommands.ReadRoutingMatch(row, sessionId!, pin);
+                        return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "activationId"));
+                    }
+
+                    bool Same(JsonElement reply)
+                    {
+                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target; }
+                        catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
+                        { return false; }
+                    }
+
+                    async Task<JsonElement> FindAsync()
+                    {
+                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
+                        catch (HostErrorException e) when (e.Message == unavailable)
+                        {
+                            var delay = TimeSpan.FromSeconds(1);
+                            await (lookupRetryDelay is null ? Task.Delay(delay) : lookupRetryDelay(delay));
+                            try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                            catch (HostErrorException retry) when (retry.Message == unavailable ||
+                                retry.Message == "refused: local fleet registry update is still being published")
+                            {
+                                throw new HostErrorException(retry.Message == unavailable
+                                    ? "refused: lookupUnavailable" : "refused: registryIncomplete");
+                            }
+                        }
+                    }
                 }
                 sent = true;
                 var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
@@ -110,26 +154,6 @@ public static class SendCommands
                 if ((response.Outcome != "off" || response.Request != "") &&
                     (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
                 return response;
-
-                async Task<JsonElement> FindAsync()
-                {
-                    var pin = machine;
-                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
-                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
-                    try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
-                    catch (HostErrorException e) when (e.Message == unavailable)
-                    {
-                        var delay = TimeSpan.FromSeconds(1);
-                        await (lookupRetryDelay is null ? Task.Delay(delay) : lookupRetryDelay(delay));
-                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
-                        catch (HostErrorException retry) when (retry.Message == unavailable ||
-                            retry.Message == "refused: local fleet registry update is still being published")
-                        {
-                            throw new HostErrorException(retry.Message == unavailable
-                                ? "refused: lookupUnavailable" : "refused: registryIncomplete");
-                        }
-                    }
-                }
             }
         }
         catch (ArgumentException) when (!sent)
@@ -147,6 +171,9 @@ public static class SendCommands
             return exit;
         }
     }
+
+    // Raw JSON so an absent, null or retyped field on the fresh read never compares equal to a published value.
+    static string? Optional(JsonElement row, string field) => row.TryGetProperty(field, out var value) ? value.GetRawText() : null;
 
     internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
     {

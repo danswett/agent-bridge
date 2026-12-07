@@ -69,7 +69,12 @@ The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),
-then calls `agent.send` once using the returned node and device ID. Unknown,
+then, just before delivery, repeats the same lookup with `fresh: true`
+(roster cut 12b). Only if that read still names the same account scope, device,
+node, published session ID and activation does it call `agent.send` once using
+the returned node and device ID; a move, end, replacement or new ambiguity in
+between refuses with code `targetChanged` (exit 1) and sends nothing. A
+display-label rename alone is not a change. Unknown,
 ambiguous, incomplete, unverified or malformed matches never send.
 Every invocation writes exactly one JSON line, including failures, using the
 closed host outcomes above with `code` and `request` fields. Failures before send
