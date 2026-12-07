@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
-public class MergeRuleTests
+public partial class MergeRuleTests
 {
     const string Head = "abcdef0123456789abcdef0123456789abcdef01";
     const string Older = "0000000123456789abcdef0123456789abcdef01";
@@ -287,6 +287,58 @@ public class MergeRuleTests
         Assert.Equal("main is red", verdict.Reasons[0]);
         Assert.Contains("draft: mark it ready for review", verdict.Reasons);
         Assert.Contains("held by the label 'hold'", verdict.Reasons);
+    }
+
+    const string GuardYaml = """
+
+        outcome_guard:
+          paths: [src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host.Delivery/AgentReplies/**]
+          tests: [tests/AgentBridge.Host.Tests/TypedDelivery/**]
+          statement: no outcome change
+        """;
+
+    [Theory]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", true, "failure")]
+    [InlineData("src/agentbridge.host.delivery/AgentReplies/Inbox.cs", "", true, "failure")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs", true, "success")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", false, "success")]
+    [InlineData("docs/test", "", true, "success")]
+    public void Outcome_guard_needs_a_typed_delivery_test_or_the_statement(string file, string test, bool silent, string state)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var pr = Pr(files: test.Length == 0 ? [file] : [file, test], statuses: [First()]) with { Body = silent ? "Moves a lane." : "Refactor only.\nNo Outcome Change." };
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+        Assert.Equal(state, verdict.State);
+        if (state == "failure")
+            Assert.Equal($"it touches {file} with no typed-delivery test change: change one or state 'no outcome change' in the description", Assert.Single(verdict.Reasons));
+    }
+
+    [Fact]
+    public void Outcome_guard_fails_closed_on_an_incomplete_file_list_and_skips_the_light_read()
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var cut = Pr(files: ["docs/test", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs"], filesComplete: false, statuses: [First(), Second()]);
+        Assert.Contains(MergeRule.Evaluate(config, MainGreen, cut)!.Reasons, r => r.StartsWith("its file list is incomplete with no typed-delivery test", StringComparison.Ordinal));
+        Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, cut with { Body = "no outcome change" })!.State);
+        var light = Pr(files: ["src/AgentBridge.Host/DeliveryDispatchPump.cs"]) with { FullyRead = false };
+        Assert.DoesNotContain(MergeRule.Evaluate(config, MainGreen, light)!.Reasons, r => r.Contains("typed-delivery", StringComparison.Ordinal));
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + GuardYaml.Replace("statement: no outcome change", "statement: ''", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void The_committed_rules_guard_every_delivery_file_and_make_it_sensitive()
+    {
+        var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+        Assert.NotNull(config.OutcomeGuard);
+        string[] delivery = ["src/AgentBridge.Host/DeliveryLaneScheduler.Lanes.cs", "src/AgentBridge.Host/DeliveryDispatchPump.cs",
+            "src/AgentBridge.Host/Lite/LaneScreens.cs", "src/AgentBridge.Host/Lite/LiteDeliver.cs", "src/AgentBridge.Host.Delivery/ReplyService.cs",
+            "src/AgentBridge.Host.Delivery/SubmitGuard.cs", "src/AgentBridge.Host.Delivery/AgentReplies/AgentReplyStore.cs"];
+        foreach (var file in delivery)
+        {
+            var pr = Pr(files: [file], statuses: [First(), Second()]);
+            Assert.Contains(MergeRule.Evaluate(config, MainGreen, pr)!.Reasons, r => r.StartsWith($"it touches {file} with no typed-delivery test", StringComparison.Ordinal));
+            Assert.Equal(file, Assert.Single(MergeRule.Evaluate(config, MainGreen, pr with { Body = "no outcome change" })!.SensitiveFiles));
+        }
     }
 
     [Theory]
@@ -1861,6 +1913,90 @@ public class MergeRuleTests
     }
 
     [Fact]
+    public void A_two_PR_sweep_reports_all_API_calls_once_and_resets_for_the_next_run()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        var github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b });
+        var config = WriteConfig();
+        try
+        {
+            for (var run = 0; run < 2; run++)
+            {
+                var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
+                var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
+                // Includes the merge-rule-sweep marker read on main (#5521).
+                Assert.Equal(run == 0 ? 28 : 26, calls);
+                Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+                Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
+                Assert.Equal(2 * (run + 1), github.Posted.Count);
+                Assert.All(github.Posted, post => Assert.Contains(" success merge-rule ", post, StringComparison.Ordinal));
+            }
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_coalesced_sweep_reports_its_own_calls_without_posting_again()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--all", "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            var output = new StringWriter();
+            var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+            Assert.Equal(0, MergeRuleCommand.Run(args, output, github, OnMain));
+            var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
+            Assert.Equal(5, calls);
+            Assert.Contains("duplicate sweep coalesced", output.ToString(), StringComparison.Ordinal);
+            Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+            Assert.Single(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_refused_sweep_reports_zero_API_calls()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(2, MergeRuleCommand.Run(["--all", "--config", config], output, github,
+                _ => new(Head, MainCommit, Dirty: false)));
+            Assert.Contains("GitHub API calls: 0.", output.ToString(), StringComparison.Ordinal);
+            Assert.Empty(github.Queries);
+            Assert.Empty(github.RestPaths);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_sweep_with_an_unreadable_main_reports_its_failed_API_calls()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            beforeRest: _ => throw new InvalidOperationException("main unreadable"));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
+            // The failed sweep-marker read and its conservative pending marker post count too (#5521).
+            Assert.Equal("GitHub API calls: 8.", Assert.Single(output.ToString().Split('\n'),
+                line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal)).Trim());
+            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted, p => p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
+            Assert.StartsWith($"{MainCommit} pending merge-rule-sweep ", Assert.Single(github.Posted, p => !p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
+            Assert.Empty(github.Checkpoints);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
     public void Duplicate_red_main_events_share_a_generation_but_each_scoped_head_is_still_judged()
     {
         var a = GraphQLPullRequest(Head, number: 42);
@@ -1953,7 +2089,11 @@ public class MergeRuleTests
         try
         {
             string[] force = backstop ? ["--force-sweep"] : [];
-            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], new StringWriter(), github, OnMain, utcNow: () => at));
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], output, github, OnMain, utcNow: () => at));
+            var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
+            Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
+            Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
             Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));
@@ -2145,7 +2285,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([.. scope, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.DoesNotContain(github.Posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
-            Assert.Equal(scoped ? [] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
+            Assert.Equal(scoped ? ["pending", "success"] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -2268,7 +2408,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
-            Assert.Empty(github.Checkpoints);
+            Assert.Equal(["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -3230,6 +3370,76 @@ public class MergeRuleTests
 
             Assert.Equal(1, exit);
             Assert.StartsWith($"{Head} error merge-rule Couldn't read main's CI: ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    // A rate limit or other transient failure reading main's CI must not error every open pull request: a head keeps
+    // its earlier blocking verdict, an earlier success is held as pending (still not mergeable), and only a head with
+    // no earlier verdict gets the error. A permanent failure still errors every head. The run still fails, so it isn't checkpointed.
+    [Theory]
+    [InlineData("gh api repos/o/r/git/ref/heads/main failed (1): gh: API rate limit exceeded for installation ID 9. (HTTP 403)", true)]
+    [InlineData("gh: HTTP 429", true)]
+    [InlineData("gh: You have exceeded a secondary rate limit. (HTTP 403)", true)]
+    [InlineData("GitHub's GraphQL API answered with errors: RATE_LIMITED", true)]
+    [InlineData("gh: HTTP 502 after 3 attempts", true)]
+    [InlineData("gh: Not Found (HTTP 404)", false)]
+    [InlineData("gh: HTTP 404: unexpected EOF", false)]
+    [InlineData("unreadable plan-base record 'timeout'", false)]
+    public void A_transient_main_read_keeps_each_heads_earlier_verdict(string error, bool transient)
+    {
+        const string Fresh = "2222222123456789abcdef0123456789abcdef01";
+        var failed = GraphQLPullRequest(Head, mergeRule: ("failure", "Needs an independent review of abcdef0"));
+        var passed = GraphQLPullRequest(Older, mergeRule: ("success", "Copilot reviewed 0000000; every check passed"), number: 7);
+        var unjudged = GraphQLPullRequest(Fresh, number: 8);
+        var github = new FakeGitHub(failed, listed: [failed, passed, unjudged], byNumber: new Dictionary<int, string> { [42] = failed, [7] = passed, [8] = unjudged })
+        {
+            MainError = error,
+        };
+        var config = WriteConfig();
+        var output = new StringWriter();
+        try
+        {
+            var exit = MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+
+            Assert.Equal(1, exit);
+            var unread = $"Couldn't read main's CI: {error}";
+            Assert.Equal(
+                (transient
+                    ? new[] { $"{Older} pending merge-rule {unread} ", $"{Fresh} error merge-rule {unread} " }
+                    : new[] { $"{Head} error merge-rule {unread} ", $"{Older} error merge-rule {unread} ", $"{Fresh} error merge-rule {unread} " })
+                .Order(StringComparer.Ordinal),
+                github.Posted.Order(StringComparer.Ordinal));
+            Assert.Equal(transient, output.ToString().Contains("#42 abcdef0 error: " + unread + " (kept the earlier verdict: main's CI is unreadable for now)", StringComparison.Ordinal));
+            Assert.DoesNotContain(github.Checkpoints, c => c.State == "success");
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    // Once main reads again, the next run judges every head afresh: the held verdicts are not sticky.
+    [Fact]
+    public void After_a_rate_limited_main_read_the_next_run_posts_the_real_verdict()
+    {
+        var failed = GraphQLPullRequest(Head, mergeRule: ("failure", "Needs an independent review of abcdef0"));
+        var github = new FakeGitHub(failed) { MainError = "gh: HTTP 429" };
+        var config = WriteConfig();
+        try
+        {
+            var limited = MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Equal(1, limited);
+            Assert.Empty(github.Posted);
+
+            github.MainError = null;
+            var exit = MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+
+            Assert.Equal(0, exit);
+            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file "], github.Posted);
         }
         finally
         {
@@ -5133,6 +5343,9 @@ public class MergeRuleTests
         public string[]? CurrentListed { get; set; }
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
 
+        /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
+        public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
+
         // Main's runs as they are now: after the first lookup of changeAfterLookup's sha, the runs it names (a run that was going has finished).
         bool changed;
 
@@ -5251,7 +5464,7 @@ public class MergeRuleTests
             restPaths.Add(path);
             if (path.Contains("/git/ref/heads/", StringComparison.Ordinal))
             {
-                if (failMain) throw new InvalidOperationException("gh: HTTP 502");
+                if (MainError is not null) throw new InvalidOperationException(MainError);
                 using var all = JsonDocument.Parse(Runs());
                 return JsonDocument.Parse(JsonSerializer.Serialize(new { @object = new
                 {
@@ -5274,7 +5487,7 @@ public class MergeRuleTests
                     var page = int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
                     return page > mainRunPages.Length ? throw new InvalidOperationException("gh: HTTP 502") : JsonDocument.Parse(mainRunPages[page - 1]);
                 }
-                return failMain ? throw new InvalidOperationException("gh: HTTP 502") : JsonDocument.Parse(Runs());
+                return MainError is not null ? throw new InvalidOperationException(MainError) : JsonDocument.Parse(Runs());
             }
             if (path.Contains("/actions/runs/", StringComparison.Ordinal))
             {
