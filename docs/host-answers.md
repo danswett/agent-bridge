@@ -10,13 +10,30 @@ how the host does it and what it refuses.
 `CopilotTurnErrors.CanRetry` accepts only the captured `session.error` data from
 #1843: `errorType: query` with the exact message "No response was returned. Send
 your message again to retry.", and no non-null `statusCode` or `remediation`.
-Any status or remediation, even an unknown or malformed one, refuses eligibility.
+Any status, remediation, code, error, retryable or retryAfter signal, even unknown
+or malformed, refuses eligibility. Unknown fields and duplicate property names
+also refuse; a later duplicate must not conceal a critical signal. A bare 429 or
+5xx is not evidence that a retry can recover; additional transient signatures
+require captured records first.
 Other types (including auth, quota, policy, hook and model-call errors), missing
 or reshaped fields, the session-host delivery wedge, and unknown messages are
 ineligible. Network wording is not guessed; adding a network signature needs a
 captured record and refusal tests first.
 
 This predicate does not send anything or grant permission to act.
+
+`CopilotTurnErrors.Observe` reduces a main-agent turn-ending error to immutable
+host-only identity, UTC time and closed classification. Time requires a complete
+ISO 8601 date and time through seconds, with `Z` or a numeric offset; missing,
+time-only, date-only or offset-free timestamps cannot identify a failure.
+Missing/ambiguous identity also prevents admission; a delegate, model-call or hook
+error produces no observation. Only the
+captured empty response is transient. Authorization/401/403, 402 and the known
+session-host wedge have critical causes; every other signature is critical/unknown.
+Neither arbitrary error words nor codes survive in this observation. This slice
+does not wire an observer, enable retrying, or close
+[the runtime follow-up](https://github.com/danswett/agent-bridge/issues/2127);
+[the related request](https://github.com/danswett/agent-bridge/issues/2877) remains.
 
 ### Inert retry episode contract (#1846)
 
@@ -64,6 +81,17 @@ its in-flight exclusion until that delivery settles.
 Nothing enables retries at runtime here. Production ownership, timers, owner Retry
 wiring, protocol visibility and staged healing remain #2127/#1846 follow-up work.
 Existing G5, #67 and replier guards are unchanged.
+
+### Inert durable recovery journal
+
+`RecoveryJournal` stores UUIDs, normalized 64-hex digests, times and closed outcomes; never agent words or answer keys.
+Observe before claiming. Distinct identical failures within 30 minutes stay repeated; rereading an event does not.
+One flushed claim/event and three/session/30 minutes survive restarts, progress and failed delivery.
+Unset/uncertain outcomes never replay; five-minute-old events cannot claim. An exclusive lease guards read/modify/atomic replacement.
+Validated no-op/refused accesses also flush advancing clock watermarks; failed persistence returns `Audit`.
+Missing/corrupt/locked/oversized/unwritable history or rollback refuses; full history never evicts live rows.
+Explicit create-new provisioning never resets missing history. No production caller/sends; runtime wiring is separate.
+[Home](https://github.com/danswett/agent-bridge/issues/2127) / [related](https://github.com/danswett/agent-bridge/issues/2877).
 
 ## Person CLI: ordinary approval (#2491 C3)
 
@@ -130,7 +158,9 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
   * multi: Up × (N−1) to the top row first, then one walk down the checkbox list, Space
     only on rows whose state must change (the default opens some ticked), each toggle its
     own send 350 ms apart; just the walk to the top and Enter when the defaults are the
-    answer. An empty answer only where `minItems` allows it. That Up stops at the first
+    answer. An empty answer only where the field is not required and `minItems` allows it: a
+    required multi needs at least one choice, for every agent (owner decision, Nov 23), and
+    `Answers.Check` refuses an empty list for one before any key is planned. That Up stops at the first
     row of a checkbox list, as it does in a single-choice list, is assumed rather than
     seen live: check it on the test VM.
   * text and number: the words (a number as plain decimal, below), then, only once the session's
@@ -288,22 +318,36 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     phone-size PWA regression retains Red, Yes and Test after a refusal, enables retry, and
     unlocks the reply box after delivery. Its WebKit demo checks the UI retry path, not a
     live iPhone-to-host delivery; that remains a separate acceptance check.
-    A form taller than the session's window shows only its bottom: the CLI draws the question
-    whole, so a long one pushes the heading ("Copilot needs information.") and the top rule
-    above the window, and the screen read takes the visible rows alone. With no heading, the
-    rows are named as such a form (`tall`) when the last row drawn is a rule no row above
-    repeats (a form's top rule would) and above it is one of this question's field headings
-    over the hints that field draws; the answer is refused before any key, and no Esc, with
-    "This question is taller than the session window, so Slipgates cannot check it. Make the
-    window taller, or answer it at the machine." A 120 by 30 console showed so live, a
-    choice, a Yes/No and a text field under a long question, refused as the form gone
-    (#1123, #1193); the same form, read with the injector on another machine, is the test's
-    screen. Naming it lets no key go: what asked, and which question, are above the window.
-    Past the first field (a later field's box growing the form off the window), its reason is
-    "the question's form grew taller than the session window, so Slipgates could not check its
-    next field", inside the unconfirmed answer's reason, which says to finish at the machine.
+    A form taller than the session window no longer needs its question to fit on screen
+    ([#5051](https://github.com/danswett/agent-bridge/issues/5051)). Before typing, the host
+    verifies its message, field names/types/order and option values against the pending
+    main-agent call's own `events.jsonl` arguments and the question shown to the client.
+    Only that verified form may use the clipped-screen path: a bottom rule without a
+    matching visible top rule, nothing below it, and the keyboard model's field heading
+    and navigation hints. A list's heading and selection pointer may themselves be offscreen;
+    its contiguous visible option rows and hints are accepted only when they identify one
+    list field. Multiple middle list fields share next/previous hints, so without a field
+    heading the host refuses before sending any selection, Tab or Enter; its own committed-field
+    count does not track a person's local Tab/Shift+Tab.
+    A visible conflicting elicitation heading is refused even when its top border is clipped
+    or its tool name and `needs information.` suffix wrap across rows. Only a complete
+    Copilot heading is exempt; a wrapped tool-name prefix is not ignored. The verified
+    field heading immediately above its input is not an elicitation heading, even when a
+    text/number title ends with `needs information.` or wraps across rows; a separate
+    conflicting heading above that field still refuses.
+    List headings are read at the form's heading
+    column immediately above the options, never from an option's label, even one ending in a colon.
+    A structurally recognized permission block above the input or below its hints
+    still refuses, bare or framed; numbered options inside the input are not permission prompts.
+    Text/number boxes still need their heading and readable input.
+    A whole visible form retains the stricter checks above, including the message.
+    The value/index keyboard walk, per-write call/prompt watches, screen-bound injection,
+    typed-word checks and transcript confirmation remain unchanged. No console resizing,
+    scrolling or live agent test is needed: the recorded 120 by 30 screen from
+    #1123/#1193 is replayed with an in-memory injector. An unverified form still reports
+    `tall` and lets no key go.
     What cannot be known beforehand (a permission prompt opening over a later field, or a
-    long field scrolling the form's heading off a short window) still stops the keys there:
+    long field scrolling its text box out of a short window) still stops the keys there:
     the answer is then `unconfirmed`, and its reason names the fields that were answered,
     the one typed into but not submitted, if any, and that the rest were not typed, for the
     person to finish the form at the machine. A screen that has settled
@@ -436,9 +480,15 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     how #467 happened. What remains: keys reach the CLI in the order they were written, so a
     count taken too early can only send the words' Enter early, behind the words, which is
     reported `typed`, not `delivered`; rows are compared whole, so an animated form would be
-    refused rather than typed into; a form drawn taller than the console's window, its
-    heading or hints scrolled out of sight, is stopped rather than typed into, and so is a
-    form whose tab bar is too wide to name every field (answered since #1554).
+    refused rather than typed into. An event-verified form may have its outer question
+    heading offscreen, but its focused text/number field still needs its own heading
+    immediately above a readable input box. Visible conflicting or ambiguous field
+    headings refuse; a clipped list with no heading needs navigation hints that uniquely
+    identify one list field, never the tracked field index alone. A visible other-tool elicitation
+    heading refuses even without its top border or when wrapped across rows.
+    Missing usable hints or an unverified clipped form still stops
+    delivery. A windowed tab bar is supported (#1554); a bar the host cannot identify
+    still refuses.
   * An optional text field left
     out is skipped with Enter; an option list cannot be left out, since Enter commits
     whatever its caret is on.
@@ -765,6 +815,14 @@ therefore needs its Claude or Codex adapter installed (with its
 daemon stopped, or G5 refuses). Its Codex hook writes the approval marker only after
 reaching Home Assistant (`Enter-BridgeAdapterSession`); without that, an approval is seen
 at most in the rollout, and answered at the machine.
+
+A Claude question is over when the transcript has a `tool_result` with the call's id, read before or
+after the call's own entry (Claude Code can write a result first when calls run in parallel; a
+result read first is remembered, so the call is not asked when its entry follows). A second,
+timestamp-less copy of the same result, which Claude Code also writes, changes nothing. An answer
+sent after the result is refused `stale` and never typed (step 5), and a client drops the question
+when the host's next snapshot or update no longer lists it. The question's message lists each
+question's option descriptions under that question's own text, not in one list for all.
 
 ## Before and after typing
 
