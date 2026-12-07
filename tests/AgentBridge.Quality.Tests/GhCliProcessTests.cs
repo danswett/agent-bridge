@@ -47,6 +47,29 @@ public sealed class GhCliProcessTests
         Assert.True(File.Exists(shim.Completed));
     }
 
+    [Fact]
+    public async Task Cleanup_waits_for_a_transient_executable_file_lock()
+    {
+        var shim = new GhProcessFixture(block: false);
+        var folder = Path.GetDirectoryName(shim.ChildFile)!;
+        using var held = new FileStream(shim.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = Task.Run(() => { started.SetResult(); shim.Dispose(); });
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (OperatingSystem.IsWindows())
+                Assert.NotSame(cleanup, await Task.WhenAny(cleanup, Task.Delay(250)));
+        }
+        finally
+        {
+            held.Dispose();
+            try { await cleanup; }
+            finally { if (Directory.Exists(folder)) Fixture.Delete(folder); }
+        }
+        Assert.False(Directory.Exists(folder));
+    }
+
     sealed class GhProcessFixture : IDisposable
     {
         readonly string folder = Fixture.ScratchFolder();
@@ -54,7 +77,7 @@ public sealed class GhCliProcessTests
         readonly Dictionary<string, string?> environment = [];
         public string Completed => Path.Combine(folder, "completed");
         public string ChildFile => Path.Combine(folder, "child");
-        string Executable => Path.Combine(folder, OperatingSystem.IsWindows() ? "gh.exe" : "gh");
+        public string Executable => Path.Combine(folder, OperatingSystem.IsWindows() ? "gh.exe" : "gh");
 
         public GhProcessFixture(bool block)
         {
@@ -112,6 +135,21 @@ public sealed class GhCliProcessTests
             throw new InvalidOperationException("The PID does not name this fixture's executable; refusing to terminate it.");
         }
 
+        void DeleteExecutable()
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                try { File.Delete(Executable); return; }
+                // Windows can retain an executable image briefly after the process exits.
+                catch (Exception error) when (OperatingSystem.IsWindows() &&
+                    (error is IOException or UnauthorizedAccessException) && elapsed.Elapsed < TimeSpan.FromSeconds(5))
+                {
+                    Thread.Sleep(25);
+                }
+            }
+        }
+
         public void Dispose()
         {
             try
@@ -132,6 +170,7 @@ public sealed class GhCliProcessTests
                 Environment.CurrentDirectory = currentDirectory;
                 foreach (var (name, value) in environment)
                     Environment.SetEnvironmentVariable(name, value);
+                DeleteExecutable();
                 Fixture.Delete(folder);
             }
         }
