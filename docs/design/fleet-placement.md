@@ -71,12 +71,14 @@ their development version and do not establish release-feature parity.
 
 Automatic placement reads the current account-scoped registry before probing
 and again before dispatch. A remote host with a fresh, verified build below the
-minimum is skipped before its placement verb is called; a selected host that
-becomes outdated is refused without replacement. The source host's executing
+minimum is skipped before its placement verb is called; the selected host's build
+is rechecked after its final placement probe, and becoming outdated refuses
+without replacement. The source host's executing
 build is known directly. Missing, stale or unverifiable build evidence is
 explicitly `unknown`, with a warning, not invented compatibility or authority.
 Warnings name the exact host ID, observed version (or `unknown`) and minimum in
-the host log; `placementReason` retains one bounded warning. A registry that is
+the host log; `placementReason` retains one bounded warning, including on an early
+probe refusal or timeout. A registry that is
 not ready or is publishing an update also warns that remote builds are unknown;
 account, connection, membership and kill-switch refusals are never downgraded.
 Existing grants, trust, capacity, freshness

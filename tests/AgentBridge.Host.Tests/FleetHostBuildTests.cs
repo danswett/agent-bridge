@@ -71,6 +71,58 @@ public sealed class FleetHostBuildTests
         Assert.Equal(authorityRefusal ? 0 : roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);
     }
 
+    [Theory]
+    [InlineData("0.1.9999.0", 0)]
+    [InlineData(null, 0)]
+    [InlineData(null, 1)]
+    [InlineData(null, 2)]
+    public async Task Build_changes_during_the_final_probe_and_warnings_before_probe_failures_are_retained(
+        string? finalVersion, int failingProbe)
+    {
+        using var f = new Fixture();
+        var now = DateTimeOffset.UtcNow;
+        var credentials = new AgentCredentials(f.Root, Self);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var roster = new Roster(failingProbe == 0 ? Minimum : null, false, now, false);
+        var link = new Link
+        {
+            OnProbe = read =>
+            {
+                if (failingProbe == 1) { throw new InvalidOperationException("fixture placement verb refused"); }
+                if (read == 2) { roster.Version = finalVersion; }
+            }
+        };
+        var requests = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        var sends = new List<string>();
+        var logs = new List<string>();
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
+            (_, _) => failingProbe == 2 ? throw new TimeoutException("fixture later probe timed out") : Task.FromResult(Candidate(Self, 2)),
+            (_, sent) =>
+            {
+                sends.Add(sent.Target!);
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1,
+                    new(LaunchOutcome.Unconfirmed), null, false, null, null, "unconfirmed"));
+            }, log: logs.Add)
+        { BuildRoster = roster, MinimumHostVersion = Minimum };
+
+        var receipt = await adapter.RunAsync(caller, input);
+        if (failingProbe > 0 || finalVersion is not null)
+        {
+            Assert.Empty(sends);
+            Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+            Assert.Equal(failingProbe > 0 ? "unavailable" : "policy", receipt.Reason);
+        }
+        else { Assert.Equal(Peer, Assert.Single(sends)); }
+        var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(Minimum));
+        Assert.Contains(finalVersion ?? "unknown", warning);
+        Assert.Contains(Peer, receipt.PlacementReason);
+        Assert.Contains(finalVersion ?? "unknown", receipt.PlacementReason);
+        Assert.Contains(Minimum, receipt.PlacementReason);
+        Assert.True(Assert.Single(requests.All()).Finished);
+    }
+
     [Fact]
     public void Prerelease_remains_outdated_when_the_minimum_has_build_metadata()
     {
@@ -110,10 +162,12 @@ public sealed class FleetHostBuildTests
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fake-host", "host", DateTimeOffset.UtcNow)];
         public PresenceSnapshot AuthenticatedPresence => snapshot;
         public int Reads { get; private set; }
+        public Action<int>? OnProbe { get; init; }
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
         {
             Reads++;
             Assert.Equal(Peer, peerId); Assert.Equal(FleetAutoLaunch.Op, op);
+            OnProbe?.Invoke(Reads);
             return Task.FromResult(JsonSerializer.SerializeToElement(Candidate(Peer), ProtocolJson.Options));
         }
     }
@@ -121,23 +175,24 @@ public sealed class FleetHostBuildTests
     {
         int reads;
         public bool Downgrade => downgrade;
+        public string? Version { get; set; } = version;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>([]);
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
-            if (version is "unavailable" or "publishing" or "off")
+            if (Version is "unavailable" or "publishing" or "off")
             {
-                throw new InvalidOperationException(version switch
+                throw new InvalidOperationException(Version switch
                 {
                     "unavailable" => "refused: local fleet registry unavailable: not-ready",
                     "publishing" => "refused: local fleet registry update is still being published",
                     _ => "refused: off: own-account messaging is off or killed"
                 });
             }
-            var observed = downgrade && ++reads > 1 ? "0.1.9999.0" : version;
+            var observed = downgrade && ++reads > 1 ? "0.1.9999.0" : Version;
             FleetMachine Machine(string id, string? build, bool old = false) => new(id, true, [], Name: "fake-host",
                 HasRegistryRecord: true, Order: ("1234567890abcdef", 1, now))
             { Health = build is null ? null : new(new(build, old ? now.AddMinutes(-2) : now), null) };
-            return Task.FromResult(new FleetRosterSnapshot(version == "account-changed" ? "wrong-account" : "fixture-account",
+            return Task.FromResult(new FleetRosterSnapshot(Version == "account-changed" ? "wrong-account" : "fixture-account",
                 [Machine(Self, Minimum), Machine(Peer, observed, stale)]));
         }
     }

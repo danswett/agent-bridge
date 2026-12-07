@@ -168,7 +168,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 var build = builds.GetValueOrDefault(id) ?? new(null, MinimumHostVersion, "unknown");
                 if (build.Status == "compatible") { return true; }
                 var warning = build.Warning(id);
-                buildWarning = warning;
+                placement = buildWarning = warning;
                 if (reported.Add(warning)) { log?.Invoke("fleet placement: " + warning); }
                 return build.Status != "outdated";
             }
@@ -206,6 +206,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             { placement = buildWarning; return Refuse("policy"); }
             placement = buildWarning ?? choice.Reason;
             var fresh = await Observe(target);
+            if (!Compatible(target, await ReadBuilds())) { return Refuse("policy"); }
             if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
