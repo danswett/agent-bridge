@@ -385,8 +385,10 @@ public sealed partial class ReplyService : ISessionReplier
             while (options.Time.GetElapsedTime(started) < options.LateWatch)
             {
                 await Task.Delay(options.LateLook, options.Time, Stopping).ConfigureAwait(false);
+                seen.Observe();
                 if (seen.Find() is (true, var at))
                 {
+                    seen.Advance();
                     var ms = timeline.After(at) is { } agent ? agent.ToString(System.Globalization.CultureInfo.InvariantCulture) : FormattableString.Invariant($"~{timeline.Elapsed()}");
                     log($"reply {id} late: recorded {ms}");
                     return;
@@ -397,7 +399,8 @@ public sealed partial class ReplyService : ISessionReplier
         catch (OperationCanceledException) { }
         catch (Exception e)
         {
-            // Never rethrown: this task has no one awaiting it, and measures only.
+            // Never rethrown: this task has no one awaiting it, and measures only. Unreadable relinquishes any recovery Enter.
+            seen.Advance();
             log($"reply {id} late: its transcript could not be read ({e.GetType().Name})");
         }
     }
@@ -411,8 +414,14 @@ public sealed partial class ReplyService : ISessionReplier
         public Func<(bool Found, DateTimeOffset? At)> Find => find;
         public long? At { get; set; }
         public bool Ended { get; set; }
-        // Latched: the transcript grew past `from` during the wait, even if it is truncated back later.
-        public bool Advanced { get; set; }
+        // Latched by the confirmation wait and the late watch alike (another thread): the transcript grew, shrank, was
+        // replaced or could not be read, or the reply was seen recorded. Never cleared, even if the file is put back later.
+        volatile bool advanced;
+        public bool Advanced => advanced;
+        public void Advance() => advanced = true;
+        // A lane handoff's recovery fence (the transcript still exactly as before the keys), or null: nothing to latch.
+        public Func<bool>? Unchanged { get; set; }
+        public void Observe() { if (Unchanged?.Invoke() == false) { Advance(); } }
     }
 
     // What a reply that went is confirmed by, and what its confirmation saw.
@@ -633,6 +642,7 @@ public sealed partial class ReplyService : ISessionReplier
         log($"typed a reply into {Short(session.Id)} (pid {pid}){(staged.Count > 0 ? $" with {staged.Count} attachment(s)" : "")}: {keys.Describe()} -> {result.Status} {result.Detail}");
         bool Matches(string recorded) => request.HandoffText is not null
             ? string.Equals(words, recorded, StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
+        Seen? watched = null;
         return result.Status switch
         {
             InjectionStatus.NothingTyped when retryChanged => Done(Stale(retryChangedReason)),
@@ -642,8 +652,21 @@ public sealed partial class ReplyService : ISessionReplier
             InjectionStatus.Interrupted when result.Detail == WorkerInjector.ScreenChangedPartway =>
                 new Attempt(Unconfirmed("reply delivery is uncertain after the input box changed; automatic recovery has ended and will not type further keys"), null, KeysWent: true),
             InjectionStatus.Interrupted => new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true),
-            _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => Matches(p.Content), p => p.At),
-                async seen => Resumable(await ConfirmAsync(transcript, from, Matches, staged, timeline, seen), seen)),
+            _ => Typing(AgentKind.Copilot, () =>
+                {
+                    var since = CopilotPrompts.Since(transcript, from);
+                    // The late watch's look: anything it sees past `from`, or a transcript it cannot read, relinquishes the Enter too;
+                    // the fail-closed fence then runs after the scan, so even an unfinished line it read is still there to be seen.
+                    if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
+                    watched?.Observe();
+                    return FirstOf(since.Prompts, p => Matches(p.Content), p => p.At);
+                },
+                async seen =>
+                {
+                    // A lane handoff fences every look, so a transcript changed and put back still relinquishes its Enter.
+                    if (request.HandoffText is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
+                    return Resumable(await ConfirmAsync(transcript, from, Matches, staged, timeline, seen), seen);
+                }),
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
@@ -651,17 +674,18 @@ public sealed partial class ReplyService : ISessionReplier
             || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
             || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
-            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => !seen.Advanced && Unrecorded()) };
+            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Unrecorded() && !seen.Advanced) };
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
-        bool Unrecorded()
+        bool Unrecorded() => Unchanged(hook: true);
+        bool Unchanged(bool hook)
         {
             if (boundary is null) { return false; }
             try
             {
                 using var stream = Jsonl.Open(transcript);
                 if (stream is null) { return false; }
-                TranscriptOpened?.Invoke();
+                if (hook) { TranscriptOpened?.Invoke(); }
                 return boundary.Holds(stream) && stream.Length == from;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
@@ -1100,7 +1124,10 @@ public sealed partial class ReplyService : ISessionReplier
         {
             using var written = options.Writes?.Next(transcript);
             var since = CopilotPrompts.Since(transcript, from);
-            if (since.ScannedTo > from || since.Prompts.Count > 0 || Jsonl.Length(transcript) > from) { seen.Advanced = true; }
+            // Length 0 is also how a failed read reports, so anything but `from` relinquishes.
+            if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || Jsonl.Length(transcript) != from) { seen.Advance(); }
+            // After the scan, so an unfinished line it read, or a read that failed, still meets the fail-closed fence.
+            seen.Observe();
             foreach (var prompt in since.Prompts)
             {
                 if (!matches(prompt.Content)) { other = true; continue; }

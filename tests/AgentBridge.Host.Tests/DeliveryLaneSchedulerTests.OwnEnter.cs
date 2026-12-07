@@ -10,6 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("recorded"), InlineData("late"), InlineData("revoked"), InlineData("advanced")]
     [InlineData("newline"), InlineData("split"), InlineData("leading"), InlineData("wrapped"), InlineData("between"), InlineData("busy-truncated"), InlineData("confirm-truncated")]
+    [InlineData("confirm-restored"), InlineData("late-truncated")]
     public async Task Unrecorded_whole_handoff_gets_one_fenced_Enter_only_on_its_own_text_and_never_after_a_record(string mode)
     {
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -19,9 +20,13 @@ public sealed partial class DeliveryLaneSchedulerTests
         var console = new BatchConsole(events, "", "") { SwallowEnter = true, Width = mode == "wrapped" ? 100 : 200 };
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
-        var gate = new DeliveryGate(); var logs = new List<string>();
+        var gate = new DeliveryGate(); var logs = new List<string>(); var late = mode == "late-truncated";
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
-            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+            new ReplyOptions
+            {
+                CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero,
+                LateWatch = late ? TimeSpan.FromMinutes(1) : TimeSpan.Zero, LateLook = TimeSpan.FromMilliseconds(20),
+            }, log: m => { lock (logs) logs.Add(m); });
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }); ReplyResult? last = null;
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct) };
@@ -42,6 +47,20 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.True(last!.ResumeHandoff is null && console.Submits == 1, last.Reason);
             return;
         }
+        if (mode == "confirm-restored")
+        {
+            // Seen shorter during the confirmation wait, then restored byte for byte before the recovery read: relinquished for good.
+            console.AfterInject = () =>
+            {
+                var bytes = File.ReadAllBytes(events);
+                using (var file = new FileStream(events, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) file.SetLength(bytes.Length - 1);
+                replier.TranscriptOpened = () => { File.WriteAllBytes(events, bytes); replier.TranscriptOpened = null; };
+                console.AfterInject = null;
+            };
+            Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+            Assert.True(last!.ResumeHandoff is null && console.Submits == 1, last.Reason);
+            return;
+        }
 
         Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
         Assert.True(last!.ResumeHandoff is not null, last.Reason + "\n" + string.Join("\n", logs));
@@ -56,6 +75,13 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "newline") console.Text = typed[..typed.IndexOf(' ')] + "\n" + typed[(typed.IndexOf(' ') + 1)..];
         if (mode == "split") console.Text = typed.Insert(2, "\n");
         if (mode == "leading") console.Text = " " + typed;
+        if (late)
+        {
+            // Recorded after the confirmation timed out, seen by the late watch, then truncated back: relinquished for good.
+            var length = new FileInfo(events).Length; Fixture.Append(events, Copilot.User(typed, 5));
+            await HostWait.UntilAsync(() => { lock (logs) return logs.Any(l => l.Contains(" late: recorded", StringComparison.Ordinal)); }, "the late watch to see the record");
+            using (var file = new FileStream(events, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) file.SetLength(length);
+        }
         // A record appended after the final fence opened the transcript, before it measured it.
         if (mode == "between") console.BeforeInject = () =>
         {
@@ -84,5 +110,21 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal(own ? 2 : 1, console.Submits);
         Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(original, id, sender).State);
+    }
+
+    [Fact]
+    public void A_transcript_given_another_creation_time_is_not_the_file_marked()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, "{}\n");
+            var mark = AgentBridge.Host.Delivery.Copilot.JsonlMark.Of(path, 3);
+            File.SetCreationTimeUtc(path, File.GetCreationTimeUtc(path).AddDays(-1));
+            using var stream = AgentBridge.Host.Delivery.Copilot.Jsonl.Open(path)!;
+            Assert.False(mark.Holds(stream));
+        }
+        finally { File.Delete(path); }
     }
 }
