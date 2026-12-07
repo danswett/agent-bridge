@@ -227,6 +227,17 @@ the added field. No rollout or new action authority is claimed.
   Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
   `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
   sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
+  Optional `model` is an agent option ID of 1..64 ASCII characters, using the existing
+  launch-tuning ID grammar. Optional `contextUse` is a closed object with all four members:
+  `windowTokens` and `usedTokens` (nonnegative signed 64-bit integers), `percent` (finite
+  0..100), and `coverage` (`complete`, `partial`, or `unknown`). Unknown values are omitted,
+  not replaced with zeros. Malformed, duplicate, oversized or unknown members reject the
+  record. Hosts send these fields only when this connection advertises `rosterModelContextV1`;
+  reconnecting to an older relay omits them. Existing sharing and whole-record byte caps apply.
+  Context use comes only from structured host measurement; a context-tier option or
+  transcript byte count is never converted into token use. This slice adds the optional
+  host measurement seam, not a token-measurement producer, full per-field freshness envelopes
+  or fleet-list projection. With no measurement producer, context use remains absent.
   Session `metadata` now admits only R1's `o` and `displayRole` group from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
   `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
