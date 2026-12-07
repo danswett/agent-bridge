@@ -18,6 +18,13 @@ internal static unsafe partial class Program
 {
     static int Main(string[] args)
     {
+        if (args is ["--parent-pid", var parentFile])
+        {
+            var status = NtQueryInformationProcess(-1, 0, out var info, (uint)Marshal.SizeOf<ProcessBasicInformation>(), out _);
+            if (status < 0) { return 1; }
+            File.WriteAllText(parentFile, checked((int)info.Parent).ToString(CultureInfo.InvariantCulture));
+            return 0;
+        }
         if (args is ["--probe-child", var pidFile, var closeOutput])
         {
             if (closeOutput == "close")
@@ -90,6 +97,15 @@ internal static unsafe partial class Program
             }
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessBasicInformation
+    {
+        public nint ExitStatus, Peb, Affinity, Priority, Id, Parent;
+    }
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtQueryInformationProcess(nint process, int informationClass, out ProcessBasicInformation info, uint size, out uint returned);
 
     [StructLayout(LayoutKind.Explicit, Size = 20)]
     struct InputRecord
