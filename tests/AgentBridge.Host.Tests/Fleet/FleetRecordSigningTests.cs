@@ -84,20 +84,60 @@ public sealed class FleetRecordSigningTests
         Assert.False(FleetRecordSigning.Verify(doc.RootElement, Point));
     }
 
-    [Fact]
-    public async Task The_publisher_signs_the_completed_record_with_the_supplied_signer()
+    [Theory]
+    [InlineData("25.50")]
+    [InlineData("1e-7")]
+    [InlineData("5E-324")]
+    public void Fractional_percentage_spelling_is_preserved_in_signed_bytes(string number)
+    {
+        using var doc = JsonDocument.Parse("""{"sessions":[{"contextUse":{"percent":""" + number + "}}]}");
+        Assert.Equal(doc.RootElement.GetRawText(), Encoding.UTF8.GetString(FleetRecordSigning.CanonicalBytes(doc.RootElement)));
+    }
+
+    [Theory]
+    [InlineData("""{"seq":25.5}""")]
+    [InlineData("""{"sessions[].contextUse.percent":25.5}""")]
+    [InlineData("""{"sessions":{"[]":{"contextUse":{"percent":25.5}}}}""")]
+    [InlineData("""{"sessions":[{"contextUse":{"percent":-0.5}}]}""")]
+    [InlineData("""{"sessions":[{"contextUse":{"percent":100.5}}]}""")]
+    [InlineData("""{"sessions":[{"contextUse":{"percent":1e400}}]}""")]
+    public void Fractional_numbers_outside_the_percentage_field_or_bounds_are_refused(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        Assert.Throws<InvalidDataException>(() => FleetRecordSigning.CanonicalBytes(doc.RootElement));
+    }
+
+    [Theory]
+    [InlineData(25)]
+    [InlineData(25.5)]
+    [InlineData(0.0000001)]
+    [InlineData(double.Epsilon)]
+    public async Task The_publisher_signs_the_completed_record_with_the_supplied_signer(double percent)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = key.ExportParameters(false).Q;
         byte[] point = [4, .. q.X!, .. q.Y!];
-        var publisher = new FleetPublisher(new FleetPublisherTests.Source(), "machine", sign: record =>
+        var source = new FleetPublisherTests.Source
+        {
+            Sessions = [FleetPublisherTests.NewSession(1) with
+            {
+                Model = "gpt-6.1-sol", ContextUse = new(long.MaxValue, 1, percent, "partial"),
+            }],
+        };
+        var publisher = new FleetPublisher(source, "machine", sign: record =>
             FleetRecordSigning.Sign(record, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))));
         Assert.True(await publisher.PublishAsync((record, ct) =>
         {
             Assert.True(FleetRecordSigning.Verify(record, point));
             Assert.Null(RosterFields.Check(record, "machine", out _, out _, out _));
+            var usage = record.GetProperty("sessions")[0].GetProperty("contextUse");
+            Assert.Equal(percent, usage.GetProperty("percent").GetDouble());
+            Assert.Equal(long.MaxValue, usage.GetProperty("windowTokens").GetInt64());
+            var tampered = JsonNode.Parse(record.GetRawText())!.AsObject();
+            tampered["sessions"]![0]!["contextUse"]!["percent"] = percent + 1;
+            Assert.False(FleetRecordSigning.Verify(Element(tampered), point));
             return Task.CompletedTask;
-        }));
+        }, relaySupportsModelContext: true));
     }
 
     [Fact]
@@ -106,7 +146,15 @@ public sealed class FleetRecordSigningTests
         var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         var unsigned = Good();
         unsigned.Remove("sig");
+        unsigned["sessions"]![0]!["contextUse"] = new JsonObject
+        {
+            ["windowTokens"] = 200000,
+            ["usedTokens"] = 51000,
+            ["percent"] = 25.5,
+            ["coverage"] = "complete",
+        };
         var result = FleetRecordSigning.SignExisting(Element(unsigned), path);
+        Assert.Equal(25.5, result.GetProperty("sessions")[0].GetProperty("contextUse").GetProperty("percent").GetDouble());
         Assert.False(result.TryGetProperty("sig", out _));
         Assert.False(FleetRecordSigning.Verify(result, Point));
         Assert.False(Directory.Exists(path));
