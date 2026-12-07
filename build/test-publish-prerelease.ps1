@@ -746,6 +746,25 @@ Check 'At 15 minutes the run publishes; the newest release is the last published
     }
 }
 
+Check 'Native spacing clears and holds with the PowerShell 7.0-7.4 JSON parameter surface' {
+    function ConvertFrom-Json {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline)][string]$InputObject)
+        process { Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject }
+    }
+    foreach ($minutes in 15, 3) {
+        Reset 3
+        $global:PpNow = $spacingNow
+        New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-$minutes).ToString('o')
+        $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
+        Assert ((@(Uploads).Count -eq 2) -eq ($minutes -eq 15)) "$minutes minutes: $($run.Plan)"
+        Assert (($run.Output -ceq 'deferred=true') -eq ($minutes -lt 15)) "$minutes minutes: output '$($run.Output)'"
+        Assert ($global:PpCalls -contains 'spacing release-spacing') 'native spacing was not called'
+        if ($minutes -lt 15) { Assert ($run.Plan -like ('*v0.1.504 was published {0:N1} minutes ago*' -f 3)) "hold reason: $($run.Plan)" }
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) 'the spacing snapshot was left behind'
+    }
+}
+
 Check "A deferred run's changes are never dropped: main's next run that passes publishes them with its own" {
     # S -> A -> B. A's run (0.1.600) is deferred; it leaves nothing to block a later run. B's run
     # (0.1.601), 40 minutes on, publishes B, which holds A, its notes running from the release

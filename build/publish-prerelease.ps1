@@ -257,7 +257,7 @@ if ($publishing -and -not $DryRun) {
         $spacingJson = & dotnet $quality release-spacing --releases $spacingInput --now ([DateTimeOffset](Get-Date)).ToString('o')
         $spacingExit = $LASTEXITCODE
         if ($spacingExit -notin 0, 1) { throw "native release-spacing failed ($spacingExit): $($spacingJson -join ' ')" }
-        $spacing = ($spacingJson -join "`n") | ConvertFrom-Json -DateKind String
+        $spacing = ($spacingJson -join "`n") | ConvertFrom-Json
         $decision = if ($spacingExit -eq 1) { 'hold' } else { 'clear' }
         if ($spacing.scope -cne 'spacing-only' -or $spacing.spacingDecision -cne $decision) { throw 'native release-spacing returned an inconsistent decision' }
         if ($spacingExit -eq 1) {
