@@ -99,6 +99,7 @@ public class CiNuGetMirrorTests
     [Theory]
     [InlineData("product")]
     [InlineData("app")]
+    [Trait("Category", "Process")]
     public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string name)
     {
         var steps = Steps((YamlMappingNode)Jobs().Children[new YamlScalarNode(name)]);
