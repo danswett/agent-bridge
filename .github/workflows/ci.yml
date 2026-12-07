@@ -373,8 +373,8 @@ jobs:
           $counts = @{}
           $reason = 'runner inventory unavailable'
           try {
-            $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+            $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
             foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
               $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
               $counts[$pool] = @($pages.runners | Where-Object {
@@ -472,13 +472,6 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: SDK and runner image
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "ImageOS=${ImageOS:-not set}"
-          echo "ImageVersion=${ImageVersion:-not set}"
-          dotnet --info
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
       # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
@@ -494,6 +487,13 @@ jobs:
           dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       - name: Choose what to test
         # The whole solution when the whole ring runs (a change to the solution, a workflow or
         # quality/, or main with no passed base), as before. Otherwise a solution filter of the selected test
@@ -593,8 +593,8 @@ jobs:
             ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
             exit $LASTEXITCODE
           }
-          . ./quality/product-test-retry.ps1
-          exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-retry --target "$env:DOTNET_TARGET" --filter "$env:TEST_FILTER"
+          exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
         # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
@@ -891,13 +891,6 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: SDK and runner image
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "ImageOS=${ImageOS:-not set}"
-          echo "ImageVersion=${ImageVersion:-not set}"
-          dotnet --info
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
       - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
@@ -908,6 +901,13 @@ jobs:
           dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: SDK and runner image
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "ImageOS=${ImageOS:-not set}"
+          echo "ImageVersion=${ImageVersion:-not set}"
+          dotnet --info
       # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
       - name: vpk, in a folder of this job's own
         shell: pwsh
