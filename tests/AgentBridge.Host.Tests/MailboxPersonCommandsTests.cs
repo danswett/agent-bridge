@@ -13,21 +13,23 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     readonly List<byte[]> lines = []; readonly List<string> logs = [];
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = []; readonly HashSet<Guid> served = []; readonly Composer composer = new();
     readonly DeliveryJournal journal; readonly MailboxStore store; readonly DoorbellRinger ringer; readonly MailboxPersonCommands inbox;
+    readonly AgentBridge.Host.Delivery.DeliveryGate gate;
     long free = 2L << 30; bool alive = true; Guid broken;
 
     sealed class Composer : IDoorbellComposer
     {
         public readonly List<string> Typed = [];
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public DoorbellKeys Type(string session, string text) { Typed.Add(text); return Keys; }
-        public bool SubmitOwnPrefix(string session, string text) => false;
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Typed.Add(text); return Keys; }
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
 
     public MailboxPersonCommandsTests()
     {
         journal = new(new byte[32], lines.Add, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => free, logs.Add, time);
-        ringer = new(store, journal, composer, time, logs.Add);
+        gate = new(time);
+        ringer = new(store, journal, composer, time, logs.Add, gate);
         inbox = new(store, journal, id => id == broken ? throw new IOException("disk") : blobs.GetValueOrDefault(id), _ => served, ringer,
             s => alive && s == S ? (new DoorbellTarget(S, 42, 1234), 7) : null, Path.Combine(folder, "inbox-spill"), () => free, time, logs.Add);
     }
@@ -132,6 +134,16 @@ public sealed class MailboxPersonCommandsTests : IDisposable
         Assert.Equal("doorbell-parked", Run("ring").Refused); var typed = composer.Typed.Count;
         Assert.Equal("doorbell-parked", Run("ring").Refused); Assert.Equal(typed, composer.Typed.Count);
         alive = false; Assert.Equal("no-live-session", Run("ring").Refused);
+    }
+
+    // #5979 P1: a person's ring takes no keys while a failed injector's worker may still be typing, or the shared gate's journal is uncertain.
+    [Fact]
+    public void A_manual_ring_types_nothing_while_a_failed_injector_worker_may_still_type_or_the_journal_is_uncertain()
+    {
+        Offer("agent", "words"); var worker = new TaskCompletionSource();
+        gate.MarkWorkerUncertain(worker.Task); Assert.Equal("composer-busy", Run("ring").Refused); Assert.Empty(composer.Typed);
+        worker.SetResult(); Assert.Equal("rung\n", Run("ring").Text); Assert.True(ringer.Sighted(new(S, 42, 1234), composer.Typed[^1], 8));
+        Offer("agent", "more"); gate.MarkJournalUncertain(); Assert.Equal("composer-busy", Run("ring").Refused); Assert.Single(composer.Typed);
     }
 
     [Theory]
