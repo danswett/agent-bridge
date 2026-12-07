@@ -257,7 +257,7 @@ public sealed class LiteDeliver(
                     state, reason, held: true, principal: peer);
         }
         var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record);
-        return result.Outcome switch
+        var delivery = result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
             AnswerOutcome.Delivered when busyQueue && result.Stage == ReplyStage.Queued => new LiteDelivery(false, null) { Outcome = LiteKind.Queued },
@@ -269,6 +269,8 @@ public sealed class LiteDeliver(
             _ => Refused(result.Refusal switch { ReplyRefusal.Asking or ReplyRefusal.Busy => LiteCodes.Busy, ReplyRefusal.ComposerUnverified or ReplyRefusal.Occupied => LiteCodes.ComposerNotEmpty, _ => LiteCodes.NotReplyTarget },
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
+        // The wire code stays a refusal, but one the replier does not prove NoKeysSent may have typed, so its receipt must never say refused (#3891).
+        return delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery;
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {

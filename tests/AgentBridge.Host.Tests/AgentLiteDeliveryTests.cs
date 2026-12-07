@@ -2518,7 +2518,7 @@ public sealed class AgentLiteDeliveryTests
     public async Task A_replier_that_does_not_deliver_is_reported_with_its_own_refusal_code(AnswerOutcome outcome, ReplyRefusal refusal, string code)
     {
         var f = new Fixture { Outcome = outcome, Refusal = refusal }; f.Launch(LaunchProtocol.Ask);
-        Assert.Equal(new LiteDelivery(false, code), await Send(f));
+        Assert.Equal(new LiteDelivery(false, code) { MayHaveTyped = true }, await Send(f)); // the fixture's keys go, so this refusal may have typed (#3891)
         if (code == LiteCodes.Busy)
         { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }
@@ -2571,7 +2571,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Drivers = new SessionDrivers(), Outcome = AnswerOutcome.Busy, KeysGo = false }; f.Launch(LaunchProtocol.Ask);
         var d = f.Drivers.For(Target);
         d.Observe(Shown(1, SessionStatus.Idle, "first"), DateTimeOffset.UnixEpoch, f.Drivers.Arm);
-        Assert.False((await Send(f)).Typed);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.Busy), await Send(f)); // NoKeysSent: a plain refusal, not marked as possibly typed (#3891)
         var framed = Assert.Single(f.Typed).Text;
         d.Observe(Shown(2, SessionStatus.Working, framed), DateTimeOffset.UnixEpoch, f.Drivers.Arm);
         Assert.False(d.PromptIsAgents);

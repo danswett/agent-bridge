@@ -54,6 +54,25 @@ public partial class AgentLiteSenderTests
     }
 
     [Fact]
+    public async Task A_lookup_of_a_refusal_that_may_have_typed_says_unconfirmed_never_refused()
+    {
+        using var r = new Rig(); LostAck(r, new LiteDelivery(false, "busy") { MayHaveTyped = true });
+        var (sender, request) = await Unconfirmed(r);
+        Assert.Equal(new LiteReceiptReply("unconfirmed", null, request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
+    // The pipe reports an expects-reply receiver refusal as unconfirmed under its request id, so the sender keeps it for a lookup.
+    [Fact]
+    public async Task A_receiver_refusal_that_arrived_can_still_be_looked_up()
+    {
+        using var r = new Rig(); var receiver = LostAck(r, new LiteDelivery(false, "busy") { MayHaveTyped = true });
+        r.Link.Reply = (req, ct) => receiver.ReceiveAsync(new LiteChannel(Self, "host", OwnStatic, Other, Account, true), JsonSerializer.SerializeToElement(req), ct);
+        var sender = r.Sender(); var sent = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        Assert.Equal((LiteKind.Refused, "busy", false), (sent.Kind, sent.Code, sent.NothingSent));
+        Assert.Equal(new LiteReceiptReply("unconfirmed", null, sent.Request), await sender.ReceiptAsync(Caller, sent.Request, default));
+    }
+
+    [Fact]
     public async Task A_lookup_of_a_send_that_never_reached_the_receiver_says_unknown_without_a_lookup_failure_code()
     {
         using var r = new Rig(); LostAck(r, reaches: false);

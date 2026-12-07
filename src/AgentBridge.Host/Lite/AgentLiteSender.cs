@@ -100,6 +100,7 @@ public sealed class AgentLiteSender(
             if (kind == LiteKind.Unconfirmed) { Remember(caller, request, input, issuedAt); }
             return new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         }
+        LiteOutcome ReceiverRefused(string code) { Remember(caller, request, input, issuedAt); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
 
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
@@ -146,7 +147,7 @@ public sealed class AgentLiteSender(
             if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return ReceiverRefused(LiteReceiver.Off); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             return (ack.Status switch
             {
@@ -155,7 +156,7 @@ public sealed class AgentLiteSender(
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
-                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
+                "refused" => ReceiverRefused(ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
