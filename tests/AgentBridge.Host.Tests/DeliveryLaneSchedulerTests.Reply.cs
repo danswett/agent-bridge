@@ -116,7 +116,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public bool Current = true;
         public int Submits;
         public Action? AfterPaste;
-        public Action? BeforeInject, AfterInject;
+        public Action? BeforeInject, AfterInject, Attached;
         bool pasted;
         bool working;
         string[] Rows()
@@ -143,6 +143,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                 return Task.FromResult(new InjectionResult(beforeEnter == "worker-interrupted" ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, beforeEnter == "worker-screen"
                     ? AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged : "worker unavailable; try again"));
             if (plan.Proceed?.Invoke() is { } why) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, why));
+            // While the worker starts and attaches; then its Final, asked before the (one) send of a handoff plan (#5993).
+            Attached?.Invoke();
+            if (plan.Final?.Invoke() is { } stop) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}"));
             foreach (var send in plan.Sends)
             {
                 var rows = Rows();
