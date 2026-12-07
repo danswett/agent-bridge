@@ -17,12 +17,15 @@ public partial class AgentLiteSenderTests
     sealed class Mode : ILiteMode
     {
         bool on = true;
-        public bool Block;
+        int block;
         public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly ManualResetEventSlim Gate = new();
+        // Parks only the next reader, and never forever. Parking every reader without a bound once hung main
+        // (run 47737012393): when the watcher won the race, the sender's own read blocked the test thread before it could open the gate.
+        public void BlockNextRead() => Volatile.Write(ref block, 1);
         public bool On
         {
-            get { if (Block) { Entered.TrySetResult(); Gate.Wait(); } return on; }
+            get { if (Interlocked.Exchange(ref block, 0) == 1) { Entered.TrySetResult(); Gate.Wait(TimeSpan.FromSeconds(30)); } return on; }
             set => on = value;
         }
         public long KillEpoch { get; set; }
@@ -53,7 +56,7 @@ public partial class AgentLiteSenderTests
         public (IEnvelopeSigner, byte[]) Signer { get { var q = Key.ExportParameters(false).Q; return (new EcdsaEnvelopeSigner(Key), [0x04, .. q.X!, .. q.Y!]); } }
         public AgentLiteSender Sender(TimeProvider? time = null) => new(Mode, Link, _ => Live, () => { Signed++; return Signer; }, OwnStatic, time, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
         public Task<LiteOutcome> Send(string text = "hello", string machine = Other) => Sender().SendAsync(Caller, new LiteSendInput(machine, "agent-b2", text), default);
-        public void Dispose() => Key.Dispose();
+        public void Dispose() { Mode.Gate.Set(); Key.Dispose(); }
     }
 
     sealed class Deliver(LiteDelivery result) : ILiteDeliver
@@ -414,14 +417,14 @@ public partial class AgentLiteSenderTests
     {
         using var r = new Rig();
         var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
-        r.Link.Reply = async (req, _) =>
-        {
-            r.Mode.Block = true;
-            await r.Mode.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            return new LiteAck("delivered", "", "not-the-request", 0);
-        };
+        var ack = new TaskCompletionSource<LiteAck>();
+        r.Link.Reply = (_, _) => ack.Task;
         var send = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi"), default);
-        await Task.Delay(300);
+        // While the send waits for its ack only the watcher reads the mode, so the watcher is the reader parked.
+        r.Mode.BlockNextRead();
+        await r.Mode.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        // Completed on a pool thread (no test context), the sender runs inline to its first unfinished await before SetResult returns.
+        await Task.Run(() => ack.SetResult(new LiteAck("delivered", "", "not-the-request", 0)));
         Assert.False(send.IsCompleted);
         r.Mode.Gate.Set();
         Assert.Equal(LiteKind.Unconfirmed, (await send.WaitAsync(TimeSpan.FromSeconds(10))).Kind);

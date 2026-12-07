@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Relay;
 
@@ -32,8 +33,8 @@ public static class RosterFields
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", "fieldObservedAt", .. SessionEvidence.Members];
+    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending", "errored"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -77,6 +78,8 @@ public static class RosterFields
         foreach (var p in s.EnumerateObject())
         {
             if (!SessionMembers.Contains(p.Name) || !seen.Add(p.Name)) { return false; }
+            // The metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
         if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
@@ -90,7 +93,12 @@ public static class RosterFields
             || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
         if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        try { _ = SessionEvidence.Read(s); }
+        try
+        {
+            _ = SessionEvidence.Read(s);
+            _ = RosterFieldObservedAt.Read(s);
+            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
+        }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }
         // Printable ASCII only: a name is display text from an untrusted source.
@@ -115,7 +123,8 @@ public static class RosterFields
 // from its next snapshot, so the relay's restart or a machine's leaving leaves no session behind.
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Announced = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false, bool Erased = false);
+    static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
 
     // Null when kept, else why not: too-large, bad-record, or stale (not newer than what is held).
@@ -127,7 +136,7 @@ public sealed class SessionRegistry(TimeProvider time)
         var key = (account, machine);
         while (true)
         {
-            var next = new Held(epoch, seq, at, time.GetUtcNow(), json);
+            var next = new Held(epoch, seq, at, time.GetUtcNow(), json, record.GetProperty("truncated").GetBoolean());
             if (!held.TryGetValue(key, out var old))
             {
                 if (held.TryAdd(key, next)) { return null; }
@@ -148,15 +157,15 @@ public sealed class SessionRegistry(TimeProvider time)
     public List<(string Account, string Machine)> Expired()
     {
         var now = time.GetUtcNow();
-        return [.. held.Where(h => !h.Value.Announced && now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow).Select(h => h.Key)];
+        return [.. held.Where(h => !h.Value.Announced && (h.Value.Erased || now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow)).Select(h => h.Key)];
     }
 
     // True once, when the entry is still the quiet one and is now marked announced. A later put replaces it and rearms.
     public bool MarkExpired(string account, string machine)
     {
         var key = (account, machine);
-        return held.TryGetValue(key, out var h) && !h.Announced && time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow
-            && held.TryUpdate(key, h with { Announced = true }, h);
+        return held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
+            && held.TryUpdate(key, h with { Announced = true, Erased = true, Json = ExpiredJson(h) }, h);
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
     // snapshot: its sessions are then withheld and it reads as offline, whatever its socket says.
@@ -164,6 +173,13 @@ public sealed class SessionRegistry(TimeProvider time)
     {
         var now = time.GetUtcNow();
         return [.. held.Where(h => h.Key.Account == account)
-            .Select(h => (h.Key.Machine, h.Value.Json, h.Value.ReceivedAt, now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow))];
+            .Select(h =>
+            {
+                var fresh = !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
+                // Keep only completeness and ordering metadata after expiry, never session payloads.
+                var json = fresh ? h.Value.Json : ExpiredJson(h.Value);
+                if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Json = json, Erased = true }, h.Value); }
+                return (h.Key.Machine, json, h.Value.ReceivedAt, fresh);
+            })];
     }
 }
