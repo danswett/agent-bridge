@@ -12,6 +12,45 @@ const said = (fields) => {
 };
 
 const delegate = (id, fields = {}) => ({ id, kind: 'background', name: `Delegate ${id}`, status: 'working', ...fields });
+test('queued count and diagnostic oldest age are shared header facts without changing status precedence', () => {
+  for (const status of ['idle', 'working', 'waiting', 'errored']) {
+    const s = session({ status, queueDeferral: { pendingCount: 3, oldestAgeSeconds: 120 } });
+    assert.match(sessionStatus(s).text, /3 queued, oldest 2m/);
+    assert.equal(sessionStatus(s).rule, sessionStatus(session({ status })).rule);
+  }
+  for (const oldestAgeSeconds of [undefined, null, -1]) {
+    assert.equal(said({ queueDeferral: { pendingCount: 1, oldestAgeSeconds } }).text, 'Idle · 1 queued');
+  }
+  for (const pendingCount of [undefined, null, 0, -1, 1.5]) {
+    assert.equal(said({ queueDeferral: { pendingCount, oldestAgeSeconds: 120 } }).text, 'Idle');
+  }
+});
+
+test('lane parking shows an error and queued count until drained', () => {
+  for (const laneError of ['composer-unverified', 'foreign-draft']) {
+    const parked = session({ status: 'errored', queueDeferral: { laneError, pendingCount: 3 } });
+    const picked = sessionStatus(parked);
+    assert.equal(parked.status, 'errored');
+    assert.equal(picked.glyph, 'failed');
+    assert.match(picked.text, /3 queued: lane-parked/);
+    assert.match(picked.text, /clear the input box at the machine/);
+  }
+  assert.notEqual(sessionStatus(session()).glyph, 'failed');
+  assert.equal(sessionStatus(session({ status: 'errored' })).glyph, 'failed');
+  const asking = session({ status: 'waiting', question: { id: 'q' }, queueDeferral: { laneError: 'composer-unverified', pendingCount: 3 } });
+  assert.equal(sessionStatus(asking).rule, 1);
+  assert.match(sessionStatus(asking).text, /3 queued: lane-parked/);
+});
+
+test('draft queue attention is additive and only for confirmed draft blocking', () => {
+  const s = { status: 'waiting', question: { id: 'q' }, queueDeferral: { reason: 'composerNotEmpty', draftBlocked: true } };
+  assert.equal(said(s).text, 'Waiting on you · Queue blocked by a draft in the input box');
+  assert.equal(said(s).tone, 'needs');
+  for (const queueDeferral of [{ reason: 'busy', draftBlocked: true }, { reason: 'other', draftBlocked: true },
+    { reason: 'composerNotEmpty', draftBlocked: false }, { reason: 'composerNotEmpty', draftBlocked: 'true' }]) {
+    assert.equal(said({ ...s, queueDeferral }).text, 'Waiting on you');
+  }
+});
 
 // The protocol's worked example (docs/protocol/v1-sessions.md, examples/session-subagents.json):
 // a delegate's permission prompt while another delegate works and a nested task has finished.
