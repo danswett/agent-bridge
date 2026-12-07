@@ -81,14 +81,18 @@ fence (authority, settings and kill snapshot, process binding, protected prompt,
 
 **Paste and Enter fences (#5968).** A doorbell takes the session's delivery claim and the one host
 typing slot that typed replies use, around its keys and around any own-prefix Enter, so no reply
-interleaves with it; either busy types nothing. The full fence above (including a positively empty
+interleaves with it; either busy types nothing. A prepared or held stop lease refuses that typing slot
+too, since a doorbell runs outside delivery admission. The full fence above (including a positively empty
 composer and the mail authority) is checked at the `ring` record and at paste. Once the doorbell's
 own text is in the composer, the Enter fence is only cancellation, journal and worker uncertainty,
 the target binding and the composer's exact own-text check, never "composer empty", which its own
-text defeats. A refused Enter parks the ring and keeps the session pending and visible with lane error
-`doorbell-parked`; nothing is typed again for it. Parking follows the pending ring itself: any pending
+text defeats. A refused Enter parks the ring and keeps the session pending and visible with reason
+`doorbell-parked` (on the fleet wire, lane error `composer-unverified`); nothing is typed again for it.
+Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
-after a restart) is parked the same way, and a retired parked ring's state never attaches to its
+after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
+last key (the composer's word is not proof). Typed work waiting behind it shows that reason, and a
+queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
 

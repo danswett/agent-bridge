@@ -70,7 +70,8 @@ internal sealed partial class DeliveryLaneScheduler
         if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
         if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
         var now = time.GetUtcNow();
-        ringParked[session] = (ring, new("doorbell-parked", now, now, 0, false) { LaneError = "doorbell-parked" });
+        // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
+        ringParked[session] = (ring, new("doorbell-parked", now, now, 0, false) { LaneError = "composer-unverified" });
         return ringParked[session].Deferral;
     }
 

@@ -40,17 +40,28 @@ public sealed class MailboxDeliveryTests : IDisposable
         public readonly List<string> Typed = [];
         public Action? OnType; // after the ring record, before the fence at paste
         public bool Holding, RefuseEnter; // Holding: its own pasted line sits in the composer, so a fresh read is not empty
+        public string? Foreign; // someone else's draft: as the real composer, Enter is never pressed unless the line is only its own
+        public int Prefixed;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
         {
             OnType?.Invoke();
             if (!paste()) { return DoorbellKeys.NotTyped; }
             Holding = true;
             Typed.Add(text);
-            if (RefuseEnter || !enter()) { return DoorbellKeys.Interrupted; }
+            if (RefuseEnter || Foreign is not null || !enter()) { return DoorbellKeys.Interrupted; }
             Holding = false;
             return DoorbellKeys.Submitted;
         }
-        public bool SubmitOwnPrefix(string session, string text) => false;
+        public bool SubmitOwnPrefix(string session, string text) { Prefixed++; return false; }
+    }
+
+    // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
+    static void Parked(Rig rig)
+    {
+        var deferral = rig.Lane.ReadDeferral(S);
+        Assert.Equal("doorbell-parked", deferral?.Reason);
+        Assert.True(LaneErrors.Valid(System.Text.Json.JsonSerializer.SerializeToElement(
+            new { kind = "not-responding", code = "lane-parked", reason = deferral!.LaneError })));
     }
 
     sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate);
@@ -283,7 +294,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         Offer(rig);
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal("doorbell-parked", rig.Lane.ReadDeferral(S)?.LaneError);
+        Parked(rig);
         Assert.True(rig.Lane.HasPending(S));
         Assert.Contains(S, rig.Lane.PendingTargets());
         (composer.RefuseEnter, composer.Holding) = (false, false);
@@ -337,7 +348,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await before.Lane.DeliverNextAsync(S));
         var rig = Open(from: before);
-        Assert.Equal("doorbell-parked", rig.Lane.ReadDeferral(S)?.LaneError);
+        Parked(rig);
         Assert.True(rig.Lane.HasPending(S));
         Assert.Contains(S, rig.Lane.PendingTargets());
         (composer.RefuseEnter, composer.Holding) = (false, false);
@@ -356,10 +367,62 @@ public sealed class MailboxDeliveryTests : IDisposable
         Offer(rig);
         composer.OnType = () => throw new InvalidOperationException("composer");
         await Assert.ThrowsAsync<InvalidOperationException>(() => rig.Lane.DeliverNextAsync(S));
-        Assert.Equal("doorbell-parked", rig.Lane.ReadDeferral(S)?.LaneError);
+        Parked(rig);
         Assert.Contains(S, rig.Lane.PendingTargets());
         composer.OnType = null;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(composer.Typed);
+    }
+
+    // #5968 P1: the composer's Submitted is not proof the CLI took the line. Unsighted past the window, the ring parks,
+    // typed work behind it says why, and the sender's receipt says the mail waits on a parked doorbell.
+    [Fact]
+    public async Task A_submitted_doorbell_never_sighted_parks_after_the_proof_window_for_typed_work_and_mail_receipts()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+        doors.Close(target);
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromSeconds(10));
+        Parked(rig);
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        Assert.Equal("Mailbox: queued; doorbell parked.", rig.Lane.Query(id, S, new("peer")).Reason);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed);
+    }
+
+    // #5968 P1: a doorbell runs outside delivery admission, so a prepared stop must fence its keys and its own-prefix Enter.
+    [Fact]
+    public async Task A_prepared_stop_types_no_doorbell_and_presses_no_own_prefix_enter_until_its_lease_ends()
+    {
+        var fresh = Open(sub: "b");
+        Offer(fresh);
+        using (var lease = await fresh.Gate.PrepareStopAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.NotNull(lease);
+            Assert.Equal("composer-busy", fresh.Ringer.Ring(target, ++position));
+        }
+        Assert.Empty(composer.Typed);
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Parked(rig);
+        composer.Foreign = null;
+        using (var lease = await rig.Gate.PrepareStopAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.NotNull(lease);
+            Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+            Assert.Equal(0, composer.Prefixed);
+        }
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(1, composer.Prefixed);
     }
 }

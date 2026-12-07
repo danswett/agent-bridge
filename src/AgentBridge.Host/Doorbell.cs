@@ -58,7 +58,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
 {
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
-    static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24);
+    static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24), SubmitProof = TimeSpan.FromSeconds(10);
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
@@ -108,13 +108,14 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     }
 
     // #5968: a pending ring whose Enter this process never confirmed (refused, thrown, or recovered after a restart) stays parked
-    // and observed until it settles or retires. Null while its own keys are in flight or once its Enter landed (awaiting sighting).
+    // and observed until it settles or retires. So does a Submitted ring the CLI never took: the composer's word is not proof,
+    // so one still unsighted SubmitProof after its last key parks too. Null while its own keys are in flight or inside that window.
     internal string? ParkedRing(string session)
     {
         lock (store.SessionLock(session))
         {
-            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && !submitted.ContainsKey(ring.Id) &&
-                lastKey.GetValueOrDefault(ring.Id) != DateTimeOffset.MaxValue ? ring.Id : null;
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && lastKey.GetValueOrDefault(ring.Id) is var key &&
+                key != DateTimeOffset.MaxValue && (!submitted.ContainsKey(ring.Id) || time.GetUtcNow() - key >= SubmitProof) ? ring.Id : null;
         }
     }
 

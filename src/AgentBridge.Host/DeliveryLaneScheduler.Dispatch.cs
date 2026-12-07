@@ -138,10 +138,12 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            static DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
+            DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
             {
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
-                return new(mailed, $"Mailbox: {mail.Outcome}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
+                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated.
+                var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
+                return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
             var found = journal.Find(request);
             // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.
