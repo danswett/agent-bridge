@@ -5,6 +5,7 @@
 /.github/                         @danswett
 /quality/                         @danswett
 /tools/AgentBridge.Quality/       @danswett
+/tools/AgentBridge.QualityBootstrap/ @danswett
 /src/AgentBridge.Transport/ProfileFolders.cs @danswett
 /tests/AgentBridge.Quality.Tests/ @danswett
 /build/                           @danswett

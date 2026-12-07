@@ -51,7 +51,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public async Task<LiteAck> ReceiveAsync(LiteChannel channel, JsonElement data, CancellationToken ct)
     {
         string? target = null;
-        if (!mode.On) { return Refuse(Off); }
         if (channel.Untrusted is { } untrusted) { return Refuse(untrusted); }
         var staticKey = channel.PeerStatic!;
         // L6: the sender's kill epoch rides unsigned, believed only from this authenticated present host, and only turns off.
@@ -59,8 +58,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             && k.TryGetInt64(out var killEpoch) && killEpoch > mode.KillEpoch)
         {
             mode.RaiseEpoch(killEpoch);
-            if (!mode.On) { return Refuse(Off); }
         }
+        if (!mode.On) { return Refuse(Off); }
 
         // signPoint is the sender's agent signing key. It is believed only because it arrived on this channel, which the
         // sender's device static key authenticates, and the envelope it verifies must still name that device and key.
@@ -92,6 +91,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (body.Principal.Machine != channel.PeerId) { return Refuse(Sender, body.Request); }
         if (body.Principal.Add != Codec.Base64Url(SHA256.HashData(staticKey))) { return Refuse(AddMismatch, body.Request); }
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
+        // Verification is the acceptance boundary: a kill before it refuses; an accepted delivery may finish.
+        if (!mode.On) { return Refuse(Off, body.Request); }
         var key = channel.PeerId + "/" + body.Request;
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
         if (probe)

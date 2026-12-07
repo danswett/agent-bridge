@@ -148,11 +148,14 @@ verified typed evidence; neither changes. New records:
   class and id (`owner`, `system` or `agent`, from the ingress principal, never from text),
   priority, account and the exact target incarnation (session, PID and start time), flushed at
   acceptance.
-- `read`: a terminal state with mailbox-read evidence (page token), distinct from typed `delivered`.
+- `read`: a terminal state with mailbox-read evidence (the page token, `through`, `more` and a
+  short keyed hash of the page text, an HMAC with the journal key so the journal never holds a
+  guessable digest of bodies), distinct from typed `delivered`. `reported` stamps the same
+  evidence on a `dropped reason=ttl` entry the page summarized; it is not a state change.
   `read-part` records progress through a message served in parts, against its `parts` record
   (section 3); neither is terminal.
 - `ring`, `ring-settled` and `ring-retired` (section 1): doorbell state only, never message state.
-- `dropped` with reasons `ttl`, `purged` or the existing revoked/target-ended causes.
+- `dropped` with reasons `ttl`, `purged`, `account-changed`, `target-ended` or the existing revoked cause.
 - `batch-begin` and `batch-commit` around any multi-message transition (read commit, expiry
   sweep, purge, migration). Recovery applies a batch only if its commit record is present.
 
@@ -209,8 +212,10 @@ A person's terminal outside any session has no mailbox to read; a person uses `i
 index): the body MAC, the `mailboxed` record, that the reader's incarnation equals the bound target
 incarnation, that the blob's owner flag matches the journal class under admission's own rule (only
 `owner` carries it), the account and current delivery authority; the owner flag is checked before
-authority. Revoked or changed bindings take the
-existing drop outcomes; anything unverifiable is held, logged by id, and not shown.
+authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
+than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
+`target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
+held for now; anything unverifiable is held, logged by id, and not shown.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
@@ -270,7 +275,11 @@ reader's process emitted the page; downstream receipt by the model is not proven
 dies before commit, the messages stay unread and are shown again later. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
-(7 days, or less under the cap). **Q7** accepts this boundary.
+(7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
+restart: it is rebuilt from its journal evidence and returned only if its text hashes to what was
+served, so a page another page partly committed is refused, never changed. After a restart
+`--page last` names the newest committed page that read a message, and is refused if that page
+cannot be rebuilt; an uncommitted page is not kept, and its messages stay unread.
 
 **What the sender sees.** The journal state is the source. An agent sender learns it through the
 existing same-UUID query where its client has one; a person sees it in the sending app, whose
@@ -285,6 +294,8 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 | `read` | a read that returned it committed | 0; older clients see `delivered` |
 | `expired` | TTL passed while unread | drop; older clients see `deliveryDropped` |
 | `purged` | a person purged it | drop; older clients see `deliveryDropped` |
+| `targetEnded` | the bound incarnation ended unread | drop; older clients see `targetEnded` |
+| `accountChanged` | the session's account changed unread | drop; older clients see `deliveryDropped` |
 
 ## 4. Batching, per-sender merge and expiry
 
@@ -304,12 +315,16 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   overdue message is held only by a replay of the page already serving it, never by a new page,
   even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
   and its durable `parts` record, written only by a page holding it, lets later pages hold it,
-  also after a restart. A journal left uncertain by a
+  also after a restart. Ring, read and the sweep all skip the reader's in-flight ids, and a
+  binding's pages survive a roster omission shorter than a 30-second grace (one back only after the
+  grace still loses them); reads, refused ones too,
+  and expiry advance it, so an ended session's page ages out and its messages can expire. A journal left uncertain by a
   failed write holds nothing and reports no `queued` outcome until recovery.
 - **Expired is visible (Q4).** The read's summary line tells the agent that stale messages
   existed, as a count per sender only; their bodies stay hidden from the agent, and a person can
   still `show` them. An expiry that leaves nothing unread types no doorbell; its counts appear on
-  the session's next read.
+  the session's next read. The summary covers only expiries inside the 7-day retention window,
+  and each is reported once: the commit journals it `reported`, so a restart does not repeat it.
 
 ## 5. Fallback and migration
 

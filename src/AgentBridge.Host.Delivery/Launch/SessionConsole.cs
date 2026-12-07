@@ -9,8 +9,14 @@ namespace AgentBridge.Host.Delivery.Launch;
 [SupportedOSPlatform("windows")]
 internal static class SessionConsole
 {
-    internal sealed record Client(string Application, string CommandLine, bool Hidden);
+    internal sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
     internal static readonly ConsoleCancelEventHandler KeepAlive = (_, e) => e.Cancel = true;
+
+    internal static void WaitForSession(Func<uint> activeProcesses, Action pause)
+    {
+        while (activeProcesses() != 0) { pause(); }
+    }
+
     public static NamedPipeServerStream Server(out string name)
     {
         name = "AgentBridge.SessionConsole." + Guid.NewGuid().ToString("N");
@@ -31,7 +37,7 @@ internal static class SessionConsole
         {
             // The connection and creation waits can outlast the launch's last authority check.
             if (dispatch?.Invoke() is { } refused) { throw new StartRefusedException(refused); }
-            await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden)).AsMemory(), deadline.Token);
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden, plan.Caps)).AsMemory(), deadline.Token);
             var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
             started = JsonSerializer.Deserialize<Started>(reply) ?? throw new IOException("The session console returned no client identity.");
             if (started.ProcessId <= 0 || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }

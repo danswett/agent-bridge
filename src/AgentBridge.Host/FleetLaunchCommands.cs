@@ -91,6 +91,7 @@ public static class FleetLaunchCommands
             var flag = args[i];
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
+            if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
