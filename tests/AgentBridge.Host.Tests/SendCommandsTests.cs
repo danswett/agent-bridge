@@ -132,11 +132,56 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain("do not resend", error.ToString());
     }
 
+    // #5658 regression (SRE Q3 on 0.1.10816): the fleet addresses sessions by the short ids fleet.find accepts, so
+    // --expects-reply with one must resolve the addressee's full id from the found row, not refuse as invalidArgument.
     [Theory]
-    [InlineData(1, "send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "hi")]
+    [InlineData("0123456789abcdef")]
+    [InlineData("agent_bridge_0123456789abcdef")]
+    [InlineData(FullId)]
+    public async Task Expects_reply_with_any_fleet_session_id_sends_the_found_full_session_id(string id)
+    {
+        var correlation = Guid.NewGuid();
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(["send", "--session-id", id, "--expects-reply", "--text", "x"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(id, json.GetProperty("sessionId").GetString());
+                return Task.FromResult(Found(sessionId: FullId));
+            }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.True(json.GetProperty("expectsReply").GetBoolean());
+                Assert.Equal(FullId, json.GetProperty("sessionId").GetString());
+                Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options));
+        }));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", "fleet.find", LiteAgentSend.Op }, calls);
+        Assert.Equal(("delivered", correlation.ToString("D")), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("correlation").GetString()));
+    }
+
+    [Fact]
+    public async Task Expects_reply_with_a_short_id_refuses_before_sending_when_the_row_publishes_no_full_session_id()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(["send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "x"], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return Task.FromResult(Found());
+        }));
+        Assert.Equal(("refused", "badSessionId"), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("code").GetString()));
+    }
+
+    [Theory]
     [InlineData(1, "send", "--session-id", FullId, "--expects-reply", "--expects-reply", "--text", "hi")]
     [InlineData(2, "send", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--expects-reply", "--text", "hi")]
-    public async Task Expects_reply_without_one_full_session_id_refuses_before_sending(int exit, params string[] args)
+    public async Task Expects_reply_without_one_session_id_refuses_before_sending(int exit, params string[] args)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -942,5 +987,132 @@ public sealed class SendCommandsTests
         Assert.True(calls.Count(op => op == "fleet.find") <= (stage == LiteAgentSend.Op ? 2 : 1));
         Assert.Equal(stage == LiteAgentSend.Op ? 1 : 0, calls.Count(op => op == LiteAgentSend.Op));
         Assert.Equal(stage == LiteAgentSend.Op ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    // #5412: a busy refusal the host vouches typed nothing (nothingSent) is retried at most three times, 30, 90 and 180 s apart,
+    // keeping the first send time. Any other busy may follow typed keys, so it is never retried (#6036, exactly-once).
+    static readonly (string, string?, bool?) Vouched = ("refused", "busy", true);
+
+    static Task<(int Exit, List<JsonElement> Sends, List<TimeSpan> Delays, JsonElement Reply, string Error)> Busy(
+        params (string Outcome, string? Code)[] replies) => Busy(replies.Select(r => (r.Outcome, r.Code, (bool?)null)).ToArray());
+
+    static async Task<(int Exit, List<JsonElement> Sends, List<TimeSpan> Delays, JsonElement Reply, string Error)> Busy(
+        params (string Outcome, string? Code, bool? NothingSent)[] replies)
+    {
+        var sends = new List<JsonElement>();
+        var delays = new List<TimeSpan>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op != LiteAgentSend.Op) { return Task.FromResult(Found()); }
+            sends.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+            var (outcome, code, nothingSent) = replies[sends.Count - 1];
+            if (outcome == "lost") { throw new IOException("private transport detail"); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, code, $"00000000-0000-0000-0000-00000000000{sends.Count}", NothingSent: nothingSent), ProtocolJson.Options));
+        }, busyRetryDelay: delay => { delays.Add(delay); return Task.CompletedTask; });
+        return (exit, sends, delays, SingleReply(output), error.ToString());
+    }
+
+    [Theory]
+    [InlineData(1, "delivered", null, 0)]
+    [InlineData(2, "queued", null, 6)]
+    [InlineData(3, "refused", "rate", 1)]
+    [InlineData(2, "lost", null, 2)]
+    public async Task Vouched_busy_refusals_retry_with_the_first_send_time_until_another_outcome(int busy, string outcome, string? code, int exit)
+    {
+        var replies = Enumerable.Repeat(Vouched, busy).Append((outcome, code, (bool?)null)).ToArray();
+        var before = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var run = await Busy(replies);
+        Assert.Equal(exit, run.Exit);
+        Assert.Equal(busy + 1, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90, 180 }.Take(busy).Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.False(run.Sends[0].TryGetProperty("sentAt", out _));
+        var first = run.Sends[1].GetProperty("sentAt").GetInt64();
+        Assert.InRange(first, before, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Assert.All(run.Sends.Skip(1), s => Assert.Equal(first, s.GetProperty("sentAt").GetInt64()));
+        Assert.All(run.Sends, s => Assert.Equal("hello", s.GetProperty("text").GetString()));
+        Assert.Equal(outcome == "lost" ? "unconfirmed" : outcome, run.Reply.GetProperty("outcome").GetString());
+        Assert.DoesNotContain("private transport detail", run.Error);
+    }
+
+    // A retry can follow minutes later: by session id it re-checks the exact execution first and never reaches a replacement.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_busy_retry_by_session_id_rechecks_the_target_and_never_reaches_a_replacement(bool resumed)
+    {
+        var finds = 0;
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(++finds > 2 && resumed ? With(Found(), "startedAt", "2026-12-07T10:00:05Z") : Found()); }
+            if (op == LiteAgentSend.Op) { sends++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(sends == 1 ? "refused" : "delivered", sends == 1 ? "busy" : null,
+                Guid.NewGuid().ToString("D"), NothingSent: sends == 1 ? true : null), ProtocolJson.Options));
+        }, new StringReader("hello"), busyRetryDelay: _ => Task.CompletedTask);
+        Assert.Equal(3, finds);
+        Assert.Equal(resumed ? 1 : 0, exit);
+        Assert.Equal(resumed ? 1 : 2, sends);
+        Assert.Equal(resumed ? "targetChanged" : "delivered", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_exit_8()
+    {
+        var run = await Busy(Enumerable.Repeat(Vouched, 4).ToArray());
+        Assert.Equal(8, run.Exit);
+        Assert.Equal(4, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
+        Assert.Contains("busyExhausted", run.Error);
+    }
+
+    // #6036: LiteDeliver maps a refusal after MayHaveBeenSent keys to busy, and each agent.send gets a fresh request id the receiver
+    // cannot deduplicate, so resending would type the text again. Without nothingSent it is unconfirmed under its own id.
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    public async Task A_busy_refusal_without_nothingSent_is_not_retried_and_reports_unconfirmed(bool? nothingSent)
+    {
+        var run = await Busy(("refused", "busy", nothingSent));
+        Assert.Equal(2, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
+        Assert.Equal("unconfirmed", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busy", run.Reply.GetProperty("code").GetString());
+        Assert.Equal("00000000-0000-0000-0000-000000000001", run.Reply.GetProperty("request").GetString());
+        Assert.Contains("do not resend", run.Error);
+    }
+
+    [Fact]
+    public async Task A_vouched_busy_retry_stops_at_a_busy_that_may_have_typed_and_never_retypes()
+    {
+        var run = await Busy(Vouched, ("refused", "busy", null), Vouched);
+        Assert.Equal(2, run.Exit);
+        Assert.Equal(2, run.Sends.Count);
+        Assert.Equal([TimeSpan.FromSeconds(30)], run.Delays);
+        Assert.Equal("unconfirmed", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("00000000-0000-0000-0000-000000000002", run.Reply.GetProperty("request").GetString());
+    }
+
+    [Theory]
+    [InlineData("refused", "senderRate", 1)]
+    [InlineData("refused", "rate", 1)]
+    [InlineData("refused", "Busy", 1)]
+    [InlineData("refused", "notReplyTarget", 1)]
+    [InlineData("undeliverable", "busy", 1)]
+    [InlineData("pending", "busy", 6)]
+    [InlineData("queued", null, 6)]
+    [InlineData("unconfirmed", "busy", 2)]
+    public async Task Other_outcomes_are_never_retried(string outcome, string? code, int exit)
+    {
+        var run = await Busy((outcome, code));
+        Assert.Equal(exit, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
     }
 }
