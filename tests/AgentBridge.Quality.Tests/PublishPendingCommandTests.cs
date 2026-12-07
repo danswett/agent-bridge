@@ -7,6 +7,7 @@ namespace AgentBridge.Quality.Tests;
 public sealed class PublishPendingCommandTests
 {
     [Fact]
+    [Trait("Category", "Process")]
     public void Workflow_builds_and_invokes_the_native_publisher_without_a_PowerShell_shell()
     {
         var yaml = new YamlStream();
