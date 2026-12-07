@@ -19,8 +19,13 @@ namespace AgentBridge.Injector;
 //                         a key may have landed whatever happens next
 //   wrote <n>             send n is complete
 //   ok                    every send is complete
-//   fail <stage> <code>   it stopped: usage, plan, attach, input, write or partial, with
+//   fail <stage> <code>   it stopped: usage, plan, attach, input, final, write or partial, with
 //                         the Win32 error
+//
+// A plan whose second line is "final" ends at an "end" line, and stdin stays open: for each
+// send, once attached with the console input open and before reading the screen, it says
+// "ready <n>" and types only if the next stdin line is "go"; anything else, or none, is
+// "fail final 0" with nothing of that send written.
 //
 // A send may name rows of the console's visible window and their text: it is typed only if,
 // inside the same attach, every one still reads so; otherwise "fail screen 0" and nothing of
@@ -47,6 +52,8 @@ internal static unsafe partial class Program
     const string Header = SubmitKeys.Protocol;
 
     static Stream output = Stream.Null;
+    static StreamReader? commands;
+    static bool final;
 
     static int Main(string[] args)
     {
@@ -89,14 +96,17 @@ internal static unsafe partial class Program
 
     static List<KeySend>? Read(Stream input)
     {
-        using var buffer = new MemoryStream();
-        input.CopyTo(buffer);
-        var lines = Encoding.UTF8.GetString(buffer.ToArray()).Split('\n');
-        if (lines.Length == 0 || lines[0].TrimEnd('\r') != Header) { return null; }
+        // Line by line, not to the end: a plan with a final check ends at "end", and stdin stays open for "go" (#5993).
+        commands = new StreamReader(input, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+        if (commands.ReadLine() != Header) { return null; }
+        final = false;
         var sends = new List<KeySend>();
-        foreach (var raw in lines.Skip(1))
+        for (var first = true; ; first = false)
         {
-            var line = raw.TrimEnd('\r');
+            var line = commands.ReadLine();
+            if (line is null) { return final ? null : sends; }
+            if (final && line == "end") { return sends; }
+            if (first && line == "final") { final = true; continue; }
             if (line.Length == 0) { continue; }
             var parts = line.Split(' ');
             if (parts.Length < 5 || (parts.Length - 5) % 2 != 0 || parts[0] != "send"
@@ -119,7 +129,6 @@ internal static unsafe partial class Program
             catch (FormatException) { return null; }
             catch (OverflowException) { return null; }
         }
-        return sends;
     }
 
     static string? Send(uint pid, int index, KeySend send)
@@ -140,6 +149,12 @@ internal static unsafe partial class Program
         }
         try
         {
+            if (final)
+            {
+                // Attached, the input open: the host re-asks its final check now and answers "go" only if it still holds.
+                Say($"ready {index}");
+                if (commands?.ReadLine() != "go") { return "fail final 0"; }
+            }
             if (send.Expect.Count > 0 || send.Checks.Count > 0)
             {
                 var (rows, failure) = Window();
