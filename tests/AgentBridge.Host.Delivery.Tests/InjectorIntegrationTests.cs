@@ -144,7 +144,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     }
 
     // 60 s, not 15: a loaded windows-11-arm runner took 11 s for a lone Escape key (#1379).
-    static T WaitFor<T>(string log, Func<string[], T?> found, int seconds = 60, nint process = 0)
+    // until: what bounds the wait in place of the clock, when the keys come from something with
+    // its own patience; found must answer once it has ended (#5959).
+    static T WaitFor<T>(string log, Func<string[], T?> found, int seconds = 60, nint process = 0, Task? until = null)
     {
         var deadline = Stopwatch.StartNew();
         while (true)
@@ -158,7 +160,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             catch (FileNotFoundException) { }
             if (found(lines) is { } result) { return result; }
             Assert.True(process == 0 || WaitForSingleObject(process, 0) != 0, $"echo exited before readiness; the echo log held: {string.Join(" / ", lines)}");
-            Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(seconds), $"timed out; the echo log held: {string.Join(" / ", lines)}");
+            Assert.True(until is not null || deadline.Elapsed < TimeSpan.FromSeconds(seconds), $"timed out; the echo log held: {string.Join(" / ", lines)}");
             Thread.Sleep(50);
         }
     }
@@ -192,6 +194,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     }
 
     static List<string> Keys(string[] lines) => [.. lines.Where(l => l.StartsWith("key ", StringComparison.Ordinal))];
+
+    static string Ended(Task<AgentBridge.Protocol.ReplyResult> reply) =>
+        reply.IsCompletedSuccessfully ? $"{reply.Result.Outcome}: {reply.Result.Reason}" : reply.Status.ToString();
 
     // A reply reads the screen first and refuses, typing nothing, when the worker's 10 s read
     // came back empty on a loaded runner, so the test then waited out its echo log for keys that
@@ -521,20 +526,29 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
         await source.RefreshAsync();
         // Patient screens (#1552, as #1492): an empty screen read on a loaded runner refused the reply
-        // with nothing typed. The echo's wait outlasts the 90 s a read may be retried.
+        // with nothing typed.
         var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new PatientScreens(new WorkerInjector(Worker)),
             new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, ConfirmTimeout = TimeSpan.FromSeconds(60), PollInterval = TimeSpan.FromMilliseconds(50) });
-        var keyDowns = text.Length + 1;
+        const string Enter = "key 1 13 13";
+        string[] line = [.. typed.SelectMany(c => new[] { $"key 1 0 {(int)c}", $"key 0 0 {(int)c}" }), Enter];
+
+        var reply = replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        // The echo waits for the line's end, its Enter, or for the reply's: once the reply has
+        // returned no key can follow. A clock of its own ran out with every key but Enter in the
+        // log, and the reply's outcome was never seen (#5959).
         var cli = Task.Run(() =>
         {
-            var downs = WaitFor(echo.Log, lines => Keys(lines).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).ToList() is { } d && d.Count >= keyDowns ? d : null, seconds: 150);
-            Assert.Equal("key 1 13 13", downs[^1]);
-            var words = new string([.. downs.SkipLast(1).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
+            var keys = WaitFor(echo.Log, lines => Keys(lines) is var k && (k.Contains(Enter) || reply.IsCompleted) ? k : null, until: reply);
+            Assert.True(keys.Contains(Enter), $"the reply ended ({Ended(reply)}) before its Enter reached the console; {keys.Count} of {line.Length} keys down and up arrived");
+            // Every key down and up, in order, then Enter: what the console took as the line.
+            var taken = keys.Take(keys.IndexOf(Enter) + 1).ToArray();
+            Assert.Equal(line, taken);
+            var words = new string([.. taken.SkipLast(1).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
             Fixture.Append(events, Copilot.Event("user.message", new { content = words, delivery = "idle" }, 5));
             return words;
         });
 
-        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        var result = await reply;
 
         Assert.Equal(typed, await cli);
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Delivered, (string?)null), (result.Outcome, result.Reason));
