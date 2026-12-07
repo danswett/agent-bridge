@@ -99,6 +99,21 @@ public class CatalogTests
         Assert.Equal(catalog.Suites.Where(s => s.Ring <= 1).Select(s => s.Id), Fixture.Ids(selection));
     }
 
+    [Theory]
+    [InlineData("tools/lab/forms-soak/README.md")]
+    [InlineData("tools/lab/forms-soak/results-first-run.md")]
+    public void Archived_forms_soak_evidence_selects_link_checks_without_running_the_retired_rig(string file)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        var selection = selector.Select([file], ring: 1);
+
+        Assert.Equal("docs-only", selection.Mode);
+        Assert.Equal(["ha-callsite-guard", "docs-links"], Fixture.Ids(selection));
+        Assert.Empty(selection.Unclaimed);
+    }
+
     [Fact]
     public void Every_linked_selector_source_is_inside_the_independent_selection_boundary()
     {
