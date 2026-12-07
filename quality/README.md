@@ -1237,7 +1237,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
-  The additive offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command preserves the script's ordered two-line verdicts; `PagesGateCommandTests` ports its gate cases, while candidate/rollback/workflow coverage, callers and all existing Pages scripts remain unchanged pending cutover.
+  The offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command now decides the workflow's ordered two-line verdicts, with nonzero exits failing the gate. `PagesGateCommandTests` preserves the former script's gate cases; candidate/rollback/workflow coverage is retained in `quality/test-pages-workflow.ps1`. `quality/pages-gate.ps1` and its old test entry point are retired; candidate selection remains PowerShell.
   `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
   head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.

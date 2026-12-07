@@ -1,6 +1,6 @@
 namespace AgentBridge.Quality.Tests;
 
-// quality/test-pages-gate.ps1 counts its failures and must end on their exit: #4370's first head lost that tail, and the
+// quality/test-pages-workflow.ps1 counts its failures and must end on their exit: #4370's first head lost that tail, and the
 // file then passed whatever it found. Pinned from outside the file, since a lost tail loses any check inside it too (#4425).
 public class PagesGateScriptTests
 {
@@ -9,8 +9,8 @@ public class PagesGateScriptTests
     [Fact]
     public void The_pages_gate_tests_end_by_failing_on_any_failure_and_never_exit_0()
     {
-        var lines = File.ReadAllLines(Quality("test-pages-gate.ps1")).Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
-        Assert.Equal("if ($failures) { exit 1 }", lines[^1]);
+        var lines = File.ReadAllLines(Quality("test-pages-workflow.ps1")).Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+        Assert.Equal("if ($failures.Count) { exit 1 }", lines[^1]);
         Assert.DoesNotContain(lines, l => System.Text.RegularExpressions.Regex.IsMatch(l, @"(^|[;{]\s*)exit\s+0\b"));
     }
 

@@ -1012,7 +1012,7 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1, quality/test-pages-gate.ps1, quality/pages-gate.ps1]
+    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1]
     command: see ci.yml light "The Pages build accepts the live relay and its blob store, and refuses bad ones"
     where: ci.yml light
     status: exists
@@ -1043,8 +1043,8 @@ suites:
     # names the relay and blob store, publishes it to GitHub Pages: built in one job, with no
     # install scripts and no token that can publish, and deployed by another (#650), which then
     # checks the live config.js and sw.js against the build's sha256 (#1313). Offline,
-    # quality/test-pages-workflow.ps1 and test-pages-gate.ps1 fail if the deploy stops waiting for
-    # green main CI, or skips the newest green commit. PagesRollbackCommandTests covers the
+    # quality/test-pages-workflow.ps1 fails if the deploy stops waiting for
+    # green main CI, or skips the newest green commit. PagesGateCommandTests and PagesRollbackCommandTests cover the
     # native manual rollback fence used by the gate's existing Quality build.
     platforms: [linux-x64]
     runner: hosted
