@@ -28,7 +28,7 @@ public sealed class DoorbellTests : IDisposable
         public bool Proof;
         public Action? Before, Pressed;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
-        public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; Pressed?.Invoke(); } return Proof; }
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
 
     DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), S, S, new("peer", Owner: owner), "private words",

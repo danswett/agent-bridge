@@ -26,7 +26,7 @@ public sealed class MailboxSenderClassTests : IDisposable
     sealed class Composer(List<string> typed) : IDoorbellComposer
     {
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { typed.Add(text); return DoorbellKeys.Submitted; }
-        public bool SubmitOwnPrefix(string session, string text) => false;
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
 
     public MailboxSenderClassTests()

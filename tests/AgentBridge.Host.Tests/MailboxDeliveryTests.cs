@@ -18,7 +18,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     readonly List<string> typed = [];
     readonly List<DeliveryJournal> journals = [];
     string mode = MessageDeliverySettings.All;
-    Action? onMode;
+    Action? onMode, onAdapter; // onAdapter: inside the lane's own fence, as it reads the target's adapter
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
     long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
@@ -42,7 +42,9 @@ public sealed class MailboxDeliveryTests : IDisposable
         public Action? OnType, OnPaste; // OnType: after the ring record, before the fence at paste; OnPaste: after paste, before the Enter fence
         public bool Holding, RefuseEnter; // Holding: its own pasted line sits in the composer, so a fresh read is not empty
         public string? Foreign; // someone else's draft: as the real composer, Enter is never pressed unless the line is only its own
-        public int Prefixed;
+        public int Prefixed, Entered;
+        public bool Proof; // the own-prefix proof holds; OnProof runs during its fresh read, before the final `enter` check
+        public Action? OnProof;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
         {
             OnType?.Invoke();
@@ -54,7 +56,14 @@ public sealed class MailboxDeliveryTests : IDisposable
             Holding = false;
             return DoorbellKeys.Submitted;
         }
-        public bool SubmitOwnPrefix(string session, string text) { Prefixed++; return false; }
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter)
+        {
+            Prefixed++;
+            OnProof?.Invoke();
+            if (!Proof || !enter()) { return false; }
+            (Entered, Holding) = (Entered + 1, false);
+            return true;
+        }
     }
 
     // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
@@ -86,7 +95,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
             BeginFence = () => { fenced++; return new Fence(() => fenced--); },
-            Adapter = _ => agent,
+            Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
             Mailbox = mail,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
@@ -229,14 +238,16 @@ public sealed class MailboxDeliveryTests : IDisposable
 
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
-    [Fact]
-    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff()
+    // #5984: a pump replaced inside either window recovers that look.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff(bool replace)
     {
         var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
         DoorbellRinger? ringer = null;
         using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, new NoReplies(),
             new((_, _) => { Interlocked.Increment(ref reads); return Task.FromResult(composer.Holding ? (true, false) : box); }, time),
-            folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+            folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
+            recovery: _ => (() => current, () => revoked))
         {
             OpenMailbox = journal =>
             {
@@ -247,7 +258,9 @@ public sealed class MailboxDeliveryTests : IDisposable
                     _ => (() => current, () => revoked), _ => new HashSet<Guid>());
             },
         };
-        await using var pump = new DeliveryDispatchPump(lane, new NoSessions(), _ => { });
+        var sessions = new NoSessions();
+        var pump = new DeliveryDispatchPump(lane, sessions, _ => { });
+        async Task Replace() { if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); } }
         DeliveryOfferState Mail()
         {
             var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
@@ -255,21 +268,27 @@ public sealed class MailboxDeliveryTests : IDisposable
                 new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
             return lane.Offer(request, S, sender, "private words", () => current, durable: item).State;
         }
-        Assert.Equal(DeliveryOfferState.Queued, Mail());
-        await pump.WhenIdleAsync();
-        Assert.Single(composer.Typed);
-        var seen = reads;
-        time.Advance(TimeSpan.FromSeconds(10)); await pump.WhenIdleAsync();
-        Assert.True(reads > seen); // unsighted at the deadline: the pump observes it as parked
-        Assert.True(ringer!.Sighted(target, composer.Typed[0], ++position));
-        time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
-        seen = reads;
-        Assert.Equal(DeliveryOfferState.Queued, Mail());
-        for (var minute = 1; minute < 10; minute++) { time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
-        Assert.Equal(seen, reads);
-        Assert.Single(composer.Typed);
-        time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
-        Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        try
+        {
+            Assert.Equal(DeliveryOfferState.Queued, Mail());
+            await pump.WhenIdleAsync();
+            Assert.Single(composer.Typed);
+            await Replace();
+            var seen = reads;
+            time.Advance(TimeSpan.FromSeconds(10)); await pump.WhenIdleAsync();
+            Assert.True(reads > seen); // unsighted at the deadline: the pump observes it as parked
+            Assert.True(ringer!.Sighted(target, composer.Typed[0], ++position));
+            time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+            seen = reads;
+            Assert.Equal(DeliveryOfferState.Queued, Mail());
+            await Replace();
+            for (var minute = 1; minute < 10; minute++) { time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
+            Assert.Equal(seen, reads);
+            Assert.Single(composer.Typed);
+            time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
+            Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        }
+        finally { await pump.DisposeAsync(); }
     }
 
     [Theory, InlineData(true), InlineData(false)]
@@ -597,5 +616,37 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Throws<IOException>(() => rig.Ringer.Ring(target, ++position, manual: () => new HashSet<Guid>()));
         Assert.Null(rig.Gate.TryExclude(TimeSpan.FromSeconds(30), out var why));
         Assert.Equal(DeliveryGate.Blocker.JournalUncertain, why);
+    }
+
+    // #5984 D1: doubt latched while the lane's own fence reads is still seen, since the ringer checks soundness after that fence,
+    // right before the key: no paste, or no Enter with the ring parked.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Doubt_raised_inside_the_lanes_own_fence_refuses_the_paste_or_enter_it_guards(bool paste)
+    {
+        var rig = Open();
+        Offer(rig);
+        Action raise = () => onAdapter = rig.Gate.MarkJournalUncertain;
+        if (paste) { composer.OnType = raise; } else { composer.OnPaste = raise; }
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        onAdapter = null;
+        if (paste) { Assert.Empty(composer.Typed); Assert.Equal("not-typed", Assert.Single(rig.Journal.Rings(S)).Reason); return; }
+        Assert.True(composer.Holding);
+        Parked(rig);
+    }
+
+    // #5984 D2: the own-prefix Enter takes the same last check after its fresh proof read, so doubt raised during that read refuses
+    // it and the ring stays parked with its one retry.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Doubt_raised_during_the_own_prefix_proof_refuses_its_enter(bool doubt)
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.Foreign = "someone's draft";
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (composer.Foreign, composer.Proof) = (null, true);
+        if (doubt) { composer.OnProof = rig.Gate.MarkJournalUncertain; }
+        Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal((1, doubt ? 0 : 1), (composer.Prefixed, composer.Entered));
+        Assert.Equal(doubt, rig.Ringer.ParkedRing(S) is not null);
     }
 }

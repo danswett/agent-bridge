@@ -21,7 +21,7 @@ public sealed class MailboxPersonCommandsTests : IDisposable
         public readonly List<string> Typed = [];
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Typed.Add(text); return Keys; }
-        public bool SubmitOwnPrefix(string session, string text) => false;
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
 
     public MailboxPersonCommandsTests()

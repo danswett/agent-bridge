@@ -42,7 +42,8 @@ internal interface IDoorbellComposer
     // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
     // claim and the typing slot.
     DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
-    bool SubmitOwnPrefix(string session, string text);
+    // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
+    bool SubmitOwnPrefix(string session, string text, Func<bool> enter);
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
@@ -73,9 +74,10 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         if (!gate.TryClaim(target.Session, claim)) { return "composer-busy"; }
         if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "composer-busy"; }
         // #5979: doubt that arises after TryTypeNow (this journal, or the shared gate's latch) fences paste and Enter for every
-        // caller, and a failed expiry or ring flush here latches the shared gate before it is released.
+        // caller, and a failed expiry or ring flush here latches the shared gate before it is released. #5984: checked last, after
+        // the lane's own fence (which can latch it), immediately before the key.
         bool Sound() => !journal.Uncertain && !gate.Uncertain;
-        try { return RingHeld(target, position, manual, () => Sound() && still?.Invoke() != false, served, () => Sound() && enter?.Invoke() != false); }
+        try { return RingHeld(target, position, manual, () => still?.Invoke() != false && Sound(), served, () => enter?.Invoke() != false && Sound()); }
         finally { if (journal.Uncertain) { gate.MarkJournalUncertain(); } gate.DoneTyping(); gate.Release(target.Session, claim); }
     }
 
@@ -162,7 +164,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                     if (unsure.TryRemove(ring.Id, out _))
                     {
                         var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!)) { submitted[ring.Id] = 0; } }
+                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) { submitted[ring.Id] = 0; } }
                         finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }
                 }

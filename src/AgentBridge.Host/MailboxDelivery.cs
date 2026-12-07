@@ -70,6 +70,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid } m && new DoorbellTarget(session, pid,
             m.StartedAt ?? 0) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
+    // #5984: sessions with a due look (a proof window or re-ring backoff), so a replaced pump re-arms it.
+    internal IEnumerable<string> Waking() =>
+        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Distinct().Where(s => WakeAt(s) is not null).ToArray();
 
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
     // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter

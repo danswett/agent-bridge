@@ -98,8 +98,10 @@ the lane pump looks once more when that 10 s window closes, since no event marks
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
-The ringer itself refuses paste and Enter on any gate or journal doubt, each lane check takes its own
-settings fence, and a ring whose journal flush failed latches the gate before releasing it.
+The ringer itself refuses paste and Enter on any gate or journal doubt, checked last, after each lane's own
+settings fence and immediately before the key; the own-prefix Enter runs the same check after its fresh
+proof read. A ring whose journal flush failed latches the gate before releasing it, and a replaced lane
+pump re-arms a pending proof-window or re-ring look.
 
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an
