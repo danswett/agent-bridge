@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
@@ -934,6 +935,22 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(0, Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None).EnterDelayMs);
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
+        if (record || parked) { return; }
+        // Audit item 3: the same unconfirmed result, returned to the lane, parks it typed-unconfirmed and a person sees it.
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, new DeliveryGate(), _ => (true, true), (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, time) { Dispatch = (lane, _) => { lane.HandoffText!(); return Task.FromResult(result); } };
+        source.QueueDeferral = scheduler.ReadDeferral;
+        var sender = new DeliverySender("agent"); var queued = Guid.NewGuid();
+        scheduler.Offer(queued, id, sender, "next", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.True(scheduler.CanResume(id));
+        await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Errored, "lane-parked", "composer-unverified"),
+            (source.Get(id)!.Status, source.Get(id)!.Attention?.Code, source.Get(id)!.Attention?.Reason));
+        Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
     }
     // MSGREL-4B (owner Q2, Dec 6): the Copilot own-Enter rule for Claude and Codex lane handoffs.
     [Theory]
@@ -1000,10 +1017,12 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             case "late-revoked": console.Attached = () => current = false; break;
             case "late-recorded": console.Attached = () => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
             case "late-uncertain": console.Attached = () => gate.MarkWorkerUncertain(null); break;
+            case "own": console.OnInject = _ => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
         }
         var reason = await result.ResumeHandoff!();
         var own = mode is "own" or "nbsp";
-        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : "composer-unverified", reason);
+        // #4791 item 4: an own Enter the agent records ("own") delivers; one it does not ("nbsp") keeps the lane parked.
+        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : mode == "own" ? ReplyResult.ResumeDelivered : "composer-unverified", reason);
         Assert.Equal(own ? 2 : 1, Enters());
         Assert.Equal(own ? 1 : 0, logged.Count(line => line.Contains("lane recovered", StringComparison.Ordinal)));
         if (own) { Assert.Equal(0, console.Plans[^1].Plan.Sends.Single().EnterDelayMs); }
