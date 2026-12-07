@@ -632,6 +632,9 @@ controls consume that same contract; this extraction does not disable or remove 
 
   **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
   wires the Home Assistant press and Settings' **Check for updates**.
+  Settings passes `pressed: true` through `ObservedUpdater` to `VelopackUpdater`, which marks
+  that async release check as pressed. Parameterless checks remain background checks, including
+  after a failed press; `SettingsUpdatePressTests.cs` covers both successful and failed presses.
   Both ask the relay before GitHub and bypass the kept list on that path:
   `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
   the fallback after a GitHub refusal, where
