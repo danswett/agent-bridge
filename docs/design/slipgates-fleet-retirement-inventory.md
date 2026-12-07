@@ -1,7 +1,7 @@
 # slipgates-fleet retirement inventory
 
 Design inventory for [issue 5539][issue], within [epic 5434][epic].
-Source cut: December 7, 2026 PT, Fleet commit [55a3babe][cut].
+Fleet source commit: [55a3babe][cut] (December 6, 2026, 18:39 PT).
 This note assigns destination responsibilities, not live writers or permission
 to move, delete, deploy, archive, change grants or turn anything on.
 Every row below is **pending retirement evidence**; no runtime was inspected.
@@ -38,9 +38,9 @@ explains the split. Grouping is by destination responsibility, not portability.
 
 | ID | Content at the source cut | Owner | Disposition and required destination |
 |---|---|---|---|
-| M1 | `messenger/`; `tools/reply-session.ps1`, `find-nodes.ps1`, `FleetSessionRoster.psm1` | HM | MOVE ID-only send/find/roster and correlated outcomes to native product surfaces; DELETE wrappers after callers cut over. |
+| M1 | `messenger/`; `tools/reply-session.ps1`, `find-nodes.ps1`, `FleetSessionRoster.psm1`; `dispatcher/FleetRoster.psm1` | HM | MOVE ID-only send/find/roster and correlated outcomes to native product surfaces; DELETE wrappers after callers cut over. |
 | M2 | `tools/FleetOutbox.ps1`, `drain-outbox.ps1`, `Get-OutboxStatus.ps1`, `Get-SendLog*.ps1`; `tools/handoffs/reply-session.ps1` | HM | MOVE delivery/reconciliation and app outcome views; preserve unresolved attempts and evidence before DELETE of queues, reports and forwarders. |
-| L1 | `tools/launch-remote.ps1`, `FleetHostVerbs.ps1`, `FleetLifecycle.ps1`, `launch-status.ps1`, `grants-status.ps1`, `end-*.ps1`, `Invoke-AutoEnd.ps1` | HL | MOVE native launch/end/status/grant capabilities; DELETE exchanges and label adapters only after native caller parity. |
+| L1 | `tools/launch-remote.ps1`, `FleetHostVerbs.ps1`, `FleetLifecycle.ps1`, `launch-status.ps1`, `grants-status.ps1`, `end-*.ps1`, `Invoke-AutoEnd.ps1`; `dispatcher/FleetEndRequest.psm1`, `Invoke-EndRequestShadow.ps1` | HL | MOVE native launch/end/status/grant capabilities; DELETE exchanges and label adapters only after native caller parity. |
 | L2 | `tools/FleetLaunchLedger.psm1`; launch/history/claim parts of `dispatcher/` | HL + HS | MOVE durable correlated intent, history, dedupe and claims; reconcile old records before retiring local/Git-branch ledgers. |
 | L3 | `tools/launch-lead.ps1`, `FleetLaunchPolicy.psm1`, `FleetSessionBrief.psm1`, `New-ReviewerPrompt.ps1`, `briefs/`, `role-settings.json` | QP + HS | KEEP repo brief/model/slice policy in the pack; MOVE generic role/admission mechanics; DELETE script generators after native consumers exist. |
 | S1 | `keeper/` (F9 replacement planner) | HS | MOVE role-holder/handover/succession mechanics under accepted messaging, confirmed-stop and fenced-state contracts; keep project role text in the pack. |
@@ -53,7 +53,7 @@ explains the split. Grouping is by destination responsibility, not portability.
 | P2 | `shepherd/` (F4) | QP | KEEP exact-head gate/arming logic repo-side. Existing authorized publishers and merge-rule gates remain; no host PR-arming loop. |
 | P3 | `guardian/` (F5) | QP | KEEP main/CI interpretation and rerun-once policy repo-side. The map records rerun-once direction only; quarantine/revert activation is not implied. |
 | P4 | `review/`; review readiness/family/receipt gates in `dispatcher/`; `tools/FleetReadingChecks.psm1`, `tools/receipt/`, `Resolve-ReviewerVerdictPath.ps1` | QP + HS | KEEP FULL exact-head/family/receipt policy in the pack; MOVE assignment/claims/reader execution. Preserve originals; DELETE the file-route helper only after an accepted replacement. |
-| P5 | `dispatcher/` (F7); `tools/f7-host-settings.ps1` | QP + HL + HS | KEEP project queue/rank/slice/brief decisions in the pack; MOVE native placement/admission/launch/end/state. DELETE interim settings glue only after person-approved native UX. |
+| P5 | `dispatcher/` (F7; roster/end mechanics in M1/L1); `tools/f7-host-settings.ps1` | QP + HL + HS | KEEP project queue/rank/slice/brief decisions in the pack; MOVE native placement/admission/launch/end/state. DELETE interim settings glue only after person-approved native UX. |
 | P6 | `reclamation/` (also called F9); `synthetic/` | QP + HL + QA | KEEP regression-generation rules/evidence beside their code. Reclamation's host/repo home is OPEN in the map; no deletion until it is resolved and preservation is proved. |
 | P7 | `.github/`, `quality/`, `tests/` | QP + QA | KEEP required repo workflows/config and native regression/parity tests beside replacements; DELETE Fleet-only callers/tests only with row-specific retirement proof. |
 | P8 | `schema/`, `fleets/` | QP + HS | KEEP useful approved project data/contracts in the pack. Existing blueprint S1 is inert, not an accepted native schema or authority; DELETE superseded fixtures only after mapping. |
@@ -66,6 +66,7 @@ explains the split. Grouping is by destination responsibility, not portability.
 | D2 | Other `docs/`, including designs, handovers, audits and retirement checklists | DR + QA | KEEP current contracts and sanitized historical evidence with durable links; mark superseded plans historical, never promote them to authority. |
 | D3 | Root `AGENTS.md`, `README.md`, `.gitignore`, `.gitattributes` | DR + QP | KEEP applicable contributor/config conventions at their new home; archive an index and replacement pointers, then DELETE obsolete runtime setup instructions. |
 | E2 | Remaining `tools/` files not named above | QA + destination owner | Classify every tracked residual path before archive; no unlisted helper is presumed obsolete or silently exempted. |
+| W1 | Off-repo Chief watcher jobs in the [map's watcher table][map] | QP + native owners | KEEP PR discovery/owner routing, main reruns, gate-only arming/merge, verdict carry, judgment and auto-reader policy in the pack; MOVE generic launch/end/claims/delivery to HL/HS/HM. Receipt/carry and cancelled-only rerun replacements remain OPEN; each job needs its own closure record, including private source digest/provenance. |
 
 The top-level inventory covers every directory at the cut; tools and scripts
 still need per-file closure records. This is a content inventory, not a new
@@ -98,7 +99,7 @@ No boxes are satisfied by this note. **Apply the row record below to every
 inventory ID and every residual tracked path**, including retired code and
 currently active off-repo watcher/installed-task consumers:
 
-- [ ] Record the source path/commit, destination owner, KEEP/MOVE/DELETE
+- [ ] Record the source path/commit (off-repo consumer path/digest), owner, KEEP/MOVE/DELETE
   decision, replacement path and merged PR URL. Resolve every OPEN/residual
   item; a grouped row never conceals an unclassified file.
 - [ ] For MOVE/split, prove the native capability AND pack policy replacement,
@@ -113,6 +114,10 @@ currently active off-repo watcher/installed-task consumers:
 - [ ] Check source AND installed consumers: workflows, briefs, setup recipes,
   tasks, tools bindings and off-repo watcher jobs. Their authorized owners
   record cutover/removal; no recurring Fleet script or hidden fallback remains.
+- [ ] Obtain person-authorized dispositions for open PRs/issues, unmerged/state
+  branches, cron workflows, secrets/variables/environments, App installs,
+  webhooks/rulesets and runners. Retire/rotate secrets through approved owners,
+  never export values; no consumer may depend on Fleet Actions or protections.
 - [ ] Reconcile each launch/claim/outbox/cursor/receipt record and pending
   outcome without replay or lost work; prove departure/update recovery.
   Accept storage, retention and authority contracts before migrating state.
