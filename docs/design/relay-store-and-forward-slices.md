@@ -131,6 +131,16 @@ unavailability stay distinct. This is an inert result-only cut of
 delivery wiring, a new proof schema, or resolution of OPEN O1/O3. Command/control
 contracts remain for the later typed-client cut X0.
 
+S3's per-socket key controls are implemented in `RelayMessageKeys`: an approved
+host publishes its own signed key record, and a sender resolves a same-account
+target's record only through the trusted current roster. Account and publishing
+host come from the authenticated peer, never from the control. Because the durable
+record resolves without presence, an offline target is not a refusal. Unknown key,
+changed key, unapproved device and roster or storage outage each return a distinct
+refusal, and nothing rotates silently. This is an inert cut of
+[5576](https://github.com/danswett/agent-bridge/issues/5576): the production roster
+binding, socket registration and advertisement wait for X1.
+
 The following integration cuts are **owner handoffs after landing**, not permission
 to edit currently reserved files. They are essential: inert seams alone do not meet
 any end-to-end Done-when claim. Full scoped custody must be supplied before execution.
