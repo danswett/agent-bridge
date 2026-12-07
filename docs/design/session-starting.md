@@ -200,21 +200,42 @@ keeps the text in the composer and reports it, never claims a safely held item.
 Logout locks/removes account access; explicit discard deletes the held content.
 There is no silent age-based deletion.
 
-One device-local transactional dispatcher owns each draft: atomic store claims
-fence PWA tabs; Windows uses its protected store plus an exclusive per-account
-OS lock across windows/processes. A second owner is read-only; lock contention
-pauses dispatch with an explicit reason. Persist dispatch intent and request
+One device-local transactional dispatcher owns each draft and a shared per-target
+drain fence, keyed by account, device and exact session/activation. Atomic store
+claims fence PWA tabs; Windows uses its protected store plus an exclusive
+per-account OS lock across windows/processes and the same persisted target fence.
+Binding a launch-request draft to its execution must atomically join that target's
+sequence and fence; ambiguous binding pauses dispatch, never creates a second drain.
+Claim the oldest draft and target fence together, recording its draft/request ID
+and ownership generation before handoff. A second owner is read-only; lock
+contention pauses dispatch with an explicit reason. Persist dispatch intent and request
 identity before any network handoff. Recovery of an attempted item is uncertain until its existing
 receipt/claim evidence proves the result; an expired tab lease is not no-send proof.
 The same conservative rule covers a crash after journaling but before networking:
 the draft remains visible and may stay unconfirmed indefinitely if no read-only
 receipt lookup is available. Neither lost evidence nor a freed OS lock permits replay.
 
+The target fence remains occupied after receiver acceptance or queue admission
+until delivery is confirmed. No tab, window or process may claim a later draft
+while that predecessor is in flight, paused or uncertain, even if it owns a
+different draft or an owner's lease expires. Recovery reconciles the recorded
+predecessor, not the next item. Proven no-key release may allow that same draft
+to retry under the rules below; it does not advance the sequence. Only confirmed
+delivery, or explicit cancellation/discard after proven no keys, settles the
+predecessor. Settle and advance atomically against the matching fence generation;
+late callbacks cannot release a successor's fence.
+
 On fresh coherent Ready facts for the same execution, dispatch the oldest item
-only if the current input-ready and question facts permit it. The host then
-performs every normal gate again, immediately before typing. The host's own fresh
-checks win a race with a newly drawn trust question, occupied composer or kill
-switch. A refusal does not bypass a gate or clear someone else's draft.
+only if its target fence is held, the normalized roster state/error is eligible
+for ordinary delivery, and current input-ready and question facts permit it.
+Apply the roster's [closed state and error rules](roster-contract.md#closed-state-error-recovery-and-legacy-mapping):
+errored or unknown never permits automatic delivery or queue admission.
+Missing, unsupported, partial, conflicting or expired error-support/error evidence
+normalizes to unknown; Ready startup evidence cannot override that refusal.
+The host rechecks that normalized state/error eligibility and every normal gate
+again immediately before typing. Its fresh checks win a race with a new error,
+trust question, occupied composer or kill switch. A refusal stops the drain,
+never bypasses a gate or clears someone else's draft.
 
 **Prerequisite B, proposed activation-bound reply command:** today's
 [ReplyRequest](../../src/AgentBridge.Protocol/Sessions.cs) carries a session ID,
@@ -272,7 +293,8 @@ Do not implement a second independent typing-claim authority.
 
 An acknowledged or receiver-queued attempt is no longer sender-held and is never
 resent; it keeps the existing delivery-progress treatment. The initial drain
-waits for confirmed delivery before dispatching the next item. Unconfirmed, lost acknowledgement,
+retains the shared target fence and waits for confirmed delivery before any
+owner dispatches the next item. Unconfirmed, lost acknowledgement,
 unreadable receipt or expired attempt evidence stops the drain and says
 **Delivery unknown. Do not send again.** It never becomes Not sent.
 The guarantee is no duplicate typing attempt from automatic recovery, not
@@ -331,6 +353,14 @@ before claim/cache lookup and during an in-flight delivery before typing: no
 old draft reaches the replacement. Test Starting/NoKeysSent release followed by
 same-UUID Ready reacquisition, generation-scoped cache results, cross-route races
 and stale releases; possible keys never permit release or replay.
+For each client drain, test Ready plus usable input with errored/unknown state,
+missing or unsupported error support, and absent/expired error evidence: no
+dispatch or queue admission. An error appearing after Ready but before typing
+must also refuse at the host's final effect fence.
+Across two PWA tabs and two Windows windows/processes, hold two distinct ordered
+drafts for one target. Accept/queue the first without confirming delivery: the
+second cannot dispatch, including after owner loss or lease expiry. Confirming
+delivery advances once; uncertainty and stale-generation completion never advance.
 
 The following are proposed commissioning units, not ready labels or new grants.
 Estimates are WHOLE additions plus deletions including tests and dependent docs;
@@ -376,19 +406,19 @@ ordering is the originating device's sequence, not a global order of human input
     encryption and account-scoped persistence adapter; test failure and key loss.
 15. **PWA draft lifecycle, 250; 11, 14, accepted cap:** visible unsent drafts,
     capacity, edit/cancel and reload; test no eviction or account leakage.
-16. **PWA tab claims, 250; 15:** atomic per-draft ownership and fencing;
-    test two-tab races and no replay when an owner disappears.
+16. **PWA tab claims, 250; 15:** atomic draft ownership and shared target drain fence;
+    test distinct-draft two-tab races, binding, owner loss and no uncertain advance.
 17. **Windows protected storage, 250; accepted storage policy:** user-bound
     protection/account separation; test failed writes, logout and recovery.
 18. **Windows draft lifecycle, 250; 13, 17, accepted cap:** edit/cancel/capacity
-    and per-account OS-lock ownership; test multiple windows/processes.
+    and OS-lock/target-fence ownership; test distinct drafts across windows/processes.
 19. **PWA attempt journal, 250; D, 16:** persist UUID/content/intent before handoff;
     test crash boundaries, same-ID generation release and uncertain recovery.
 20. **PWA gated drain, 300; B, D, 1, 10, 19, accepted automatic delivery:** sequential
-    fresh-gated delivery; test final refusals, trust races and lost acknowledgements.
+    state/error/input-gated delivery; test late errors, trust races and target-fence barriers.
 21. **Windows attempt journal, 250; D, 18:** same intent/generation/crash vectors.
 22. **Windows gated drain, 300; B, D, 1, 12, 21, accepted automatic delivery:** same
-    sequential gate/refusal/receipt vectors and no new receiver queue.
+    state/error and target-fence/refusal/receipt vectors; no new receiver queue.
 23. **Optional receipt resolution, 250; 19, 21, implemented 3926/3875:** read-only
     result lookup; test unknown after restart and no resend on missing results.
 24. **Cross-path acceptance, 300; 11, 13, 20, 22:** fake-channel launch/Move/
