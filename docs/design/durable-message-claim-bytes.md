@@ -18,7 +18,7 @@ pre-slice source.
 Inspected source:
 [main 730c8426968e561b801fdd264cf8df53460a06b4](https://github.com/danswett/agent-bridge/commit/730c8426968e561b801fdd264cf8df53460a06b4).
 The [current message-delivery reference](../message-delivery.md#relay-custody-foundation-unwired)
-describes an inert admission profile, not this proposed codec.
+describes the inert admission profile using this v2 codec.
 
 | Built foundation | Missing for this issue |
 |---|---|
