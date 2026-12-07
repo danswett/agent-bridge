@@ -731,12 +731,24 @@ public class ChannelTests
 
         var open = relay.OpenAsync(caller, late.DeviceId, TimeSpan.FromSeconds(10));
         await Wait.UntilAsync(() => late.QueuedFrames > 0, "the first handshake message to be queued");
-        _ = new ChannelHub(late, lateKey, "late-host", "host") { Handler = (_, op, data) => TestRelay.Demo(op, data) };
+        var responder = new TaskCompletionSource<SecureChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Queued handshakes can run during construction, before an Accepted listener is attached.
+        var lateHub = new ChannelHub(late, lateKey, "late-host", "host", ch =>
+        {
+            responder.TrySetResult(ch);
+            return true;
+        }) { Handler = (_, op, data) => TestRelay.Demo(op, data) };
         var ch = await open;
         await using var channel = new RelayClientChannel(caller.Hub, ch);
+        var atHost = await responder.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await using var responderChannel = new RelayClientChannel(lateHub, atHost);
         var reply = await ch.RequestAsync("ping");
 
         Assert.True(reply.GetProperty("ok").GetBoolean());
+        await responderChannel.DisposeAsync();
+        await channel.DisposeAsync();
+        Assert.Equal("closed", atHost.CloseReason?.Message);
+        Assert.Equal(0, lateHub.ChannelCount);
     }
 
     [Fact]
