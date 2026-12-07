@@ -55,6 +55,8 @@ public class CatalogTests
     [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
     [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
     [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
+    [InlineData("tools/AgentBridge.Quality/RedMinutesCommand.cs", "red-minutes")]
+    [InlineData("tests/fixtures/red-minutes/runs.json", "red-minutes")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]

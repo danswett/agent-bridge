@@ -634,7 +634,7 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: red-minutes-script
+  - id: red-minutes
     validation_plan: native
     kind: unit
     ring: 0
@@ -643,8 +643,8 @@ suites:
     # the cancelled-run rule, on a fixed run list. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/red-minutes.ps1, quality/test-red-minutes.ps1]
-    command: pwsh -NoProfile -File quality/test-red-minutes.ps1
+    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
     where: ci.yml light
     status: exists
 
