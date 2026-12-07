@@ -27,6 +27,7 @@ public class NuGetMirrorTests
                 new StringWriter(), new StringReader(source)));
             Assert.True(XNode.DeepEquals(XDocument.Load(legacy), XDocument.Load(native)),
                 "Native and legacy NuGet XML must have identical elements, attributes and values.");
+            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(native));
         }
         finally
         {
