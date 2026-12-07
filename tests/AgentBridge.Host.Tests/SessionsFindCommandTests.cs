@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Local;
 using Xunit;
 
@@ -30,6 +31,38 @@ public sealed class SessionsFindCommandTests
     const string Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     const string Session = """{"node":"agent_bridge_1234567890abcdef","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machineName":"VM-A","state":"idle","online":true,"trust":"own-account"}""";
+
+    [Fact]
+    public async Task Name_index_assembles_all_pages_and_keeps_every_duplicate_candidate()
+    {
+        var row = Json($$"""{"node":"{{Node}}","machine":"{{Device}}","name":"Shared","state":"idle","machineOnline":true}""");
+        var other = Json(row.GetRawText().Replace(Node, "agent_bridge_fedcba0987654321", StringComparison.Ordinal));
+        var calls = 0;
+        var snapshot = await FleetListCommands.ReadAsync((op, data) =>
+        {
+            Assert.Equal(FleetList.Op, op);
+            var index = calls++;
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                machines = new[] { new { machine = Device, state = "online", complete = true } },
+                sessions = new[] { index == 0 ? row : other },
+                page = new { snapshot = "snapshot", index, count = 2, rows = 2, next = index == 0 ? "next" : null },
+            }));
+        });
+        Assert.Equal(2, calls);
+        Assert.Equal(2, snapshot.Names.Find("Shared").Count());
+        Assert.Empty(snapshot.Names.Find("shared"));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(4, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "Shared", "--json"],
+            output, error, "fixture-token", (op, _) => Task.FromResult(op == FleetList.Op
+                ? JsonSerializer.SerializeToElement(new { machines = snapshot.Machines, sessions = snapshot.Sessions }) : Json("{}"))));
+        var result = Json(output.ToString());
+        Assert.Equal("ambiguous", result.GetProperty("result").GetString());
+        Assert.Equal(new[] { Node, "agent_bridge_fedcba0987654321" },
+            result.GetProperty("candidates").EnumerateArray().Select(candidate => candidate.GetProperty("node").GetString()));
+        Assert.Contains("ambiguous", error.ToString());
+    }
 
     [Theory]
     [InlineData("missing", false, 3), InlineData("missing", true, 3)]

@@ -270,6 +270,11 @@ the added field. No rollout or new action authority is claimed.
   noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
   older-than-60-second records and observations are omitted; an observation more than
   60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
+  Optional `laneDelivery` is `{value, since, observedAt}` while the host has stopped lane delivery (messaging audit item 5):
+  `value` is `journal`, `worker` or `pump-exception`, `since` is when it stopped, and the member is absent once delivery
+  resumes. The host sends it only when `ready` also advertises `rosterLaneDeliveryV1`, because older relays refuse an
+  unknown health member; extra members or other values reject the record. `fleet.list` shows it as the machine's
+  `attention`, `lane delivery stopped: <value> since <UTC time>`, under the same 60-second freshness rule.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
@@ -280,6 +285,10 @@ the added field. No rollout or new action authority is claimed.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  On an expired read or sweep, relay memory erases session JSON but retains ordering,
+  last-seen and completeness metadata; an internal `truncated`-only projection keeps public
+  counts conservative. Erased records stay offline until replaced; projections never go on wire.
+  An erased record's pending offline announcement remains due even if UTC rolls back before the sweep.
 
 * **`registry-subscribe`** (any device, no reply): from then until the socket closes, the relay sends that
   socket one `registry-changed` frame per change, for its own account only. A client that wants the

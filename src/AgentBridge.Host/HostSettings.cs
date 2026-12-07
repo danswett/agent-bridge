@@ -51,8 +51,8 @@ namespace AgentBridge.Host;
 // CurrentAgentMessaging: no restart needed.
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
-// a section that cannot be read turns that policy off and is said (agent.send and Home Assistant launches do not read it and
-// carry on); a bad key takes its default.
+// a section that cannot be read turns that policy off and is said. Agent.send and non-fleet Home Assistant launches
+// carry on; HA fleet launches require readable policy. A bad key takes its default.
 //
 // sessions.restoreOnStart: whether sessions a reboot or a crash took are kept offered to resume,
 // and later (#780) resumed, idle, when the host starts again (docs/host-launch.md). On when absent.
@@ -112,13 +112,18 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
+    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; off unless set here.
+    public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
+
+    public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
+
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
     public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
-    // neither agent.send nor Home Assistant launches.
+    // neither agent.send nor non-fleet Home Assistant launches; HA fleet launches require readable policy.
     // Changed only at the machine; agent launch policy reads it afresh before each check.
     public AgentPolicy Agents { get; init; } = AgentPolicy.Off;
 
@@ -132,7 +137,7 @@ public sealed record HostSettings(bool RemoteApproval)
     }
 
     // Every problem a section reported, for the log, config show, and config set's check.
-    public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems);
+    public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
 
     public bool Push { get; init; } = true;
     public bool FleetShare { get; init; } = true;
@@ -220,6 +225,7 @@ public sealed record HostSettings(bool RemoteApproval)
             var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.ReadRoot(root);
             var (agents, agentsProblems) = AgentPolicy.Read(root.TryGetProperty("agents", out var ag) ? ag : null);
             var (security, securityProblems) = SecuritySettings.Read(root.TryGetProperty("security", out var sec) ? sec : null);
+            var (messageDelivery, messageDeliveryProblems) = MessageDeliverySettings.Read(root.TryGetProperty("messageDelivery", out var md) ? md : null);
             var settings = Default with
             {
                 Reaper = SessionReaperSettings.Read(root),
@@ -238,6 +244,8 @@ public sealed record HostSettings(bool RemoteApproval)
                 DevBoxProblems = devBoxProblems.Count == 0 ? [] : devBoxProblems,
                 Security = security,
                 SecurityProblems = securityProblems.Count == 0 ? [] : securityProblems,
+                MessageDelivery = messageDelivery,
+                MessageDeliveryProblems = messageDeliveryProblems.Count == 0 ? [] : messageDeliveryProblems,
             };
             if (root.TryGetProperty("load", out var load) && load.ValueKind != JsonValueKind.Null)
             {

@@ -106,6 +106,21 @@ the connection closes:
 
 ## Who may manage the host
 
+`host.agents.fleetRoleLaunch` reads with exactly `{}` or sets with exactly
+`{ "value": { "enabled": bool, "livePerMachine": 1..60,
+"launchesPerCallerPerHour": 1..60, "leadRoles": ["Chief"] } }`.
+The result is `{ "value": <current policy> }`, read afresh from
+`agents.fleetRoleLaunch` in the receiving profile. Absent means off with caps 6/3
+and no lead roles; malformed configuration is refused, not reported as a default.
+All four fields are required for a write, with 1..16 unique valid role names.
+Only a freshly classified local App connection without any agent/script credential
+may set it. A local Agent connection with a live session read credential may read
+only; revoked credentials never become person authority. Person authorization
+is checked again immediately before writing. Scripts, the host CLI,
+unknown callers and remote channels are refused. Changes preserve other settings
+and log the local-app action. No UI, remote setting route or launch/end ingress
+is added; reading or setting this foundation grants no launch authority.
+
 `launches.status`: exactly `{ "request": "<guid>" }`; `launches.list`: optional
 `{ "since": <minutes> }` (default 15; integer 0-43200). Pipe-only reads, agents included;
 script-credential restrictions are unchanged. Result: one row or at most 128 rows with
@@ -173,8 +188,11 @@ host also asks *which* process each request comes from, op by op:
 |---|---|---|
 | **Inside an agent session** | The connecting process, or any process it descends from, is a live session's own process (by id and start time, so a reused id does not count), one a launch started, any agent CLI found running (Copilot, Claude, Codex, including under Node or Bun), or an executable named `copilot`, `claude`, `codex` or `agency` | Read: `hello` (offering only `sessions.read` and `usage`), `sessions.list`, `session.get`, `sessions.subscribe`, `usage.*`, `launch.options`, `load.get` (the four figures only, [v1-machine-load.md](v1-machine-load.md#the-local-pipes-load)), `host.status`, `host.subscribe`. Everything else is refused: `refused: this connection is from pid 4120, inside the copilot session 1a2b3c4d (pid 3112); …`. That includes `session.history` (`…; reading a session's history is for the person, from the app or a phone`, [v1-history.md](v1-history.md#security-and-authorization)) and `sessions.focus` (`…; telling the host the person is using the app is for the person, from the app or a phone`): a device in use holds back the person's pushes ([v1-sessions.md](v1-sessions.md#while-the-person-uses-a-device-1190)) |
 | **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
-| **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `agent.adopt`, `agent.revoke`, `scripts.add`, `scripts.revoke`, and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
+| **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `agent.adopt`, `agent.revoke`, `scripts.list` (read only; it no longer changes script credentials), and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
 | **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename` and `session.launch`; `load.get` (the four figures only); `host.status` and `host.subscribe`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
+
+The `host.agents.fleetRoleLaunch` read exception above also applies to a live
+session read credential; it never permits an agent to change settings.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
@@ -195,7 +213,7 @@ in, or migrate the machine or roll it back (not a dry run), refuse in the same c
 full (fail closed). Every session a launch starts has `AGENT_BRIDGE_SESSION` in its environment
 too, which survives a process started detached from its parent
 ([host-config.md](../host-config.md#approving-a-workspace-at-the-machine)).
-The same person-only guard applies to the script credential ops: from the host command line, or from the app with the host's confirmation (below).
+Script credential changes are app-only: the host refuses `scripts.add|revoke|grant-fleet|revoke-fleet` from a command-line caller.
 
 The app does not go round this. Asked to stop or restart a host that answers no, it reports the
 refusal and ends nothing (it ends a host only when the host does not answer at all). Its install,
@@ -218,7 +236,7 @@ host, and there is no app there to do it.
 and `rollback` must restart the host to hand agent-ha-bridge's hook spool over and back
 ([migration.md](../migration.md)), and they are run by a person, from a terminal of their own.
 So a caller that is this host's own executable, beside it, with its whole ancestry read and no
-agent in it, may call `host.restart`, `session.rename`, `agent.adopt`, `agent.revoke`, `scripts.add` and `scripts.revoke` (below),
+agent in it, may call `host.restart`, `session.rename`, `agent.adopt`, `agent.revoke` (below),
 but no other app-only op. It is the same rail as the
 app's: the same ancestry check refuses it inside an agent session, and the commands themselves
 refuse first, with exit 4, before reading anything. A copy of the program elsewhere, or one whose
@@ -274,9 +292,9 @@ setting a name here does not yet make it discoverable through `fleet.find`.
 
 ## Script credential management (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`)
 
-The host command line, or the local app with the host's confirmation; fresh ancestry checks; a same-user safety rail, not a
-security boundary. An agent or credentialed connection, including a revoked one, is never person authority.
-`scripts.add|revoke|grant-fleet|revoke-fleet` take `{ "name": "<script name>" }`; from the app they also take `"confirm"`, the value
+The local app only, with fresh ancestry checks and the host's confirmation; a same-user safety rail, not a security boundary.
+The host command line is refused (it may only read `scripts.list`). An agent or credentialed connection, including a revoked one,
+is never person authority. `scripts.add|revoke|grant-fleet|revoke-fleet` take `{ "name": "<script name>" }` and `"confirm"`, the value
 `scripts.confirm` (`{ "op", "name" }`) returned on the same connection: random, used once, good for two minutes on the monotonic clock,
 one outstanding per script, voided by any change to the script's credentials (see
 [script-credentials.md](../design/script-credentials.md) section 5). `scripts.list` returns each script's name, scope, latest expiry,
@@ -578,7 +596,7 @@ support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
 The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).
 The host does not wire a mailbox yet (activation is #5865), so every call is refused `unavailable`.
-The `inbox read` command (#5919) and MCP `read_inbox` (#5920) are the doors that will use these ops.
+The `inbox read` command (#5919, [below](#the-inbox-read-command)) and MCP `read_inbox` (#5920) are the doors that use these ops.
 Pipe only. A script credential is refused, as it is for every op except `fleet.list`, `fleet.find`,
 `agent.send` and the fleet launch.
 
@@ -608,6 +626,26 @@ reason only, never a body or a sender.
 **Page text.** `text` holds the host-headed `owner`, `system` and `agent` sections. An empty mailbox
 reads `No unread messages.`. Expired messages appear only as per-sender counts. The text always ends
 with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pipe message (48 KiB).
+
+#### The `inbox read` command
+
+`agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
+sends `hello`, then `inbox.read`. It prints `text` to stdout as it is, flushes stdout, and only then
+sends `inbox.commit` for the page it served. If printing fails, it commits nothing. A `--page` replay
+commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+fixed words only: never a body, a sender or host error text. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | messages printed and committed (or a replay printed) |
+| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
+| 10 | no unread messages |
+| 11 | no unread messages, only expired counts |
+| 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
+| 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
+| 29 | refused for a reason this command does not know |
+| 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
+| 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
 ### The MCP server (`mcp/`)
 

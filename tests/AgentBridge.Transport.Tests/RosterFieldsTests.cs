@@ -538,6 +538,8 @@ public sealed class RosterFieldsTests
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
         Assert.Contains(AgentBridge.Protocol.SessionEvidence.RelayCapability, host.Relay.Capabilities);
         Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
+        // Audit item 5: a host sends its lane-stopped health only to a relay that validates it.
+        Assert.Contains(AgentBridge.Protocol.MachineHealth.LaneDeliveryCapability, host.Relay.Capabilities);
     }
 
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on

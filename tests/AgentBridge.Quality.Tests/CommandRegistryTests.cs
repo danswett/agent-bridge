@@ -29,6 +29,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
         File.WriteAllText(Path.Combine(Repo, "quality", "catalog.yml"),
             "no_test_paths: ['docs/**']\nsuites: [{id: probe, kind: static, ring: 0, select: affected, validation_plan: native, " +
             "platforms: [linux-x64], runner: local, status: planned, triggers: ['other/**']}]");
+        // check fails any repository without the typed-delivery contract guard (#4791), so the fixture carries the real one.
+        var guard = Path.Combine(Repo, Completeness.ContractGuardFile);
+        Directory.CreateDirectory(Path.GetDirectoryName(guard)!);
+        File.Copy(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), Completeness.ContractGuardFile), guard);
         var args = pinnedArgs.Select(arg => arg == "$REPO" ? Repo : arg).ToArray();
         using var output = new StringWriter();
         int? code = null;
