@@ -10,8 +10,8 @@ internal static partial class LaunchExitDiagnostics
     {
         var credentials = (spec.Environment?.Where(e => Sensitive.IsMatch(e.Key)).Select(e => e.Value ?? "") ?? [])
             .Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
-            .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? "")).Concat(spec.Arguments.Zip(spec.Arguments.Skip(1).Append(""))
-            .Select(a => a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : ""));
+            .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? "")).Concat(spec.Arguments.Zip(spec.Arguments.Skip(1).Append("")).SelectMany(a => Assignments.Matches(a.First)
+            .Where(m => Sensitive.IsMatch(m.Groups[1].Value)).SelectMany(m => Regex.Replace(m.Groups[2].Value.Trim(), @"^(""""""|'''|""|')([\s\S]*)\1$", "$2") is var v ? new[] { v, Regex.Replace(v, @"\\([\\""])", "$1") } : []).Append(a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : "")));
         return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
     public static string? Describe((int? Code, string Output) exit, (string[] Words, string[] Values) privateOutput)
@@ -39,7 +39,7 @@ internal static partial class LaunchExitDiagnostics
         output = string.Concat(runes.Skip(first).Select(r => r.ToString()));
         return $"exit code {exit.Code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unavailable"}; console stdout/stderr:\n{output}";
     }
-    static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant);
+    static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant), Assignments = new(@"([^=\s{},]+)\s*=\s*(?=(""""""(?:\\[\s\S]|[^\\])*?""""""|'''[\s\S]*?'''|""(?:\\.|[^""\\])*""|'[^']*'|[^,}]*))", RegexOptions.CultureInvariant);
     static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => char.IsWhiteSpace(c) ? @"\s*" : Regex.Escape(c.ToString())));
     static string KeyLine(string start) => Wrapped("-----" + start + " ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY") + "(?:" + Wrapped(" BLOCK") + @")?[\n\u2028\u2029]*" + Wrapped("-----");
     static readonly Regex PrivateKey = new(KeyLine("BEGIN") + @"[\s\S]*?(?:" + KeyLine("END") + "|$)");
@@ -47,7 +47,7 @@ internal static partial class LaunchExitDiagnostics
     const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|access.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
         .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}"
-        + @"|e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:\u2028*\.(?:\u2028*[A-Za-z0-9_-]){3,}){2}", Ignore);
+        + @"|e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:\u2028*\.(?:\u2028*[A-Za-z0-9_-]){3,}){2}|" + Wrapped("basic") + @"[ \t\u2028]+(?=(?:\u2028*[A-Za-z])*?\u2028*(?-i:[0-9+/=]|[a-z]\u2028*[A-Z])|(?-i:(?:(?:\u2028*[A-Za-z0-9+/]){4})*\u2028*(?:O\u2028*[g-v]|[A-Za-z0-9+/]\u2028*[DTjz]\u2028*[o-r])))(?:\u2028*[A-Za-z0-9+/]){8,}", Ignore);
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
