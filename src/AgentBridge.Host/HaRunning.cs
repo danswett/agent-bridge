@@ -45,15 +45,18 @@ public sealed class HaRunning : IAsyncDisposable
         {
             // Asked at admission and again at dispatch (#5612): a request waiting on discovery or another start must not outlive a
             // policy change, on any path, audited or not.
-            // The resume's fleet record is read once, by the first dispatch fence whatever the policy then says: later fences run after
-            // this launch writes its own unbound record, which the lookup cannot read past (a failed read stays failed, so it stays closed).
-            Lazy<bool>? resumeIsFleet = request.Resume is { } resumed ? new(() => launcher.HasFleetLaunchProvenance(resumed)) : null;
+            // The resume's fleet record is read at admission and again, once, by the first dispatch fence (a person's resume may record a
+            // fleet role while this waits): later fences run after this launch writes its own unbound record, which the lookup cannot read
+            // past (a failed read stays failed, so it stays closed).
+            Lazy<bool>? Provenance() => request.Resume is { } resumed ? new(() => launcher.HasFleetLaunchProvenance(resumed)) : null;
+            var resumeIsFleet = Provenance();
             LaunchResult? Refusal()
             {
                 var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
                 return policy.Enabled || problem is not null ? FleetRefusal(resumeIsFleet, request, policy, problem) : null;
             }
             if (Refusal() is { } refused) { return Task.FromResult(refused); }
+            resumeIsFleet = Provenance();
             Func<string?> dispatch = () =>
             {
                 try { _ = resumeIsFleet?.Value; } catch (Exception) { }   // kept by the Lazy for FleetRefusal to refuse on

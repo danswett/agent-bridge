@@ -98,6 +98,21 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         Assert.Equal(refused ? 0 : 1, launcher.Calls);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_HA_resume_recorded_as_fleet_after_admission_is_refused_at_dispatch(bool audited)
+    {
+        launcher.RecordedAtLookup = 2;   // a person's resume records a coordinator role while this request waits
+        var request = Request() with { Resume = "recorded-session", Prompt = null };
+
+        var result = await HaRunning.LaunchDelegate(launcher, audited ? new(folder) : null, () => (Enabled, null))(request, CancellationToken.None);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("ha-fleet-launch-disabled", result.Reason);
+        Assert.Equal(0, launcher.Calls);
+    }
+
     [Fact]
     public async Task Refusing_an_HA_fleet_request_does_not_disable_the_native_audited_launch_route()
     {
@@ -176,10 +191,12 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         public string? RecordedSessionRole { get; set; }
         public string? RecordedCoordinatorRole { get; set; }
         public bool LookupFails { get; set; }
+        public int Lookups { get; private set; }
+        public int? RecordedAtLookup { get; set; }
         // As LaunchProvenance does for unreadable provenance or any unfinished launch, including an unrelated one.
-        public bool HasFleetLaunchProvenance(string session) => LookupFails
+        public bool HasFleetLaunchProvenance(string session) => ++Lookups >= RecordedAtLookup || (LookupFails
             ? throw new InvalidOperationException("refused: an unfinished launch has no durable process binding")
-            : session == "recorded-session" && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null || RecordedCoordinatorRole is not null);
+            : session == "recorded-session" && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null ||             RecordedCoordinatorRole is not null));
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
         {
