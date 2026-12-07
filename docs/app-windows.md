@@ -1557,12 +1557,20 @@ The app writes no agent hook registrations itself. Its Settings agent rows ask t
 (`host.agents.setup`) to set up, repair or remove this profile's own Copilot CLI, Claude Code or
 Codex hooks; the host writes them (`StandaloneHooks`) beside a record of what it owns
 (`agent-bridge-owner.json`), so a removal takes only that.
-Copilot setup also registers `agent-bridge-host.exe mcp` as `agent-bridge` in
+Copilot setup also registers `agent-bridge-host.exe mcp` as `slipgates` in
 `mcp-config.json`. Its separate `agent-bridge-mcp.json` record contains only Bridge's
 definition and ownership, never other servers or credentials. Repair is idempotent and
 leaves a correct entry byte-identical; removal keeps unrelated config bytes, unknown keys and
-comments, including comments added inside Bridge's entry. Malformed config,
+comments, including comments added inside Bridge's entry and during command-path upgrades.
+Setup/repair renames an owned `agent-bridge` entry to `slipgates` once. An unowned entry
+under either name is adopted only if it exactly matches this profile's native definition
+or the previously documented manual native registration (same packaged command, arguments
+and tools, no saved environment). Before changing an existing config it writes a byte-exact,
+content-addressed `mcp-config.json.slipgates-<hash>.bak` beside it and reports the change and
+backup path. A repeated repair does not rewrite the config or create another backup.
+Malformed config, conflicting old/new names,
 duplicate keys or an edited/foreign Bridge entry fail before setup writes anything.
+Inspect refused entries at the PC; do not remove an unrelated server to bypass setup.
 The server inherits session credentials; registration stores none and changes no
 fleet allowlist or launch behavior ([beta messaging](design/beta-messaging.md)).
 Beside agent-ha-bridge those rows are

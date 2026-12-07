@@ -211,11 +211,12 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
    4096 characters. Do not work around a refusal or resend queued/unconfirmed text.
 
-   **Set up / Repair registers hooks, not the Slipgates MCP server today.** At your PC,
-   add the installed .NET stdio server to each CLI you use (not an unrelated existing entry):
+   **Set up / Repair registers the Slipgates MCP server for Copilot (also Agency).**
+   It migrates an owned `agent-bridge` entry once, backs up an existing config before
+   changing it, and shows a notice; repeated repair leaves a correct entry unchanged.
+   Claude still needs manual registration at your PC:
 
    ```powershell
-   copilot mcp add slipgates -- "$bridge" mcp
    claude mcp add --transport stdio --scope user slipgates -- "$bridge" mcp
    ```
 

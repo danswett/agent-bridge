@@ -47,8 +47,9 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         var service = new AgentSetupService(Setup, () => null);
         var result = await service.ApplyAsync(new("agency", "install"));
         Assert.True(result.Completed, result.Detail);
+        Assert.Contains("Registered slipgates", result.Detail);
         var servers = Read()["mcpServers"]!.AsObject();
-        var entry = servers["agent-bridge"]!.AsObject();
+        var entry = servers["slipgates"]!.AsObject();
         Assert.Equal(Path.Combine(root, "agent-bridge-host.exe"), (string?)entry["command"]);
         Assert.Equal(new[] { "mcp" }, entry["args"]!.AsArray().Select(n => (string)n!).ToArray());
         Assert.Equal(Path.GetDirectoryName(Profile), (string?)entry["env"]!["AGENT_BRIDGE_ROOT"]);
@@ -69,6 +70,149 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         Assert.Single(Read()["mcpServers"]!.AsObject());
         await Remove();
         Assert.False(File.Exists(Config));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Legacy_registration_migrates_once_with_a_byte_exact_backup_and_notice(bool owned, bool escaped)
+    {
+        await Install();
+        Write(File.ReadAllText(Config).Replace("\"slipgates\":", "\"agent-bridge\":/*legacy-note*/", StringComparison.Ordinal));
+        if (escaped) Write(File.ReadAllText(Config).Replace("agent-bridge\":", "agent\\u002dbridge\":", StringComparison.Ordinal));
+        var owner = Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
+        if (!owned) File.Delete(owner);
+        var original = File.ReadAllBytes(Config);
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        Assert.True(result.Completed, result.Detail);
+        Assert.Null(Read()["mcpServers"]!["agent-bridge"]);
+        Assert.NotNull(Read()["mcpServers"]!["slipgates"]);
+        Assert.Contains("Migrated", result.Detail);
+        Assert.Contains("backup", result.Detail);
+        Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
+        Assert.Contains("/*legacy-note*/", File.ReadAllText(Config));
+        var registered = File.ReadAllBytes(Config);
+        var ownership = File.ReadAllBytes(owner);
+        result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        Assert.True(result.Completed, result.Detail);
+        Assert.DoesNotContain("Migrated", result.Detail);
+        Assert.Equal(registered, File.ReadAllBytes(Config));
+        Assert.Equal(ownership, File.ReadAllBytes(owner));
+        Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
+        await Remove();
+        Assert.Null(Read()["mcpServers"]!["slipgates"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interrupted_migration_keeps_the_original_and_can_retry_without_another_backup(bool backupFails)
+    {
+        await Install();
+        Write(File.ReadAllText(Config).Replace("\"slipgates\":", "\"agent-bridge\":", StringComparison.Ordinal));
+        var original = File.ReadAllBytes(Config);
+        try
+        {
+            DurableFile.BeforeCommit.Value = path =>
+            {
+                if (backupFails ? path.EndsWith(".bak", StringComparison.Ordinal) : path == Config)
+                    throw new IOException("fixture interrupted migration");
+            };
+            await Assert.ThrowsAsync<IOException>(Install);
+            Assert.Equal(original, File.ReadAllBytes(Config));
+        }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        await Install();
+        Assert.Null(Read()["mcpServers"]!["agent-bridge"]);
+        Assert.NotNull(Read()["mcpServers"]!["slipgates"]);
+        Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
+    }
+
+    [Fact]
+    public async Task Migration_refuses_a_name_collision_without_changing_either_entry()
+    {
+        await Install();
+        var text = File.ReadAllText(Config);
+        Write(text.Replace("\"mcpServers\":{", "\"mcpServers\":{\"agent-bridge\":{\"command\":\"foreign\"},", StringComparison.Ordinal));
+        var original = File.ReadAllBytes(Config);
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        Assert.False(result.Completed);
+        Assert.Equal(original, File.ReadAllBytes(Config));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Failed_creation_does_not_claim_a_concurrently_created_file_or_map(bool map, bool retry)
+    {
+        if (map) Write("{}");
+        var plan = CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, Source, true);
+        var personal = map ? "{\"mcpServers\":{}}" : "{}";
+        try
+        {
+            DurableFile.BeforeCommit.Value = path => { if (path == Config) Write(personal); };
+            Assert.Throws<DurableFile.ChangedMeanwhileException>(plan.Apply);
+        }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        if (retry) CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, Source, true).Apply();
+        CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, Source, false).Apply();
+        Assert.Equal(personal, File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData("slipgates")]
+    [InlineData("agent-bridge")]
+    public async Task Previously_documented_manual_native_registration_is_adopted_with_backup(string name)
+    {
+        Write(new JsonObject
+        {
+            ["mcpServers"] = new JsonObject
+            {
+                [name] = new JsonObject
+                {
+                    ["type"] = "local", ["command"] = Path.Combine(root, "agent-bridge-host.exe"),
+                    ["args"] = new JsonArray("mcp"), ["tools"] = new JsonArray("*")
+                }
+            }
+        }.ToJsonString());
+        var original = File.ReadAllBytes(Config);
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        Assert.True(result.Completed, result.Detail);
+        Assert.NotNull(Read()["mcpServers"]!["slipgates"]!["env"]!["AGENT_BRIDGE_PROFILE"]);
+        Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
+        await Remove();
+        Assert.Empty(Read()["mcpServers"]!.AsObject());
+    }
+
+    [Fact]
+    public async Task Dry_run_discloses_mcp_registration_and_backup_without_writing()
+    {
+        Write("{}");
+        using var output = new StringWriter();
+        await Setup.InstallAsync("copilot", true, output);
+        Assert.Contains("Would register slipgates", output.ToString());
+        Assert.Contains("backup", output.ToString());
+        Assert.Equal("{}", File.ReadAllText(Config));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
+    }
+
+    [Fact]
+    public async Task Command_path_upgrade_preserves_comments_inside_the_owned_entry()
+    {
+        await Install();
+        Write(File.ReadAllText(Config).Replace("{\"type\"", "{/*upgrade-note*/\"type\"", StringComparison.Ordinal)
+            .Replace("[\"mcp\"", "[//argument-note\r\n\"mcp\"", StringComparison.Ordinal));
+        var original = File.ReadAllBytes(Config);
+        var newer = Path.Combine(root, "new", "agent-bridge-host.exe");
+        CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, newer, true).Apply();
+        Assert.Contains("/*upgrade-note*/", File.ReadAllText(Config));
+        Assert.Contains("//argument-note\r\n", File.ReadAllText(Config));
+        Assert.Equal(newer, (string?)Read()["mcpServers"]!["slipgates"]!["command"]);
+        Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
     }
 
     [Fact]
@@ -92,6 +236,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     [InlineData("{\"mcpServers\":{},\"mcpServers\":{}}")]
     [InlineData("{\"mcpServers\":{\"personal\":{\"command\":\"one\",\"command\":\"two\"}}}")]
     [InlineData("{\"mcpServers\":{\"agent-bridge\":{\"command\":\"foreign\"}}}")]
+    [InlineData("{\"mcpServers\":{\"slipgates\":{\"command\":\"foreign\"}}}")]
     public async Task Invalid_or_foreign_config_fails_before_any_registration_is_written(string original)
     {
         Write(original);
@@ -130,7 +275,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     public async Task Later_comments_are_not_deleted_with_a_setup_created_map()
     {
         await Install();
-        Write(File.ReadAllText(Config).Replace("{\"agent-bridge\"", "{/*later*/\"agent-bridge\"", StringComparison.Ordinal));
+        Write(File.ReadAllText(Config).Replace("{\"slipgates\"", "{/*later*/\"slipgates\"", StringComparison.Ordinal));
         await Remove();
         Assert.Equal("{\"mcpServers\":{/*later*/}}", File.ReadAllText(Config));
     }
@@ -140,10 +285,10 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     [InlineData(false, "/*later*/", "mcpServers")]
     [InlineData(true, "//later\r\n", "mcpServers")]
     [InlineData(false, "//later\r\n", "mcpServers")]
-    [InlineData(true, "/*later*/", "agent-bridge")]
-    [InlineData(false, "/*later*/", "agent-bridge")]
-    [InlineData(true, "//later\r\n", "agent-bridge")]
-    [InlineData(false, "//later\r\n", "agent-bridge")]
+    [InlineData(true, "/*later*/", "slipgates")]
+    [InlineData(false, "/*later*/", "slipgates")]
+    [InlineData(true, "//later\r\n", "slipgates")]
+    [InlineData(false, "//later\r\n", "slipgates")]
     public async Task Later_comments_between_property_names_and_values_are_preserved(bool createdFile, string comment, string key)
     {
         if (!createdFile) Write("{}");
@@ -154,8 +299,8 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("\"agent-bridge\":{", "/*removal-note*/")]
-    [InlineData("\"agent-bridge\":{", "//removal-note\r\n")]
+    [InlineData("\"slipgates\":{", "/*removal-note*/")]
+    [InlineData("\"slipgates\":{", "//removal-note\r\n")]
     [InlineData("[\"mcp\"", "/*nested*/")]
     public async Task Removal_keeps_comments_added_inside_the_owned_entry(string anchor, string comment)
     {
@@ -229,7 +374,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         }
         finally { DurableFile.BeforeCommit.Value = null; }
         CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, newer, true).Apply();
-        Assert.Equal(newer, (string?)Read()["mcpServers"]!["agent-bridge"]!["command"]);
+        Assert.Equal(newer, (string?)Read()["mcpServers"]!["slipgates"]!["command"]);
         await Remove();
         Assert.False(File.Exists(Config));
     }

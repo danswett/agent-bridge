@@ -268,6 +268,7 @@ public sealed class StandaloneHooks(
         var retiring = adopted is null && Directory.Exists(legacyHome);
         if (dryRun)
         {
+            mcp?.Describe(output, dryRun: true);
             if (retiring) { output.WriteLine($"Would rename {legacyHome}, an unused older bridge folder, to {LegacyHome.Target(legacyHome, DateTimeOffset.UtcNow)}."); }
             return;
         }
@@ -289,7 +290,7 @@ public sealed class StandaloneHooks(
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
         RefreshHook();
-        mcp?.Apply();
+        mcp?.Apply(output);
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
