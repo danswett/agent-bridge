@@ -403,7 +403,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     var since = time.GetUtcNow();
                     // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
-                    parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
+                    parked[session] = new(resume, handedOff.Select(member => (member.Header, member.Item.Body)).ToArray(),
                         new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
                 }
             foreach (var header in unconfirmed) { Unconfirmed(header); }

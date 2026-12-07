@@ -22,11 +22,14 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
     static readonly string Brand = Product.Name;
+
+    // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
+    string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
