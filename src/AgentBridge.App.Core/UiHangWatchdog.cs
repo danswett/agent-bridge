@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace AgentBridge.App.Core;
 
-/// <summary>Takes the dump when the UI thread is hung: the platform's job (Windows: WindowsMiniDump). Null when it could not.</summary>
+/// <summary>Takes the dump when the UI thread is hung: the platform's job (Windows: <see cref="WindowsMiniDump"/>). Null when it could not.</summary>
 public interface IHangDumpWriter
 {
     string? Write();
@@ -41,10 +41,14 @@ public sealed class UiHangWatchdog : IDisposable
     // Three beats late (at least a second, over the timer's own granularity): the watchdog thread was paused, not the UI.
     TimeSpan PauseAfter => pingEvery * 3 > TimeSpan.FromSeconds(1) ? pingEvery * 3 : TimeSpan.FromSeconds(1);
     readonly Func<bool> debuggerAttached;
+    readonly Func<string>? uiState;
     readonly ManualResetEventSlim stop = new(false);
     Thread? thread;
 
-    // Touched by the watchdog thread only (or by a test calling Tick); the UI thread's answer is the one volatile field.
+    // The UI thread publishes its answer and state; other fields belong to the watchdog thread (or a test calling Tick).
+    sealed record StateAt(string Text, long Stamp);
+
+    StateAt? lastState;   // written by the UI thread's ping, read by this thread
     long answeredId;
     long pingId;
     long pingAt;
@@ -55,8 +59,9 @@ public sealed class UiHangWatchdog : IDisposable
     volatile bool resumed;
 
     public UiHangWatchdog(IUiDispatcher ui, IHangDumpWriter dump, TimeProvider time, Action<string> log, TimeSpan? pingEvery = null,
-        TimeSpan? hangAfter = null, Func<bool>? debuggerAttached = null)
+        TimeSpan? hangAfter = null, Func<bool>? debuggerAttached = null, Func<string>? uiState = null)
     {
+        this.uiState = uiState;
         (this.ui, this.dump, this.time, this.log) = (ui, dump, time, log);
         this.pingEvery = pingEvery ?? PingEvery;
         this.hangAfter = hangAfter ?? HangAfter;
@@ -79,7 +84,14 @@ public sealed class UiHangWatchdog : IDisposable
     void Loop()
     {
         try { while (!stop.Wait(pingEvery)) { Tick(); } }
-        catch (Exception e) { log($"UI hang watchdog stopped: {e.GetType().Name}"); closed = true; }
+        catch (Exception e) { closed = true; Say($"UI hang watchdog stopped: {e.GetType().Name}"); }
+    }
+
+    // The log is the app's, and a full disk or a closed file must not become an unhandled exception on this background thread, which ends the app.
+    void Say(string line)
+    {
+        try { log(line); }
+        catch (Exception) { /* nothing left to say it to */ }
     }
 
     /// <summary>One beat: ask the UI thread to answer, or judge the ask it has not answered.</summary>
@@ -93,13 +105,22 @@ public sealed class UiHangWatchdog : IDisposable
         if (gap > PauseAfter || resumed) { pinged = false; resumed = false; }
         if (pinged && Volatile.Read(ref answeredId) == pingId)
         {
-            if (hung) { log($"UI hang: the UI thread answered again after {Seconds(time.GetElapsedTime(pingAt, now))}"); hung = false; }
+            if (hung) { hung = false; Say($"UI hang: the UI thread answered again after {Seconds(time.GetElapsedTime(pingAt, now))}"); }
             pinged = false;
         }
         if (!pinged)
         {
             var id = ++pingId;
-            try { ui.Post(() => Volatile.Write(ref answeredId, id)); }
+            // A queue that refuses the ping has shut down: an app that is closing, never a hung UI thread.
+            try
+            {
+                if (!ui.TryPost(() => Answer(id)))
+                {
+                    closed = true;
+                    Say("UI hang watchdog stopped: the UI dispatcher refused the ping (the app is closing)");
+                    return;
+                }
+            }
             catch (Exception) { closed = true; return; }
             (pinged, pingAt) = (true, now);
             return;
@@ -108,21 +129,44 @@ public sealed class UiHangWatchdog : IDisposable
         if (waited <= hangAfter || debuggerAttached()) { return; }
         if (hung) { return; }  // the same freeze: its dump is taken
         hung = true;
+        SayLastState(now);
         try
         {
             var path = dump.Write();
-            log(path is null
+            Say(path is null
                 ? $"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written"
                 : $"UI hang: the UI thread has not answered for {Seconds(waited)}; minidump written to {path}");
         }
         catch (HangDumpSkipped skipped)
         {
-            log($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written: {skipped.Message}");
+            Say($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written: {skipped.Message}");
         }
         catch (Exception e)
         {
-            log($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written ({e.GetType().Name})");
+            Say($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written ({e.GetType().Name})");
         }
+    }
+
+    // Runs ON the UI thread, as the ping: it answers, and first records what the UI looks like (names only; the reader may throw and must not stop the answer).
+    void Answer(long id)
+    {
+        if (uiState is not null)
+        {
+            string text;
+            try { text = uiState(); }
+            catch (Exception) { text = "unavailable (the UI state could not be read)"; }
+            Volatile.Write(ref lastState, new StateAt(text, time.GetTimestamp()));
+        }
+        Volatile.Write(ref answeredId, id);
+    }
+
+    void SayLastState(long now)
+    {
+        if (uiState is null) { return; }
+        var state = Volatile.Read(ref lastState);
+        Say(state is null
+            ? "UI hang: the last UI state: none was recorded (no ping was ever answered)"
+            : $"UI hang: the last UI state, {Seconds(time.GetElapsedTime(state.Stamp, now))} before the freeze was seen: {state.Text}");
     }
 
     static string Seconds(TimeSpan span) => $"{(int)span.TotalSeconds} s";

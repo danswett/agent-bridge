@@ -62,7 +62,7 @@ public sealed record PushOptions
     // any of that machine's sessions for the agent and account still does; never once per session.
     public TimeSpan SignInRepeat { get; init; } = TimeSpan.FromHours(1);
     public TimeSpan SignInTtl { get; init; } = TimeSpan.FromHours(6);
-    // A launched agent waiting on a folder-trust answer this long is told to the owner by the host, once per question (owner decision B1).
+    // A launched agent waiting on a folder-trust answer this long is told to the owner by the host, once per launch (owner decision B1).
     // Documented, no setting yet.
     public TimeSpan TrustWaitAfter { get; init; } = TimeSpan.FromMinutes(2);
     // #913 rule 5: a question still unanswered this long after its session's first question notice of
@@ -151,8 +151,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     readonly Dictionary<(string Device, string Session), DateTimeOffset> finishedSent = [];
     // When each sign-in notice (PushNotice.SignInKey) was last made, while its sessions still need sign-in.
     readonly Dictionary<string, DateTimeOffset> signInSent = new(StringComparer.Ordinal);
-    // The folder-trust questions already told, by question id: one notice per question, the episode's latch.
-    readonly Dictionary<string, DateTimeOffset> trustSent = new(StringComparer.Ordinal);
+    // The launches already told of their folder-trust question (LaunchOf), with how many devices each was queued for.
+    readonly Dictionary<string, int> trustSent = new(StringComparer.Ordinal);
     readonly Queue<DateTimeOffset> recent = new();
     // #913 rule 3: the sessions in the grouped notice, each with its question, while that is pending.
     readonly Dictionary<string, string> grouped = new(StringComparer.Ordinal);
@@ -351,6 +351,50 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     public const string MachineNotice = "~manage";
 
     Task IManageNotices.Notify(string exceptDevice, string machineName, string body) => NotifyMachine(exceptDevice, machineName, body);
+
+    // Session watch S2 (docs/design/session-watch.md, "Delivery"): the host's own digest of stuck sessions, ONE per machine per pass, to every
+    // device that wants questions. It goes in the needs-you class and question kind like the folder-trust notice, in the words the watch
+    // built (the caller never passes a session title or what an agent said), visible, with one slot per device so a newer digest
+    // replaces an older one that has not gone yet.
+    public const string WatchKey = "~watch";
+
+    public void NotifyWatch(string title, string body)
+    {
+        lock (gate)
+        {
+            var now = time.GetUtcNow();
+            foreach (var sub in store.All)
+            {
+                if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, WatchKey)) { continue; }
+                var message = PushNotice.Fit(new PushMessage
+                {
+                    Notification = new PushNotification
+                    {
+                        Title = title,
+                        Body = body,
+                        Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
+                        Tag = PushNotice.Tag(machine.Id, WatchKey),
+                        Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = now },
+                    },
+                });
+                outbox.RemoveAll(o => o.Device == sub.Device && o.Session == WatchKey);
+                outbox.Add(new Outgoing
+                {
+                    Device = sub.Device,
+                    Session = WatchKey,
+                    Kind = NoticeKind.Question,
+                    Plain = PushNotice.Serialize(message),
+                    Ttl = (int)options.QuestionTtl.TotalSeconds,
+                    Urgency = "high",
+                    Topic = PushNotice.Topic(machine.Id, WatchKey),
+                    Created = now,
+                    NotBefore = now,
+                    Grant = sub.Grant,
+                });
+            }
+        }
+        Signal();
+    }
 
     public Task NotifyMachine(string exceptDevice, string title, string body)
     {
@@ -1166,31 +1210,35 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         ForgetSignIn(key);
     }
 
-    static string TrustKey(string question) => "~trust:" + question;
+    static string TrustKey(string launch) => "~trust:" + launch;
 
-    // A folder-trust question waiting TrustWaitAfter is told once, to every device, in the needs-you class and the question kind, in words
-    // the host builds (the agent's name and the machine's, nothing the agent said, no folder). One answered or gone before it went is
-    // forgotten with anything of it still waiting; a later question is a new episode. With no device to tell, nothing has been said.
+    // A question's id changes (#4742); its agent and when its launch first asked do not (as #901 reads it). No folder in a key.
+    static string LaunchOf(TrustQuestion q) => $"{q.Agent}@{q.AskedAt.UtcTicks}";
+
+    // A folder-trust question waiting TrustWaitAfter is told once per launch, to every device, in the needs-you class and the question
+    // kind, in words the host builds (the agent's name and the machine's, nothing the agent said, no folder). One answered or gone
+    // before any copy went is forgotten with them all; once one has gone, that launch is never told again, whatever its list does.
+    // With no device to tell, nothing has been said. One listed after the host stopped reading it (WasAskingAt) is never told anew.
     void Trusts(DateTimeOffset now)
     {
         if (TrustQuestions is not { } read) { return; }
-        var waiting = read().ToDictionary(q => q.Id, StringComparer.Ordinal);
-        foreach (var id in trustSent.Keys.Where(k => !waiting.ContainsKey(k)).ToList())
+        var waiting = read().DistinctBy(LaunchOf).ToDictionary(LaunchOf, StringComparer.Ordinal);
+        foreach (var (launch, queued) in trustSent.Where(x => !waiting.ContainsKey(x.Key)).ToList())
         {
-            trustSent.Remove(id);
-            outbox.RemoveAll(o => o.Kind == NoticeKind.Question && o.Session == TrustKey(id));
+            // All of it still waiting: none went, so the launch may yet be told if its question is seen again.
+            if (outbox.RemoveAll(o => o.Kind == NoticeKind.Question && o.Session == TrustKey(launch)) == queued) { trustSent.Remove(launch); }
         }
-        foreach (var q in waiting.Values)
+        foreach (var (launch, q) in waiting)
         {
-            if (trustSent.ContainsKey(q.Id) || now < q.AskedAt + options.TrustWaitAfter || !store.All.Any(MayNotify)) { continue; }
-            trustSent[q.Id] = now;
-            EnqueueTrust(q, now);
+            if (q.WasAskingAt is not null || trustSent.ContainsKey(launch) || now < q.AskedAt + options.TrustWaitAfter || !store.All.Any(MayNotify)) { continue; }
+            trustSent[launch] = EnqueueTrust(launch, q, now);
         }
     }
 
-    void EnqueueTrust(TrustQuestion q, DateTimeOffset now)
+    int EnqueueTrust(string launch, TrustQuestion q, DateTimeOffset now)
     {
-        var key = TrustKey(q.Id);
+        var key = TrustKey(launch);
+        var queued = 0;
         foreach (var sub in store.All)
         {
             if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, key)) { continue; }
@@ -1219,7 +1267,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 NotBefore = now,
                 Grant = sub.Grant,
             });
+            queued++;
         }
+        return queued;
     }
 
     void ForgetSignIn(string key)
