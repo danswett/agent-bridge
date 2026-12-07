@@ -7,6 +7,14 @@ staffs review and Quality admits the PRs. This contract does not authorize deplo
 
 ## Publication
 
+For standalone offline generation, use `beta-release-manifest --release-json FILE
+--repository OWNER/REPO --product-name Slipgates --out FILE`. Product metadata is
+explicit; installer names keep the `win` and `win-arm64` channel suffixes. This
+command validates the same Version 1 contract, accepts no publish option, makes
+no network calls and creates only a new output in an existing owned directory
+after validation. It never replaces a file or authenticates the supplied snapshot.
+The existing publisher and its callers remain unchanged.
+
 After the existing app publish step completes both architectures, authenticated CI
 reads the published release metadata and runs
 the native Quality CLI's `release-manifest --release-json FILE --repository OWNER/REPO

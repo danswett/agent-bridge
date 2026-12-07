@@ -12,26 +12,31 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
+
+    static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
-        Func<TimeSpan, Task>? lookupRetryDelay = null)
+        Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null)
     {
         var sent = false;
+        var busyExhausted = false;
         var byId = args.Contains("--session-id");
         try
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
             var urgent = false;
+            var expects = false;
             if (args.Count == 0 || args[0] != "send") { throw new ArgumentException(); }
             for (var i = 1; i < args.Count; i++)
             {
                 var flag = args[i];
                 if (flag == "--urgent" && !urgent) { urgent = true; continue; }
+                if (flag == "--expects-reply" && !expects) { expects = true; continue; }
                 if (flag.StartsWith("--text=", StringComparison.Ordinal) || flag.StartsWith("--reason=", StringComparison.Ordinal))
                 {
                     var equals = flag.IndexOf('=');
@@ -55,6 +60,8 @@ public static class SendCommands
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
+            // S12b: --expects-reply needs the fleet.find row the by-id path reads, which names the addressee's full session id.
+            if (expects && !byId) { throw new ArgumentException(); }
             if (textFile is not null)
             {
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
@@ -74,7 +81,7 @@ public static class SendCommands
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
             var reply = await SendAsync();
-            var exit = reply.Outcome switch
+            var exit = busyExhausted ? 8 : reply.Outcome switch
             {
                 "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
@@ -89,8 +96,12 @@ public static class SendCommands
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
                 await exchange(Ops.Hello, null);
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+                Func<Task<LiteSendReply?>>? recheckTarget = null;
                 if (byId)
                 {
+                    var pin = machine;
+                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
+                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
                     var found = await FindAsync();
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
@@ -99,36 +110,120 @@ public static class SendCommands
                         return new("refused", result, "");
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
-                    SessionsFindCommands.Text(found, "fleetScope");
-                    var match = SessionsFindCommands.ReadRoutingMatch(found.GetProperty("session"), sessionId!, machine);
-                    machine = match.Machine;
-                    session = match.Node;
-                }
-                sent = true;
-                var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
-                    ?? throw new JsonException();
-                if ((response.Outcome != "off" || response.Request != "") &&
-                    (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
-                return response;
-
-                async Task<JsonElement> FindAsync()
-                {
-                    var pin = machine;
-                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
-                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
-                    try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
-                    catch (HostErrorException e) when (e.Message == unavailable)
+                    var target = Target(found);
+                    if (await RecheckAsync() is { } changed) { return changed; }
+                    recheckTarget = RecheckAsync;
+                    machine = target.Machine;
+                    session = target.Node;
+                    if (expects)
                     {
-                        var delay = TimeSpan.FromSeconds(1);
-                        await (lookupRetryDelay is null ? Task.Delay(delay) : lookupRetryDelay(delay));
-                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
-                        catch (HostErrorException retry) when (retry.Message == unavailable ||
-                            retry.Message == "refused: local fleet registry update is still being published")
+                        // The host's reply marker names the addressee by full session id: take it from the checked row when a
+                        // short id was given (#5658 regression), and never send one that does not name the routed node.
+                        var full = FleetSessionId.IsCanonical(sessionId) ? sessionId
+                            : found.GetProperty("session").TryGetProperty("sessionId", out var published)
+                                && published.ValueKind == JsonValueKind.String ? published.GetString() : null;
+                        if (FleetSessionId.ForNode(full, session) is null)
                         {
-                            throw new HostErrorException(retry.Message == unavailable
-                                ? "refused: lookupUnavailable" : "refused: registryIncomplete");
+                            error.WriteLine("send: refused; badSessionId: fleet.find published no full session id for this node; nothing was sent");
+                            return new("refused", "badSessionId", "");
+                        }
+                        sessionId = full;
+                    }
+
+                    // Roster cut 12b: the first answer can be a cached read, and in the gap the session may move, end, or another
+                    // execution may take over the same node. Deliver only if a fresh read still names the exact same execution.
+                    async Task<LiteSendReply?> RecheckAsync()
+                    {
+                        JsonElement? again;
+                        try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                        catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
+                        // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
+                        if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
+                            && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                        {
+                            error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
+                            return new("refused", reason, "");
+                        }
+                        if (again is not { } fresh || !Same(fresh))
+                        {
+                            error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
+                            return new("refused", "targetChanged", "");
+                        }
+                        return null;
+                    }
+
+                    // startedAt is the host's published process start: a resume as a new process under the same session ID changes it,
+                    // unless it started in the same whole second. A host that publishes none cannot be told apart this way (roster
+                    // activationId is not produced yet).
+                    (string Scope, string Machine, string Node, string? SessionId, string? StartedAt) Target(JsonElement reply)
+                    {
+                        var scope = SessionsFindCommands.Text(reply, "fleetScope");
+                        var row = reply.GetProperty("session");
+                        var match = SessionsFindCommands.ReadRoutingMatch(row, sessionId!, pin);
+                        return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "startedAt"));
+                    }
+
+                    bool Same(JsonElement reply)
+                    {
+                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target; }
+                        catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
+                        { return false; }
+                    }
+
+                    async Task<JsonElement> FindAsync()
+                    {
+                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
+                        catch (HostErrorException e) when (e.Message == unavailable)
+                        {
+                            var delay = TimeSpan.FromSeconds(1);
+                            await (lookupRetryDelay is null ? Task.Delay(delay) : lookupRetryDelay(delay));
+                            try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                            catch (HostErrorException retry) when (retry.Message == unavailable ||
+                                retry.Message == "refused: local fleet registry update is still being published")
+                            {
+                                throw new HostErrorException(retry.Message == unavailable
+                                    ? "refused: lookupUnavailable" : "refused: registryIncomplete");
+                            }
                         }
                     }
+                }
+                sent = true;
+                // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
+                // retries carry the first send time. Any other outcome or code is final.
+                // #6036 (exactly-once): LiteDeliver also reports busy after MayHaveBeenSent keys, and every agent.send gets a fresh
+                // request id the receiver cannot deduplicate, so a resend could type the text again. Only a busy the host vouches
+                // nothingSent for is retried; any other is unconfirmed under its own request id (exit 2, do not resend).
+                var firstSent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                for (var attempt = 0; ; attempt++)
+                {
+                    var sentAt = attempt == 0 ? (long?)null : firstSent;
+                    object body = expects ? new { machine, session, text, priority, reason, sentAt, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, sentAt };
+                    var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                        ?? throw new JsonException();
+                    if ((response.Outcome != "off" || response.Request != "") &&
+                        (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+                    // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
+                    if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
+                    // A receiver refusal (deliveryFailed, or busy/notReplyTarget after MayHaveBeenSent) can follow keys already typed,
+                    // and an older host reports it as plain refused with no marker. Only a host that vouches nothingSent is believed;
+                    // any other expects-reply refusal, or busy refusal, is unconfirmed (exit 2, do not resend), keeping its code.
+                    if (response is { Outcome: "refused", NothingSent: not true } && (expects || response.Code == LiteCodes.Busy))
+                    {
+                        error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
+                        return response with { Outcome = "unconfirmed" };
+                    }
+                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy }) { return response; }
+                    if (attempt == BusyRetryDelays.Length)
+                    {
+                        error.WriteLine($"send: refused; busyExhausted: the receiver was busy {attempt + 1} times");
+                        busyExhausted = true;
+                        return response with { Code = "busyExhausted" };
+                    }
+                    var delay = BusyRetryDelays[attempt];
+                    error.WriteLine($"send: receiver busy; retrying in {delay.TotalSeconds:0} s");
+                    await (busyRetryDelay is null ? Task.Delay(delay) : busyRetryDelay(delay));
+                    // Minutes may have passed: a by-id retry re-checks the exact execution first, as before the first send.
+                    if (recheckTarget is not null && await recheckTarget() is { } changed) { return changed; }
                 }
             }
         }
@@ -147,6 +242,9 @@ public static class SendCommands
             return exit;
         }
     }
+
+    // Raw JSON so an absent, null or retyped field on the fresh read never compares equal to a published value.
+    static string? Optional(JsonElement row, string field) => row.TryGetProperty(field, out var value) ? value.GetRawText() : null;
 
     internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
     {

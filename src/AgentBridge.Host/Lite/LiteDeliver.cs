@@ -22,11 +22,14 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
     static readonly string Brand = Product.Name;
+
+    // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
+    string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
@@ -42,6 +45,8 @@ public sealed class LiteDeliver(
     internal BusyQueueStore? BusyStore { get; init; }
     // Watches held sends for the prompt Claude takes, up to the 120 s watch; null means no active watch (a taken prompt is still found when the slot is next checked).
     internal BusyQueueWatcher? Watcher { get; init; }
+    // Keeps the driver arm of a held send waiting while it stays held; null means the arm lapses as before.
+    internal BusyQueueArmKeeper? ArmKeeper { get; init; }
     // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
     internal LaneNoticeSink? Notices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
@@ -195,15 +200,23 @@ public sealed class LiteDeliver(
         if (store is not null)
         {
             var begin = store.TryBegin(body.Request, peer, id);
-            // A prompt Claude took after the report frees its slot (D2b-2b1, #3856): look at the transcript before refusing a held slot.
-            if (begin == BusyQueueStore.Begin.Held && LateTaken(store, id)) { begin = store.TryBegin(body.Request, peer, id); }
+            var process = source.ProcessOf(id)?.StartedAt;
+            var transcript = source.Files(id)?.Transcript;
+            // A held slot is freed when Claude restarted since (its queue is gone, D2b-2c) or took the prompt after the report (D2b-2b1, #3856).
+            if (begin == BusyQueueStore.Begin.Held && (LateTaken(store, id) || Restarted(store, store.Holder(id), process))) { begin = store.TryBegin(body.Request, peer, id); }
             switch (begin)
             {
                 case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
                 case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
             }
-            var transcript = source.Files(id)?.Transcript;
-            store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), peer);
+            // The store forgets a host restart; the transcript does not (D2b-2c): a relay prompt enqueued since this Claude process started and not
+            // taken still holds the slot. With no known process start, rows count from the last hour.
+            if (begin == BusyQueueStore.Begin.Started && transcript is not null && ClaudeQueue.Unconsumed(transcript, process ?? time.GetUtcNow() - TimeSpan.FromHours(1)))
+            {
+                store.Release(body.Request, peer);
+                return Refused(LiteCodes.QueueHeld);
+            }
+            store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), peer, process);
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
@@ -227,23 +240,23 @@ public sealed class LiteDeliver(
             if (store is null) { return; }
             switch (r)
             {
-                case { Outcome: AnswerOutcome.Delivered, Stage: ReplyStage.Queued }: store.Settle(body.Request, BusyQueueStore.Queued, null, true, peer); break;
+                case { Outcome: AnswerOutcome.Delivered, Stage: ReplyStage.Queued }: Hold(BusyQueueStore.Queued, null); break;
                 case { Outcome: AnswerOutcome.Delivered }: store.Settle(body.Request, BusyQueueStore.Delivered, null, false, peer); break;
-                case { Outcome: AnswerOutcome.Unconfirmed }: store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); break;
+                case { Outcome: AnswerOutcome.Unconfirmed }: Hold(BusyQueueStore.Unconfirmed, "noRow"); break;
                 default:
                     // KeysGoing runs before the injector's own fence, so it proves nothing by itself: a result carries the replier's word (NoKeysSent frees the slot);
                     // only a thrown exception, with no result, falls back to whether KeysGoing ran.
                     var mayHaveBeenSent = r is null ? keysWent : r.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
-                    if (mayHaveBeenSent) { store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); } else { store.Release(body.Request, peer); }
+                    if (mayHaveBeenSent) { Hold(BusyQueueStore.Unconfirmed, "noRow"); } else { store.Release(body.Request, peer); }
                     break;
             }
             // Queued and unconfirmed sends stay held: watch for the prompt Claude takes, up to the 120 s watch (D2b-2b2).
             if (store.Get(body.Request, peer) is { Held: true }) { _ = Watcher?.Start(body.Request, peer); }
+            void Hold(string state, string? reason) =>
+                store.SettleIf(body.Request, record => record.State != BusyQueueStore.Delivered && (record.Held || record.State == BusyQueueStore.InFlight),
+                    state, reason, held: true, principal: peer);
         }
-        ReplyResult result;
-        try { result = await ReplyAsAgentAsync(reply, envelope, ct); }
-        catch { Record(null); throw; }
-        Record(result);
+        var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record);
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -265,8 +278,9 @@ public sealed class LiteDeliver(
     }
 
     // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is
-    // never identity; pending offers leave no arm, and uncertainty restores only this send's arm.
-    async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct)
+    // never identity; pending offers leave no arm. Only a held busy-Claude send keeps its arm through uncertainty.
+    internal async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct,
+        BusyQueueStore? store = null, Action<ReplyResult?>? record = null)
     {
         var from = envelope.Body.Principal;
         var peer = Principal(from);
@@ -294,14 +308,30 @@ public sealed class LiteDeliver(
                 request.KeysGoing?.Invoke();
             },
         };
-        try
+        ReplyResult result;
+        // The verified sender owns its remembered outcome: another sender reusing the request ID is never told it (#5839 review).
+        try { result = await replier.ReplyAsync(attributed, peer, ct); }
+        catch
         {
-            var result = await replier.ReplyAsync(attributed, null, ct);
-            if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
-            else { Delivered(peer, request.Id, sent); }
-            return result;
+            record?.Invoke(null);
+            if (!KeepHeldArm()) { Unarm(); }
+            throw;
         }
-        catch { Unarm(); throw; }
+        record?.Invoke(result);
+        var held = KeepHeldArm();
+        if (result.Outcome != AnswerOutcome.Delivered && !held) { Unarm(); }
+        else if (result.Outcome == AnswerOutcome.Delivered) { Delivered(peer, request.Id, sent); }
+        return result;
+
+        bool KeepHeldArm()
+        {
+            var state = store?.Get(envelope.Body.Request, peer);
+            if (state?.State == BusyQueueStore.Delivered) { return true; }
+            if (state is not { Held: true }) { return false; }
+            if (driver is not null && armed is { } arm)
+            { _ = ArmKeeper?.Start(envelope.Body.Request, () => driver.KeepArm(time.GetUtcNow(), arm.Generation), principal: peer); }
+            return true;
+        }
         void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
 
@@ -381,6 +411,15 @@ public sealed class LiteDeliver(
         return before is not null && before.Agents.Contains(found.Agent) ? null : found.Id;
     }
 
+    // Claude restarted since a held send: its in-memory queue is gone (assumed, UNPROVEN until a real transcript proves it), so the old record is
+    // unconfirmed with that reason and the slot frees. Only a strictly newer start counts: a snapshot cached before another admission tracked a newer process must not free that send.
+    internal static bool Restarted(BusyQueueStore store, BusyQueueStore.Holding? held, DateTimeOffset? process)
+    {
+        if (held is null || held.ProcessStart is not { } was || process is not { } now || now <= was) { return false; }
+        store.SettleIf(held.Request, r => r.State != BusyQueueStore.Delivered && (r.Held || r.State == BusyQueueStore.InFlight),
+            BusyQueueStore.Unconfirmed, "claudeRestart", held: false, principal: held.Principal);
+        return true;
+    }
     // A relay prompt Claude took after its send was reported: the record becomes delivered and the slot frees. A held send whose transcript
     // is unknown, or whose prompt has not been taken, stays held.
     static bool LateTaken(BusyQueueStore store, string session)
@@ -462,7 +501,7 @@ public sealed class LiteDeliver(
         Encoding.UTF8.GetByteCount(Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true));
 
     // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
-    static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
+    internal static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
     {
         var stale = staleSent is { } at
             ? $" · STALE: sent {TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(at), Pacific):HH:mm} PT, a newer message from this sender was delivered first" : "";
