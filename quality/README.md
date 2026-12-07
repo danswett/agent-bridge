@@ -1794,8 +1794,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Nothing here posts a status, check or label, so no merge verdict reads it.
   Offline test: `quality/test-main-red.ps1` (catalog suite `main-red`).
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
-  `pwsh quality/revert-culprit.ps1 -Repository <owner/repo>` acts once main has been red for 15 minutes
-  (`red-minutes.ps1`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
+  `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
+  (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
   open `quarantined` issue. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
   the current attempt of every red run since the spell's first (a run with no entry leaves the culprit unknown),
   and exactly one commit, from exactly one merged PR, separates the last
@@ -1804,7 +1804,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   or a leftover branch with no PR, it opens one `revert-culprit` issue. Both carry the `revert-culprit` label; once
   either exists for that culprit or `main-red` issue, later runs do nothing. It refuses to revert from a shallow history. It never arms or merges: Quality gates the revert like
   any PR. It runs in a GitHub Actions job, so no machine owns it; its state is the branch, PR and issue on GitHub.
-  Offline test: `quality/test-revert-culprit.ps1`.
+  Offline tests: `RevertCulpritTests`, `RevertCulpritCommandTests` and `GitPushTests` (catalog suite `revert-culprit`).
   The internal native `RevertCulprit` evaluator has focused offline tests in
   `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
   short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
@@ -1817,8 +1817,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `GitPush.Push` scopes authentication to the push
   child. Result strings and artifact bodies retain legacy attribution for parity.
   `RevertCulpritCommandTests` covers offline orchestration and effect refusals.
-  This additive command does not migrate callers: the workflow still calls the
-  PowerShell script. Workflow cutover is slice 4; script/test removal is later cleanup.
+  `revert-culprit.yml` builds main's native source and invokes the command directly;
+  the legacy script, fixture and CI fixture caller are retired. Workflow tests pin
+  main-only checkout, history, permissions, concurrency and failure propagation.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
@@ -1826,7 +1827,17 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   30 minutes, and every spell gets a named cause. It reads with a cached ETag, so a poll that finds
   nothing new costs no rate limit. The Quality Lead puts its one-line result in the 08:00 digest and
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
-  Offline test: `quality/test-red-minutes.ps1` (catalog suite `red-minutes-script`).
+  For an acquired run snapshot, the native offline command is
+  `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
+  It emits JSON without GitHub reads, cache updates or the Pacific-time spell formatter.
+  The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
+  `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
+  at that clock and window reproduce every field in the
+  [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
+  p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
+  pre-window spell while its listed duration remains 90 minutes.
+  The production `quality/red-minutes.ps1` remains for online acquisition/text reports
+  and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
@@ -1997,6 +2008,9 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   activation and a success/RunId contract require a separate reviewed change. Native guard
   and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
   `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
+  The verdict job uses `lab-nightly-gate --verdict` (see `--help`) to read only both roles'
+  result.json files, emitting JSON and exit 0 only for pass; fail/invalid exit 1, bad inputs
+  exit 2 without a verdict. It grants no execution clearance and ignores audio reports.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its
