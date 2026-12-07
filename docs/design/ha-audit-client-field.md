@@ -1,30 +1,31 @@
 # Audit rows: a host-derived client field (S4 evidence, rows 4 and 5)
 
-**Design only.** Part of [#1396](https://github.com/danswett/agent-bridge/issues/1396); extends [ha-gate-counters.md](ha-gate-counters.md)
-and the [S4 evidence matrix](ha-s4-evidence-matrix.md). No code, no host behavior and no audit row changes here; the code is a later,
-sensitive slice (Quality and an independent read).
+**Design record; this PR changes documentation only.** Part of [#1396](https://github.com/danswett/agent-bridge/issues/1396);
+extends [ha-gate-counters.md](ha-gate-counters.md) and the [S4 evidence matrix](ha-s4-evidence-matrix.md). The separate writer and
+reader slices are already on main (see below); this note adds no executable changes or live acceptance evidence.
 
-## The gap
+## The original gap
 
 Rows 4 (stop) and 5 (approvals) of the retirement inventory need their evidence split per client: 20 correct-target stops and 30 real
-approvals "spread across the shipped clients". The host audit `Row` carries the time, the `Principal` (`person:<deviceId>` for a relay
+approvals "spread across the shipped clients". Before the client-field writer, the host audit `Row` carried the time, the `Principal` (`person:<deviceId>` for a relay
 answer or stop), the action, the outcome and `Gate` metadata (`Path`, `ActorKind`, `Phase`, `Operation`, `Incarnation`, `Question`).
-It does not say which client product the device is. `PhoneApprovalEvidence` therefore groups by device id and needs the caller to say
-which id is which client. That is the only thing missing for the per-client split.
+It did not say which client product the device is. `PhoneApprovalEvidence` therefore grouped by device id and needed the caller to say
+which id was which client. The host-derived labels below address that attribution gap, not the live parity proof.
 
-## Proposal: two optional fields, written by the host
+## Contract: two optional fields, written by the host
 
-`GateAuditMetadata` gains `ClientKind` (`app`, `pwa` or `phone`) and `ClientPlatform` (`windows`, `macos`, `linux`, `ios`, `ipados` or
+`GateAuditMetadata` carries optional `ClientKind` (`app`, `pwa` or `phone`) and `ClientPlatform` (`windows`, `macos`, `linux`, `ios`, `ipados` or
 `android`), the closed sets of [devices.md](../protocol/devices.md). Both or neither; valid only on `person-client` rows of
-`session.answer` and `session.stop`.
+`session.answer` and `session.stop`, on the `relay` path and outside the `control` phase.
 
-* **Source: the host's own verified roster, never the client.** At write time the host looks up the row's principal device in its
-  verifier (`PinnedDevices.Query` returns each active, not held person device with `id`, `kind`, `platform` and a `quarantined` flag; the host uses a device that is not quarantined). The roster entry is the
-  admin-approved, hash-chained record made when the device was paired. The fields are not read from the hello, the presence `kind`
+* **Source: the host's own verified roster, never the client.** At write time `PersonDevices.Client` looks up the open secure
+  channel's device key and account through `IPersonDeviceRoster.Find`, checks the device id against that key, and requires `StillPinned`.
+  The roster must be ready and pin a confirmed person device past probation, with proven presence and a recognized platform.
+  The roster entry is the approved, hash-chained pairing record. The fields are not read from the hello, the presence `kind`
   (which the client declares), or any request payload. A test pins it the way the forged-principal test does: a request that carries
   its own `client`, `kind` or `platform` changes nothing.
-* **No roster hit: omit both fields.** An unknown, quarantined, held or revoked device is written as before, unattributed. The host
-  never guesses a client.
+* **No qualifying roster hit: omit both fields.** Unknown, quarantined, held, revoked, unconfirmed or probationary devices,
+  devices without proven presence, and stale, missing or unreadable rosters produce unattributed rows. The host never guesses a client.
 * **Signed as a pair.** In [devices.md, Entries](../protocol/devices.md#entries), both `kind` and `platform` belong to the `device`
   in the signed entry body. If either value cannot be verified, omit both fields; never emit a kind-only attribution.
 
@@ -43,8 +44,9 @@ them is INCOMPLETE for those rows, never a guess and never a pass. The floors (2
 
 ## Reading it
 
-`PhoneApprovalEvidence` is extended, not duplicated: it groups by `(ClientKind, ClientPlatform)` as well as by device, and the
-expected clients become client labels (PWA, Windows, Mac, iOS, Android) beside the device ids it takes today. A PASS stays advisory.
+`PhoneApprovalEvidence` is extended, not duplicated: `ProjectByClient` groups answer operations by the host-derived
+`kind/platform` label (for example `pwa/ios`) alongside the existing per-device reader. Operations with missing or inconsistent
+labels are unattributed and make per-client evidence incomplete. Push notices remain per-device; a PASS stays advisory.
 
 ## Expected target and wrong target (owner decision: allowed, client-reported, never a decision input)
 
@@ -54,7 +56,7 @@ that session's process instance. The host computes the "expected" and the "actua
 construction. What the host cannot see is which session the person's card *showed* when it was tapped.
 
 **Owner decision (about 08:35 PT, November 23, relayed by R9):** a **client-reported card target** is ALLOWED, labelled client-reported,
-and **never used for decisions**. This note records it; the code is a separate, sensitive slice stacked on the client-field code.
+and **never used for decisions**. This note records it; the separate card-target code is already on main and changes no client attribution.
 
 * **What:** an optional `cardTarget` on `session.answer` (the session id the card showed, bounded and charset-checked) and an optional
   `ClientReportedCardTarget` on the answer's audit rows, written exactly as received once it passes the shape check, omitted when absent.
@@ -81,8 +83,11 @@ and **never used for decisions**. This note records it; the code is a separate, 
 
 No departure, so no owner CHANGE is needed for the client field. The card target is a departure from "nothing client-supplied" that the owner approved (above), on the terms stated there.
 
-## Next slices (not in this note)
+## Implementation and remaining evidence (outside this note)
 
-1. Code, tests first, at most 400 lines: the writer, `Valid`, the verifier lookup, the old-row and forged-request tests.
-2. `PhoneApprovalEvidence` grouping by client, and the fleet ledger checker that consumes it (consume the host's own rows or `audit
-   gate --json`; reuse the shared reading checks; a PASS stays advisory).
+1. The writer, validation and roster lookup landed in [#4062](https://github.com/danswett/agent-bridge/pull/4062), with old-row and
+   forged-request tests. This note neither changes that code nor establishes deployment.
+2. The per-client `PhoneApprovalEvidence` projection landed in [#4066](https://github.com/danswett/agent-bridge/pull/4066), reusing
+   the shared soundness checks; a PASS stays advisory.
+3. Real per-client evidence still needs the roster integration above and the live parity proof. Neither merged code nor this note
+   supplies that proof or authorizes HA retirement.
