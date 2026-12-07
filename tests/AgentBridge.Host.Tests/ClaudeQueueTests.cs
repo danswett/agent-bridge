@@ -94,9 +94,9 @@ public sealed class ClaudeQueueTests : IDisposable
     }
 
     [Fact]
-    public void A_prompt_typed_while_idle_or_taken_for_another_request_does_not_clear_an_unconsumed_one()
+    public void A_prompt_typed_while_idle_taken_for_another_request_or_quoted_by_a_non_user_entry_does_not_clear_an_unconsumed_one()
     {
-        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), IdlePrompt("22222222-2222-2222-2222-222222222222"), QueuedTaken("44444444-4444-4444-4444-444444444444"));
+        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), IdlePrompt("22222222-2222-2222-2222-222222222222"), QueuedTaken("44444444-4444-4444-4444-444444444444"), Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) }, new { type = "tool_use", input = new { type = "user" } } } } }));
         Assert.True(ClaudeQueue.Unconsumed(path, Since));
     }
 
@@ -104,15 +104,16 @@ public sealed class ClaudeQueueTests : IDisposable
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
+    [InlineData(3)]
     public void An_incomplete_unreadable_or_malformed_existing_transcript_cannot_prove_the_queue_empty(int kind)
     {
-        File.WriteAllText(path, kind == 1 ? "" : kind == 2 ? Enqueue(Req).TrimEnd('}') + "\n" : Enqueue(Req));
+        File.WriteAllText(path, kind == 1 ? "" : kind == 2 ? Enqueue(Req).TrimEnd('}') + "\n" : kind == 3 ? Enqueue(Req)[..Enqueue(Req).IndexOf(" request ", StringComparison.Ordinal)] + "\n" : Enqueue(Req));
         using (var locked = kind == 1 ? File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
         {
             Assert.True(ClaudeQueue.Unconsumed(path, Since));
         }
         File.AppendAllText(path, "\n" + QueuedTaken(Req) + "\n");
-        Assert.Equal(kind == 2, ClaudeQueue.Unconsumed(path, Since));   // a malformed relay enqueue row's request is unknown: still held
+        Assert.Equal(kind >= 2, ClaudeQueue.Unconsumed(path, Since));   // a malformed queue row's request is unknown, even one cut before it: still held
     }
 
 }
