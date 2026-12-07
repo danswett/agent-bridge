@@ -2,6 +2,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
+[Trait("Category", "Process")]
 public sealed class ReceiptWorkflowTests
 {
     [Fact]
