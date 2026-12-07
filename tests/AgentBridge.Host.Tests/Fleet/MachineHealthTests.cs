@@ -30,8 +30,11 @@ public sealed class MachineHealthTests
         updates = new("0.1.123", time: time);
     }
 
+    (string, DateTimeOffset)? laneStopped;
+
     FleetPublication Publisher(FleetPublisherTests.Source? source = null, bool share = true, Action? signed = null) =>
-        new(source ?? new(), world.Id("H"), share, name: _ => new string('n', 64), time: time, health: updates.RosterHealth,
+        new(source ?? new(), world.Id("H"), share, name: _ => new string('n', 64), time: time,
+            health: now => updates.RosterHealth(now) with { LaneDelivery = laneStopped is var (reason, since) ? new(reason, since, now) : null },
             sign: record => { signed?.Invoke(); return FleetRecordSigning.Sign(record, World.Keys("H").Sign.Sign); });
 
     Task Put(JsonElement record, CancellationToken ct)
@@ -153,7 +156,46 @@ public sealed class MachineHealthTests
         Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
     }
 
+    // Audit item 5: a stopped lane rides the signed health to fleet list as a host attention item, only to relays that accept it, and clears.
+    [Fact]
+    public async Task A_stopped_lane_is_a_signed_host_attention_item_only_for_relays_that_accept_it_and_clears_on_resume()
+    {
+        laneStopped = ("journal", Start);
+        var publication = Publisher();
+        await publication.PollAsync(Put, relaySupportsHealth: true);
+        Assert.False(sent.GetProperty("health").TryGetProperty("laneDelivery", out _));
+        await publication.PollAsync(Put, force: true, relaySupportsHealth: true, relaySupportsLaneDelivery: true);
+        Assert.True(FleetRecordSigning.Verify(sent, World.Keys("H").Sign.Public));
+        var reader = new RelayFleetRoster(() => roster, time);
+        FleetListMachine Listed() => Assert.Single(FleetList.Pack("test", reader.Read([Frame()]), false, time.GetUtcNow())[0].Machines);
+        Assert.Equal(new LaneDeliveryStop("journal", Start, Start), Listed().Health!.LaneDelivery);
+        Assert.Equal("lane delivery stopped: journal since 2026-12-01T12:00:00Z", Listed().Attention);
+        Assert.Contains("\"attention\":\"lane delivery stopped: journal since", JsonSerializer.Serialize(Listed(), ProtocolJson.Options));
+        time.Advance(TimeSpan.FromSeconds(1));
+        laneStopped = null;
+        Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsLaneDelivery: true));
+        Assert.False(sent.GetProperty("health").TryGetProperty("laneDelivery", out _));
+        Assert.Null(Listed().Attention);
+        Assert.DoesNotContain("attention", JsonSerializer.Serialize(Listed(), ProtocolJson.Options));
+    }
+
+    [Fact]
+    public async Task A_stale_lane_stop_is_not_listed_as_current_attention()
+    {
+        laneStopped = ("worker", Start);
+        await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsLaneDelivery: true);
+        var reader = new RelayFleetRoster(() => roster, time);
+        Assert.Equal("worker", Listed(reader, Frame())!.LaneDelivery!.Value);
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.Null(Listed(reader, Frame()));
+    }
+
     [Theory]
+    [InlineData("""{"laneDelivery":{"value":"busy","since":"2026-12-01T12:00:00Z","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","since":"later","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","since":"2026-12-01T12:00:00Z","observedAt":"2026-12-01T12:00:00Z","attention":"x"}}""")]
+    [InlineData("""{"laneDelivery":"journal"}""")]
     [InlineData("""{"hostVersion":{"value":"0.1.0","observedAt":"2026-12-01T12:00:00Z","path":"private"}}""")]
     [InlineData("""{"hostVersion":{"value":"C:\\private","observedAt":"2026-12-01T12:00:00Z"}}""")]
     [InlineData("""{"updateState":{"value":"unknown","observedAt":"2026-12-01T12:00:00Z"}}""")]

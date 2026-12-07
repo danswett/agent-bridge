@@ -274,9 +274,11 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(exited ? 2 : 1, f.Sent.Count);
         Assert.Equal(exited ? DeliveryOfferState.Pending : DeliveryOfferState.Refused, offered.State);
         Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(first, "t", new("agent"))!.State);
+        if (exited) { Assert.Null(f.Lane.DeliveryStopped); }
         if (!exited)
         {
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
+            Assert.Equal("worker", f.Lane.DeliveryStopped?.Reason);
             await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
             Assert.Single(f.Sent);
@@ -410,6 +412,8 @@ public sealed class DeliveryDispatchPumpTests
         var original = f.Offer();
         await f.Pump.WhenIdleAsync();
         Assert.Contains(f.Logs, line => line.Contains("lane pump failed (IOException)"));
+        var since = f.Clock.GetUtcNow();
+        Assert.Equal(("pump-exception", since), f.Lane.DeliveryStopped);
         Assert.Equal(DeliveryOfferState.Pending, f.Lane.Status(original, "t", new("agent"))!.State);
         var writes = f.Writes;
         f.Flag = false; f.Flag = true;
@@ -419,6 +423,7 @@ public sealed class DeliveryDispatchPumpTests
         await using var replacement = new Fake(f.Sessions);
         Assert.Equal(DeliveryOfferState.Refused, replacement.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
         Assert.Equal(0, replacement.Opens);
+        Assert.Equal(("pump-exception", since), replacement.Lane.DeliveryStopped);
         Assert.Empty(f.Sent);
         Assert.Empty(replacement.Sent);
     }
@@ -469,7 +474,8 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Idle = false };
         var first = f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
-        f.FailWrite = true; f.Idle = true;
+        Assert.Null(f.Lane.DeliveryStopped);
+        f.FailWrite = true; f.Idle = true; var since = f.Clock.GetUtcNow();
         if (ended) { f.Sessions.Change(removed: true); } else { f.Pump.Wake("t"); }
         await f.Pump.WhenIdleAsync();
         if (ended) { Assert.True(f.Lane.HasPending("t")); Assert.Null(f.Lane.Status(first, "t", new("agent"))!.Code); }
@@ -480,6 +486,7 @@ public sealed class DeliveryDispatchPumpTests
         await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
         f.Pump.Wake("other"); await f.Pump.WhenIdleAsync();
         Assert.Empty(f.Sent);
+        Assert.Equal(("journal", since), f.Lane.DeliveryStopped);
     }
 
     [Fact]

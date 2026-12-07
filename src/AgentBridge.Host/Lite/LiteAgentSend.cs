@@ -4,7 +4,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Lite;
 
-public sealed record LiteSendReply(string Outcome, string? Code, string Request);
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, string? Attention = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -65,7 +65,7 @@ public static partial class LiteAgentSend
         }
         var name = outcome.Kind.ToString().ToLowerInvariant();
         AppendTerminal(name);
-        return new LiteSendReply(name, outcome.Code, outcome.Request);
+        return new LiteSendReply(name, outcome.Code, outcome.Request, outcome.Attention);
 
         void AppendTerminal(string terminal)
         {

@@ -1599,6 +1599,9 @@ A credentialed agent on one host sends a signed own-agent envelope to another ho
 same account. Request `data`: `{ "envelope": "<base64url>", "text": "…", "killEpoch": 0 }`;
 the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 characters. Result:
 `{ "status": "delivered" | "refused", "code": "…", "request": "<uuid>", "killEpoch": 0 }`.
+A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
+to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that form, at most 128 characters,
+and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |

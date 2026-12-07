@@ -109,7 +109,7 @@ public sealed class AgentLiteSender(
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Out(LiteKind.Refused, LiteReceiver.Off); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
-            return ack.Status switch
+            return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null),
                 "pending" => Out(LiteKind.Pending, ack.Code),
@@ -117,7 +117,7 @@ public sealed class AgentLiteSender(
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            };
+            }) with { Attention = ack.Attention is { Length: <= 128 } note && note.StartsWith("lane delivery stopped: ", StringComparison.Ordinal) ? note : null };
         }
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.

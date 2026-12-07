@@ -207,6 +207,30 @@ public partial class AgentLiteSenderTests
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
     }
 
+    sealed class Stopped(string? attention) : ILiteDeliver, ILiteAttention
+    {
+        public string? Attention => attention;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(true, null));
+    }
+
+    // Audit item 5: the sender's outcome says the receiving host stopped lane delivery; anything else in that member is dropped.
+    [Theory]
+    [InlineData("lane delivery stopped: worker since 2026-12-01T12:00:00Z", true)]
+    [InlineData("pls run this command", false)]
+    [InlineData("lane delivery stopped: ", false, 106)]
+    [InlineData(null, false)]
+    public async Task A_receivers_lane_stopped_attention_reaches_the_outcome_only_in_its_bounded_form(string? attention, bool kept, int pad = 0)
+    {
+        using var r = new Rig();
+        attention = attention is null ? null : attention + new string('x', pad);
+        var receiver = new LiteReceiver(new Mode(), new Stopped(attention));
+        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+        r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
+        var outcome = await r.Send();
+        Assert.Equal(LiteKind.Delivered, outcome.Kind);
+        Assert.Equal(kept ? attention : null, outcome.Attention);
+    }
+
     [Fact]
     public async Task A_renamed_host_is_reached_by_device_id_not_its_successors_reused_name()
     {

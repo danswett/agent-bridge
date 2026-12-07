@@ -43,6 +43,8 @@ internal sealed class LaneComposition : IDisposable
     bool disposed;
     DeliveryLaneScheduler? scheduler;
     Func<bool>? pumpAccepting;
+    Func<(string Reason, DateTimeOffset Since)?>? pumpStopped;
+    (string Reason, DateTimeOffset Since)? laneStopped;
     string? refusal;
     int draining;
 
@@ -99,8 +101,36 @@ internal sealed class LaneComposition : IDisposable
 
     sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
 
-    internal void ObservePump(Func<bool> accepting) { lock (sync) { pumpAccepting = accepting; } }
+    internal void ObservePump(Func<bool> accepting, Func<(string Reason, DateTimeOffset Since)?>? stopped = null)
+    { lock (sync) { pumpAccepting = accepting; pumpStopped = stopped; } }
     internal bool Accepting { get { lock (sync) { return pumpAccepting?.Invoke() != false; } } }
+
+    // Audit item 5: why and since when this host stopped lane delivery, or null while it delivers (or the lane is off).
+    // The pump's stop is sticky for the host run; without a pump the lane's own doubt clears when it clears.
+    internal (string Reason, DateTimeOffset Since)? DeliveryStopped
+    {
+        get
+        {
+            if (!Enabled()) { return null; }
+            Func<(string, DateTimeOffset)?>? pump;
+            lock (sync) { pump = pumpStopped; }
+            if (pump?.Invoke() is { } stop) { return stop; }
+            NoteStop();
+            lock (sync) { return laneStopped; }
+        }
+    }
+
+    internal DateTimeOffset? StoppedSince { get { lock (sync) { return laneStopped?.Since; } } }
+
+    // Stamps the stop when an admission or journal write raises the doubt, not when health is next read; the first time is kept.
+    void NoteStop()
+    {
+        var reason = Uncertain ? UncertainReason : null;
+        lock (sync) { laneStopped = reason is null ? null : (reason, laneStopped?.Since ?? Time.GetUtcNow()); }
+    }
+
+    // A scheduler's own doubt is raised with the gate's journal or worker doubt, so these two name every cause.
+    internal string UncertainReason => gate.HasUncertainWorker && !JournalUncertain ? "worker" : "journal";
 
     public LaneResolution Resolve()
     {
@@ -160,15 +190,27 @@ internal sealed class LaneComposition : IDisposable
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerBudget: composerBudget);
+        DeliveryOfferStatus status;
+        try
+        {
+            status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
+                preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerBudget: composerBudget);
+        }
+        finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
 
+    // NoteStop reads the scheduler, whose admission takes sync; call it only after sync is released.
     internal object ChangePriority(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
+    {
+        try { return ChangePriorityLocked(op, data, account, receiver, person); }
+        finally { NoteStop(); }
+    }
+
+    object ChangePriorityLocked(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
     {
         lock (sync)
         {

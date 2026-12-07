@@ -430,6 +430,9 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
+While stopped, the host publishes `laneDelivery` health and `fleet list --json` shows the machine attention
+`lane delivery stopped: <journal|worker|pump-exception> since <t>` (a failed journal write that throws is `journal`);
+receipts from that host carry the same `attention`. It clears when delivery resumes ([roster.md](protocol/roster.md#session-registry-each-machines-sessions)).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
