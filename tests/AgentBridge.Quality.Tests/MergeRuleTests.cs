@@ -5275,6 +5275,7 @@ public partial class MergeRuleTests
         public string[]? CurrentListed { get; set; }
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
         public string? OldCheckpointPoster { get; init; }
+        public bool MixedCaseCheckpoints { get; init; }
 
         // Main's runs as they are now: after the first lookup of changeAfterLookup's sha, the runs it names (a run that was going has finished).
         bool changed;
@@ -5465,11 +5466,12 @@ public partial class MergeRuleTests
             {
                 var page = path.Contains("&page=", StringComparison.Ordinal)
                     ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
-                var history = Checkpoints.AsEnumerable().Reverse();
+                var history = Checkpoints.Select((c, i) =>
+                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                        state = c.State, description = c.Generation,
+                        creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
                 if (page > 0) history = history.Skip((page - 1) * 100).Take(100);
-                return JsonDocument.Parse(JsonSerializer.Serialize(history.Select(c =>
-                    new { context = "merge-rule-generation", state = c.State, description = c.Generation,
-                        creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } })));
+                return JsonDocument.Parse(JsonSerializer.Serialize(history));
             }
             if (failStatuses && path.Contains("/statuses", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");

@@ -3,6 +3,30 @@ namespace AgentBridge.Quality.Tests;
 public partial class MergeRuleTests
 {
     [Theory]
+    [InlineData(998, "success", 999)]
+    [InlineData(1000, "pending", 1000)]
+    public void Mixed_case_checkpoint_contexts_share_the_reserved_invalidation_slot(int used, string state, int expectedCount)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head)) { CheckpointLimit = 1000, MixedCaseCheckpoints = true };
+        github.Checkpoints.AddRange(Enumerable.Repeat((MainCommit, state, "old"), used));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--all", "--coalesce", "--force-sweep", "--config", config, "--post"];
+            for (var pass = 0; pass < 2; pass++)
+            {
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(args, output, github, OnMain));
+                Assert.Equal(expectedCount, github.Checkpoints.Count);
+                Assert.Equal("pending", github.Checkpoints.Last().State);
+                Assert.Contains("status budget", output.ToString(), StringComparison.Ordinal);
+            }
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
     [InlineData(998, "success", true)]
     [InlineData(999, "success", true)]
     [InlineData(1000, "pending", true)]

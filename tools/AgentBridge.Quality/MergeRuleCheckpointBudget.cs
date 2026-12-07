@@ -19,7 +19,7 @@ static partial class MergeRuleCommand
         var current = default(JsonElement);
         foreach (var status in statuses)
         {
-            if (status.GetProperty("context").GetString() != context) continue;
+            if (!string.Equals(status.GetProperty("context").GetString(), context, StringComparison.OrdinalIgnoreCase)) continue;
             count++;
             if (current.ValueKind == JsonValueKind.Undefined
                 && Login(status.GetProperty("creator")) == session.Config.StatusPoster)

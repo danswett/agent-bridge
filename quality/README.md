@@ -970,7 +970,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
-     Checkpoint histories count all posters against GitHub's 1,000-status limit per SHA/context.
+     Checkpoint histories count all posters and context casing variants against GitHub's 1,000-status limit per SHA/context.
      At 999, generation and sweep checkpoints reserve the final slot for pending and stop recording
      success. An authorized pending checkpoint is retained permanently; retired generations cannot
      suppress full drains, which keep their fresh probes without consuming further checkpoint slots.

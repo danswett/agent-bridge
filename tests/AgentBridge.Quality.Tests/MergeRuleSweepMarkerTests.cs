@@ -10,6 +10,7 @@ public partial class MergeRuleTests
         public FakeGitHub Inner { get; }
         public string? Marker { get; set; }
         public string MarkerState { get; set; } = "success";
+        public string MarkerContext { get; set; } = "merge-rule-sweep";
         public string Creator { get; set; } = "github-actions[bot]";
         public DateTimeOffset? At { get; set; } = MainNow;
         public string Statuses { get; set; } = "[]";
@@ -58,7 +59,7 @@ public partial class MergeRuleTests
                 var rows = checkpoints.RootElement.EnumerateArray().Select(s => s.Clone()).Cast<object>().ToList();
                 if (Marker is not null)
                 {
-                    rows.Insert(0, new { context = "merge-rule-sweep", state = MarkerState, description = Marker,
+                    rows.Insert(0, new { context = MarkerContext, state = MarkerState, description = Marker,
                         created_at = At?.ToString("O"), creator = new { login = Creator } });
                     for (var i = 1; i < OldMarkerStatuses + MarkerPosts; i++) rows.Add(rows[0]);
                 }
@@ -254,15 +255,18 @@ public partial class MergeRuleTests
     }
 
     [Theory]
-    [InlineData(999, "success", true)]
-    [InlineData(1000, "pending", true)]
-    [InlineData(1000, "success", false)]
-    public void Sweep_checkpoint_budget_retains_pending_without_appending_completions(int used, string state, bool invalidates)
+    [InlineData(999, "success", true, false)]
+    [InlineData(1000, "pending", true, false)]
+    [InlineData(1000, "success", false, false)]
+    [InlineData(999, "success", true, true)]
+    [InlineData(1000, "pending", true, true)]
+    public void Sweep_checkpoint_budget_retains_pending_without_appending_completions(int used, string state, bool invalidates, bool uppercase)
     {
         var github = new SweepGitHub();
         Assert.Equal(0, JudgeSweep(github).Code);
         github.OldMarkerStatuses = used - github.MarkerPosts;
         github.MarkerState = state;
+        if (uppercase) github.MarkerContext = "MERGE-RULE-SWEEP";
         var posts = github.MarkerPosts;
         var result = JudgeSweep(github, ["--all", "--coalesce", "--force-sweep"]);
         Assert.Equal(invalidates ? 0 : 1, result.Code);
