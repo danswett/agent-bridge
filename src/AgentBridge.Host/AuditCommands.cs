@@ -91,7 +91,7 @@ public static class AuditCommands
                         if (jsonReader.Read() || jsonReader.BytesConsumed != bytes.Length) { throw new JsonException(); }
                         var row = Read(doc.RootElement);
                         if (row is null) { continue; }
-                        if (row.Gate is not null && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
+                        if ((row.Gate is not null || row.Action == FleetEndBatch.Op) && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
                         if (row.PreviousTailIncomplete) { error.WriteLine("audit: recovered incomplete final record; report incomplete."); }
                         if (since is { } start && row.At < start
                             || options.TryGetValue("--action", out var action) && row.Action != action

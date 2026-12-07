@@ -110,8 +110,9 @@ public sealed class ScriptTaskMintTests : IDisposable
     public async Task Only_the_apps_press_may_bind_a_task_the_host_command_line_is_refused()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        await Assert.ThrowsAsync<ArgumentException>(() => Handler(CallerKind.HostCli)(new Channel(), "scripts.add",
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Handler(CallerKind.HostCli)(new Channel(), "scripts.add",
             JsonSerializer.SerializeToElement(new { name = "dispatcher", task = TaskPath, files = new[] { Extra }, shown = Shown })));
+        Assert.Contains("Slipgates app", refused.Message);
         Assert.Equal(0, credentials.Count);
     }
 
