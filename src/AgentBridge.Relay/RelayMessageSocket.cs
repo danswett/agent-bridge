@@ -51,20 +51,29 @@ public sealed class RelayMessageSocket : IAsyncDisposable
         catch (JsonException) { await RefuseAsync("bad-request", lifetime.Token); return; }
         var type = Text(message, "t");
         // Disabled messaging refuses before approval, so a pending approval cannot hang an unsupported put.
-        if (handlers is null) { await RefuseAsync("unsupported", lifetime.Token, message); return; }
+        if (handlers is null)
+        {
+            if (type == "message-put") { await PutRefusedAsync("unsupported", message, lifetime.Token); }
+            else { await RefuseAsync("unsupported", lifetime.Token, message); }
+            return;
+        }
         if (type == "message-put")
         {
             bool host;
             try { host = peer.Kind == "host" && await peer.ApprovedAsync(lifetime.Token).WaitAsync(lifetime.Token); }
             catch (Exception e) when (!lifetime.IsCancellationRequested &&
                 e is IOException or TimeoutException or OperationCanceledException)
-            { await RefuseAsync("unavailable", lifetime.Token, message); return; }
+            { await PutRefusedAsync("unavailable", message, lifetime.Token); return; }
             await peer.SendAsync(await ingress.HandleAsync(peer.Account, peer.Device, host, message, lifetime.Token),
                 lifetime.Token);
         }
         else if (type is "message-subscribe" or "message-ack") { await handlers.HandleAsync(message, lifetime.Token); }
         else { await RefuseAsync("unsupported", lifetime.Token, message); }
     }
+
+    // A parsed put refused here still leaves ingress's one typed record per put (#5641).
+    Task PutRefusedAsync(string code, JsonElement message, CancellationToken ct) =>
+        peer.SendAsync(ingress.Refuse(peer.Account, peer.Device, message, code), ct);
 
     // A parsed frame keeps its request and validated lowercase host, as ingress and the handlers do;
     // only a frame that never parsed is refused with empty correlation.

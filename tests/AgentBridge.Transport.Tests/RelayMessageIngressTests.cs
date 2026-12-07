@@ -342,7 +342,30 @@ public class RelayMessageIngressTests
         public void Record(RelayMessageAdmissionRecord record) { lock (Records) { Records.Add(record); } }
     }
 
-    static RelayMessageIngress Ingress(WebApplication app, Store store, Evidence evidence) =>
+    [Theory]
+    [InlineData(true, RelayMessageAdmissionReason.Unsupported)]
+    [InlineData(false, RelayMessageAdmissionReason.Unavailable)]
+    public async Task Message_socket_put_refused_before_admission_still_records_one_correlated_reason(
+        bool disabled, RelayMessageAdmissionReason reason)
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store, enabled: !disabled);
+        var custody = disabled ? null : store;
+        var sockets = new RelayMessageSockets(Ingress(app, custody, evidence), custody,
+            NullLoggerFactory.Instance, TimeProvider.System);
+        // Disabled messaging must not wait on approval; an enabled socket fails the approval check.
+        var peer = disabled ? new Peer(World.Id("H")) { Hold = new() } : new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = sockets.Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), RelayMessageAdmission.Key(reason), request);
+        var record = Assert.Single(evidence.Records);
+        Assert.Equal(("7", World.Id("H"), World.Id("T").ToLowerInvariant(), request),
+            (record.Account, record.SenderDevice, record.TargetHost, record.Request));
+        Reason(record, reason, RelayMessageAdmission.Key(reason), admitted: false);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
         new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence);
 
