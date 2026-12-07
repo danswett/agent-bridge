@@ -6,24 +6,29 @@ namespace AgentBridge.Quality;
 static class CiQueueCommand
 {
     const string Usage = """
-          ci-queue --snapshot FILE
-              Offline main queue p95 and PR Windows waits versus explicit hosted capacity.
+          ci-queue (--snapshot FILE | --repository OWNER/REPO --from TIME --until TIME
+                    [--capacity FILE])
+              Main queue p95 and PR Windows waits; collection is read-only, capacity explicit.
         """;
     sealed record Capacity(DateTimeOffset From, DateTimeOffset Until, bool? Idle);
-    sealed record Wait(long RunId, string Job, DateTimeOffset Created, DateTimeOffset Started)
+    sealed record Wait(long RunId, int? RunAttempt, string Job, DateTimeOffset Created, DateTimeOffset Started)
     {
         public double Minutes => (Started - Created).TotalMinutes;
     }
 
     [QualityCommand("ci-queue", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+        => Run(args, output);
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output,
+        Func<IReadOnlyList<string>, string>? read = null)
     {
-        if (args.Count != 2 || args[0] != "--snapshot" || string.IsNullOrWhiteSpace(args[1])
-            || args[1].StartsWith("--", StringComparison.Ordinal))
-            throw new ArgumentException("Expected ci-queue --snapshot FILE.");
         try
         {
-            using var document = JsonDocument.Parse(ReadSnapshot(args[1], "CI queue"),
+            var snapshot = args.Count == 2 && args[0] == "--snapshot"
+                && !string.IsNullOrWhiteSpace(args[1]) && !args[1].StartsWith("--", StringComparison.Ordinal)
+                ? ReadSnapshot(args[1], "CI queue") : CiQueueCollection.Read(args, read);
+            using var document = JsonDocument.Parse(snapshot,
                 new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
             var from = Clock(root, "from", true)!.Value;
@@ -91,7 +96,12 @@ static class CiQueueCommand
                         if (!names.Any(l => l.Equals("windows", StringComparison.OrdinalIgnoreCase)
                             || l.StartsWith("windows-", StringComparison.OrdinalIgnoreCase))) continue;
                         if (start is null || ready is null) unread = true;
-                        else waits.Add(new(number, name, ready.Value, start.Value));
+                        else
+                        {
+                            int? attempt = job.TryGetProperty("run_attempt", out _) ? Count(job, "run_attempt") : null;
+                            if (attempt == 0) throw new FormatException("run_attempt must be positive.");
+                            waits.Add(new(number, attempt, name, ready.Value, start.Value));
+                        }
                     }
                 }
                 if (!selected) continue;
@@ -119,9 +129,14 @@ static class CiQueueCommand
                 : prUnknown || longWaits.Any(w => w.Idle is null) ? null : false;
             output.WriteLine(JsonSerializer.Serialize(new
             {
-                from, until, measuredMainRuns = main.Count, mainQueueP95Minutes = p95,
+                from,
+                until,
+                measuredMainRuns = main.Count,
+                mainQueueP95Minutes = p95,
                 longestPrWindowsWaitMinutes = prs.Count == 0 ? (double?)null : prs.Max(w => w.Minutes),
-                mainQueueBreach = mainBreach, prIdleCapacityBreach = prBreach, unknown,
+                mainQueueBreach = mainBreach,
+                prIdleCapacityBreach = prBreach,
+                unknown,
                 prWindowsWaits = prs
             }, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
             return unknown.Count > 0 ? 2 : mainBreach == true || prBreach == true ? 1 : 0;
