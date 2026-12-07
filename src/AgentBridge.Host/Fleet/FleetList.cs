@@ -67,17 +67,19 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     readonly Func<string?>? currentAccount;
     readonly TimeProvider clock;
     readonly object accountGate;
+    internal RosterReadMetrics ReadMetrics { get; }
     long connectionEpoch;
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
 
     public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null,
-        Func<RosterVerifier?>? verifiedHealth = null)
+        Func<RosterVerifier?>? verifiedHealth = null, Action<string>? log = null)
     {
         signedRoster = verifiedRoster;
         healthRoster = verifiedHealth ?? verifiedRoster;
         this.currentAccount = currentAccount;
         clock = time ?? TimeProvider.System;
         this.accountGate = accountGate ?? new();
+        ReadMetrics = new(log ?? HostLog.Write);
     }
 
     // design/fleet-session-registry.md "Offline machines and the cache": a machine's last accepted
@@ -137,7 +139,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         lock (cache)
         {
             if (relay is { } previous) { previous.RegistryChanged -= Refresh; previous.PresenceChanged -= PresenceUpdated; }
-            cache.Clear(); removed.Clear(); previousRegistry = null; Volatile.Write(ref published, null); connectionEpoch++;
+            cache.Clear(); removed.Clear(); previousRegistry = null; publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
             Volatile.Write(ref relay, connection);
             if (connection is not null) { connection.RegistryChanged += Refresh; connection.PresenceChanged += PresenceUpdated; }
         }
@@ -148,8 +150,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
 
     public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
     {
-        var current = Volatile.Read(ref relay) ?? throw new InvalidOperationException("refused: this host isn't connected to the relay");
-        return await ReadConnectionAsync(current, ct);
+        return await ReadMeasuredAsync(Volatile.Read(ref relay), Volatile.Read(ref published), ct);
     }
 
     internal LiteFleetConnection? CaptureMessagingConnection()
@@ -160,12 +161,10 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             var epoch = connectionEpoch;
             var view = Volatile.Read(ref published);
             return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? [],
-                ct => ReadViewAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)),
-                (id, machine, ct) => ReadViewAsync(current, view, ct, id, machine));
+                ct => ReadMeasuredAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)),
+                (id, machine, ct) => ReadMeasuredAsync(current, view, ct, id, machine));
         }
     }
-
-    Task<FleetRosterSnapshot> ReadConnectionAsync(ILocalFleetRegistry current, CancellationToken ct) => ReadViewAsync(current, Volatile.Read(ref published), ct);
 
     // Known-only machines have no sessions; registry liveness and supplied metadata take precedence.
     // A machine outside `members` is skipped before its record is read.
