@@ -248,7 +248,7 @@ Until the owner approves this CHANGE and its enforcement is wired, existing
 confirmed-stop/grant and role-ID paths retain their current checks.
 
 **Eligibility precedes fencing:** require exact-process ended proof, or a handover
-authenticated by the current predecessor and bound to its seat/epoch, or an
+authenticated by the current predecessor and bound to its seat/epoch, or
 a separately recorded person-authenticated declaration of that exact predecessor
 as unavailable, made before the fence transaction.
 The last option supplies an independent disposition when the host cannot attest;
@@ -598,15 +598,23 @@ Depends: S6/S7, OPEN 3/4/6; composition via S16. Avoids: C2-C4 composition roots
 ### S9 - Per-seat successor CAS and fencing (350 WHOLE)
 Files: new L `FleetRoleSeatStore.cs`; new T(L) `FleetRoleSeatStoreTests.cs`;
 reuse R `RoleClaim.cs` types without changing its authority contract.
+The store owns typed ended/handover/unavailable eligibility and disposition
+records, their persistence, and person abort/recovery state transitions.
+Verify authenticated eligibility atomically BEFORE reserving/fencing the old epoch;
+neither a caller-supplied assertion nor an ingress/Host check substitutes.
 Tests first: competing successors yield one pending holder; exact predecessor/
 epoch required; old authority fenced before activation; two same-class seats
 independent; crash/uncertain registration keeps reservation occupied.
+Add no-proof/healthy-holder/self-declared unavailable refusal; authenticated
+handover/ended/person declaration; person-only abort/recovery preserving all
+unknown work and the old fence. Recovery cannot bypass eligibility or drain.
 Depends: S2, OPEN 2/3/6. Avoids: C2/C3 provenance, no timeout succession.
 This store-only seam launches nothing and needs no hourly spend service.
 S4b consumes its verified seat state via S9b; S10 still needs charged launch gates.
 Use a dedicated seat namespace outside generic account records; typed seat CAS
 cannot be bypassed by a generic person record write.
-Store-only seam: host-requested successor CAS remains unavailable until S9b.
+Store-only seam: host-requested successor CAS remains unavailable until S9b's
+handler and S9p's complete mutation-route integration.
 
 ### S9b - Authenticated host seat-CAS relay ingress (340 WHOLE)
 Files: L `RelayApp.cs`, `RelayHub.cs`; new L `FleetRoleSeatIngress.cs`;
@@ -616,22 +624,35 @@ pending/revoked hosts, stale epoch and OFF refused; competing requests reserve
 once; replay/uncertain response cannot appoint another holder.
 Add authenticated same-account host current-seat/epoch reads, stale/unavailable
 read refusal and agent/host disposition-write refusal for S4b-r's authority source.
-Wire S9's store through the dedicated attested route, never generic records writes.
+Successor handler tests also refuse missing/forged eligibility before any seat
+mutation; ended/handover/person-disposition proof reaches S9's atomic check.
+Build the dedicated attested handler, never generic records writes.
+Only the authenticated read route is registered here. The successor mutation
+route stays UNREGISTERED, not merely policy OFF, until S9p wires the complete
+store/eligibility/disposition checks; no relay deploy can expose a partial fence.
 Depends: S9/S7/S2b, OPEN 2/3/6, C7 custody release. S9's pure store does not
 depend on this ingress; successor effects remain unwired until S16a.
 
 ### S9p - Person succession disposition and recovery (340 WHOLE, proposed)
 Required for OPEN 2's recommended unavailable/abort/recovery path, not yet assigned.
 Files: new L `FleetRoleSeatDispositionIngress.cs`; L `RelayApp.cs`, `RelayHub.cs`;
+L `FleetRoleSeatStore.cs` for authenticated disposition persistence/integration;
 new H `FleetRoleSeatPersonCommands.cs`; H `Program.cs`;
 new T(L) `FleetRoleSeatDispositionIngressTests.cs`;
 new T(H) `FleetRoleSeatPersonCommandsTests.cs`.
-Person-facing surface: separately wired person-only host CLI unavailable/abort/
-recover commands, using existing enrolled person-device authentication; no new key.
+Person-facing surface: person-only host CLI unavailable/abort/recover commands,
+run by the person outside an agent session. The CLI prepares the exact request;
+an enrolled person device approves/signs it through the supported person-auth route,
+not the host key or ancestry guard alone. OPEN 6 must bind that signer/approval
+transport; if unavailable, keep the CLI unavailable rather than invent approval.
+No new key. S9's store owns the records/transitions; this slice integrates them.
 Tests first: agent ancestry, host-only signature, foreign/revoked person or mismatched
 predecessor/seat/epoch refused; person declaration precedes fence and is audited;
 abort preserves old fence/unknown work; recovery cannot reopen old epoch or skip drain.
 Typed account route cannot be bypassed by generic records writes or host seat CAS.
+Wire S9b's successor mutation route only with S9's atomic eligibility proof and
+these complete disposition checks. Missing records/proofs refuse before mutation;
+default-off policy and S16b's full enablement gate still apply after registration.
 Depends: S9b, approved OPEN 2, OPEN 3/6, C4/C7 custody release. No agent command or
 successor effect enabled. Remeasure; split ingress/CLI into separately assigned,
 disabled slices if needed. S12/S13 policy views are not a substitute for this route.
@@ -732,7 +753,7 @@ person-only boundaries (negative cases throughout). Scaling also requires OPEN 7
 first-holder admission/provenance wired and verified at S14/S16a, not just empty
 seats. All OPEN rulings, custody releases and cross-project/Fleet prerequisites
 must be resolved and recorded.
-Host policy reads and successor CAS require S2b/S9b's implemented authenticated
+Host policy reads and successor CAS require S2b/S9b/S9p's implemented authenticated
 relay routes, not only OPEN 6's wire decision. Before `Fixes`, verify S16b updates
 both canonical designs and `docs\owner-decisions.md` with all three amendments.
 If OPEN 1 selects the shared budget, require implemented S4b-r account spend
