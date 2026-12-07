@@ -20,11 +20,15 @@ public sealed class TypedDeliveryContractTests
     // the agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only
     // the floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a
     // (#5977); Claude/Codex handoffs with no resume of their own park typed-unconfirmed since item 3.
+    // Claude/Codex EnterSwallowed went back to Red when #5993's fenced handoff Enter and #5995's typed-unconfirmed park met
+    // on main: the agent records the send, yet the lane stays parked and the receipt Unconfirmed. The real fix
+    // (https://github.com/danswett/agent-bridge/issues/4791) resolves a recorded fenced-Enter send Delivered and unparks.
     static readonly (AgentKind, ComposerFault)[] Red =
     [
         (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
         (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
-        (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
+        (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
+        (AgentKind.Codex, ComposerFault.EnterSwallowed),
     ];
 
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
