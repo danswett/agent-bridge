@@ -195,6 +195,7 @@ public partial class AgentLiteSenderTests
         var result = await r.Send();
         Assert.Equal(LiteKind.Refused, result.Kind);
         Assert.Equal(LiteReceiver.Malformed, result.Code);
+        Assert.False(result.NothingSent);
         Assert.Null(r.Deliver.Envelope);
     }
 
@@ -372,6 +373,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(LiteKind.Refused, o.Kind);
         Assert.Contains(Other, o.Code);
         Assert.Contains("nothing was queued", o.Code);
+        Assert.True(o.NothingSent);
         Assert.Equal(0, r.Link.Opened);
     }
 
