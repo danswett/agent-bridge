@@ -1045,6 +1045,15 @@ it computed and refuses everything else until it can; unreadable is not absence.
 The other direction exists for a phone. The desktop app shows **"Add a phone"** with a QR code,
 the phone scans it (§4.3), and the person confirms on both.
 
+The source-only Windows approver view model escapes hidden characters, line breaks and tabs
+in the claimed name. It validates initial and edited names alike: an invalid Unicode,
+hidden/control-containing, empty or overlong name is not signed. Rather than silently
+renaming the device, it requires the person to supply a valid name. This is a conservative
+subset of the signing-name rules in §3.2; no screen or signing adapter is wired here.
+Code-2 bindings are notified when the code is revealed or an observed expiry hides it.
+Ended, locked and approved attempts stay terminal; a signing callback cannot reenter
+approval, and an exception still propagates while releasing the in-flight guard.
+
 ### 4.2 The code exchange
 
 It runs over a Noise `XX` channel between the approver A and the pending device N, which A

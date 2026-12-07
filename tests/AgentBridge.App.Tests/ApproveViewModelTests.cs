@@ -19,13 +19,14 @@ public sealed class ApproveViewModelTests
         public readonly ApproveViewModel Approve;
         public readonly List<ApprovalRequest> Signed = [];
         public bool SignResult = true;
+        public Action? OnSign;
 
-        public Setup(string presence = Presence.Key, ExchangePair? pair = null, string id = "3f9a2c71b0de4a5f0123456789abcdef")
+        public Setup(string presence = Presence.Key, ExchangePair? pair = null, string id = "3f9a2c71b0de4a5f0123456789abcdef", string name = "Kitchen laptop")
         {
             Pair = pair ?? new ExchangePair();
             Proof = new Spy(presence);
-            Approve = new ApproveViewModel(Pair.Approver, new PendingDevice("Kitchen laptop", "app", "windows", id, Pair.Time.Now.AddMinutes(-2)), Proof,
-                r => { Signed.Add(r); return SignResult; }, Pair.Time);
+            Approve = new ApproveViewModel(Pair.Approver, new PendingDevice(name, "app", "windows", id, Pair.Time.Now.AddMinutes(-2)), Proof,
+                r => { Signed.Add(r); OnSign?.Invoke(); return SignResult; }, Pair.Time);
             Pair.Exchange();
         }
     }
@@ -143,5 +144,93 @@ public sealed class ApproveViewModelTests
         Assert.Equal((ApproveState.ReadyToApprove, EnrollmentTexts.Generic), (s.Approve.State, s.Approve.StatusText));
         s.SignResult = true;
         Assert.Equal(ApproveResult.Approved, s.Approve.Approve());
+    }
+
+    [Fact]
+    public void An_invalid_initial_name_cannot_be_signed_until_the_person_supplies_a_valid_name()
+    {
+        foreach (var name in new[] { "bad\nname", "bad\u202Ename", "\uD800", new string('x', 65), "   " })
+        {
+            var s = new Setup(name: name);
+            Assert.Empty(s.Approve.Name);
+            Assert.Equal(EnrollmentTexts.Generic, s.Approve.StatusText);
+            s.Approve.EnterCode1(s.Pair.Join.Code1);
+            s.Approve.OnJoinerOk();
+            Assert.Equal(ApproveResult.Failed, s.Approve.Approve());
+            Assert.Empty(s.Signed);
+            Assert.True(s.Approve.SetName("My phone"));
+            Assert.Equal(ApproveResult.Approved, s.Approve.Approve());
+            Assert.Equal("My phone", Assert.Single(s.Signed).Name);
+        }
+    }
+
+    [Fact]
+    public void Edited_names_reject_hidden_or_invalid_Unicode_and_count_supplementary_scalars_once()
+    {
+        var s = new Setup();
+        foreach (var name in new[] { "bad\u202Ename", "bad\u200Bname", "\uD800", "\uDC00", "\u0301name" })
+        {
+            Assert.False(s.Approve.SetName(name));
+            Assert.Equal("Kitchen laptop", s.Approve.Name);
+        }
+        var name64 = string.Concat(Enumerable.Repeat("\U0001F600", 63)) + "e\u0301";
+        Assert.False(s.Approve.SetName(name64));
+        Assert.True(s.Approve.SetName(string.Concat(Enumerable.Repeat("\U0001F600", 64))));
+        Assert.True(s.Approve.SetName("  Cafe\u0301  "));
+        Assert.Equal("Cafe\u0301", s.Approve.Name);
+    }
+
+    [Fact]
+    public void The_banner_reveals_untrusted_hidden_characters_and_line_breaks_instead_of_rendering_them()
+    {
+        var s = new Setup(name: "bad\u202E\n\t\uD800name");
+        Assert.Contains(@"bad\u202E\u000A\u0009\uD800name", s.Approve.Banner);
+    }
+
+    [Fact]
+    public void Code_2_notifies_bindings_when_it_appears_and_when_an_observed_expiry_hides_it()
+    {
+        var s = new Setup();
+        var values = new List<string?>();
+        s.Approve.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(ApproveViewModel.Code2)) { values.Add(s.Approve.Code2); } };
+        s.Approve.EnterCode1(s.Pair.Join.Code1);
+        Assert.Equal(s.Approve.Code2, Assert.Single(values));
+        s.Approve.OnJoinerOk();
+        s.Pair.Time.Now += TimeSpan.FromMinutes(5);
+        Assert.Equal(ApproveResult.Failed, s.Approve.Approve());
+        Assert.Equal(ApproveState.Ended, s.Approve.State);
+        Assert.Equal(2, values.Count);
+        Assert.Null(values[1]);
+    }
+
+    [Fact]
+    public void No_presence_does_not_overwrite_an_ended_or_locked_attempt()
+    {
+        var s = new Setup(Presence.None);
+        for (var i = 0; i < 3; i++) { s.Approve.EnterCode1(s.Pair.WrongCode); }
+        Assert.Equal(ApproveResult.NotReady, s.Approve.Approve());
+        Assert.Equal((ApproveState.Ended, EnrollmentTexts.Ended), (s.Approve.State, s.Approve.StatusText));
+        var locked = new Setup(Presence.None, new ExchangePair(lockA: s.Pair.LockA));
+        Assert.Equal(CodeResult.Locked, locked.Approve.EnterCode1(locked.Pair.Join.Code1));
+        Assert.Equal(ApproveResult.NotReady, locked.Approve.Approve());
+        Assert.Equal((ApproveState.Locked, EnrollmentTexts.Locked), (locked.Approve.State, locked.Approve.StatusText));
+        Assert.Empty(s.Signed);
+        Assert.Empty(locked.Signed);
+    }
+
+    [Fact]
+    public void Signing_cannot_reenter_approval_and_a_thrown_callback_does_not_latch_the_guard()
+    {
+        var s = new Setup();
+        s.Approve.EnterCode1(s.Pair.Join.Code1);
+        s.Approve.OnJoinerOk();
+        var nested = ApproveResult.Failed;
+        s.OnSign = () => { s.OnSign = null; nested = s.Approve.Approve(); throw new InvalidOperationException("sign failed"); };
+        Assert.Throws<InvalidOperationException>(() => s.Approve.Approve());
+        Assert.Equal(ApproveResult.NotReady, nested);
+        Assert.Single(s.Signed);
+        Assert.Equal(ApproveResult.Approved, s.Approve.Approve());
+        Assert.Equal(2, s.Signed.Count);
+        Assert.Equal(ApproveResult.NotReady, s.Approve.Approve());
     }
 }
