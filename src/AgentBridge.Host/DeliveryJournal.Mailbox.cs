@@ -7,12 +7,15 @@ namespace AgentBridge.Host;
 // (null) on every typed record, so historical MACs are unchanged. StartedAt is exact UTC ticks.
 public sealed record MailboxFields(string Route, long? M = null, string? Class = null, string? SenderId = null,
     string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null,
-    int? Tag = null, long? First = null, long? Position = null, int[]? Ends = null, int? Part = null, int? End = null);
+    int? Tag = null, long? First = null, long? Position = null, string? Page = null, int[]? Ends = null, int? Part = null,
+    int? End = null);
 
 // Ends: a durable `parts` record fixed this message's split as UTF-16 end offsets of its prepared body (design
 // section 3), so it is mid-parts until read; ReadParts counts the parts whose page committed (`read-part`).
+// Page: the committed page that read it or reported its expiry (MailboxReader's evidence), so pages survive a restart;
+// Order: when that was applied, in journal order, the same live and on replay.
 internal sealed record MailboxEntry(DeliveryJournalRecord Accepted, string State = "mailboxed", string? Reason = null,
-    DateTimeOffset? Closed = null, int[]? Ends = null, int ReadParts = 0)
+    DateTimeOffset? Closed = null, int[]? Ends = null, int ReadParts = 0, string? Page = null, long Order = 0)
 {
     public bool Parts => Ends is not null;
     public Guid Id => Guid.Parse(Accepted.Header.Id);
@@ -21,7 +24,8 @@ internal sealed record MailboxEntry(DeliveryJournalRecord Accepted, string State
     public long Size => Accepted.Mailbox!.Size!.Value;
 }
 
-internal sealed record MailboxChange(Guid Id, string State, string? Reason = null, int[]? Ends = null, int? Part = null, int? End = null);
+internal sealed record MailboxChange(Guid Id, string State, string? Reason = null, string? Page = null, int[]? Ends = null,
+    int? Part = null, int? End = null);
 
 // The journal stays the only authority for mailbox state: bodies stay in DeliveryQueueStore,
 // and the index is a cache rebuilt from these records.
@@ -33,6 +37,7 @@ public sealed partial class DeliveryJournal
     // UUIDs named by damaged mailbox history: never read as absent, so never re-admitted, typed or moved on.
     readonly HashSet<string> held = new(StringComparer.Ordinal);
     int mailboxRejected;
+    long mailboxOrder;
     // A rejected record's UUID is unauthenticated, so the UUID it replaced is unknown: after replay any
     // rejection refuses every new mailbox or typed route and holds every unread entry.
     bool mailboxDamaged;
@@ -80,7 +85,8 @@ public sealed partial class DeliveryJournal
         {
             var batch = Guid.NewGuid().ToString("D");
             var members = changes.Select(c => mailbox.TryGetValue(c.Id.ToString("D"), out var e) && e.Accepted.Session == session
-                ? Sealed(session, e.Accepted.Header, c.State, "", new("mailbox", Batch: batch, Ends: c.Ends, Part: c.Part, End: c.End), c.Reason) : null).ToArray();
+                ? Sealed(session, e.Accepted.Header, c.State, "",
+                    new("mailbox", Batch: batch, Page: c.Page, Ends: c.Ends, Part: c.Part, End: c.End), c.Reason) : null).ToArray();
             if (Uncertain || members.Length == 0 || members.Any(r => r is null) || !Valid(members!))
             { throw new InvalidOperationException("Mailbox transition lacks durable evidence."); }
             AppendBatch(session, batch, members!);
@@ -143,6 +149,11 @@ public sealed partial class DeliveryJournal
 
     internal bool MailboxOwns(Guid id) { lock (gate) { return Migrated(id.ToString("D")); } }
 
+    // A read page's evidence, keyed and domain-separated as Binding is: page text holds bodies, so an unkeyed digest
+    // in the journal would let a journal copy confirm guesses of short bodies.
+    internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
+        StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
+
     bool Mailed(string id) => mailboxDamaged || mailbox.ContainsKey(Canon(id)) || held.Contains(Canon(id));
 
     // Damage may change only a UUID's casing; quarantine keys on the canonical form.
@@ -176,6 +187,12 @@ public sealed partial class DeliveryJournal
                 r.Mailbox is { M: > 0 and var m, Class: "owner" or "system" or "agent", Size: >= 0 } &&
                 m > mailboxSeq.GetValueOrDefault(r.Session) && r.Header.Seq == "m" + m;
         }
+        // `reported`: a committed page showed this TTL expiry in its summary, once; the entry stays dropped.
+        if (r.State == "reported")
+        {
+            return mailbox.TryGetValue(r.Header.Id, out var d) && d.Accepted.Session == r.Session &&
+                d is { State: "dropped", Reason: "ttl", Page: null } && r.Reason is null && r.Mailbox?.Page is not null;
+        }
         // Read and dropped are terminal; parts is not, and is fixed once: ascending positive UTF-16 ends. Each read-part
         // names the next part, never the last, and its end; read comes only with the last part. Owner words never take
         // the TTL drop, and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
@@ -197,7 +214,8 @@ public sealed partial class DeliveryJournal
         }
         else if (r.State == "parts") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Ends = r.Mailbox!.Ends }; }
         else if (r.State == "read-part") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { ReadParts = r.Mailbox!.Part!.Value }; }
-        else { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt }; }
+        else if (r.State == "reported") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Page = r.Mailbox!.Page, Order = ++mailboxOrder }; }
+        else { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt, Page = r.Mailbox!.Page, Order = ++mailboxOrder }; }
     }
 
     DateTimeOffset Now() => DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds());
