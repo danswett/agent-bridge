@@ -405,10 +405,10 @@ an unrelated measurement, event timestamp, receipt or completion binding.
 
 | Watcher: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
 |---|---|---|---|
-| `name`, `nameSource`, `displayRole`, `launch`, `roleId`, `roleBinding` | H committed metadata/provenance; R verifies bindings | V | Launch ledger, local claims/owner maps, name regex and registry-list error enrichment. |
+| `name`, `nameSource`, `displayRole`, `launch`, `roleId`, `roleBinding` | H name/display-role/launch/role-ID metadata; R canonical roleBinding | V | Launch ledger, local claims/owner maps, name regex and registry-list error enrichment. |
 | `model`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `wait`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse` | H structured events/health counters | E | Registry/session health and Keeper transcript-size reads; no consumer transcript parsing. |
 | `owner`, `pr`, `finished`, `completion`, `delivery`, `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified` | H verified work/provider and delivery adapters; R receipt index | E | Quality/verdict files, PR-body owner inference and delivery logs; exact activation/request/head correlation still required. |
-| `assignment`, `statusRef`, `custody` | H committed work/custody adapters | V | Launch/status/claim files; repo-qualified assignment and opaque artifact references replace local joins. |
+| `assignment`, `statusRef`, `custody` | H committed work/custody adapters | V; assignment.pr.state E | Launch/status/claim files; repo-qualified assignment and opaque artifact references replace local joins. |
 | `git` | H background worktree/provider observer | S | Consumer git/status/containment reads; must match assignment/completion head. |
 | `ended` | H process/end observer; R tombstone retention | E live; T ended | Registry disappearance/launch claims cannot prove an execution ended. |
 | `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding`, `C.roleClass`, `C.subject`, `C.roleId`, `C.state`, `C.revision`, `C.expiresAt` | R committed seat/custody authority | V | Private role-holder/subject maps; no title-derived routing or grant inheritance. |
@@ -420,7 +420,7 @@ an unrelated measurement, event timestamp, receipt or completion binding.
 | `displayRole`, `sessionRole`, `sessionRoleTrust`, `lifecycle`, `custody`, `M.protection` | H approved launch/custody/settings; R verifies role trust | V | Lead-name regex, launch ledger and local protection settings; unknown keeps the session. |
 | `attention`, `openAsks`, `unsentLength`, `background` | H prompt/composer/unaged-work observations | E for attention/asks; S for composer/background | Native stop-safety/session reads; a trimmed background count cannot prove quiescence. |
 | `owner`, `pr`, `finished`, `completion`, `stopIntent` | H verified work/completion and durable stop adapters | E | Quality/PR-body completion guesses and prior-attempt/reservation files; known none must be explicit. |
-| `assignment`, `launch` | H committed work/launch provenance | V | Local launch/result joins; preserve request, revision and execution correlation. |
+| `assignment`, `launch` | H committed work/launch provenance | V; assignment.pr.state E | Local launch/result joins; preserve request, revision and execution correlation. |
 | `git` | H background worktree/provider observer | S | Per-candidate git reads; no dirty/unpublished/unknown head qualifies. |
 | `ended` | H process/end observer; R tombstone retention | E live; T ended | HA status/registry disappearance cannot confirm an exact execution ended. |
 | `name`, `nameSource`, `roleId`, `roleBinding`, `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding` | H name producer; R verified seat binding | V | Name/seat resolution, when requested, must resolve before the end command and cannot grant stop authority. |
@@ -430,7 +430,7 @@ an unrelated measurement, event timestamp, receipt or completion binding.
 | All End rows | Same owners as End | Same per-field bounds | Native `ISessionSource`/stop-safety snapshot, settings, git and durable intent reads remain unmigrated. |
 | `lastActivityAt`, `lastReplyAt`, `lastProgressAt`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse`, `wait` | H structured progress/health producer | E | Session-directory/transcript-size/progress inspection; no mtime or byte-to-token inference. |
 | `lastTool`, `turn` | H structured tool/turn events | S | Native activity/session observations; missing tool timing is unknown. |
-| `assignment`, `launch`, `roleId`, `roleBinding` | H committed work/lead provenance; R verified binding | V | Local owner/lead/fallback maps; escalate only to the exact verified lead execution. |
+| `assignment`, `launch`, `roleId`, `roleBinding` | H committed work/lead/role-ID provenance; R canonical roleBinding | V; assignment.pr.state E | Local owner/lead/fallback maps; escalate only to the exact verified lead execution. |
 
 | Send: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
 |---|---|---|---|
@@ -441,6 +441,7 @@ an unrelated measurement, event timestamp, receipt or completion binding.
 | `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `predecessor`, `successor`, `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding`, `C.roleClass`, `C.subject`, `C.roleId`, `C.state`, `C.revision`, `C.expiresAt` | H metadata; R canonical continuation/seat/custody | V | Name/role maps and pump `node_roster`; prospective routing only, descriptive discovery is not holder selection. |
 | `S.load` | R complete custody index plus H delivery summary | E | Private load/holder maps; incomplete or unauthorized comparisons HOLD. |
 | `M.connectivity` | R transport presence plus H heartbeat | E | Per-machine status probes; offline/stale never qualifies delivery. |
+| `ended` | H end observer; R tombstone retention | E live; T ended | Missing discovery cannot exclude a holder as ended; routing needs the exact unexpired tombstone. |
 
 | App: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
 |---|---|---|---|
