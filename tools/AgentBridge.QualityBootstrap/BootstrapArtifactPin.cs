@@ -7,11 +7,15 @@ public sealed record BootstrapArtifactPin(string Commit, string Sha256)
 {
     public static BootstrapArtifactPin Load(string path)
     {
-        try { return Parse(File.ReadAllText(path)); }
+        string json;
+        try { json = File.ReadAllText(path); }
         catch (FileNotFoundException) { throw new BootstrapRefusal("pin-missing"); }
         catch (DirectoryNotFoundException) { throw new BootstrapRefusal("pin-missing"); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        // Invalid path strings (empty, embedded NUL, unsupported format) are input refusals too.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
         { throw new BootstrapRefusal("io"); }
+        return Parse(json);
     }
 
     public static BootstrapArtifactPin Parse(string json)

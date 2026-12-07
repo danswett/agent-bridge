@@ -95,4 +95,10 @@ public class BootstrapArtifactPinTests
         try { Assert.Equal("io", Assert.Throws<BootstrapRefusal>(() => BootstrapArtifactPin.Load(folder)).Cause); }
         finally { Directory.Delete(folder); }
     }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("pin\0.json")]
+    public void Invalid_pin_paths_are_explicit_io_refusals(string path) =>
+        Assert.Equal("io", Assert.Throws<BootstrapRefusal>(() => BootstrapArtifactPin.Load(path)).Cause);
 }
