@@ -47,7 +47,10 @@ Host implementation, November 16, 2026 (Pacific), #2518 / S-N2a:
 `FleetPublisher` uses only discovery's `ISessionSource.ProcessOf` binding for optional
 `startedAt`, floors to UTC whole seconds and omits unknown starts. A host restart
 re-observes the still-live process; a replacement process supplies its own start.
-The completed signed record is byte-fitted within 16 KiB, retaining recent state
+The publisher fits entries before signing, reserving 105 bytes for the P-256
+signature field (at most 96 base64url characters plus 9 JSON bytes). It signs the
+final bounded record once and checks its serialized size against the connection's
+negotiated record budget (16 KiB for a legacy relay), retaining recent state
 changes and marking omissions with `truncated`/`total`. S-N2b's strict relay
 allow-list/total semantics and S-N2c's vectors must precede deployment of this
 publisher. This slice changes neither verification nor selection.
