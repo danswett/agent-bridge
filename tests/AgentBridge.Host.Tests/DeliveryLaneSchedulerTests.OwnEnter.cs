@@ -11,6 +11,8 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("own"), InlineData("foreign"), InlineData("recorded"), InlineData("late"), InlineData("revoked"), InlineData("advanced")]
     [InlineData("newline"), InlineData("split"), InlineData("leading"), InlineData("wrapped"), InlineData("between"), InlineData("busy-truncated"), InlineData("confirm-truncated")]
     [InlineData("confirm-restored"), InlineData("late-truncated")]
+    // #5993: changed while the worker starts and attaches, after Proceed and before the Enter.
+    [InlineData("attach-revoked"), InlineData("attach-recorded"), InlineData("attach-uncertain")]
     public async Task Unrecorded_whole_handoff_gets_one_fenced_Enter_only_on_its_own_text_and_never_after_a_record(string mode)
     {
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -71,6 +73,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "advanced") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
         if (mode == "late") console.BeforeInject = () => { Fixture.Append(events, Copilot.User(typed, 5)); console.BeforeInject = null; };
         if (mode == "revoked") current = false;
+        var exited = new TaskCompletionSource();
+        console.Attached = mode switch
+        {
+            "attach-revoked" => () => current = false,
+            "attach-recorded" => () => Fixture.Append(events, Copilot.User(typed, 5)),
+            "attach-uncertain" => () => gate.MarkWorkerUncertain(exited.Task),
+            _ => null,
+        };
         // Person edits the loose Holds forgives (a hard newline at a space or mid-word, a leading space) must not get the Enter.
         if (mode == "newline") console.Text = typed[..typed.IndexOf(' ')] + "\n" + typed[(typed.IndexOf(' ') + 1)..];
         if (mode == "split") console.Text = typed.Insert(2, "\n");
@@ -106,7 +116,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
         // Never a second Enter within the attempt, whatever the box still shows.
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(own ? 2 : 1, console.Submits);
-        current = true; console.Text = ""; await screens.RefreshAsync(id);
+        current = true; console.Text = ""; exited.SetResult(); await screens.RefreshAsync(id);
         Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal(own ? 2 : 1, console.Submits);
         Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(original, id, sender).State);
