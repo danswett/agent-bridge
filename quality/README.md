@@ -749,6 +749,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
      Quality's Dec 8 band decision changes config values only, not evaluator code.
+   - **Delivery outcome guard (#4791):** `outcome_guard` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read head that touches a guarded delivery file (lane scheduler, dispatch pump,
+     Lite lanes, replies, submit guard) unless it also changes a test under
+     `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
+     An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -933,6 +938,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      so an earlier success doesn't stand; a hold label, read with the open list, still fails it.
      When the open list itself stops partway, no head gets success from that run: a held pull
      request on it could be among the unread.
+   - When main's CI can't be read for a reason that passes on its own (a rate limit, primary,
+     secondary or GraphQL's, or a 5xx or timeout), a head keeps its earlier merge-rule verdict
+     from the workflow's poster instead of `error`, and an earlier success is held as `pending`,
+     which still blocks merging. A head with no earlier verdict, or any other read failure,
+     still gets `error`. The run still fails, so no generation is checkpointed.
    - Budget: `GITHUB_TOKEN` has 1,000 GraphQL points an hour for the repository. A run costs
      about one point per page of the open list (twenty-five to a page; a scoped run reads it light,
      a number and a head each, a hundred to a page) plus one per pull request that isn't already
@@ -1151,7 +1161,17 @@ filter language would misread, and every filter under 24,000 characters (Windows
 bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
-whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+whole process tree. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+**The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
+`TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
+even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
+the parser cannot read, also stays red, even beside a known flake. The `typed-delivery-contract` catalog suite
+names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
+in a workflow, or a `quality/` script or config file (never prose), holds a negated filter, a skip or a quarantine. Every negated test-name filter must
+resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails, as does negating one of its trait keys.
+A skipped guard cannot report itself, so `agent-bridge-quality check` (every PR) fails if the guard file is missing,
+loses the plain, uncommented `[Fact]` on `TypedDeliveryContractIsNeverSkipped`, or gains a Skip, a Trait, a runtime skip, a block comment, `#if` or using alias,
+or if a workflow or `quality/` negated test-name filter, literal or same-file variable, matches part of the guard's own name.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner

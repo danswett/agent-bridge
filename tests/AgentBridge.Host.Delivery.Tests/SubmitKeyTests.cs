@@ -29,6 +29,31 @@ public sealed class SubmitKeyTests
         Assert.Equal(legacySafe, passes.Invoke(null, [new List<string> { text }, '-', decoded.Row, decoded.Values]));
     }
 
+    // #5993: a plan with a Final check says "final" first and "end" last, and the worker reads to "end", not to the end of
+    // stdin, which stays open for its "go"; cut before "end" it is no plan. A plan without Final is read as before.
+    [Theory]
+    [InlineData(true, "", 1)]
+    [InlineData(true, "go\n", 1)]
+    [InlineData(true, null, -1)]
+    [InlineData(false, "", 1)]
+    public void Worker_reads_a_final_plan_to_its_end_line_and_leaves_the_answers_unread(bool final, string? after, int count)
+    {
+        var plan = new KeyPlan([new("", SubmitKey.Enter, 0, 0)]) { Final = final ? () => null : null };
+        var script = plan.ToWorkerScript();
+        Assert.Equal(final, script.Split('\n')[1] == "final" && script.EndsWith("end\n", StringComparison.Ordinal));
+        if (after is null) { script = script[..^"end\n".Length]; }
+        var worker = System.Reflection.Assembly.Load("agent-bridge-injector").GetType("AgentBridge.Injector.Program")!;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(script + after));
+        var sends = worker.GetMethod("Read", flags)!.Invoke(null, [input]) as System.Collections.IList;
+        Assert.Equal(count, sends?.Count ?? -1);
+        if (after == "go\n")
+        {
+            var commands = (StreamReader)worker.GetField("commands", flags)!.GetValue(null)!;
+            Assert.Equal("go", commands.ReadLine());
+        }
+    }
+
     [Theory]
     [InlineData(SubmitKey.Queue)]
     [InlineData(SubmitKey.Tab)]
