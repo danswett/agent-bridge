@@ -93,8 +93,8 @@ text defeats. A refused Enter parks the ring and keeps the session pending and v
 Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
-last key (the composer's word is not proof). Parking is computed whenever pending state is read; no
-timer wakes it. Typed work waiting behind it shows that reason, and a
+last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
+the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
@@ -152,7 +152,9 @@ Rules:
   it carries no message, and a read of an already-read range finds nothing unread.
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
-  read resets the backoff. Each goes through the same fences, with the updated range.
+  read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
+  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
+  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
 
@@ -367,6 +369,9 @@ included. It has no TTL or per-sender
 backlog merge yet: those are the separate "4791 backlog policy" follow-up named in PR #5527 and
 #3574 rules 1-2, a prerequisite for fallback-heavy fleets, not delivered by these leaves. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
+Damaged mailbox history refuses a new UUID with `mailboxUnavailable` and writes nothing, rather than
+choosing either route. A query or unchanged retry of an authentic accepted mail UUID whose outcome
+is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
 a proven reader and the mailbox is healthy, the host,

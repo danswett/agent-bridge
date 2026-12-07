@@ -89,8 +89,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if ((manual ?? served) is { } pages) { store.Expire(target.Session, pages, out var deferred); if (deferred) { return "expiry-deferred"; } }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
-            if (manual is null && rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
-                time.GetUtcNow() < Due(target.Session, rings, last)) { return "doorbell-waiting"; }
+            if (manual is null && Waiting(target.Session, rings, out _)) { return "doorbell-waiting"; }
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
@@ -174,6 +173,29 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     }
 
     static string? Text(string session, DoorbellRing r) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session));
+
+    // A settled, unanswered ring still inside its backoff. Under the session lock.
+    bool Waiting(string session, DoorbellRing[] rings, out DateTimeOffset due)
+    {
+        due = default;
+        return rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(session, last) && time.GetUtcNow() < (due = Due(session, rings, last));
+    }
+
+    // #5979 F4: when the pump must look again though no event will say so: a Submitted ring's proof window closing (it parks
+    // unless sighted), or unread mail's re-ring falling due. Null when no such time is owed.
+    internal DateTimeOffset? WakeAt(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            var rings = journal.Rings(session);
+            if (rings.FirstOrDefault(r => r.Pending) is { } ring)
+            {
+                return submitted.ContainsKey(ring.Id) && lastKey.GetValueOrDefault(ring.Id) is var key && key != DateTimeOffset.MaxValue &&
+                    key + SubmitProof > time.GetUtcNow() ? key + SubmitProof : null;
+            }
+            return journal.Mailbox(session).Any(e => e.State == "mailboxed") && Waiting(session, rings, out var due) ? due : null;
+        }
+    }
 
     // Answered: a read committed after the ring and nothing unread remains in or before its range.
     bool Answered(string session, DoorbellRing ring)

@@ -57,10 +57,18 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
+    // #5979 F4: owed mail waiting out its re-ring backoff is not pending work, so a wake then does not refresh the console;
+    // the pump's WakeAt timer returns when it is due.
     internal bool HasPending(string session)
     {
-        lock (sync) { return Head(session) is not null || parked.ContainsKey(session) || Mailbox?.Owed(session) is not null || RingParked(session) is not null; }
+        lock (sync)
+        {
+            return Head(session) is not null || parked.ContainsKey(session) ||
+                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null;
+        }
     }
+
+    internal DateTimeOffset? WakeAt(string session) => Mailbox?.WakeAt(session);
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.

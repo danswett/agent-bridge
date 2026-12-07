@@ -41,12 +41,13 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
     {
         lock (gate)
         {
             var id = item.Request.ToString("D");
-            if (held.Contains(id)) { return false; }
+            if (!evenHeld && held.Contains(id)) { return false; }
             if (!mailbox.TryGetValue(id, out var e)) { return mailboxDamaged || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
@@ -55,13 +56,12 @@ public sealed partial class DeliveryJournal
         }
     }
 
-    // A retry's body against its mailbox record; a held or unknown UUID never matches.
+    // A retry's body against its authentic mailbox record, held or not (#5979 F3); an unknown UUID never matches.
     internal bool MailboxBody(Guid request, string body)
     {
         lock (gate)
         {
-            var id = request.ToString("D");
-            return !held.Contains(id) && mailbox.TryGetValue(id, out var e) &&
+            return mailbox.TryGetValue(request.ToString("D"), out var e) &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, DeliveryEnvelope.NormalizeBody(body)).Body);
         }
     }

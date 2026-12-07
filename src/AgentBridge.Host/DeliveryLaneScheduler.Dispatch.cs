@@ -48,9 +48,12 @@ internal sealed partial class DeliveryLaneScheduler
             if (journal.MailboxOwns(request))
             {
                 return journal.MailboxBody(request, body) && (durable is null || durable.Request == request &&
-                    journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender))) == true) ? Query(request, target, sender)
+                    journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.");
             }
+            // #5979 F5: damaged history blocks every journal write, so a new offer is refused here, before any typed admission or refusal record.
+            if (journal.MailboxDamaged)
+            { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses new offers.", "mailboxUnavailable"); }
             var first = Invisible.First(DeliveryEnvelope.NormalizeBody(body));
             if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
             if (first is '/' or '!')
@@ -147,7 +150,12 @@ internal sealed partial class DeliveryLaneScheduler
             }
             var found = journal.Find(request);
             // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.
-            if (found is null && journal.MailboxOwns(request) && journal.MailboxOutcome(request, target, sender) is { } direct) { return Mailed(direct); }
+            // #5979 F3: an authentic acceptance whose outcome is held or unproven waits, never refuses.
+            if (found is null && journal.MailboxOwns(request))
+            {
+                if (journal.MailboxOutcome(request, target, sender) is { } direct) { return Mailed(direct); }
+                if (journal.MailboxAccepted(request, target, sender)) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
+            }
             if (found is not { } record || !SameSender(record, target, sender))
             { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
             // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
