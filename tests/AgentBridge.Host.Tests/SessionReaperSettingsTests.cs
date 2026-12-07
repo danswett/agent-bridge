@@ -54,4 +54,26 @@ public sealed class SessionReaperSettingsTests
         Assert.Equal([id], settings.Reaper.ProtectedIds);
         Assert.Equal(["fixture-keep"], settings.Reaper.ProtectedNames);
     }
+
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("""{"reaper":{"live":true}}""", false)]
+    [InlineData("""{"reaper":{"stalePolicy":false}}""", false)]
+    [InlineData("""{"reaper":{"stalePolicy":true}}""", true)]
+    public void Stale_planning_is_off_unless_explicitly_enabled(string json, bool expected)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(expected, SessionReaperSettings.Read(document.RootElement).StalePolicy);
+    }
+
+    [Theory]
+    [InlineData("\"true\"")]
+    [InlineData("1")]
+    [InlineData("null")]
+    public void A_non_boolean_stale_planning_setting_is_refused(string value)
+    {
+        using var document = JsonDocument.Parse("""{"reaper":{"stalePolicy":""" + value + "}}");
+        var error = Assert.Throws<JsonException>(() => SessionReaperSettings.Read(document.RootElement));
+        Assert.Equal("reaper.stalePolicy must be true or false", error.Message);
+    }
 }
