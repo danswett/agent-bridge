@@ -19,6 +19,11 @@ The Sessions header's New session action is a filled plus-only button at every w
 pointer. Its accessible name and tooltip remain "New session"; removing the visible
 label leaves room for the sort menu in the iPad's wide layout.
 
+Session list rows add a line for the host-reported queued count and oldest diagnostic age,
+using the same wording as the session header. Errored and lane-parked sessions have
+a badge; pending questions keep their existing status. Missing ages stay absent,
+and stale rows show connection state instead of live lane figures.
+
 It shows sessions, their activity and their pending questions, answers those questions
 (`session.answer`), replies to sessions (`session.reply`) with files and images
 (`attachment.*`), ends them (`session.stop`), starts and resumes them (`session.launch`),
@@ -82,6 +87,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/answer-service.js` | Sending answers, one outcome each: a fresh request UUID per answer, resent with the **same** request after a lost response or a reconnect; how far each has got where the machine says (`sessions.progress`: received, typed, queued) |
 | `js/ui/receipt.js` | The receipt of a reply or an answer (#600, #617): its words at each stage, the quiet window, the dwell, the stalls and what a screen reader hears. The timing is tested on a mocked clock in `test/unit/receipt.test.mjs` |
 | `js/ui/copy-feedback.js` | What a Copy button says after a press (#1279): "Copied" or "Couldn't copy" for the standard linger, then nothing; used by the ID row in Details. Tested in `test/unit/copy-feedback.test.mjs` and `test/details-copy.spec.mjs` |
+| `js/ui/history-view.js`, `app.css` | Scheduled and Notification prompts use a compact label/Show prompt header, with a two-line preview and full text collapsed by default. Every assistant reply stays visible at normal reading size under its own prompt, in turn order. Reply updates retain an unchanged history prompt's disclosure and keyboard focus; changed prompts start collapsed. Follows [Conversation](../docs/design/ui.md#64-conversation) and [Creative's prompt-only collapse rule](https://github.com/danswett/agent-bridge/issues/2144#issuecomment-6808616382), unchanged. Replay, keyboard and light/dark accessibility coverage lives in `test/history.spec.mjs`. |
 | `js/timing.js` | Timing marks for each answer and reply (#600), kept on this device only: tap, each send, each progress stage and the outcome as `performance` marks and measures, with the machine's own `timings` beside them |
 | `js/replies.js` | A reply checked before it goes: `checkReply` mirrors the C# `Replies.Check`, with its wording |
 | `js/reply-service.js` | Sending replies: `answer-service.js` with `session.reply`, one reply on its way per session, its files sent first |
