@@ -42,9 +42,8 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
-        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}"], app);
-        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\""), LaunchExitDiagnostics.PrivateOutput(spec));
-        Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.Equal(8, result!.Split("[redacted]").Length);
+        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}", "-c", "env.API_KEY=\"\\u007e\\u0060\\u007C\\U0000003f\\t\\\\\\u003b\"", "-c", "env={\"\\u0054OKEN\"=\"\\u003c\\u003e{}\"}"], app);
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\"\n~`|?\t\\;\n<>{}"), LaunchExitDiagnostics.PrivateOutput(spec)); Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.Equal(10, result!.Split("[redacted]").Length);
     }
     [Theory]
     [InlineData("http", "alice:orchard")]
@@ -111,7 +110,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("Bearer opaquevalue rejected by server", "alue", 7)]
     [InlineData("password: hunter2 failed to login", "hunter2", 10)]
     [InlineData("password:  hunter2 failed to login", "hunter2", 11)]
-    [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA=="), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "jaGFyZA==", 16), InlineData("basic cmFpbnk6b3JjaGFyZA==", "cmFpbnk6b3JjaGFyZA=="), InlineData("Basic QTpqamph rejected by server", "QTpqamph"), InlineData("Basic Ojpqamph rejected", "Ojpqamph")]
+    [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA=="), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "jaGFyZA==", 16), InlineData("basic cmFpbnk6b3JjaGFyZA==", "cmFpbnk6b3JjaGFyZA=="), InlineData("Basic QTpqamph rejected by server", "QTpqamph"), InlineData("Basic Ojpqamph rejected", "Ojpqamph"), InlineData("Basic YWJjOmQ= rejected by server", "YWJjOmQ"), InlineData("Basic dTpw rejected by server", "dTpw"), InlineData("Basic YTo= rejected", "YTo="), InlineData("Basic dTpw rejected by server", "Tpw", 7), InlineData("Basic  YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA==", 7)]
     [InlineData("abcdefghijklmnopqrst\nprivate-model", "private", 20, "private-model")]
     [InlineData("DB_PWD=orchard7 rejected by server", "orchard7", 10)]
     [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]

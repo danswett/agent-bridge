@@ -11,9 +11,10 @@ internal static partial class LaunchExitDiagnostics
         var credentials = (spec.Environment?.Where(e => Sensitive.IsMatch(e.Key)).Select(e => e.Value ?? "") ?? [])
             .Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? "")).Concat(spec.Arguments.Zip(spec.Arguments.Skip(1).Append("")).SelectMany(a => Assignments.Matches(a.First)
-            .Where(m => Sensitive.IsMatch(m.Groups[1].Value)).SelectMany(m => Regex.Replace(m.Groups[2].Value.Trim(), @"^(""""""|'''|""|')([\s\S]*)\1$", "$2") is var v ? new[] { v, Regex.Replace(v, @"\\([\\""])", "$1") } : []).Append(a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : "")));
+            .Where(m => Sensitive.IsMatch(Toml(m.Groups[1].Value))).SelectMany(m => Regex.Replace(m.Groups[2].Value.Trim(), @"^(""""""|'''|""|')([\s\S]*)\1$", "$2") is var v ? new[] { v, Toml(v) } : []).Append(a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : "")));
         return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
+    static string Toml(string v) => Controls().Replace(Regex.Replace(v, @"\\(?:[ \t]*\r?\n\s*|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", m => m.Groups[4].Success ? m.Groups[4].Value switch { "t" => "\t", "n" => "\n", "b" or "f" or "r" or "e" => "", var c => c } : m.Value[1] is 'u' or 'U' or 'x' ? Convert.ToInt64(m.Value[2..], 16) is var n && n <= 0x10FFFF && n is < 0xD800 or > 0xDFFF ? char.ConvertFromUtf32((int)n) : m.Value : ""), ""); // Decode TOML basic-string escapes, normalized like captured output.
     public static string? Describe((int? Code, string Output) exit, (string[] Words, string[] Values) privateOutput)
     {
         if (exit is { Code: null, Output.Length: 0 }) { return null; }
@@ -47,7 +48,7 @@ internal static partial class LaunchExitDiagnostics
     const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|access.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
         .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}"
-        + @"|e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:\u2028*\.(?:\u2028*[A-Za-z0-9_-]){3,}){2}|" + Wrapped("basic") + @"[ \t\u2028]+(?=(?:\u2028*[A-Za-z])*?\u2028*(?-i:[0-9+/=]|[a-z]\u2028*[A-Z])|(?-i:(?:(?:\u2028*[A-Za-z0-9+/]){4})*\u2028*(?:O\u2028*[g-v]|[A-Za-z0-9+/]\u2028*[DTjz]\u2028*[o-r])))(?:\u2028*[A-Za-z0-9+/]){8,}", Ignore);
+        + @"|e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:\u2028*\.(?:\u2028*[A-Za-z0-9_-]){3,}){2}|" + Wrapped("basic") + @"[ \t\u2028\u2029]+(?=(?:\u2028*[A-Za-z])*?\u2028*(?-i:[0-9+/=]|[a-z]\u2028*[A-Z])|(?-i:(?:(?:\u2028*[A-Za-z0-9+/]){4})*\u2028*(?:O\u2028*[g-v]|[A-Za-z0-9+/]\u2028*[DTjz]\u2028*[o-r])))(?:\u2028*[A-Za-z0-9+/]){3,}", Ignore);
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
