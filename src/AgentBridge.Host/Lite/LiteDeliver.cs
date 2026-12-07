@@ -216,7 +216,7 @@ public sealed class LiteDeliver(
                 store.Release(body.Request, peer);
                 return Refused(LiteCodes.QueueHeld);
             }
-            store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), process, peer);
+            store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), peer, process);
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }

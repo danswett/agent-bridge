@@ -99,9 +99,9 @@ public sealed class BusyQueueStore(TimeProvider time)
         lock (gate) { return Find(request, principal) is { } key ? records[key] : null; }
     }
 
-    public sealed record Holding(string Request, string? Transcript, long Offset, DateTimeOffset? ProcessStart = null, string? Principal = null);
+    public sealed record Holding(string Request, string? Transcript, long Offset, string? Principal = null, DateTimeOffset? ProcessStart = null);
     // Where a held send's transcript stands: the file and the offset it had when the send began, so a prompt Claude takes later can be found.
-    public void Track(string request, string? transcript, long offset, DateTimeOffset? processStart = null, string? principal = null)
+    public void Track(string request, string? transcript, long offset, string? principal = null, DateTimeOffset? processStart = null)
     {
         lock (gate) { if (Find(request, principal) is { } key) { tracked[key] = (transcript, offset, processStart); } }
     }
@@ -117,7 +117,7 @@ public sealed class BusyQueueStore(TimeProvider time)
         {
             if (!slots.TryGetValue(session, out var key) || !records.TryGetValue(key, out var held)) { return null; }
             tracked.TryGetValue(key, out var where);
-            return new Holding(held.Request, where.Transcript, where.Offset, where.ProcessStart, held.Principal);
+            return new Holding(held.Request, where.Transcript, where.Offset, held.Principal, where.ProcessStart);
         }
     }
 
