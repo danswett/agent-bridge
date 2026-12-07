@@ -22,6 +22,7 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Bound(request, Session, Process);
         var reopened = Open();
         Assert.Equal(fleet, reopened.IsFleetWorker(Session, Process));
+        Assert.Equal(fleet, reopened.IsAgentLaunched(Session, Process));
         Assert.False(reopened.IsFleetWorker(Guid.NewGuid().ToString(), Process));
         Assert.False(reopened.IsFleetWorker(Session, Process with { Id = 701 }));
         Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
@@ -83,10 +84,13 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(person, Session);
         store.Bound(person, Session, Process with { Id = 701 });
         Assert.False(Open().WasFleetLaunched(Session));
+        Assert.True(Open().HasFleetLaunchProvenance(Session));
         store.Preparing(Guid.NewGuid(), "");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
         File.WriteAllText(Path, "{ not json");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
     }
 
     [Fact]
@@ -107,6 +111,27 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(bare, second);
         store.Bound(bare, second, Process);
         Assert.Null(Open().RoleOf(second));
+    }
+
+    [Theory]
+    [InlineData("fleet", null, null)]
+    [InlineData(null, "quality-lead", null)]
+    [InlineData(null, null, "one-shot")]
+    [InlineData(null, null, null)]
+    public void Any_retained_fleet_marker_survives_an_ordinary_resume_for_route_refusal(string? grant, string? role, string? sessionRole)
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, grant, role, sessionRole: sessionRole);
+        store.Bound(first, Session, Process);
+        var resumed = Guid.NewGuid();
+        store.Preparing(resumed, Session);
+        store.Bound(resumed, Session, Process with { Id = 701 });
+
+        var reopened = Open();
+        Assert.False(reopened.WasFleetLaunched(Session));
+        Assert.Equal(grant is not null || role is not null || sessionRole is not null, reopened.HasFleetLaunchProvenance(Session));
+        Assert.False(reopened.HasFleetLaunchProvenance(Guid.NewGuid().ToString()));
     }
 
     [Fact]
@@ -165,7 +190,59 @@ public sealed class FleetProvenanceTests : IDisposable
     public void Missing_or_corrupt_launch_records_never_grant_fleet_authority()
     {
         Assert.False(Open().IsFleetWorker(Session, Process));
+        Assert.False(Open().IsAgentLaunched(Session, Process));
         File.WriteAllText(Path, "{");
         Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
+        Assert.Throws<InvalidOperationException>(() => Open().IsAgentLaunched(Session, Process));
+    }
+
+    [Fact]
+    public void Rebinding_preserves_both_person_launch_scope_and_an_unresolved_recovery_hold()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, "fleet", depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(Guid.NewGuid(), Session, "fleet", supersedes: true));
+        Assert.Contains("1 live", Open().ReserveFleet(Guid.NewGuid(), "next", null, new(10, 1), DateTimeOffset.UtcNow, _ => null));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void Agent_origin_survives_restart_independently_of_credential_depth(bool agentOrigin, int depth)
+    {
+        Assert.False(Open().AgentOriginKept(Session));
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, depth: depth, agentOrigin: agentOrigin);
+        Assert.False(Open().AgentOriginKept(Session));
+        store.Bound(request, Session, Process);
+        Assert.Equal(agentOrigin, Open().IsAgentLaunched(Session, Process));
+        Assert.Equal(agentOrigin, Open().AgentOriginKept(Session));
+        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        store.Preparing(Guid.NewGuid(), Session, depth: 1);
+        Assert.False(Open().AgentOriginKept(Session));
+    }
+
+    [Fact]
+    public void Rebinding_preserves_person_launch_scope_and_recovery_hold_for_non_fleet_agent_origin()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
     }
 }

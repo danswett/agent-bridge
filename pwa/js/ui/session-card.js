@@ -1,12 +1,12 @@
 // One session, twice: its row in the sessions list, and its view in the session pane
 // (docs/design/ui.md §1 principle 4, §6.1, §6.2, §6.4, §6.5; #179). Nothing expands in place:
-// the row is two lines, and choosing it shows the view beside the list on a desktop, or pushes
-// it on a phone.
+// the row has two lines plus a queued-work line when needed, and choosing it shows the view
+// beside the list on a desktop, or pushes it on a phone.
 //
-// The row: the status glyph (aligned to line 1), the title, and at most two facts: the status
-// words (or "Driven by an agent"), then the machine with several shown, or else the repository.
-// The age trails it, or the new-activity dot does. The model, SHA, counts and pid are never on
-// the row: they are in Details.
+// The row: the status glyph (aligned to line 1), the title, and the status words (or "Driven
+// by an agent"), lane badge and queued count/oldest age when reported, then the machine with
+// several shown, or else the repository. The activity age trails it, or the new-activity dot
+// does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
 // Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
@@ -29,7 +29,7 @@ import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
-import { ATTENTION_RULES, rowAt, sessionStatus, statusLabel } from '../status.js';
+import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
 import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderResolved } from './question-view.js';
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
@@ -37,6 +37,9 @@ import { answerability } from '../answers.js';
 import { escapedApprove } from '../escaped.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
+import { SessionWindow } from './session-window.js';
+import { SessionInbox, confirmInbox } from './inbox-view.js';
+import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
@@ -483,6 +486,8 @@ export class SessionCard {
   #replyDraft = { hostId: null, text: '' };
   #stop = null;
   #stopHost = null;
+  #window = null;
+  #inbox = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -570,13 +575,14 @@ export class SessionCard {
     e.rowTitle = h('span', { class: 'row-title' });
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
+    e.rowQueue = h('span', { class: 'row-queue', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
     // ("…AppWaiting on you"), which no name can contain (axe label-content-name-mismatch, #365).
     e.open = h('button', { type: 'button', class: 'row-main', id: this.ids.row, onclick: () => this.onSelect(this) },
       h('span', { class: 'row-glyph' }, e.rowGlyph), ' ',
-      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts), ' ',
+      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowQueue), ' ',
       e.rowAge);
     this.element = h('div', { class: 'session' }, e.open);
   }
@@ -743,8 +749,18 @@ export class SessionCard {
     e.facts = h('dl', { class: 'facts' });
     // End session lives in Details (ui.md §6.2), last and furthest from Send.
     e.stop = h('div', { class: 'stop-slot' });
+    this.#window = new SessionWindow({ machineName: this.machineName, show: () => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.window.show')) { throw new Error('the session window is no longer available'); }
+      return ctx.showWindow(this.#s.id);
+    } });
+    this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
+      return ctx.inbox(verb, this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#inbox.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -900,11 +916,18 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    if (this.#changed('row', [rw.text, rw.tone, rw.driven, rw.rule, s.driverPrincipal, where, s.repository, this.labelled ? this.machineName : null])) {
+    const queue = stale ? null : queueSummary(s);
+    const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
+    const badgeFirst = !stale && s.status === 'errored';
+    const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
+    if (this.#changed('row', [rw.text, rw.tone, rw.driven, rw.rule, laneBadge, queue, s.driverPrincipal, where, s.repository, this.labelled ? this.machineName : null])) {
       const status = drivenDrawn
         ? h('span', { class: 'row-status driver', dataset: { tone: 'agent' }, title: s.driverPrincipal ?? null }, 'Driven by an agent')
-        : h('span', { class: 'row-status', dataset: { tone: rw.tone } }, rw.facts[0]);
-      setFacts(e.rowFacts, [status, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+        : h('span', { class: `row-status${badgeFirst ? ' badge req' : ''}`, dataset: { tone: rw.tone } }, firstFact);
+      const badge = laneBadge && !badgeFirst ? h('span', { class: 'badge req' }, laneBadge) : null;
+      setFacts(e.rowFacts, [status, badge, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+      e.rowQueue.textContent = queue ?? '';
+      e.rowQueue.hidden = !queue;
     }
     // The row's name (ui.md §9.1 A1, #365) starts with the words it draws, in the order drawn:
     // its title, its second line's facts, then its age (#nameRow). What else §9.2's name holds
@@ -914,10 +937,11 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
+    const remaining = statusWithoutQueue(s, rw);
     this.#rowName = {
-      drawn: [title, drivenDrawn ? 'Driven by an agent' : aloud(rw.facts[0]), this.labelled && this.machineName ? this.machineName : where],
+      drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
       unsaid: [
-        drivenDrawn ? rw.spoken : rw.facts.slice(1).map(aloud).join(' \u00b7 '),
+        drivenDrawn || badgeFirst ? remaining.spoken : remaining.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
         this.labelled ? null : this.machineName,
       ],
@@ -1534,6 +1558,8 @@ export class SessionCard {
     this.#reply?.destroy();
     this.#reply = null;
     this.#stop?.destroy();
+    this.#window?.destroy();
+    this.#inbox?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -1763,6 +1789,10 @@ export class SessionCard {
   // End session, while the connected machine can end sessions.
   #renderStop(s) {
     const ctx = this.answering();
+    this.#window.update({ offered: ctx?.capabilities?.includes('sessions.window.show') && typeof ctx.showWindow === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'shown') });
+    this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
     if (this.#stopHost !== hostId || (hostId && !this.#stop)) {
       this.#stop?.destroy();

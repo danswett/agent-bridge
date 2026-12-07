@@ -171,6 +171,25 @@ public sealed class ShardFilterTests
     }
 
     [Fact]
+    public void A_plan_with_more_than_64_shards_is_refused_before_building_its_lists()
+    {
+        var error = Assert.Throws<ArgumentException>(() => ShardPlanFile.Parse("""{ "shards": 65 }"""));
+
+        Assert.Contains("64", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_64_shard_plan_keeps_listed_tests_and_the_remainder_in_exactly_one_shard()
+    {
+        var plan = ShardPlanFile.Parse("""{ "shards": 64, "projects": { "P": { "1": ["First"], "63": ["LastListed"] } } }""");
+
+        Assert.Equal(new[] { 1 }, plan.RunningShards("P", "First.Test"));
+        Assert.Equal(new[] { 63 }, plan.RunningShards("P", "LastListed.Test"));
+        Assert.Equal(new[] { 64 }, plan.RunningShards("P", "New.Test"));
+        Assert.Equal(new[] { 64 }, plan.RunningShards("Unlisted", "New.Test"));
+    }
+
+    [Fact]
     public void The_shard_filter_command_prints_all_none_or_the_filter()
     {
         var file = Path.Combine(Path.GetTempPath(), $"shards-{Guid.NewGuid():N}.json");
@@ -190,6 +209,24 @@ public sealed class ShardFilterTests
             Assert.Equal("none", Ask("Roster.Tests", "3"));
             Assert.Throws<ArgumentException>(() => Ask("Host.Tests", "5"));
             Assert.Throws<ArgumentException>(() => Ask("Host.Tests", "0"));
+        }
+        finally { File.Delete(file); }
+    }
+
+    // Quality's P2 (#4320's read): shard-filter knew no total, so a 3-job CI matrix on a 4-shard plan would never run shard 4, the remainder. --of M makes the mismatch fail.
+    [Theory]
+    [InlineData("3")]
+    [InlineData("5")]
+    public void A_shard_count_that_is_not_the_plans_fails_so_a_matrix_never_skips_the_remainder(string of)
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"shards-{Guid.NewGuid():N}.json");
+        File.WriteAllText(file, Plan);
+        try
+        {
+            var e = Assert.Throws<ArgumentException>(() => Program.Run(["shard-filter", "--plan", file, "--project", "Host.Tests", "--shard", "1", "--of", of], new StringWriter()));
+            Assert.Contains("4 shards", e.Message, StringComparison.Ordinal);
+            Assert.Throws<ArgumentException>(() => Program.Run(["shard-filter", "--plan", file, "--check", "--of", of], new StringWriter()));
+            Assert.Equal(0, Program.Run(["shard-filter", "--plan", file, "--project", "Host.Tests", "--shard", "4", "--of", "4"], new StringWriter()));
         }
         finally { File.Delete(file); }
     }

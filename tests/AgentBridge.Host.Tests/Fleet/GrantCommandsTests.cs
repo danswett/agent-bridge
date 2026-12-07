@@ -28,6 +28,75 @@ public sealed class GrantCommandsTests : IDisposable
         StringWriter? output = null) => GrantCommands.Run(args, refused ?? (() => false), Audit,
         () => Store, () => Policy, _ => json, confirm ?? (digest => digest), key, output ?? new(), new StringWriter(), clock);
 
+    [Fact]
+    public void First_list_names_the_missing_lock_without_creating_files_or_poisoning_issue()
+    {
+        Assert.True(Audit.Bootstrap());
+        var store = Store;
+        var before = Directory.GetFiles(Folder, "*", SearchOption.AllDirectories);
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "list"], () => false, Audit, () => store, () => Policy,
+            _ => "", _ => null, key, new StringWriter(), error, clock));
+        Assert.Contains("Missing (grant-lock: FileNotFoundException)", error.ToString());
+        Assert.Equal(before, Directory.GetFiles(Folder, "*", SearchOption.AllDirectories));
+        Assert.True(store.Issue(Grant()).Usable);
+    }
+
+    [Fact]
+    public void Store_IO_refusal_names_the_step_and_type_but_never_the_exception_message()
+    {
+        var store = Store;
+        Assert.True(store.Issue(Grant()).Usable);
+        File.Delete(Path.Combine(Folder, GrantStore.FileName));
+        Directory.CreateDirectory(Path.Combine(Folder, GrantStore.FileName));
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "list"], () => false, Audit, () => store, () => Policy,
+            _ => "", _ => null, key, new StringWriter(), error, clock));
+        Assert.Contains("Unreadable (grant-file: ", error.ToString());
+        Assert.Contains("Exception)", error.ToString());
+        Assert.DoesNotContain(root, error.ToString());
+    }
+
+    [Theory]
+    [InlineData(true, 0), InlineData(true, 4), InlineData(false, 4)]
+    public async Task Desktop_console_waits_after_success_or_refusal_but_not_for_other_callers(bool desktop, int code)
+    {
+        using var input = new StringReader("person-enter\n");
+        var error = new StringWriter();
+        Assert.Equal(code, await GrantCommands.WithConsoleAsync(() => Task.FromResult(code), () => desktop, input, error));
+        Assert.Equal(desktop ? "" : "person-enter\n", input.ReadToEnd());
+        Assert.Equal(desktop, error.ToString().Contains("Press Enter to close.", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("issue", false, true, true)]
+    [InlineData("issue", false, false, false)]
+    [InlineData("issue", true, true, false)]
+    [InlineData("list", false, true, false)]
+    [InlineData("priority", false, true, true)]
+    [InlineData("priority", false, false, false)]
+    [InlineData("priority", true, true, false)]
+    public void Only_unredirected_desktop_issue_keeps_its_console(string verb, bool redirected, bool desktop, bool expected)
+    {
+        var shell = new PeerProcess(7, clock.GetUtcNow(), @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(42, clock.GetUtcNow(), @"C:\host.exe"),
+            desktop ? shell : new PeerProcess(43, clock.GetUtcNow(), @"C:\pwsh.exe")], true);
+        string[] args = verb == "priority" ? ["grants", "priority", "issue", "principal", "1", "60"] : ["grants", verb, "document.json"];
+        Assert.Equal(expected, GrantCommands.DesktopIssue(args, redirected, ancestry, @"C:\host.exe", shell));
+    }
+
+    [Fact]
+    public void Failed_person_install_reports_the_write_step_without_disclosing_exception_text()
+    {
+        var store = new GrantStore(Folder, key, Audit, Scope, clock, (_, _) => throw new IOException("private fixture text"));
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "issue", "document.json"], () => false, Audit, () => store, () => Policy,
+            _ => JsonSerializer.Serialize(Grant(), ProtocolJson.Options), d => d, key, new StringWriter(), error, clock));
+        Assert.Contains("WriteFailed (grant-write: IOException)", error.ToString());
+        Assert.DoesNotContain("private fixture text", error.ToString());
+        Assert.Equal(GrantStoreProblem.WriteFailed, store.TryGetUsable(Grant().Id).Problem);
+    }
+
     // #2771: turning the fleet grant on is refused with diskLow under 1 GiB free on the profile's disk; enough room issues it as before.
     [Theory]
     [InlineData(1L, 4, false)]
@@ -185,13 +254,12 @@ public sealed class GrantCommandsTests : IDisposable
     [Theory]
     [InlineData("caps")]
     [InlineData("hourly")]
-    [InlineData("expiresAt")]
     [InlineData("wide")]
     [InlineData("digest")]
     [InlineData("scope")]
     [InlineData("subject")]
     [InlineData("lifetime")]
-    public void Missing_caps_expiry_wider_policy_or_wrong_confirmation_never_installs_a_grant(string fault)
+    public void Missing_caps_invalid_lifetime_wider_policy_or_wrong_confirmation_never_installs_a_grant(string fault)
     {
         var json = JsonNode.Parse(JsonSerializer.Serialize(Grant(), ProtocolJson.Options))!;
         if (fault is "caps" or "expiresAt") { json.AsObject().Remove(fault); }
@@ -199,9 +267,39 @@ public sealed class GrantCommandsTests : IDisposable
         if (fault == "wide") { json["caps"]!["hourly"] = 4; }
         if (fault == "scope") { json["scope"]!["models"] = new JsonArray("unknown"); }
         if (fault == "subject") { json["subjects"]![0]!["session"] = "SG Builder"; }
-        if (fault == "lifetime") { json["expiresAt"] = clock.GetUtcNow().AddHours(25); }
+        if (fault == "lifetime") { json["expiresAt"] = clock.GetUtcNow(); }
         Assert.NotEqual(0, Run(["grants", "issue", "document.json"], json.ToJsonString(), confirm: d => fault == "digest" ? new('b', 64) : d));
         Assert.False(File.Exists(Path.Combine(Folder, GrantStore.FileName)) || Directory.Exists(Path.Combine(Folder, "audit", "retired")));
+    }
+
+    [Theory]
+    [InlineData("default")]
+    [InlineData("chosen")]
+    [InlineData("until-revoked")]
+    public void Person_confirms_the_exact_normalized_lifetime_and_list_retains_it(string lifetime)
+    {
+        var grant = Grant() with { ExpiresAt = lifetime == "chosen" ? clock.GetUtcNow().AddYears(10) : null,
+            UntilRevoked = lifetime == "until-revoked" };
+        grant = grant with { Issuer = grant.Issuer with { IssuedAt = grant.Issuer.IssuedAt.ToOffset(TimeSpan.FromHours(-8)) },
+            NotBefore = grant.NotBefore.ToOffset(TimeSpan.FromHours(-8)),
+            ExpiresAt = grant.ExpiresAt?.ToOffset(TimeSpan.FromHours(-8)) };
+        var output = new StringWriter();
+        Assert.Equal(0, Run(["grants", "issue", "document.json"], JsonSerializer.Serialize(grant, ProtocolJson.Options), output: output));
+        var shown = JsonNode.Parse(output.ToString().Trim().Split('\n')[0])!;
+        using var raw = JsonDocument.Parse(output.ToString().Trim().Split('\n')[0]);
+        Assert.True(raw.RootElement.TryGetProperty("expiresAt", out var printedExpiry));
+        Assert.Equal(lifetime == "until-revoked" ? JsonValueKind.Null : JsonValueKind.String, printedExpiry.ValueKind);
+        var stored = Store.TryGetUsable(grant.Id, 1).Grant!;
+        Assert.Equal(lifetime == "until-revoked", stored.UntilRevoked);
+        Assert.Equal(lifetime == "default" ? clock.GetUtcNow().AddHours(8) : grant.ExpiresAt, stored.ExpiresAt);
+        Assert.Equal(stored.ExpiresAt, shown["expiresAt"]?.GetValue<DateTimeOffset>());
+        if (stored.ExpiresAt is { } expiry) { Assert.Equal(TimeSpan.Zero, expiry.Offset); }
+        Assert.Equal(stored.UntilRevoked, shown["untilRevoked"]?.GetValue<bool>() ?? false);
+        var body = JsonSerializer.SerializeToUtf8Bytes(stored with { Issuer = stored.Issuer with { PersonProof = "", Digest = "" } }, ProtocolJson.Options);
+        Assert.Equal(stored.Issuer.Digest, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(body)));
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, Run(["grants", "list"], "", output: output));
+        Assert.Equal(stored.UntilRevoked, JsonNode.Parse(output.ToString())![0]!["untilRevoked"]!.GetValue<bool>());
     }
 
     [Theory]

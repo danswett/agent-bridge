@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Local;
 using Xunit;
 
@@ -11,8 +12,127 @@ public sealed class SessionsFindCommandTests
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     const string Session = """{"node":"agent_bridge_1234567890abcdef","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machineName":"VM-A","state":"idle","online":true,"trust":"own-account"}""";
 
-    [Theory, InlineData("SG Lead"), InlineData("SG L"), InlineData("agent_bridge_1234567890abcdef")]
-    public async Task Name_selectors_are_refused_without_contacting_the_host(string name)
+    [Fact]
+    public async Task Name_index_assembles_all_pages_and_keeps_every_duplicate_candidate()
+    {
+        var row = Json($$"""{"node":"{{Node}}","machine":"{{Device}}","name":"Shared","state":"idle","machineOnline":true}""");
+        var other = Json(row.GetRawText().Replace(Node, "agent_bridge_fedcba0987654321", StringComparison.Ordinal));
+        var calls = 0;
+        var snapshot = await FleetListCommands.ReadAsync((op, data) =>
+        {
+            Assert.Equal(FleetList.Op, op);
+            var index = calls++;
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                machines = new[] { new { machine = Device, state = "online", complete = true } },
+                sessions = new[] { index == 0 ? row : other },
+                page = new { snapshot = "snapshot", index, count = 2, rows = 2, next = index == 0 ? "next" : null },
+            }));
+        });
+        Assert.Equal(2, calls);
+        Assert.Equal(2, snapshot.Names.Find("Shared").Count());
+        Assert.Empty(snapshot.Names.Find("shared"));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(4, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "Shared", "--json"],
+            output, error, "fixture-token", (op, _) => Task.FromResult(op == FleetList.Op
+                ? JsonSerializer.SerializeToElement(new { machines = snapshot.Machines, sessions = snapshot.Sessions }) : Json("{}"))));
+        var result = Json(output.ToString());
+        Assert.Equal("ambiguous", result.GetProperty("result").GetString());
+        Assert.Equal(new[] { Node, "agent_bridge_fedcba0987654321" },
+            result.GetProperty("candidates").EnumerateArray().Select(candidate => candidate.GetProperty("node").GetString()));
+        Assert.Contains("ambiguous", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("missing", false, 3), InlineData("missing", true, 3)]
+    [InlineData("local", false, 0), InlineData("local", true, 0)]
+    [InlineData("relay", false, 0), InlineData("relay", true, 0)]
+    [InlineData("both", false, 4), InlineData("both", true, 4)]
+    public async Task Exact_names_return_one_none_or_all_ambiguous_local_and_relay_candidates(string scope, bool json, int expected)
+    {
+        const string name = "SG Lead", peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string peerNode = "agent_bridge_fedcba0987654321", peerId = "fedcba09-8765-4321-2222-222222222222";
+        var local = new
+        {
+            node = Node,
+            sessionId = Uuid,
+            machine = Device,
+            state = "idle",
+            displayRole = "lead",
+            name = scope is "local" or "both" ? name : "Other",
+            machineOnline = true
+        };
+        var relay = new
+        {
+            node = peerNode,
+            sessionId = peerId,
+            machine = peer,
+            state = "working",
+            displayRole = "lead",
+            name = scope is "relay" or "both" ? name : "Other",
+            machineOnline = true
+        };
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var args = new List<string> { "sessions", "find", "--name", name };
+        if (json) { args.Add("--json"); }
+        var code = await SessionsFindCommands.ExecuteAsync(args, output, error, "fixture-token", (op, data) =>
+        {
+            calls.Add(op);
+            Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
+            if (op != "fleet.list") { return Task.FromResult(Json("{}")); }
+            var request = JsonSerializer.SerializeToElement(data);
+            Assert.Equal("content", request.GetProperty("include").GetString());
+            Assert.Empty(request.GetProperty("page").EnumerateObject());
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                machines = new[] { new { machine = Device, state = "online", complete = true },
+                    new { machine = peer, state = "online", complete = true } },
+                sessions = new[] { local, relay }
+            }));
+        });
+        Assert.Equal(expected, code);
+        Assert.Equal(new[] { "hello", "agent.hello", "fleet.list" }, calls);
+        if (json)
+        {
+            var result = Json(output.ToString());
+            Assert.Equal(expected switch { 0 => "found", 3 => "notFound", _ => "ambiguous" }, result.GetProperty("result").GetString());
+            var candidates = expected switch
+            {
+                0 => new[] { result.GetProperty("session") },
+                4 => result.GetProperty("candidates").EnumerateArray().ToArray(),
+                _ => []
+            };
+            Assert.Equal(scope == "both" ? 2 : expected == 0 ? 1 : 0, candidates.Length);
+            Assert.Equal(expected switch { 0 => new[] { "result", "session" }, 4 => ["candidates", "result"], _ => ["result"] },
+                result.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+            foreach (var candidate in candidates)
+            {
+                var isLocal = candidate.GetProperty("machine").GetString() == Device;
+                Assert.Equal(isLocal ? Node : peerNode, candidate.GetProperty("node").GetString());
+                Assert.Equal(isLocal ? Uuid : peerId, candidate.GetProperty("sessionId").GetString());
+                Assert.Equal(isLocal ? "idle" : "working", candidate.GetProperty("state").GetString());
+                Assert.Equal("lead", candidate.GetProperty("displayRole").GetString());
+                Assert.Equal(name, candidate.GetProperty("name").GetString());
+            }
+            if (scope == "both")
+            { Assert.Equal(new[] { Device, peer }, candidates.Select(c => c.GetProperty("machine").GetString())); }
+        }
+        else
+        {
+            var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(scope == "both" ? 2 : expected == 0 ? 1 : 0, lines.Length);
+            if (scope is "local" or "both") { Assert.Contains(Node, output.ToString()); Assert.Contains(Device, output.ToString()); }
+            if (scope is "relay" or "both") { Assert.Contains(peerNode, output.ToString()); Assert.Contains(peer, output.ToString()); }
+        }
+        if (expected == 0) { Assert.Empty(error.ToString()); }
+        else { Assert.Contains(expected == 3 ? "notFound" : "ambiguous", error.ToString()); }
+    }
+
+    [Theory, InlineData(""), InlineData("SG\nLead"), InlineData("SG|Lead")]
+    public async Task Invalid_name_selectors_are_refused_without_contacting_the_host(string name)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -23,7 +143,7 @@ public sealed class SessionsFindCommandTests
         Assert.Equal(2, code);
         Assert.Equal(0, calls);
         Assert.Contains("refused:", error.ToString());
-        Assert.Contains(name, error.ToString());
+        Assert.Contains(JsonSerializer.Serialize(name), error.ToString());
     }
 
     [Theory, InlineData("unknown"), InlineData("stale")]
@@ -126,17 +246,62 @@ public sealed class SessionsFindCommandTests
         Assert.Contains("ambiguous", error.ToString());
     }
 
-    [Fact]
-    public async Task An_unreachable_pipe_reports_connect_and_the_underlying_reason()
+    [Theory, InlineData(0), InlineData(1), InlineData(2)]
+    public async Task A_profile_option_used_as_a_name_is_not_a_profile_flag(int arrangement)
+    {
+        var args = new[]
+        {
+            new[] { "sessions", "find", "--name", "--profile" },
+            ["sessions", "find", "--name", "--profile", "--profile", "work"],
+            ["sessions", "find", "--profile", "work", "--name", "--profile"]
+        }[arrangement];
+        using var output = new StringWriter(); using var error = new StringWriter();
+        LocalEndpoint? endpoint = null;
+        var root = Path.Combine(Path.GetTempPath(), "find-profile-fixture");
+        var code = await SessionsFindCommands.RunAsync(args, root, output, error, value =>
+        {
+            endpoint = value;
+            throw new HostNotRunningException("fixture connect");
+        });
+        Assert.Equal(6, code);
+        Assert.Equal(LocalEndpoint.For(Path.Combine(root, args.Length == 4 ? "default" : "work")), endpoint);
+        Assert.Contains("fixture connect", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("--profile"), InlineData("--profile", "work", "--profile", "other")]
+    [InlineData("--profile", "../invalid")]
+    public async Task Invalid_profile_options_are_refused_before_connecting(params string[] options)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(2, await SessionsFindCommands.RunAsync(["sessions", "find", "--name", "--profile", .. options],
+            Path.GetTempPath(), output, error, _ => throw new Exception("must not connect")));
+        Assert.Contains("usage:", error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false, "--name", "--json")]
+    [InlineData(true, "--name", "--json", "--json")]
+    [InlineData(false, "--session-id", Node, "--profile", "--json")]
+    [InlineData(true, "--session-id", Node, "--profile", "--json", "--json")]
+    [InlineData(true, "--session-id", Node, "--json")]
+    public async Task An_unreachable_pipe_uses_the_parsed_output_mode_and_reports_the_underlying_reason(bool json, params string[] options)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var code = await SessionsFindCommands.RunAsync(["sessions", "find", "--session-id", Node, "--json"],
+        var code = await SessionsFindCommands.RunAsync(["sessions", "find", .. options],
             Path.GetTempPath(), output, error, _ => throw new HostNotRunningException("host unavailable", new TimeoutException("pipe deadline")));
         Assert.Equal(6, code);
         Assert.Contains("connect", error.ToString());
         Assert.Contains("pipe deadline", error.ToString());
-        Assert.Equal("error", Json(output.ToString()).GetProperty("result").GetString());
+        if (json)
+        {
+            var result = Json(output.ToString());
+            Assert.Equal("error", result.GetProperty("result").GetString());
+            Assert.Equal("connect", result.GetProperty("stage").GetString());
+            Assert.Contains("pipe deadline", result.GetProperty("reason").GetString());
+        }
+        else { Assert.Equal("", output.ToString()); }
     }
 
     [Theory, InlineData("Old name", null), InlineData("12345678", null), InlineData(" Copilot: 1234567890abcdef Status ", null), InlineData(Node, "VM-A")]

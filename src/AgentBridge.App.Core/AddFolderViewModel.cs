@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Local;
 
@@ -39,7 +38,6 @@ public static class AddFolderTexts
 // exact one chosen, never a parent. Call it from UI handlers only: its properties are raised on the caller's context, as SettingsViewModel's are.
 public sealed class AddFolderViewModel(HostConnection host, Func<Task<string?>> pickFolder) : Observable
 {
-    const int MaxShownPath = 1024;
     AddFolderState state;
     string? pendingPath;
     string statusText = "";
@@ -62,15 +60,11 @@ public sealed class AddFolderViewModel(HostConnection host, Func<Task<string?>> 
         try { path = await pickFolder(); } finally { picking = false; }
         if (path is not { Length: > 0 }) { return; }
         PendingPath = null;
-        // What the person is asked to approve must read as it is: a line break, a direction override or a very long path could hide the warning.
-        if (path.Length > MaxShownPath || path.Any(Hidden)) { StatusText = AddFolderTexts.Unshowable; State = AddFolderState.Refused; return; }
+        if (!WorkspacePathDisplay.CanShow(path)) { StatusText = AddFolderTexts.Unshowable; State = AddFolderState.Refused; return; }
         StatusText = "";
         PendingPath = path;
         State = AddFolderState.Confirming;
     }
-
-    static bool Hidden(char c) => char.IsControl(c)
-        || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.PrivateUse;
 
     public void Cancel()
     {

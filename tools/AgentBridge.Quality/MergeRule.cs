@@ -24,6 +24,8 @@ sealed class MergeRuleConfig
     public CodexWaiverConfig? CodexWaiver { get; set; }
     public CopilotWaiverConfig CopilotWaiver { get; set; } = new();
     public List<string> SensitivePaths { get; set; } = [];
+    public SizeCapConfig? SizeCap { get; set; }
+    public OutcomeGuardConfig? OutcomeGuard { get; set; }
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -81,6 +83,8 @@ sealed class MergeRuleConfig
             throw new FormatException("arm64_waiver needs exactly the three arm64 jobs.");
         if (config.CodexWaiver is { } codex && (codex.Switch != "CODEX_WAIVER" || string.IsNullOrEmpty(codex.Description) || codex.Description != codex.Description.Trim()))
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
+        config.SizeCap?.Validate();
+        config.OutcomeGuard?.Validate();
         return config;
     }
 
@@ -115,7 +119,7 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
-    /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record is an error, not "relied on nothing". Unset: relied on nothing.</summary>
+    /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
     public string? RelianceRecordFrom { get; set; }
 }
 
@@ -204,6 +208,9 @@ sealed record PullRequestFacts(
     RunFact? CodeQlCheck)
 {
     public string Title { get; init; } = "";
+    /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
+    public string Body { get; init; } = "";
+    public long? Whole { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
     public IReadOnlyList<CheckFact> Checks { get; init; } = [];
@@ -302,6 +309,12 @@ static class MergeRule
         var receipt = LatestReceipt(config, pr, config.IndependentReview.Context);
 
         var sensitive = pr.FullyRead ? SensitiveFiles(config, pr.Files) : [];
+        var size = pr.FullyRead && config.SizeCap is { } cap
+            ? cap.Evaluate(pr, sensitive.Count > 0) : default;
+        if (size.Failure is not null)
+            failures.Add(size.Failure);
+        if (pr.FullyRead && config.OutcomeGuard?.Evaluate(pr) is { } outcome)
+            failures.Add(outcome);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
         // A file list GitHub cut short could hide a sensitive file, so it counts as one.
@@ -396,6 +409,16 @@ static class MergeRule
         var description = state == "success"
             ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main tests-only bypass used" : "")}"
             : Capitalize(string.Join("; ", reasons));
+        if (size.Failure is not null)
+            description = $"{(mainBlocks ? $"{config.Base} {main.State}; " : "")}{(pr.IsDraft ? "draft; " : "")}"
+                + $"{(!pr.LabelsComplete || pr.Labels.Any(l => config.HoldLabels.Contains(l, StringComparer.OrdinalIgnoreCase)) ? "held; " : "")}"
+                + Capitalize(size.Failure);
+        if (size.Note is not null)
+        {
+            if (state == "success")
+                description = $"{size.Note}; {description}";
+            reasons.Add(size.Note);
+        }
         // Blocking reasons first: alerts are informational, and the 140-character cut must never
         // drop a hold. The detailed log names every alert.
         if (main.Alerts.Count > 0)

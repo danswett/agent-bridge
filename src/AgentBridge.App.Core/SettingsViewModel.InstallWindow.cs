@@ -43,6 +43,8 @@ public sealed partial class SettingsViewModel
     void SetInstallTime(TimeSpan value, bool start)
     {
         var window = InstallWindow.Of(prefs());
+        // Loading or refreshing a picker is not an edit, including saved equal endpoints (#4867).
+        if (value == (start ? window.Start : window.End).ToTimeSpan() || window.Held || window.AllDay) { return; }
         var other = start ? window.End : window.Start;
         if (value >= TimeSpan.Zero && value < TimeSpan.FromDays(1) && new TimeOnly(value.Hours, value.Minutes) is var chosen && chosen != other)
         {

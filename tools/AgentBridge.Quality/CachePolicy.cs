@@ -15,7 +15,7 @@ namespace AgentBridge.Quality;
 /// may be anything but a known hosted label (<see cref="RunnerRouting"/>, fail closed) may land on a reused ab-ci
 /// machine: before it restores or builds it sets NuGet's folders, the .NET tools' home and MSBuild node reuse off under
 /// <c>RUNNER_TEMP</c> (emptied for each job) and runs <c>git clean -ffdx</c>, it caches only from there, and its last
-/// step stops its build servers. Comments and steps with <c>if: false</c> don't count.
+/// non-upload step stops its build servers. Comments and steps with <c>if: false</c> don't count.
 /// </summary>
 static partial class CachePolicy
 {
@@ -77,9 +77,11 @@ static partial class CachePolicy
                 problems.Add($"{ab} it starts from a clean workspace: checkout's clean on, then git clean -ffdx before it restores or builds");
             }
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
-            if (top.Count == 0 || Expression(Scalar(top[^1], "if")) != "always()" || !Run(top[^1]).Contains("dotnet build-server shutdown", StringComparison.Ordinal))
+            // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
+            var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
+            if (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal))
             {
-                problems.Add($"{ab} its last step stops its build servers: if: always(), dotnet build-server shutdown");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown");
             }
         }
         return problems;

@@ -38,8 +38,11 @@ public sealed class HostControlOptions
     // Keeps a finished sign-in (the profile's account and relay) and starts using it.
     public required Action<SignInResult, Uri> SignedIn { get; init; }
     public required Action Stop { get; init; }
+    public Action? AbandonUsageProbes { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     public required Action Restart { get; init; }
+    // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
+    public Action? RestartAsked { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
     // host should not be stopped yet, or null when it may be (#238).
     public Func<string?> HoldProbes { get; init; } = () => null;
@@ -91,6 +94,11 @@ public sealed class HostControl
     // Deliberately not in HostStatus: that is the app's local-pipe contract.
     public DepartureStatus Departure => options.Lifecycle?.Departure ?? DepartureStatus.None;
     readonly HostControlOptions options;
+    internal object RoleLaunchSettings(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleLaunchSettings.Handle(options.Folder, data, log, authorizeChange); }
+    }
+
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
@@ -284,6 +292,7 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
+                var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
                 if (options.PrepareStop is not null && prepared is null)
                 {
@@ -291,10 +300,17 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ => { options.Stop(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                return new ChannelReply(new { stopping = true }, _ =>
+                {
+                    if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
+                    options.Stop(); return Task.CompletedTask;
+                }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
-                return new ChannelReply(new { restarting = true }, _ => { options.Restart(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                // The updater, migrate and rollback send no "asked", so no cause is recorded for their restarts (#1964).
+                var leave = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("asked", out var asked) && asked.ValueKind == JsonValueKind.True
+                    && options.RestartAsked is { } byPerson ? byPerson : options.Restart;
+                return new ChannelReply(new { restarting = true }, _ => { leave(); return Task.CompletedTask; }, RunsIfUnsent: true);
             case HostOps.UpdateReport when options.Updates is not null:
                 return options.Updates.Report(channel, Read<UpdateReport>(data) ?? throw new ArgumentException($"{HostOps.UpdateReport} needs the updater's state"));
             case HostOps.UpdateDepart when options.Updates is not null:
@@ -374,7 +390,7 @@ public sealed class HostControl
             if (request.DevBoxKeepAwake is { } want && saved.DevBox.KeepAwake != want) { throw new InvalidOperationException($"Dev Box keep-awake was not changed: {path} would not read back as {(want ? "on" : "off")}; fix its devBox section first"); }
             if (request.FleetLaunchRule is { } rule && saved.FleetLaunchRule != rule) { throw new InvalidOperationException($"Fleet launch name rule was not changed: {path} would not read back as {rule}"); }
             if (request.AgentMessagingScope == "same-person" && saved.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(options.Folder, saved.AgentMessaging)) { throw new InvalidOperationException("Agent messaging scope was not changed: a kill is recorded and agentMessaging.remote is not own-account, so messaging would stay off; only a person at the machine sets it"); }
-            if (request.AgentMessagingScope is { } scope && saved.AgentMessaging.Scope != scope) { throw new InvalidOperationException($"Agent messaging scope was not changed: {path} would not read back as {scope}; a turned-off agentMessaging.remote (a kill) keeps it off until a person turns that back on"); }
+            if (request.AgentMessagingScope is { } scope && saved.AgentMessaging.Scope != scope) { throw new InvalidOperationException($"Agent messaging scope was not changed: {path} would not read back as {scope}; a turned-off agentMessaging.remote (a kill), or an unknown agentMessaging key or misspelt section, keeps it off until a person at the machine fixes that"); }
         } : null;
         try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope); }
         catch (Exception e) when (request.AgentMessagingScope is not null && e is InvalidOperationException or IOException or UnauthorizedAccessException)

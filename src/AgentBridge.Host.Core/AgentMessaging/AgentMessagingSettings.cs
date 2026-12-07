@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.AgentMessaging;
 
@@ -19,14 +20,17 @@ namespace AgentBridge.Host.Core.AgentMessaging;
 //                    session. Counts only while messaging is explicitly on (remote "own-account" or scope "same-person"), so the
 //                    default never opens one; otherwise such a target falls back to Home Assistant.
 //   allowAllTargetSessions [] (default): exact session ids allowed with allowAllTargets on; names and wildcards grant nothing.
-//   allowAllLaunchedTargets false (default): all live allow-all launches here, independently of the list path.
+//   allowAllLaunchedTargets true when absent (#5884), false when set false or invalid: all live allow-all launches here, independently
+//                    of the list path. Counts only while messaging is explicitly on, like the flags around it.
 //   laneDelivery     false (default): the owner-gated lane delivery path (docs/message-delivery.md). Counts only while messaging is
 //                    explicitly on; a consumer must also AND it with liteKill.On. Nothing reads it yet. The Scope property has no
 //                    consumer yet either: PR4's Settings control (docs/design/beta-messaging.md) is the first.
 //
 // Only a clean absent key is on. An explicit "off" (which the kill writes), an unknown value, a
 // section that is not an object, any problem in a section without remote or scope, or a file that cannot
-// be read (Closed) is off. Invalid list entries are ignored. Installs/upgrades never write these keys.
+// be read (Closed) is off. So is a key the section does not have, whatever else it says, and a top-level
+// name that reads as this section misspelt (ReadRoot): either may have been meant as off. Invalid list
+// entries are ignored. Installs/upgrades never write these keys.
 //
 // A change needs no restart: HostSettings.CurrentAgentMessaging(folder) is called per message, which reads
 // the file afresh, so switching to off holds from the next message and loses none (a message
@@ -36,6 +40,10 @@ public sealed record AgentMessagingSettings
     public const string Off = "off";
     public const string OwnAccount = "own-account";
     public const string SamePerson = "same-person";
+    public const string Section = "agentMessaging";
+
+    // Every key Read knows: a new one is added here too, or a file that has it turns messaging off.
+    static readonly string[] Keys = ["remote", "scope", "allowAllTargets", "allowAllTargetSessions", "allowAllLaunchedTargets", "laneDelivery", "claudeBusyQueue"];
 
     public static readonly AgentMessagingSettings Default = new() { Remote = OwnAccount };
 
@@ -58,6 +66,38 @@ public sealed record AgentMessagingSettings
 
     // Whom agents may message (the beta scope): the same signed-in person's agents on any of their machines, or nobody.
     public string Scope => RemoteEnabled ? SamePerson : Off;
+
+    // The section as config.json's top-level object holds it, off when another name there reads as it misspelt.
+    // messageDelivery (MessageDeliverySettings, #5865) is a section of its own, exactly as spelt.
+    public static (AgentMessagingSettings Settings, IReadOnlyList<string> Problems) ReadRoot(JsonElement root)
+    {
+        var (settings, problems) = Read(root.TryGetProperty(Section, out var section) ? section : null);
+        var misspelt = root.EnumerateObject().Where(p => p.Name is not (Section or "messageDelivery") && ReadsAsSection(p.Name))
+            .Select(p => $"{Limits.KeepStart(p.Name, 40)} is not a section; if {Section} was meant, spell it so; remote agent messaging is off").ToList();
+        return misspelt.Count == 0 ? (settings, problems) : (Closed, [.. problems, .. misspelt]);
+    }
+
+    // Letters and digits only, any case: it holds "messag", or is at most two single-character edits from "agentmessaging".
+    static bool ReadsAsSection(string name)
+    {
+        var plain = new string([.. name.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant)]);
+        var wanted = Section.ToLowerInvariant();
+        if (plain.Contains("messag", StringComparison.Ordinal)) { return true; }
+        if (Math.Abs(plain.Length - wanted.Length) > 2) { return false; }
+        var row = Enumerable.Range(0, wanted.Length + 1).ToArray();
+        for (var i = 1; i <= plain.Length; i++)
+        {
+            var diagonal = row[0];
+            row[0] = i;
+            for (var j = 1; j <= wanted.Length; j++)
+            {
+                var above = row[j];
+                row[j] = Math.Min(Math.Min(above, row[j - 1]) + 1, diagonal + (plain[i - 1] == wanted[j - 1] ? 0 : 1));
+                diagonal = above;
+            }
+        }
+        return row[wanted.Length] <= 2;
+    }
 
     public static (AgentMessagingSettings Settings, IReadOnlyList<string> Problems) Read(JsonElement? section)
     {
@@ -97,6 +137,8 @@ public sealed record AgentMessagingSettings
             if (launched.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { AllowAllLaunchedTargets = launched.ValueKind == JsonValueKind.True }; }
             else { problems.Add("agentMessaging.allowAllLaunchedTargets is not true or false, so the all-launched grant is off"); }
         }
+        // #5884: absent means on, so a fresh install's launched sessions receive with no hand-set grant; the explicit-on check below still applies.
+        else { settings = settings with { AllowAllLaunchedTargets = true }; }
         if (s.TryGetProperty("laneDelivery", out var lane))
         {
             if (lane.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { LaneDelivery = lane.ValueKind == JsonValueKind.True }; }
@@ -109,7 +151,7 @@ public sealed record AgentMessagingSettings
         }
         if (s.TryGetProperty("allowAllTargetSessions", out var targets) && targets.ValueKind != JsonValueKind.Null)
         {
-            if (targets.ValueKind != JsonValueKind.Array) { problems.Add("agentMessaging.allowAllTargetSessions is not a list, so no allow-all sessions are enabled"); }
+            if (targets.ValueKind != JsonValueKind.Array) { problems.Add("agentMessaging.allowAllTargetSessions is not a list, so no session is admitted by the list (allowAllLaunchedTargets is separate)"); }
             else
             {
                 var sessions = new List<string>();
@@ -126,6 +168,9 @@ public sealed record AgentMessagingSettings
                 settings = settings with { AllowAllTargetSessions = sessions };
             }
         }
+        var unknown = s.EnumerateObject().Where(p => !Keys.Contains(p.Name, StringComparer.Ordinal))
+            .Select(p => $"{Section}.{Limits.KeepStart(p.Name, 40)} is not a setting, so remote agent messaging is off").ToList();
+        if (unknown.Count > 0) { return (Closed, [.. problems, .. unknown]); }
         // A section with a problem may have been meant as off, so the default does not turn it on; an
         // explicit own-account keeps its list problems as before. allow-all counts only with remote set to own-account.
         if (!settings.RemoteSet && problems.Count > 0) { settings = settings with { Remote = Off }; }

@@ -29,14 +29,15 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "launch.enabled", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
+        "agents.fleetRoleLaunch",
+        "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
         "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
         "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes",
-        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "security.roster",
+        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "security.roster", "messageDelivery.mailbox",
     ];
 
     static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
@@ -150,6 +151,7 @@ public static class ConfigCommands
 
     static int Remove(string path, string which, TextWriter output, TextWriter error)
     {
+        using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         if (root["launch"]?["workspaces"] is not JsonArray workspaces) { error.WriteLine("no workspace is approved"); return 1; }
         var full = Folders.Expand(which) ?? (Path.IsPathRooted(which) ? which : null);
@@ -189,6 +191,7 @@ public static class ConfigCommands
             error.WriteLine($"'{key}' is not a setting. Settings: {string.Join(", ", Keys)}, launch.agents.<agency|copilot|claude|codex>.<{string.Join("|", AgentKeys)}>; workspaces are changed with agent-bridge-host workspace, and the Home Assistant token with agent-bridge-host ha token set");
             return 2;
         }
+        using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         var parent = root;
         foreach (var p in parts[..^1]) { parent = Object(parent, p); }
