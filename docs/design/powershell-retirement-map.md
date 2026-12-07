@@ -165,12 +165,14 @@ or new launch/grant authority is introduced here.
 
 ### `tools/ha-contract`: legacy parity boundary (4)
 
-`Export-HaContract.ps1`, `Export-HaPublication.ps1`,
-`Publish-HaContractDrift.ps1`, `Test-HaContractDrift.ps1`.
+`Export-HaContract.ps1`, `Export-HaPublication.ps1` remain.
+`Publish-HaContractDrift.ps1` and `Test-HaContractDrift.ps1` are retired.
 
 Owner: gated scaffolding/HA retirement, [4958][i4958]. Existing native
 `ha-contract-compare` / `ha-contract-publish` handle recorded comparison and
-publication, not upstream export. Proposed disposition: preserve approved
+publication, including exporter-failure summaries (exit 2), not upstream export.
+The workflow calls those native commands and retains the approved fixtures.
+Proposed disposition for the two remaining exporters: preserve approved
 recorded fixtures and native comparison, then retire obsolete exporter/caller
 paths only after the HA evidence gates. No legacy installation is changed.
 

@@ -8,9 +8,10 @@ static class HaContractCommands
 {
     const string CompareUsage = """
           ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]
+              [--export-exit CODE --export-log FILE]
               Compare eight already-recorded HA JSON artifacts; never records a Source checkout.
               Writes pinned/upstream copies, upstream.txt, summary.md and contract.diff on drift.
-              Exit 0 unchanged, 1 changed or refused. PowerShell recording remains separate.
+              Exit 0 unchanged, 1 changed or refused, 2 exporter failed. Recording remains separate.
         """;
     const string PublishUsage = """
           ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]
@@ -69,10 +70,13 @@ static class HaContractCommands
         if (args is ["--help"] or ["-h"]) { output.WriteLine(CompareUsage); return 0; }
         try
         {
-            var options = Options(args, "--recorded", "--upstream", "--out-dir", "--fixtures");
+            var options = Options(args, "--recorded", "--upstream", "--out-dir", "--fixtures", "--export-exit", "--export-log");
             var recorded = Need(options, "--recorded");
             var upstream = Need(options, "--upstream").Trim();
             if (!Commit(upstream)) throw new ArgumentException("upstream must be a commit id");
+            if (!int.TryParse(options.GetValueOrDefault("--export-exit", "0"),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var exported))
+                throw new ArgumentException("export-exit must be a nonnegative exit code");
             var destination = Path.GetFullPath(Need(options, "--out-dir"));
             var fixtures = options.GetValueOrDefault("--fixtures") ??
                 Path.Combine(ChangedFiles.RepoRoot(Directory.GetCurrentDirectory()), "tests", "AgentBridge.HomeAssistant.Tests", "Fixtures");
@@ -90,12 +94,19 @@ static class HaContractCommands
             }
             foreach (var stale in new[] { "summary.md", "contract.diff" }) File.Delete(Path.Combine(destination, stale));
             var pinned = Names.Select(name => File.ReadAllText(Path.Combine(fixtures, name))).ToArray();
-            var current = Names.Select(name => File.ReadAllText(Path.Combine(recorded, name))).ToArray();
             var pinnedCommit = Regex.Match(pinned[0], "\"commit\":\\s*\"([0-9a-f]{40})\"", RegexOptions.IgnoreCase).Groups[1].Value;
+            var summary = $"agent-ha-bridge `{upstream}` against the fixtures pinned at `{pinnedCommit}`.\n\n";
+            File.WriteAllText(Path.Combine(destination, "upstream.txt"), upstream);
+            if (exported != 0)
+            {
+                var tail = string.Join("\n", File.ReadAllLines(Need(options, "--export-log")).TakeLast(40));
+                summary += $"**The exporter could not record the contract** (exit {exported}): a function it ports was probably renamed, removed or changed shape. Its output ends:\n\n```\n{tail}\n```";
+                Write(destination, "summary.md", summary); output.WriteLine(summary); return 2;
+            }
+            var current = Names.Select(name => File.ReadAllText(Path.Combine(recorded, name))).ToArray();
             static string Comparable(string text) => Regex.Replace(Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal),
                 "\"commit\":\\s*\"[0-9a-f]{40}\"", "\"commit\": \"<commit>\"", RegexOptions.IgnoreCase),
                 "\"dirty\":\\s*(true|false)", "\"dirty\": \"<dirty>\"", RegexOptions.IgnoreCase);
-            File.WriteAllText(Path.Combine(destination, "upstream.txt"), upstream);
             var changed = new List<string>();
             for (var i = 0; i < Names.Length; i++)
             {
@@ -104,7 +115,6 @@ static class HaContractCommands
                 File.WriteAllText(Path.Combine(destination, "upstream", Names[i]), after);
                 if (before != after) changed.Add(Names[i]);
             }
-            var summary = $"agent-ha-bridge `{upstream}` against the fixtures pinned at `{pinnedCommit}`.\n\n";
             if (changed.Count == 0) { summary += "The contract is unchanged."; Write(destination, "summary.md", summary); output.WriteLine(summary); return 0; }
             var result = (diff ?? Diff)(destination);
             if (result.Exit != 1) throw new InvalidOperationException($"git diff failed ({result.Exit}): {result.Err.Trim()}");

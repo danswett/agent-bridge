@@ -70,6 +70,37 @@ public sealed class HaContractCommandsTests : IDisposable
     [InlineData("ha-launch.json")] [InlineData("ha-notify.json")] [InlineData("ha-update.json")] [InlineData("ha-upkeep.json")]
     public void Every_recorded_fixture_is_required(string name)
     { File.Delete(At("recorded\\" + name)); Assert.StartsWith("ha-contract-compare: ", Compare().Text); }
+    [Fact]
+    public void Failed_export_keeps_the_last_forty_log_lines_and_publishes_without_recorded_fixtures()
+    {
+        foreach (var name in HaContractCommands.Names) File.Delete(At("recorded\\" + name));
+        Put("out\\export.log", string.Join("\n", Enumerable.Range(1, 45).Select(n => $"export line {n}")) + "\n");
+        Put("out\\contract.diff", "stale diff");
+        var result = Compare("--export-exit", "7", "--export-log", At("out\\export.log"));
+        Assert.Equal(2, result.Code);
+        Assert.Contains("**The exporter could not record the contract** (exit 7)", result.Text);
+        Assert.DoesNotContain("export line 5\n", result.Text);
+        Assert.Contains("export line 6\n", result.Text); Assert.Contains("export line 45\n", result.Text);
+        Assert.Equal(result.Text, Read("out\\summary.md")); Assert.Equal(Commit, Read("out\\upstream.txt"));
+        Assert.False(File.Exists(At("out\\contract.diff")));
+        Assert.Equal(0, Publish("2").Code); Assert.Contains("exit 7", published);
+    }
+    [Fact]
+    public void Missing_export_failure_log_cannot_publish_a_previous_result()
+    {
+        var result = Compare("--export-exit", "2", "--export-log", At("missing.log"));
+        Assert.Equal(1, result.Code); Assert.StartsWith("ha-contract-compare: ", result.Text);
+        Assert.False(File.Exists(At("out\\summary.md")));
+        Assert.Equal(1, Publish("2").Code); Assert.Empty(calls);
+    }
+    [Theory]
+    [InlineData("-1")] [InlineData("not-an-exit")]
+    public void Invalid_export_exit_is_refused_before_outputs_change(string code)
+    {
+        var result = Compare("--export-exit", code);
+        Assert.Equal(1, result.Code); Assert.Contains("export-exit must be a nonnegative exit code", result.Text);
+        Assert.Equal("summary \n", Read("out\\summary.md")); Assert.Empty(calls);
+    }
     [Theory]
     [InlineData("fixtures", false)] [InlineData("fixtures", true)]
     [InlineData("recorded", false)] [InlineData("recorded", true)]
