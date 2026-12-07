@@ -28,9 +28,12 @@ created at 09:12Z had waited 56 minutes, so the backlog was already there.
 
 Cause: `evaluate` sits in one concurrency group for every run, `merge-rule`, with `cancel-in-progress: false` and
 `queue: max` (workflow lines 149 to 152). `queue: max` keeps up to 100 jobs waiting, in order, one served at a
-time. About 650 runs an hour arrive and about 100 an hour are served (35 seconds each, **quoted**; the queued
-successes finished about a minute apart, **measured**), so the queue only grows and every waiting job still runs
-its 30 seconds even when a newer event has made it obsolete. About 25 queued runs were then cancelled at
+time. The roughly 650 workflow creations an hour are not admitted evaluator demand: filtering, cancellation and
+admission coalescing can remove work before it reaches this lock. The roughly 100 jobs an hour implied by
+35 seconds each (**quoted**; queued successes finished about a minute apart, **measured**) is a service-rate
+estimate, not a measured sustained capacity. The observed waits establish congestion, but these figures do not
+establish that admitted demand exceeds service capacity or that the queue must keep growing. Waiting jobs can
+still run after a newer event has made them obsolete. About 25 queued runs were then cancelled at
 13:06 to 13:08Z, one a second; who or what did that is not known.
 
 Where one job's 27 to 31 seconds go (**measured**, two runs): set up and tear down about 3, checkout 4,
@@ -127,20 +130,24 @@ What this option can reach depends on the profile: the judge's GitHub reads are 
 reads, skipping heads whose inputs have not changed). A verdict cache keyed by main's sha, the newest CI run's
 state and the head would touch ordering 1 too (a cached verdict is an old read of main), so it must be validated
 inside the same final read/re-evaluate/write boundary described in Option 1, not trusted after a standalone
-reread. 205e98bd's profile (quoted from R8b's relay; not re-derived here): the judge step is about 22 seconds, and #4022
-cuts GitHub reads per run from about 12 to about 4 points, which R8b puts at about 250 runs an hour. That is
-the Option 2 capacity figure to use; the brief's earlier 5 to 10 times is not derived here. Against about 650 runs
-an hour arriving (measured), Option 2 alone does not clear the queue, which is why Option 1 stays in the
-recommendation. The runs that sat in progress for hours were runs that never started (jobs queued, no runner),
-as described above.
+reread. 205e98bd's profile is quoted from R8b's relay, not re-derived here: the judge step is about 22 seconds.
+[PR 4022](https://github.com/danswett/agent-bridge/pull/4022) estimates a reduction from about 12 to about 4
+GraphQL points for a **non-widened scoped run**. At the historical 1,000-point hourly budget, about 250 such runs
+an hour is an API-budget ceiling assuming no other reads, not throughput through the serial lock. Its estimated
+8-second scoped-path saving was not measured wall-time improvement; `--all` and red-main widening are unchanged.
+Neither that budget ceiling nor the workflow-creation rate establishes whether Option 2 can drain the queue.
+Measure admitted evaluator demand after filtering/coalescing, total serial service time and the mix of scoped,
+widened and full-run API costs separately. The brief's earlier 5 to 10 times is not derived here. The runs that
+sat in progress for hours were runs that never started (jobs queued, no runner), as described above.
 
 ## The historical GraphQL budget: proposed limits on full judgements
 
 The token's budget is 1,000 GraphQL points an hour for the repository, shared by every workflow. One **full**
 (`--all`) judgement costs about 115 points (R8b, quoted), so at most about 8 an hour fit even if nothing else
 reads. **Proposed constraint, not enacted by this note:** a full judgement starts only when main's CI state changed (a CI push run on main completed, red
-or fixes-main flips) or from the 30-minute backstop or sweep cron. Every other event is **scoped** to its head
-(#4022).
+or fixes-main flips) or from the 30-minute backstop or sweep cron. Other events would remain **scoped** to their
+heads without widening; enforcing that constraint requires separate work. PR 4022 only makes non-widened scoped
+runs cheaper and does not enact this restriction.
 
 ### Last 24 hours (Nov 22 14:28Z to Nov 23 14:28Z), runs API counts
 
@@ -164,9 +171,10 @@ back as a 100-character error), so the scope column is **from the workflow code 
 run's branch field is `main` for status, check_suite and workflow_run runs whatever they judged, so it can't
 split full from scoped either.
 
-Executed runs total 1,703 in 24 hours, about 71 an hour. At about 12 points for a scoped run (R8b, quoted) that
-is about 850 points an hour, at the edge of the 1,000; at about 4 points (#4022) it is about 285. The split between
-full and scoped inside those 1,703 is unmeasured.
+Executed runs total 1,703 in 24 hours, about 71 an hour. If every execution were a non-widened scoped run,
+12 points each (R8b, quoted) would imply about 850 points an hour, or about 285 at PR 4022's estimated 4 points.
+These are hypothetical all-scoped costs, not measured consumption or a forecast: the split between full,
+widened and non-widened scoped executions inside those 1,703 is unmeasured, and other reads share the budget.
 
 ### Which events still start `--all` after #4016
 
@@ -183,15 +191,16 @@ full and scoped inside those 1,703 is unmeasured.
    main's state is not success (`MergeRuleCommand.cs`, "judging every open pull request"). So while main is red
    or pending, **every** pull-request, status and check-suite event costs a full judgement, whatever the
    workflow says. This is the path by which non-main-push events still go `--all`, and it is not closed by
-   #4016. #4022 (open) reads the open list light and only the head's pull requests in full, which is aimed at it;
-   I have not verified that against the code.
+   #4016. PR 4022's description explicitly leaves both `--all` and red-main widening unchanged; the light-list
+   optimization and roughly 4-point estimate apply only to non-widened scoped runs. Making widening cheaper
+   requires separate work, not an expected benefit of PR 4022.
 4. **`FLEET_MERGERULE=off`:** every event sweeps. Not the normal state.
 
 So, yes: events other than a main CI completion still start `--all`, through items 1's start event and 3's
-widening. The "scope them" patch is the next change (drop the `in_progress` start of CI's push run on main, and
-make the widening cheap). It may make per-head groups unnecessary: the points budget, not lock throughput, is
-the binding limit once full judgements are rare. That is a judgement, not a measurement: it needs the hours
-after #4016 and #4022 to be read before Option 1 is dropped.
+widening. Dropping the `in_progress` start of CI's push run on main and making widening cheaper are separate
+candidate reductions; PR 4022 does neither. Fewer API points do not by themselves establish whether API budget
+or serial lock throughput binds. Post-cut measurements must compare admitted demand with measured service
+capacity and weighted API consumption before concluding whether Option 2 suffices or Option 1 is needed.
 
 ## Recommendation
 
@@ -216,4 +225,7 @@ authority to change settings. No variable, workflow or deployment is changed her
 Not available yet. The baseline is the measured section above. After the change, read the same way (the runs API
 with a `created` window, then the jobs API): runs created an hour, skipped, cancelled and succeeded; job wait from
 `created_at` to the first step; the longest queue; any run with a wait over 10 minutes; and any mass cancellation.
+Also distinguish workflow creations from evaluator jobs admitted after filtering and coalescing; measure total
+serial service time and API points separately for non-widened scoped runs, widened runs and full sweeps. Do not
+infer admitted demand from workflow creations or lock throughput from a GraphQL-budget ceiling.
 A suggested bar, to be agreed with Quality: the 95th percentile of job wait under 5 minutes.
