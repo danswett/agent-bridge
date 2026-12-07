@@ -3,7 +3,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // Older is what a client that predates the mailbox sees (design section 3): read maps to delivered,
-// expired and purged to deliveryDropped.
+// expired, purged and accountChanged to deliveryDropped, targetEnded to its existing targetEnded.
 internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At);
 
 public sealed partial class DeliveryJournal
@@ -23,6 +23,8 @@ public sealed partial class DeliveryJournal
                 ("mailboxed", _) when !Uncertain => ("queued", "queued"),
                 ("read", _) => ("read", "delivered"),
                 ("dropped", "ttl") => ("expired", "deliveryDropped"),
+                ("dropped", "target-ended") => ("targetEnded", "targetEnded"),
+                ("dropped", "account-changed") => ("accountChanged", "deliveryDropped"),
                 ("dropped", _) => ("purged", "deliveryDropped"),
                 _ => null,
             };
