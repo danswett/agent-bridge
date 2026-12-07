@@ -938,6 +938,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      so an earlier success doesn't stand; a hold label, read with the open list, still fails it.
      When the open list itself stops partway, no head gets success from that run: a held pull
      request on it could be among the unread.
+   - When main's CI can't be read for a reason that passes on its own (a rate limit, primary,
+     secondary or GraphQL's, or a 5xx or timeout), a head keeps its earlier merge-rule verdict
+     from the workflow's poster instead of `error`, and an earlier success is held as `pending`,
+     which still blocks merging. A head with no earlier verdict, or any other read failure,
+     still gets `error`. The run still fails, so no generation is checkpointed.
    - Budget: `GITHUB_TOKEN` has 1,000 GraphQL points an hour for the repository. A run costs
      about one point per page of the open list (twenty-five to a page; a scoped run reads it light,
      a number and a head each, a hundred to a page) plus one per pull request that isn't already
