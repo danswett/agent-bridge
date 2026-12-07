@@ -42,8 +42,10 @@ static partial class SelfTest
         Resize(window, SweepWide, SweepHeight);
         var view = await Choose(window, main, DemoHost.HeavyId, "Response");
         layout.CloseDelegate();
-        // The pass scrolls by code, which a person's wheel or touch would have ended the pin at the end for.
-        view?.ReleasePin();
+        // The pass scrolls by code, which a person's wheel or touch would have ended the pin at the end for. Held pressed
+        // throughout, so the view, back at the end, does not follow it again: the leftover cursor over the transcript
+        // did that until a pointer merely over it stopped holding the end (#4243).
+        view?.HoldConversationPress(765);
         var card = view?.Card;
         var list = view is null ? null : ById<ListView>(view, "Conversation");
         // The strip with every delegate in it, the finished ones unfolded, not six and "14 finished".
@@ -60,6 +62,10 @@ static partial class SelfTest
         };
         check(drawn && data["sessions"] > 15 && data["responseBlocks"] + data["delegateEvents"] > 200 && data["delegates"] == DemoHost.HeavyDelegates,
             $"draws a window as heavy as a real one for the resize pass, every delegate in its strip ({string.Join(", ", data.Select(d => $"{d.Value} {d.Key}"))})");
+        // Settle asynchronous fixture layout before releasing its opening pin and positioning a block.
+        // The press keeps later extent changes from reclaiming the end through the rest of the pass.
+        if (list is not null && SessionView.Shallowest<ScrollViewer>(list) is { } scroll) { await Still(scroll); }
+        view?.ReleasePin();
         // A block in the middle of the response at the top of the conversation, part scrolled past.
         var anchored = list is null ? null : await Anchor(list, outFile);
         await Task.Delay(700);
@@ -103,6 +109,7 @@ static partial class SelfTest
         var (unlisted, listRealised, listSeconds) = list is null ? ("measured: the response not drawn", 0, 0d) : await Listed(list);
         check(unlisted is null, $"gives a screen reader every block of the response as a list item numbered 1 to {list?.Items.Count} of {list?.Items.Count}, walked as a screen reader walks it, ItemContainer's FindItemByProperty for each next item and VirtualizedItem's Realize for one not yet realised ({listRealised} realised so, in {listSeconds:0.0} s), none -1, and the header and footer outside the set{Not(unlisted)}");
         if (card is not null) { card.Delegates.FinishedOpen = false; card.Delegates.EventsOpen = false; }
+        view?.ReleaseConversationPress(765);
         static string Not(string? wrong) => wrong is null ? "" : $": not {wrong}";
 
         var report = new Dictionary<string, object?>

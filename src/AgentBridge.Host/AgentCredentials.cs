@@ -11,6 +11,8 @@ namespace AgentBridge.Host;
 
 // What a credential is bound to (design/agent-principals.md §3.3). Id names the grant in logs and
 // audit and is never the secret.
+public sealed record ScriptInfo(string Name, string Scope, DateTimeOffset ExpiresAt, int Live, bool FleetLaunch, DateTimeOffset? LastUse = null);
+
 public sealed record AgentCredential(string Id, string Session, string LaunchId, int RootPid, DateTimeOffset RootStartUtc,
     string Scope, int Depth, string[] Chain, DateTimeOffset IssuedAt, DateTimeOffset ExpiresAt,
     string Kind = "session", string? Principal = null)
@@ -53,7 +55,7 @@ public sealed record AgentClaimDecision(string? Token, AgentCredential? Credenti
 // safety rail, not a boundary: a same-user process that spoofs its parent or joins the session's
 // Job object gets through (§3.4, "The residuals"). What it stops is a token pasted into another
 // session, or used by a helper that didn't try.
-public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
+public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
 {
     public const string FileName = "agent-credentials.json";
     public const int MaxCredentials = 1024;
@@ -89,20 +91,42 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
 
     readonly IScriptTaskReader? tasks;
     readonly Func<int, ProcessAncestry> reread;
+    readonly ISessionJobs? jobs;
+    readonly Func<int, DateTimeOffset, bool>? rootGone;
+    readonly EndedCredentials ended;
 
     public AgentCredentials(string folder, string machine, TimeProvider? time = null, Action<string>? log = null, Func<int, DateTimeOffset, bool>? rootAlive = null, IScriptTaskReader? tasks = null,
-        Func<int, ProcessAncestry>? reread = null)
+        Func<int, ProcessAncestry>? reread = null, ISessionJobs? jobs = null, Func<int, DateTimeOffset, bool>? rootGone = null,
+        Func<int?>? renewalDays = null)
     {
         this.tasks = tasks;
         this.reread = reread ?? ProcessChain.Read;
+        this.jobs = jobs;
+        this.rootGone = rootGone;
+        this.renewalDays = renewalDays;
+        ended = new EndedCredentials(folder, log ?? (_ => { }));
         LaunchGate = new AgentLaunchGate(folder);
-        FleetGrant = new FleetLaunchGrant(folder);
+        FleetGrant = new FleetLaunchGrant(folder, new ProfileDisk(folder, log: log));
         this.rootAlive = rootAlive ?? ((_, _) => true);
         path = Path.Combine(folder, FileName);
         this.machine = machine;
         this.time = time ?? TimeProvider.System;
         this.log = log ?? (_ => { });
         Load();
+        ReenrollLive();
+    }
+
+    // After a host restart the sessions that are still running have lost their jobs (a job has no name and no handle left): each live root is
+    // enrolled again, so what it starts from now on is a member. Best effort, and never for a root that has gone.
+    void ReenrollLive()
+    {
+        if (jobs is null) { return; }
+        foreach (var r in records.Where(r => r.Credential.Kind == "session" && r.Credential.RootPid > 0).ToArray())
+        {
+            if (!this.rootAlive(r.Credential.RootPid, r.Credential.RootStartUtc)) { continue; }
+            try { jobs.Enroll(r.Hash, r.Credential.RootPid, r.Credential.RootStartUtc); }
+            catch (Exception e) { log($"agent credentials: no session job was made ({e.GetType().Name}); the ancestor rule alone applies to a session that was running"); }
+        }
     }
 
     public string? Problem { get { lock (gate) { return problem; } } }
@@ -111,6 +135,8 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
     internal FleetLaunchGrant FleetGrant { get; }
     internal bool IsScriptConnection(IProtocolChannel channel) => connections.TryGetValue(channel, out var c) && c.Script;
 
+    // When each script last authenticated, since this host started (not stored: the list says so, never claims more).
+    readonly Dictionary<string, DateTimeOffset> lastUse = [];
     public int Count { get { lock (gate) { return records.Count; } } }
 
     internal bool IsCredentialed(IProtocolChannel channel) => connections.TryGetValue(channel, out _);
@@ -160,7 +186,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
     // A person's yes for one session (§3.5). Nothing is issued yet: the session has to ask
     // (Claim), from inside itself, so the token goes to it and to nothing else. Held in memory:
     // a host restart lapses it, which is the safe way to lose one.
-    public AgentAdoption Adopt(string session, int rootPid, DateTimeOffset rootStartUtc, string scope)
+    public AgentAdoption Adopt(string session, int rootPid, DateTimeOffset rootStartUtc, string scope, bool preserveExisting = false)
     {
         if (!AgentProtocol.AdoptableScopes.Contains(scope, StringComparer.Ordinal)) { throw new ArgumentException($"a session can be adopted as {string.Join(" or ", AgentProtocol.AdoptableScopes)}, not '{scope}'", nameof(scope)); }
         if (!ValidSession(session)) { throw new ArgumentException("an adoption is for a session id", nameof(session)); }
@@ -173,11 +199,21 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
             {
                 throw new InvalidOperationException("this session was launched with its own credential; adoption is only for sessions the host did not launch");
             }
+            if (preserveExisting)
+            {
+                var waiting = pending.FirstOrDefault(p => p.Session == session && p.RootPid == rootPid && p.RootStartUtc == rootStartUtc
+                    && p.Scope == scope && p.ExpiresAt > now);
+                if (waiting is not null) { return waiting; }
+                var issued = records.Select(r => r.Credential).FirstOrDefault(c => c.Kind == "session" && c.Session == session
+                    && c.LaunchId == AdoptedLaunch && c.RootPid == rootPid && c.RootStartUtc == rootStartUtc && c.Scope == scope && c.ExpiresAt > now);
+                if (issued is not null && rootAlive(rootPid, rootStartUtc))
+                { return new(session, rootPid, rootStartUtc, scope, issued.ExpiresAt); }
+            }
             pending.RemoveAll(p => p.ExpiresAt <= now || p.Session == session);
             if (pending.Count >= MaxPending) { throw new InvalidOperationException("too many adoptions waiting"); }
             // A new yes replaces the old one now, not when the session next asks: the earlier
             // credential (maybe a wider scope) and its open connections end here.
-            Remove(r => r.Credential.Session == session, "adopted again");
+            Remove(r => r.Credential.Session == session, EndedCredentials.AdoptedAgain);
             pending.Add(adoption);
         }
         log($"agent credentials: session {session} adopted by a person at this machine as {scope}; waiting for it to ask (until {adoption.ExpiresAt:O})");
@@ -205,7 +241,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
                 return Declined("the adopted session's process has ended");
             }
             string token;
-            try { token = Mint(adoption.Session, AdoptedLaunch, adoption.RootPid, adoption.RootStartUtc, adoption.Scope); }
+            try { token = Mint(adoption.Session, AdoptedLaunch, adoption.RootPid, adoption.RootStartUtc, adoption.Scope, depth: 0); }
             catch (InvalidOperationException e) { return Declined(e.Message); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -241,7 +277,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
 
     // Issues a credential for the process a launch started and returns the token, which is shown
     // once: the caller puts it in the child's environment and keeps nothing of it.
-    public string Mint(string session, string launchId, int rootPid, DateTimeOffset rootStartUtc, string scope, int depth = 0, string[]? chain = null, TimeSpan? lifetime = null)
+    public string Mint(string session, string launchId, int rootPid, DateTimeOffset rootStartUtc, string scope, int depth = 1, string[]? chain = null, TimeSpan? lifetime = null)
     {
         if (!AgentProtocol.Scopes.Contains(scope, StringComparer.Ordinal)) { throw new ArgumentException($"unknown agent scope '{scope}'", nameof(scope)); }
         if (!ValidSession(session)) { throw new ArgumentException("an agent credential is bound to a session id", nameof(session)); }
@@ -256,29 +292,43 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
             RevokeEnded(rootAlive);
             if (records.Count >= MaxCredentials) { throw new InvalidOperationException("too many live agent credentials"); }
             // One credential per session: a resume or a relaunch gets a new one and the old one is dead (§3.4).
+            var replaced = records.Where(r => r.Credential.Session == session).ToList();
+            foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
             records.RemoveAll(r => r.Credential.Session == session);
             records.Add(new Record(Hash(token), credential));
             Save();
+            if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
         }
         return token;
     }
 
     // A launch's token is issued before its process exists, so it is bound to none and answers to
     // nobody until Bind. Launched agents may read only: the agents policy (§5.1) widens that later.
-    public string? Prepare(string session, string launchId) => Mint(session, launchId, 0, default, AgentProtocol.ScopeRead);
+    public string? Prepare(string session, string launchId, int depth = 1) => Mint(session, launchId, 0, default, AgentProtocol.ScopeRead, depth);
+    // read+reply+launch for a person's launch that ticked May start agents (#2777); LaunchService asks only after the machine switch and the person's tick.
+    public string? PrepareScoped(string session, string launchId, string scope) =>
+        scope == AgentProtocol.ScopeReadReplyLaunch ? Mint(session, launchId, 0, default, scope, depth: 0) : throw new ArgumentException("the only scope a launch can ask for is read+reply+launch", nameof(scope));
     public string PrepareFleet(string session, string launchId) => Mint(session, launchId, 0, default, AgentProtocol.ScopeReadReply, depth: 1);
 
     // Called only by the person-authorized management path, never a remote/agent operation.
     // No token is returned. Both hashes stand until a successful fleet read retires the old one.
-    public (AgentCredential Credential, string Path) MintScript(string name, TimeSpan? lifetime = null, string? task = null, IReadOnlyList<string>? files = null)
+    public (AgentCredential Credential, string Path) MintScript(string name, TimeSpan? lifetime = null, string? task = null, IReadOnlyList<string>? files = null,
+        IReadOnlyList<string>? shown = null)
     {
         var now = time.GetUtcNow();
         var credential = AgentCredential.Script(BlobFormat.Base64Url(RandomNumberGenerator.GetBytes(16)), machine, name, now, lifetime);
-        if (task is not null) { credential = credential with { ScheduledTask = ScriptTaskBinding.Pin(task, files ?? [],
-            tasks ?? throw new InvalidOperationException("refused: this host cannot check scheduled tasks")) }; }
+        if (task is not null)
+        {
+            var binding = ScriptTaskBinding.Pin(task, files ?? [], tasks ?? throw new InvalidOperationException("refused: this host cannot check scheduled tasks"));
+            // The app's press shows the person the files the token can reach; what the host reads and pins now must be exactly those (null: a caller that showed nothing, as the CLI).
+            if (shown is not null && !binding.Files.Select(f => f.Path).SequenceEqual(shown, StringComparer.OrdinalIgnoreCase))
+            { throw new InvalidOperationException("refused: the files this task pins differ from what was shown; nothing was minted"); }
+            credential = credential with { ScheduledTask = binding };
+        }
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException("agent credentials are unavailable"); }
+            BumpGeneration(name);
             log($"agent credentials: issuing script credential {credential.Id} for {credential.Principal}");
             Prune(now);
             if (problem is not null) { throw new InvalidOperationException("agent credentials are unavailable"); }
@@ -332,20 +382,72 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
 
     public void Bind(string launchId, int processId, DateTimeOffset startedAt)
     {
+        string key;
         lock (gate)
         {
             var i = records.FindIndex(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId && r.Credential.RootPid == 0);
             if (i < 0) { return; }
             records[i] = records[i] with { Credential = records[i].Credential with { RootPid = processId, RootStartUtc = startedAt } };
+            key = records[i].Hash;
             try { Save(); }
             catch (IOException e) { Fault($"could not save: {e.Message}"); }
             catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); }
         }
+        // The session job (§3.4): best effort and outside the gate. A launch that gets none is still bound, and the ancestor rule alone applies.
+        if (jobs is null) { return; }
+        try { jobs.Enroll(key, processId, startedAt); }
+        catch (Exception e) { log($"agent credentials: no session job was made ({e.GetType().Name}); the ancestor rule alone applies to this session"); return; }
+        // Revoked or replaced while the job was being made: its Release found nothing, so this job would be held for a credential that is gone.
+        bool stale;
+        lock (gate) { stale = !records.Any(r => r.Hash == key); }
+        if (stale) { LetGo(key); }
     }
 
     public void Abandon(string launchId)
     {
         lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId && r.Credential.RootPid == 0, "its launch did not start"); }
+    }
+
+    // Whether this script credential may be used from this ancestry: not inside an agent session, and, for a task-bound one, only from a running instance of its
+    // unchanged admin-locked task. The one rule agent.hello and scripts.admit (the scheduled-task launcher, #3305 S1a) both apply.
+    AgentHelloDecision ScriptDecision(AgentCredential match, ProcessAncestry ancestry, bool agentCaller)
+    {
+        // A bound credential's chain is read again now, for the same caller process: the
+        // connect-time chain is a moment the caller chose, and a parent it has ended since
+        // may by now be the task's engine under the same pid.
+        var fresh = match.ScheduledTask is null || tasks is null ? ancestry
+            : ancestry.Processes is [{ Id: > 0, StartedAt: { } at } self, ..]
+                && reread(self.Id) is { Processes: [var again, ..] } current && again.Id == self.Id && again.StartedAt == at ? current : null;
+        if (fresh is null) { return Outside(match, "the script caller could not be read again at hello", ancestry); }
+        lock (gate)
+        {
+            var agents = records.Where(r => r.Credential.Kind == "session" && r.Credential.RootPid > 0)
+                .Select(r => new KnownProcess(r.Credential.RootPid, r.Credential.RootStartUtc, "a credentialed session"))
+                .Concat(pending.Select(p => new KnownProcess(p.RootPid, p.RootStartUtc, "an adopted session"))).ToArray();
+            if (agentCaller || AgentAncestry.Find(ancestry.Processes, agents) is not null || AgentAncestry.Find(fresh.Processes, agents) is not null)
+            { return Outside(match, "a script credential cannot be used inside an agent session", ancestry); }
+        }
+        // Outside the gate (a bound one reads the Scheduler and ACLs); unbound needs the whole chain read.
+        var why = match.ScheduledTask is { } binding ? binding.Refusal(fresh, tasks)
+            : !ancestry.Complete || ancestry.Processes.Count == 0 || ancestry.Processes.Any(ScriptTaskBinding.Unread)
+            ? "the script caller's ancestry could not be traced in full" : null;
+        if (why is not null) { return Outside(match, why, ancestry); }
+        return IsLive(match) ? new AgentHelloDecision(match, null) : Refused("no live credential matches that token");
+    }
+
+    // The launcher asks to be admitted by name (no token): the newest live task-bound credential of that name is judged by the same rule as hello.
+    internal AgentHelloDecision AdmitScript(string name, ProcessAncestry ancestry)
+    {
+        if (!ValidScriptPart(name)) { return Refused("invalid script name"); }
+        var principal = $"script:{machine}/{name}";
+        var now = time.GetUtcNow();
+        AgentCredential? match;
+        lock (gate)
+        {
+            if (problem is not null) { return Refused($"the credential store is unavailable: {problem}"); }
+            match = records.Where(r => r.Credential.Kind == "script" && r.Credential.Principal == principal && r.Credential.ExpiresAt > now).Select(r => r.Credential).LastOrDefault();
+        }
+        return match?.ScheduledTask is null ? Refused("no live task-bound script credential of that name") : ScriptDecision(match, ancestry, agentCaller: false);
     }
 
     // Whether this ancestry may hold this token. Every refusal says why, for the log.
@@ -354,64 +456,61 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         var presented = token is { Length: AgentProtocol.TokenLength } && token.StartsWith(AgentProtocol.TokenPrefix, StringComparison.Ordinal) ? Hash(token) : null;
         var now = time.GetUtcNow();
         AgentCredential? match = null;
+        string? matchKey = null;
         lock (gate)
         {
             if (problem is not null) { return Refused($"the credential store is unavailable: {problem}"); }
             // Compares every record, so how long the answer takes doesn't say which one matched.
             foreach (var r in records)
             {
-                if (presented is not null && CryptographicOperations.FixedTimeEquals(Convert.FromHexString(r.Hash), Convert.FromHexString(presented))) { match = r.Credential; }
+                if (presented is not null && CryptographicOperations.FixedTimeEquals(Convert.FromHexString(r.Hash), Convert.FromHexString(presented))) { match = r.Credential; matchKey = r.Hash; }
             }
             if (match is not null && match.ExpiresAt <= now)
             {
-                Remove(r => r.Credential.Id == match.Id, "expired");
+                Remove(r => r.Credential.Id == match.Id, EndedCredentials.Expired);
                 match = null;
             }
         }
-        if (match is null) { return Refused("no live credential matches that token"); }
-        if (match.Kind == "script")
-        {
-            // A bound credential's chain is read again now, for the same caller process: the
-            // connect-time chain is a moment the caller chose, and a parent it has ended since
-            // may by now be the task's engine under the same pid.
-            var fresh = match.ScheduledTask is null || tasks is null ? ancestry
-                : ancestry.Processes is [{ Id: > 0, StartedAt: { } at } self, ..]
-                    && reread(self.Id) is { Processes: [var again, ..] } current && again.Id == self.Id && again.StartedAt == at ? current : null;
-            if (fresh is null) { return Outside(match, "the script caller could not be read again at hello"); }
-            lock (gate)
-            {
-                var agents = records.Where(r => r.Credential.Kind == "session" && r.Credential.RootPid > 0)
-                    .Select(r => new KnownProcess(r.Credential.RootPid, r.Credential.RootStartUtc, "a credentialed session"))
-                    .Concat(pending.Select(p => new KnownProcess(p.RootPid, p.RootStartUtc, "an adopted session"))).ToArray();
-                if (agentCaller || AgentAncestry.Find(ancestry.Processes, agents) is not null || AgentAncestry.Find(fresh.Processes, agents) is not null)
-                { return Outside(match, "a script credential cannot be used inside an agent session"); }
-            }
-            // Outside the gate (a bound one reads the Scheduler and ACLs); unbound needs the whole chain read.
-            var why = match.ScheduledTask is { } binding ? binding.Refusal(fresh, tasks)
-                : !ancestry.Complete || ancestry.Processes.Count == 0 || ancestry.Processes.Any(ScriptTaskBinding.Unread)
-                ? "the script caller's ancestry could not be traced in full" : null;
-            if (why is not null) { return Outside(match, why); }
-            return IsLive(match) ? new AgentHelloDecision(match, null) : Refused("no live credential matches that token");
-        }
-        if (match.RootPid <= 0) { return Outside(match, "its launch has not started"); }
-        if (!ancestry.Complete)
-        {
-            return Outside(match, "the caller's ancestry could only be read in part");
-        }
-        var bound = ancestry.Processes.FirstOrDefault(p => p.Id == match.RootPid);
-        if (bound is null) { return Outside(match, "the session's process isn't among the caller's ancestors"); }
-        // Both sides must say when it started: an id alone could be a later process given the same one.
-        if (bound.StartedAt is not { } started || (started - match.RootStartUtc).Duration() > StartSlack)
-        {
-            return Outside(match, "the process with the session's id is not the one that started it");
-        }
+        if (match is null) { return Unmatched(presented, ancestry); }
+        if (match.Kind == "script") { return ScriptDecision(match, ancestry, agentCaller); }
+        if (NotInside(match, matchKey!, ancestry) is { } outside) { return Outside(match, outside, ancestry); }
         // The ancestry was read when the pipe connected; the session may have ended since.
         if (!rootAlive(match.RootPid, match.RootStartUtc))
         {
-            lock (gate) { Remove(r => r.Credential.Id == match.Id, "its session's process ended"); }
-            return Outside(match, "the session's process has ended");
+            // A process that only could not be read is refused too, but its credential is not thrown away.
+            if (!Gone(match.RootPid, match.RootStartUtc)) { return Outside(match, "the session's process could not be read", ancestry); }
+            lock (gate) { Remove(r => r.Credential.Id == match.Id, EndedCredentials.ProcessEnded); }
+            return Outside(match, "the session's process has ended", ancestry);
         }
         return new AgentHelloDecision(match, null);
+    }
+
+    // Why this caller is not inside the credential's session, or null when it is: the binding rule agent.hello and agent.renew both apply.
+    // Changes nothing.
+    string? NotInside(AgentCredential match, string key, ProcessAncestry ancestry)
+    {
+        if (match.RootPid <= 0) { return "its launch has not started"; }
+        if (!ancestry.Complete) { return "the caller's ancestry could only be read in part"; }
+        var bound = ancestry.Processes.FirstOrDefault(p => p.Id == match.RootPid);
+        // A caller whose parent chain no longer reaches the root (a shell whose parent exited) can still be inside the session: it is a member
+        // of the job the host made for this launch. Any other caller is refused exactly as before.
+        if (bound is null) { return InSessionJob(key, match, ancestry) ? null : "the session's process isn't among the caller's ancestors"; }
+        // Both sides must say when it started: an id alone could be a later process given the same one.
+        return bound.StartedAt is { } started && (started - match.RootStartUtc).Duration() <= StartSlack
+            ? null : "the process with the session's id is not the one that started it";
+    }
+
+    // Whether the caller (the first process of its ancestry, by pid and start time) is in this credential's own session job, which is
+    // believed only if the recorded root is in it too. Unreadable, absent or failing is "no": the ancestor rule is the only way in then.
+    bool InSessionJob(string key, AgentCredential match, ProcessAncestry ancestry)
+    {
+        if (jobs is null || ancestry.Processes is not [{ Id: > 0, StartedAt: { } at } caller, ..]) { return false; }
+        try { return jobs.Contains(key, match.RootPid, match.RootStartUtc, caller.Id, at); }
+        catch (Exception e)
+        {
+            log($"agent credentials: the session job could not be read ({e.GetType().Name}); the ancestor rule alone applies");
+            return false;
+        }
     }
 
     // Whether the process with this id is still the one that started at that time.
@@ -425,10 +524,51 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
     }
 
-    AgentHelloDecision Outside(AgentCredential credential, string why)
+    // Whether that process is known to have ended: no process has the id, it has exited, or a later one was given the id.
+    // One that cannot be read is not known to be gone.
+    public static bool ProcessGone(int pid, DateTimeOffset startedUtc)
     {
-        log($"agent credentials: credential presented from outside its session ({why}); credential {credential.Id}; principal {PrincipalOf(credential)}");
-        return AgentHelloDecision.Refused($"credential presented from outside its session: {why}");
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            return p.HasExited || (new DateTimeOffset(p.StartTime.ToUniversalTime()) - startedUtc).Duration() > StartSlack;
+        }
+        catch (ArgumentException) { return true; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    bool Gone(int pid, DateTimeOffset startedUtc) => rootGone?.Invoke(pid, startedUtc) ?? true;
+
+    // No record holds this hash. The caller is told that and nothing else, whatever is known; how a record that held it
+    // ended goes to the host log alone.
+    AgentHelloDecision Unmatched(string? presented, ProcessAncestry ancestry)
+    {
+        const string none = "no live credential matches that token";
+        EndedCredentials.Entry? was;
+        lock (gate) { was = presented is null ? null : ended.Find(presented); }
+        var known = was is null ? "" : $"; {EndedCredentials.Describe(was)}; credential {was.Id}; principal {was.Principal}";
+        log($"agent credentials: refused agent.hello: {none}{known}; caller chain {Chain(ancestry)}");
+        return AgentHelloDecision.Refused(none);
+    }
+
+    AgentHelloDecision Outside(AgentCredential credential, string why, ProcessAncestry ancestry)
+    {
+        var unverifiedCaller = why == "the session's process isn't among the caller's ancestors";
+        var refusal = unverifiedCaller
+            ? "callerOutsideSession: the session's process is absent from the caller's ancestry and membership in its session Job could not be verified; a matching token alone does not identify the caller"
+            : $"credential presented from outside its session: {why}";
+        log($"agent credentials: credential presented from outside its session ({(unverifiedCaller ? refusal : why)}); credential {credential.Id}; principal {PrincipalOf(credential)}; caller chain {Chain(ancestry)}");
+        return AgentHelloDecision.Refused(refusal);
+    }
+
+    // The caller's chain for the log: pids and image file names only (letters, digits and . _ - +, at most 40), never a command line, a
+    // path, an argument or a token; at most 12 processes.
+    static string Chain(ProcessAncestry ancestry)
+    {
+        // Cut at either separator by hand: Path.GetFileName only knows the running OS's, and an image path is whatever the peer's OS wrote.
+        static string File(string image) => image[(image.LastIndexOfAny(['\\', '/']) + 1)..];
+        static string Name(string? image) => image is null ? "?" : new string([.. File(image).Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+').Take(40)]) is { Length: > 0 } n ? n : "?";
+        return string.Join(" <- ", ancestry.Processes.Take(12).Select(p => $"{p.Id} {Name(p.Image)}")) + (ancestry.Processes.Count > 12 ? " <- ..." : "") + (ancestry.Complete ? "" : " (partial)");
     }
 
     AgentHelloDecision Refused(string why)
@@ -445,7 +585,8 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         CheckScriptOperation(channel, AgentProtocol.Hello);
         var principal = PrincipalOf(credential);
         connections.AddOrUpdate(channel, new Connection(credential.Id, principal, credential.Kind == "script"));
-        return new AgentHelloResult(principal, credential.Scope);
+        if (credential.Kind == "script") { lock (gate) { lastUse[principal] = time.GetUtcNow(); } }
+        return new AgentHelloResult(principal, credential.Scope, credential.ExpiresAt);
     }
 
     // Keep the script restriction even after its record disappears: absence is never person authority.
@@ -481,7 +622,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
             // List order survives reload and distinguishes rotations minted at the same clock tick.
             var newest = records.Last(r => r.Credential.Kind == "script" && r.Credential.Principal == caller.Principal);
             if (newest.Credential.Id != caller.Id) { return; }
-            Remove(r => r.Credential.Kind == "script" && r.Credential.Principal == caller.Principal && r.Credential.Id != caller.Id, "rotated after a successful fleet read");
+            Remove(r => r.Credential.Kind == "script" && r.Credential.Principal == caller.Principal && r.Credential.Id != caller.Id, EndedCredentials.Rotated);
             if (problem is not null) { throw new InvalidOperationException("refused: could not persist script credential rotation"); }
         }
     }
@@ -503,7 +644,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         lock (gate) { found = problem is null ? records.Select(r => r.Credential).FirstOrDefault(x => x.Id == c.CredentialId && x.ExpiresAt > now) : null; }
         if (found is { Kind: "session" } && !rootAlive(found.RootPid, found.RootStartUtc))
         {
-            lock (gate) { Remove(r => r.Credential.Id == found.Id, "its session's process ended"); }
+            if (Gone(found.RootPid, found.RootStartUtc)) { lock (gate) { Remove(r => r.Credential.Id == found.Id, EndedCredentials.ProcessEnded); } }
             return null;
         }
         return found;
@@ -529,10 +670,87 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException("agent credentials are unavailable"); }
+            BumpGeneration(name);
             var removed = Remove(r => r.Credential.Kind == "script" && r.Credential.Principal == principal, "revoked by a person at this machine");
             if (problem is not null) { throw new InvalidOperationException("could not save script revocation; the credential store is unavailable"); }
             return removed;
         }
+    }
+
+    // What the app lists for its Settings page: names and limits only, never a token, hash, path or credential id.
+    public IReadOnlyList<ScriptInfo> ListScripts()
+    {
+        lock (gate)
+        {
+            var now = time.GetUtcNow();
+            var prefix = $"script:{machine}/";
+            return records.Where(r => r.Credential.Kind == "script" && r.Credential.ExpiresAt > now && r.Credential.Principal!.StartsWith(prefix, StringComparison.Ordinal))
+                .GroupBy(r => r.Credential.Principal!)
+                .Select(g => new ScriptInfo(g.Key[prefix.Length..], g.First().Credential.Scope, g.Max(r => r.Credential.ExpiresAt), g.Count(),
+                    g.Any(r => r.Credential.FleetLaunch), lastUse.TryGetValue(g.Key, out var used) ? used : null))
+                .OrderBy(i => i.Name, StringComparer.Ordinal).ToList();
+        }
+    }
+
+    // A person's press needs a confirmation the host issued for exactly this action and script on this connection. Per script name the
+    // host keeps a generation counter, moved on by every press attempt (right or wrong) and by every change to the script's
+    // credentials: mint, revoke, rotation, expiry, tick and untick. At most ONE confirmation is outstanding for a name, bound to that
+    // generation. The generation check is the one guard against a state that returns to an earlier one; nothing else drops a held
+    // confirmation when the script changes. The value is derived from a random per-process salt and a fresh nonce, lives two
+    // minutes on the monotonic clock (a wall-clock step cannot stretch it), and is used up atomically under the store's lock
+    // (#3883 receipts 7099362785 and 7101860025).
+    public static readonly TimeSpan ScriptConfirmationLife = TimeSpan.FromMinutes(2);
+    public const int MaxScriptConfirmations = 64;
+    readonly byte[] confirmationSalt = RandomNumberGenerator.GetBytes(32);
+    readonly Dictionary<string, long> scriptGeneration = [];
+    readonly Dictionary<string, (string Token, string Op, long Generation, IProtocolChannel Channel, long Issued)> confirmations = [];
+
+    long GenerationOf(string name) => scriptGeneration.TryGetValue(name, out var g) ? g : 0;
+
+    // Called with the gate held: the script's credentials are no longer what an earlier confirmation was asked for.
+    void BumpGeneration(string name) => scriptGeneration[name] = GenerationOf(name) + 1;
+
+    static string NameOf(string principal) => principal[(principal.LastIndexOf('/') + 1)..];
+
+    internal string IssueScriptConfirmation(string op, string name, IProtocolChannel channel)
+    {
+        lock (gate)
+        {
+            foreach (var stale in confirmations.Where(c => time.GetElapsedTime(c.Value.Issued) >= ScriptConfirmationLife).Select(c => c.Key).ToList())
+            { confirmations.Remove(stale); }
+            while (!confirmations.ContainsKey(name) && confirmations.Count >= MaxScriptConfirmations)
+            { confirmations.Remove(confirmations.MinBy(c => c.Value.Issued).Key); }
+            var generation = GenerationOf(name);
+            var seed = System.Text.Encoding.UTF8.GetBytes($"{machine}|{op}|{name}|{generation}|").Concat(RandomNumberGenerator.GetBytes(16)).ToArray();
+            var token = BlobFormat.Base64Url(HMACSHA256.HashData(confirmationSalt, seed));
+            confirmations[name] = (token, op, generation, channel, time.GetTimestamp());
+            return token;
+        }
+    }
+
+    internal bool ConsumeScriptConfirmation(string? token, string op, string name, IProtocolChannel channel)
+    {
+        lock (gate)
+        {
+            // Used up by any presentation, right or wrong; the generation then moves on.
+            var found = confirmations.Remove(name, out var held);
+            var ok = found && token is not null
+                && CryptographicOperations.FixedTimeEquals(System.Text.Encoding.ASCII.GetBytes(held.Token), System.Text.Encoding.ASCII.GetBytes(token))
+                && held.Op == op && ReferenceEquals(held.Channel, channel) && held.Generation == GenerationOf(name)
+                && time.GetElapsedTime(held.Issued) < ScriptConfirmationLife;
+            BumpGeneration(name);
+            return ok;
+        }
+    }
+
+    // The confirmation is consumed under the store's lock (ConsumeScriptConfirmation is the one atomic winner); the audit attempt and the
+    // change then run with no store lock held. Holding it across the audit append would stall every other store call for as long as that
+    // call waits on the audit log's own lock, up to two seconds (#3883 receipt 7101860025). The write itself takes the lock it needs.
+    internal T RunScriptPress<T>(string? token, string op, string name, IProtocolChannel channel, Func<T> act)
+    {
+        if (!ConsumeScriptConfirmation(token, op, name, channel))
+        { throw new InvalidOperationException("refused: this needs the person's press with a fresh confirmation for this action and script, used once within two minutes on the same connection; ask scripts.confirm again"); }
+        return act();
     }
 
     internal void SetFleetLaunch(string name, bool enabled)
@@ -540,6 +758,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException("script credentials are unavailable"); }
+            BumpGeneration(name);
             var matches = records.FindAll(r => r.Credential.Kind == "script"
                 && r.Credential.Principal == $"script:{machine}/{name}" && r.Credential.ExpiresAt > time.GetUtcNow());
             if (matches.Count == 0) { throw new InvalidOperationException("no live script credential exists for that name"); }
@@ -562,23 +781,42 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         lock (gate)
         {
             var before = records.Count;
-            Remove(r => r.Credential.RootPid > 0 && !sameProcessAlive(r.Credential.RootPid, r.Credential.RootStartUtc), "its session's process ended");
+            Remove(r => r.Credential.RootPid > 0 && !sameProcessAlive(r.Credential.RootPid, r.Credential.RootStartUtc) && Gone(r.Credential.RootPid, r.Credential.RootStartUtc), EndedCredentials.ProcessEnded);
             return before - records.Count;
         }
     }
 
-    void Prune(DateTimeOffset now) => Remove(r => r.Credential.ExpiresAt <= now, "expired");
+    void Prune(DateTimeOffset now) => Remove(r => r.Credential.ExpiresAt <= now, EndedCredentials.Expired);
 
     bool Remove(Predicate<Record> which, string why)
     {
         var gone = records.Where(r => which(r)).ToList();
         if (gone.Count == 0) { return false; }
         records.RemoveAll(which);
+        // Revoke, expiry and rotation all end here: a script whose credentials changed is not what an earlier confirmation was asked for.
+        foreach (var r in gone.Where(r => r.Credential.Kind == "script" && r.Credential.Principal is not null)) { BumpGeneration(NameOf(r.Credential.Principal!)); }
         foreach (var r in gone) { log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {why}"); }
         try { Save(); }
         catch (IOException e) { Fault($"could not save: {e.Message}"); }
         catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); }
+        // After the record is gone from disk, and guarded: a job that will not let go can never keep a revoked credential alive.
+        foreach (var r in gone) { LetGo(r.Hash); }
+        Remember(gone, why);
         return true;
+    }
+
+    // Called with the gate held, once the records are gone.
+    void Remember(IEnumerable<Record> gone, string why)
+    {
+        var now = time.GetUtcNow();
+        ended.Add(gone.Select(r => new EndedCredentials.Entry(r.Hash, r.Credential.Id, PrincipalOf(r.Credential), why,
+            why == EndedCredentials.Expired ? r.Credential.ExpiresAt : now)));
+    }
+
+    void LetGo(string key)
+    {
+        try { jobs?.Release(key); }
+        catch (Exception e) { log($"agent credentials: a session job could not be let go ({e.GetType().Name})"); }
     }
 
     void Load()

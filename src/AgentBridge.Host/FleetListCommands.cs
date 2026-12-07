@@ -1,0 +1,127 @@
+using System.Text.Json;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host;
+
+public static class FleetListCommands
+{
+    public const string Usage = "agent-bridge-host fleet list [--json] [--profile <name>]";
+    internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines, FleetNameIndex<JsonElement> Names);
+
+    public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
+    {
+        var rest = args.ToList();
+        var p = rest.IndexOf("--profile");
+        var profile = p < 0 ? "default" : rest.ElementAtOrDefault(p + 1);
+        if (profile is null || !Identity.IsValidProfile(profile) || p >= 0 && rest.LastIndexOf("--profile") != p)
+        { error.WriteLine("usage: " + Usage); return 2; }
+        if (p >= 0) { rest.RemoveRange(p, 2); }
+        if (!Valid(rest)) { error.WriteLine("usage: " + Usage); return 2; }
+        try
+        {
+            var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
+            await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
+            return await ExecuteAsync(rest, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"),
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
+        }
+        catch (Exception e) when (SessionsFindCommands.Failure(e))
+        { return SessionsFindCommands.Report("connect", e, rest.Contains("--json"), output, error, "fleet list"); }
+    }
+
+    static bool Valid(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "fleet", "list" })
+        || args.SequenceEqual(new[] { "fleet", "list", "--json" });
+
+    internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
+        string? token, Func<string, object?, Task<JsonElement>> request)
+    {
+        if (!Valid(args)) { error.WriteLine("usage: " + Usage); return 2; }
+        var stage = Ops.Hello;
+        try
+        {
+            await request(Ops.Hello, null);
+            stage = AgentProtocol.Hello;
+            if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
+            await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+            stage = FleetList.Op;
+            var snapshot = await ReadAsync(request);
+            var byMachine = snapshot.Sessions.ToLookup(s => SessionsFindCommands.Text(s, "machine"), StringComparer.Ordinal);
+            foreach (var machine in snapshot.Machines)
+            {
+                var id = SessionsFindCommands.Text(machine, "machine");
+                var sessions = byMachine[id].ToList();
+                if (args.Contains("--json"))
+                { output.WriteLine(JsonSerializer.Serialize(new { machine, sessions }, ProtocolJson.Options)); }
+                else
+                {
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}");
+                    foreach (var row in sessions) { WriteSession(row, output); }
+                }
+            }
+            return 0;
+        }
+        catch (Exception e) when (SessionsFindCommands.Failure(e))
+        { return SessionsFindCommands.Report(stage, e, args.Contains("--json"), output, error, "fleet list"); }
+    }
+
+    internal static string Label(JsonElement row) => row.TryGetProperty("machineName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
+    internal static string? Name(JsonElement row) => row.TryGetProperty("name", out var name) ? name.GetString() : null;
+    internal static void WriteSession(JsonElement row, TextWriter output) =>
+        output.WriteLine($"{SessionsFindCommands.Text(row, "node")}\t{SessionsFindCommands.Text(row, "machine")}\t{Label(row)}\t{Name(row)}\t{SessionsFindCommands.Text(row, "state")}");
+
+    internal static async Task<Snapshot> ReadAsync(Func<string, object?, Task<JsonElement>> request)
+    {
+        var sessions = new List<JsonElement>();
+        var names = new FleetNameIndex<JsonElement>();
+        var machines = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null, snapshot = null;
+        int? count = null, rows = null;
+        for (var index = 0; ; index++)
+        {
+            object page = cursor is null ? new { } : new { cursor };
+            var reply = await request(FleetList.Op, new { include = "content", page });
+            foreach (var machine in reply.GetProperty("machines").EnumerateArray())
+            {
+                var id = SessionsFindCommands.Text(machine, "machine");
+                if (!Wire.IsDeviceId(id) || SessionsFindCommands.Text(machine, "state") is not ("online" or "offline")
+                    || machine.GetProperty("complete").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                { throw new InvalidDataException("invalid fleet machine"); }
+                machines.TryAdd(id, machine.Clone());
+            }
+            foreach (var row in reply.GetProperty("sessions").EnumerateArray())
+            {
+                var node = SessionsFindCommands.Text(row, "node");
+                if (node.Length != 29 || !FleetSessionMatch.IsId(node) || !machines.ContainsKey(SessionsFindCommands.Text(row, "machine"))
+                    || row.GetProperty("machineOnline").ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                    || row.TryGetProperty("name", out var name) && name.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                { throw new InvalidDataException("invalid fleet session"); }
+                SessionsFindCommands.Text(row, "state");
+                var accepted = row.Clone();
+                sessions.Add(accepted);
+                if (Name(accepted) is { } label) { names.Add(label, accepted); }
+            }
+            if (!reply.TryGetProperty("page", out var info))
+            {
+                if (index == 0) { return new(sessions, machines.Values.ToList(), names); }
+                throw new InvalidDataException("missing fleet page");
+            }
+            var current = SessionsFindCommands.Text(info, "snapshot");
+            snapshot ??= current; count ??= info.GetProperty("count").GetInt32(); rows ??= info.GetProperty("rows").GetInt32();
+            if (current != snapshot || info.GetProperty("index").GetInt32() != index || count <= index || rows < 0
+                || info.GetProperty("count").GetInt32() != count || info.GetProperty("rows").GetInt32() != rows)
+            { throw new InvalidDataException("inconsistent fleet page"); }
+            var next = info.GetProperty("next");
+            if (next.ValueKind == JsonValueKind.Null)
+            {
+                if (index + 1 != count || sessions.Count != rows) { throw new InvalidDataException("incomplete fleet snapshot"); }
+                return new(sessions, machines.Values.ToList(), names);
+            }
+            cursor = SessionsFindCommands.Text(info, "next");
+            if (index + 1 >= count || !cursors.Add(cursor)) { throw new InvalidDataException("invalid fleet cursor"); }
+        }
+    }
+}
