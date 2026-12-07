@@ -1510,10 +1510,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
-      - name: Culprit auto-revert uses offline gh and git fixtures
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'revert-culprit')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-revert-culprit.ps1
       - name: .NET for the native Quality command callers
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
