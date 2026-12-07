@@ -8,16 +8,12 @@ on:
     # ready_for_review on top of the defaults: a draft runs only the fast ring (the plan job), so
     # marking it ready must run the PR gate on the same head without waiting for another push.
     types: [opened, synchronize, reopened, ready_for_review]
-  # By hand, only to prove pwa-ui's apt fallback, on a commit of its own (quality/README.md
-  # §4.7), or as Quality's critical-fix release of main's head (critical-release with a reason, on
-  # main; docs/app-windows.md, "Spacing"); the plan job refuses anything else. Only the critical
-  # release is a release (APP_RELEASE); a run by hand writes no cache and runs every job (the whole ring).
+  # By hand, only as Quality's critical-fix release of main's head (critical-release with a reason, on
+  # main; docs/app-windows.md, "Spacing"); the plan job refuses anything else. The apt fallback proof
+  # is full.yml's. Only the critical release is a release (APP_RELEASE); a run by hand writes no
+  # cache and runs every job (the whole ring).
   workflow_dispatch:
     inputs:
-      force-apt-fallback:
-        description: pwa-ui takes the Azure apt mirror off at once and downloads from https://archive.ubuntu.com (a branch other than main only)
-        type: boolean
-        default: false
       critical-release:
         description: Publish main's head as a critical fix inside the 15-minute release spacing (publish-prerelease.ps1 -SkipSpacing). Quality only, on an owner or Chief call; main only, with critical-reason
         type: boolean
@@ -32,17 +28,15 @@ permissions:
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
 # result counts, and a superseded run only holds runners other work is queued for. First attempts
-# of pushes to main each have a group of their own, ci-main-<sha>, and are never cancelled: every
-# merge gets its full run, and a merge never cancels another's (one shared group kept one running and
-# one waiting run, a newer waiting push run cancelling the one waiting before it started: 3 of 10 main
-# runs on Nov 22; quality/README.md, "CI: speed, runners and what gates main"). GitHub promises no
+# of pushes to main share ci-main: one running run finishes, while a newer push replaces only
+# the pending run. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
 # ignores cancelled or unfinished product evidence (quality/README.md §4.9), and publish's checks keep
 # releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -80,6 +74,7 @@ jobs:
       contents: read
       pull-requests: read # a run by hand checks its commit is no open pull request's head
       actions: read # main's last passed CI run, the base its plan diffs from
+      checks: read # the plan-base annotations of main's passed runs
     outputs:
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
@@ -87,13 +82,9 @@ jobs:
       whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
       product: ${{ steps.select.outputs.product }}
       ha-integration: ${{ steps.select.outputs.ha-integration }}
-      spikes: ${{ steps.select.outputs.spikes }}
-      spikes-linux: ${{ steps.select.outputs.spikes-linux }}
       app: ${{ steps.select.outputs.app }}
       app-installer: ${{ steps.select.outputs.app-installer }}
       light: ${{ steps.select.outputs.light }}
-      pwa-ui: ${{ steps.select.outputs.pwa-ui }}
-      pwa-e2e: ${{ steps.select.outputs.pwa-e2e }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
       # The whole ring is the whole solution on all three runners, without asking the selector.
@@ -101,45 +92,21 @@ jobs:
       product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
     steps:
-      # A run by hand exists only to prove pwa-ui's apt fallback (force-apt-fallback), and its
-      # checks, quality-gate among them, land on the commit it runs: on an open pull request's
-      # head they would stand in for that pull request's own run (the merge rule reads the latest
-      # run per head). So it must ask for the fallback, on a branch other than main (which
-      # publishes), at a commit that is neither main's head nor any open pull request's. Anything
-      # else fails here, before checkout, and every job after the plan is skipped. Push and pull
-      # request runs skip this step, so they make no API call.
-      - name: A run by hand is a fallback proof on a commit of its own, or a critical release of main
+      # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
+      # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
+      # asks for anything else, or for another branch, fails and every job after the plan is skipped.
+      # Push and pull request runs skip this step.
+      - name: A run by hand is a critical release of main
         if: github.event_name == 'workflow_dispatch'
         env:
-          FORCE: ${{ inputs.force-apt-fallback }}
           CRITICAL: ${{ inputs.critical-release }}
           REASON: ${{ inputs.critical-reason }}
           REF: ${{ github.ref }}
-          SHA: ${{ github.sha }}
-          REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error title=run by hand::$1"; exit 1; }
-          if [ "$CRITICAL" = true ]; then
-            # The critical-fix override (docs/app-windows.md, "Spacing"): main's head, past the release
-            # spacing only, with a reason, checked here before anything is built.
-            [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
-            [ "$FORCE" != true ] || fail "critical-release and force-apt-fallback are separate runs"
-            [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
-            exit 0
-          fi
-          [ "$FORCE" = true ] || fail "a run by hand is only for force-apt-fallback=true"
-          if [ "$REF" = refs/heads/main ] || [ "${REF#refs/heads/}" = "$REF" ]; then
-            fail "only on a branch other than main, not $REF"
-          fi
-          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || fail "couldn't read main's head"
-          [[ "$main" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read main's head"
-          [ "$SHA" != "$main" ] || fail "$SHA is main's head; prove on a new commit of its own"
-          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha' > "$RUNNER_TEMP/pr-heads" || fail "couldn't list the open pull requests"
-          while read -r head; do
-            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read the open pull requests' heads"
-            [ "$head" != "$SHA" ] || fail "$SHA is an open pull request's head; prove on a new commit of its own"
-          done < "$RUNNER_TEMP/pr-heads"
+          [ "$CRITICAL" = true ] || fail "a run by hand is only for critical-release=true (the apt fallback proof is full.yml's)"
+          [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
+          [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -159,7 +126,7 @@ jobs:
       # gated job and step, on every runner, whatever the selector says. A draft keeps its fast
       # ring; its gate is not the required check. Its own step, so nothing the change runs can
       # write these outputs, the base included.
-      # Main's CI base is the newest commit main's CI passed on (a push run, at any attempt) that is
+      # Main's CI base (release debt and the first-parent shortcut, below, aside) is the newest covered commit main's CI passed on that is
       # an ancestor of this one: a run cancelled before it tested anything proved nothing, and a failed
       # one proved nothing, so their changes are in this diff. A base found but older than
       # needed only tests more. None found, or the runs unreadable, never reads as "no change":
@@ -181,20 +148,75 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^(\.github|quality|tools/AgentBridge\.Quality|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
-            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[].head_sha')
+            # First attempts serialize; the shortcut below can still use a parent's separate rerun.
+            # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
+            # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
+            # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
+            # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
+            $relied = $null
+            $reliedOn = 'none'
+            $parent = git rev-parse HEAD^1
+            if ($LASTEXITCODE -eq 0 -and $parent -cmatch '^[0-9a-f]{40}$') {
+              $parentRuns = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$parent&per_page=20" --jq '.workflow_runs[] | [.status, .created_at] | @tsv')
+              if ($LASTEXITCODE) {
+                "::warning title=plan::couldn't read the first parent's CI runs, so this run doesn't rely on them"
+              } else {
+                foreach ($row in $parentRuns) {
+                  $state, $created = $row -split "`t"
+                  $at = [datetimeoffset]::MinValue
+                  if ($state -ceq 'in_progress' -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) { $relied = $parent }
+                }
+              }
+            }
+            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
             if ($LASTEXITCODE) {
               "::warning title=plan::couldn't read main's passed CI runs, so the whole ring runs"
             } else {
-              foreach ($sha in $passed) {
-                if ($sha -notmatch '^[0-9a-f]{40}$') { "::warning title=plan::unreadable run head '$sha', so the whole ring runs"; break }
+              $runIds = @{}
+              $runCreated = @{}
+              foreach ($row in $passed) { $id, $sha, $created = $row -split "`t"; if ($sha -cmatch '^[0-9a-f]{40}$' -and -not $runIds.ContainsKey($sha)) { $runIds[$sha] = $id; $runCreated[$id] = $created } }
+              # A run with no record relied on nothing only if it is from before main recorded one (quality/merge-rule.yml's
+              # main_green.reliance_record_from). From then on the annotation may not have landed, so it proves nothing: '?'.
+              function Get-Unrecorded([string] $runId) {
+                $at = [datetimeoffset]::MinValue
+                if ([datetimeoffset]::TryParse($runCreated[$runId], [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and $at -lt [datetimeoffset]'2026-11-24T18:34:48Z') { return $null }
+                return '?'
+              }
+              # The in-flight parent a passed run relied on to test only its own change: its plan job's plan-base notice. $null for none, '?' when
+              # it can't be read, isn't in the shape, or is missing from a run that should have it.
+              function Get-Relied([string] $runId) {
+                $job = @(gh api "repos/$env:REPO/actions/runs/$runId/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "plan") | .id')
+                if ($LASTEXITCODE) { return '?' }
+                if ($job.Count -eq 0) { return (Get-Unrecorded $runId) }
+                $note = @(gh api "repos/$env:REPO/check-runs/$($job[0])/annotations?per_page=100" --jq '.[] | select(.title == "plan-base") | .message')
+                if ($LASTEXITCODE) { return '?' }
+                if ($note.Count -eq 0) { return (Get-Unrecorded $runId) }
+                if ($note[0] -cmatch '^base=[0-9a-f]{40} relied-parent=(none|[0-9a-f]{40})$') { if ($Matches[1] -ceq 'none') { return $null } else { return $Matches[1] } }
+                return '?'
+              }
+              # A passed run proves its base only if every parent it relied on, back to a run that relied on none, passed too: a parent that failed or
+              # was cancelled never tested its change, so a run that counted on it leaves that change for the next diff. Unreadable or too deep: not
+              # proved, so an older base tests more, never less.
+              function Test-Covered([string] $sha) {
+                for ($depth = 0; $sha; $depth++) {
+                  if ($depth -ge 20 -or -not $runIds.ContainsKey($sha)) { return $false }
+                  $parent = Get-Relied $runIds[$sha]
+                  if ($parent -ceq '?') { return $false }
+                  $sha = $parent
+                }
+                return $true
+              }
+              foreach ($row in $passed) {
+                $id, $sha, $created = $row -split "`t"
+                if ($sha -cnotmatch '^[0-9a-f]{40}$') { "::warning title=plan::unreadable run head '$sha', so the whole ring runs"; break }
                 if ($sha -eq $env:SHA) { continue }
                 git merge-base --is-ancestor $sha HEAD
-                if ($LASTEXITCODE -eq 0) { $base = $sha; $known = $true; break }
+                if ($LASTEXITCODE -eq 0 -and (Test-Covered $sha)) { $base = $sha; $known = $true; break }
               }
             }
             # A green run may have skipped publishing because main changed the app again.
@@ -210,7 +232,10 @@ jobs:
                 git merge-base --is-ancestor $releaseBase HEAD
                 if ($LASTEXITCODE -eq 0) {
                   $releaseKnown = $true
-                  if ($known) {
+                  # The running parent replaces a proven base only when the release is that parent. A release older or newer than it can carry a
+                  # change no passed run proved, so the base is then worked out as without the shortcut.
+                  if ($known -and $relied -and $releaseBase -ceq $relied) { $base = $relied; $reliedOn = $relied }
+                  elseif ($known) {
                     $base = git merge-base $base $releaseBase
                     if ($LASTEXITCODE -ne 0 -or $base -cnotmatch '^[0-9a-f]{40}$') { $known = $false }
                   }
@@ -221,7 +246,7 @@ jobs:
               $known = $false; $base = 'HEAD^1'
               "::warning title=plan::no proven CI/released ancestor for $env:SHA; the whole ring includes app packaging"
             }
-            $said = if ($known) { "Main's change since ``$base``, covering passed CI and published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
+            $said = if ($known) { "Main's change since ``$base``, $(if ($reliedOn -eq 'none') { 'covering passed CI and' } else { 'relying on the running first parent,' }) published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
             $said | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
           $out = git diff -z --name-only --no-renames $base HEAD
@@ -234,6 +259,14 @@ jobs:
           "whole-ring=$($whole.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base=$base" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base-known=$($known.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
+          if ($env:EVENT -eq 'push') {
+            # What the judges read (merge rule, main_green, the train selector): the commit this run diffed from, and the in-flight parent
+            # run it relied on to test only its own change (none unless that parent replaced the base). An annotation, because the
+            # judges already read a plan job's annotations through the API and a job output isn't served.
+            $recorded = git rev-parse $base
+            if ($LASTEXITCODE -ne 0) { throw "git rev-parse $base failed ($LASTEXITCODE)" }
+            "::notice title=plan-base::base=$recorded relied-parent=$reliedOn"
+          }
           if ($known -and $touched.Count -gt 0) {
             $shown = ($touched | Select-Object -First 10 | ForEach-Object { '`' + ($_ -replace '[\x00-\x1f\x7f`]', '?') + '`' }) -join ', '
             if ($touched.Count -gt 10) { $shown += " (+$($touched.Count - 10) more)" }
@@ -244,6 +277,20 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
+      # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
+      - name: Silent-revert guard (a warning only, #4465)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Blame needs history only for the deleted lines: the base's last 1000 commits, not every branch (git fetch --unshallow origin deepens them all). A fetch that fails or runs over
+          # 60 s is skipped, and the tool then says what it could not check; the tool has its own caps (--max-seconds is checked only between git calls, --max-lines bounds the blame), so this step's 5-minute timeout is the only hard bound and a killed step prints no note.
+          timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
       - name: What runs and why
         id: select
         shell: pwsh
@@ -257,16 +304,16 @@ jobs:
           # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
-          JOBS: product ha-integration spikes spikes-linux app app-installer light pwa-ui pwa-e2e
+          JOBS: product ha-integration app app-installer light
         run: |
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
@@ -278,21 +325,89 @@ jobs:
             ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
           }
 
+  runner-pool:
+    name: runner pool
+    # #5034: which Windows product shards the reserved self-hosted pools can take now (docs/design/ci-runners.md).
+    # Its own hosted job with no checkout and no repository code: the token action keeps the App token for its
+    # post-job revoke, so PR code later in the same job could take it (#5038 review). Only the non-secret shard
+    # list leaves this job, and the token and inventory steps fail open to hosted.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+    steps:
+      - name: Runner pool credentials available
+        id: pool-credentials
+        if: vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && vars.AB_CI_PR_SHARDS == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+        shell: pwsh
+        env:
+          HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+        run: |
+          "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
+          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+      - name: Mint runner pool read token
+        id: pool-token
+        if: steps.pool-credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '6005029'
+          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          permission-administration: read
+      - name: Idle runners in this run's reserved pool
+        id: runner-pool
+        if: steps.pool-token.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.pool-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          $shards = @()
+          try {
+            $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
+            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
+            $idle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+            })
+            $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
+            $shards = @($eligible | Select-Object -First $idle.Count)
+          } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+          "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+
   product:
+    name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
     # since nothing in it may depend on Windows, and Windows on Arm, which the Arm64 package
     # runs on: the injector's console calls and the hook are tried there natively (#222).
     # On a pull request and on main, only the selected test projects, on the systems their suites
     # declare (quality/catalog.yml platforms), and only the shipped-binary checks that were selected.
-    needs: plan
+    needs: [plan, runner-pool]
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true'
     strategy:
       fail-fast: false
+      # Leave hosted capacity for main and app jobs; every selected shard still runs.
+      max-parallel: ${{ github.event_name == 'pull_request' && 4 || 9 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
-    # Windows x64 on the ab-ci pool only for a push or a same-repository pull request with AB_CI_SELF_HOSTED set to 'true';
-    # a fork's pull request, an unset variable and every other leg stay hosted (quality/README.md routing guard, #3824).
-    runs-on: ${{ (matrix.os == 'windows-latest' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+        shard: [1, 2, 3, 4]
+        exclude:
+          - { os: windows-11-arm, shard: 2 }
+          - { os: windows-11-arm, shard: 3 }
+          - { os: windows-11-arm, shard: 4 }
+    # Main gets ab-ci to itself: PR shards 3-4 queued main's shards behind them (median 13, max 52 minutes against
+    # hosted's 5 and 13, Dec 2), so a same-repo PR takes ab-ci for shards 3-4 only while AB_CI_PR_SHARDS is 'true'.
+    # With AB_CI_RUNNER_POOLS 'true' (#5034): disjoint ab-ci-main/ab-ci-pr pools, only shards runner-pool saw idle, the rest hosted.
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30
@@ -301,6 +416,8 @@ jobs:
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
       TEST_PROJECTS: ${{ needs.plan.outputs.test-projects }}
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
+      PRODUCT_OS: ${{ matrix.os }}
+      PRODUCT_SHARD: ${{ matrix.shard }}
       # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
       TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
     steps:
@@ -379,8 +496,19 @@ jobs:
       # pull request, and one broken there would first fail main's build.
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         timeout-minutes: 10
+      # S4 (#4104, quality/README.md CI speed): the verify-only gate for the test shards. Reads every built test assembly's methods from metadata alone (no test code runs) and fails
+      # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
+      # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
+      - name: Verify the test shard plan
+        if: matrix.os == 'ubuntu-latest' && matrix.shard == 1
+        shell: bash
+        run: |
+          args=()
+          for dll in tests/*/bin/Release/net10.0/*.Tests.dll; do args+=(--dll "$dll"); done
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
+        timeout-minutes: 5
       - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
@@ -396,10 +524,7 @@ jobs:
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
-          . ./quality/dotnet-test-command.ps1
-          $filter = if ($env:TEST_FILTER) { " --filter `"$env:TEST_FILTER`"" } else { '' }
-          $command = Add-DotnetCrashBlame "dotnet test $env:DOTNET_TARGET -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory TestResults --logger trx$filter"
-          dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o TestResults/coverage.cobertura.xml $command
+          ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
@@ -407,6 +532,10 @@ jobs:
         if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
+          if ($env:PRODUCT_OS -ne 'windows-11-arm') {
+            ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
+            exit $LASTEXITCODE
+          }
           . ./quality/product-test-retry.ps1
           exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
         timeout-minutes: 20
@@ -425,58 +554,46 @@ jobs:
           if (Test-Path TestResults/coverage.cobertura.xml) {
             dotnet tool run reportgenerator -reports:TestResults/coverage.cobertura.xml -targetdir:TestResults/coverage-report "-reporttypes:Cobertura;JsonSummary;Html" "-title:agent-bridge $env:MATRIX_OS"
           }
-          pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep the coverage report and test results
-        if: success() || failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-${{ matrix.os }}
-          path: |
-            TestResults/coverage-report/
-            TestResults/**/*.trx
-          if-no-files-found: ignore
-          retention-days: 14
-      - name: Stage only valid hang execution sequences
-        if: failure()
-        id: hang-sequences
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll test-report --coverage-summary TestResults/coverage-report/Summary.json --results TestResults --title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
+      - name: Rebuild public coverage and test results
+        id: public-results
+        if: (success() || failure()) && env.DOTNET_TARGET != '' && (runner.environment == 'github-hosted' || runner.environment == 'self-hosted')
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = Join-Path $env:RUNNER_TEMP 'public-hang-sequences'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $settings = [Xml.XmlReaderSettings]::new()
-          $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-          $settings.XmlResolver = $null
-          $index = 0
-          foreach ($file in Get-ChildItem TestResults -Recurse -File -Filter '*_Sequence.xml' -ErrorAction SilentlyContinue) {
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence input refused' }
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence directory refused' }
-            }
-            $reader = [Xml.XmlReader]::Create($file.FullName, $settings)
-            try {
-              $xml = [Xml.XmlDocument]::new()
-              $xml.XmlResolver = $null
-              $xml.Load($reader)
-              if ($xml.DocumentElement.Name -ne 'TestSequence' -or
-                  @($xml.DocumentElement.ChildNodes | Where-Object { $_ -is [Xml.XmlElement] -and $_.Name -ne 'Test' }).Count) {
-                throw 'Unexpected execution sequence format'
-              }
-              $xml.Save((Join-Path $out "sequence-$(($index++)).xml"))
-            }
-            finally { $reader.Dispose() }
-          }
-      - name: Keep the hang execution sequences, never process dumps
-        if: failure() && steps.hang-sequences.outcome == 'success'
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind coverage -Results TestResults -Out "$env:RUNNER_TEMP/public-product-results"
+      - name: Keep the public coverage counts and test results
+        id: keep-results
+        # Both known runner pools publish rebuilt evidence only; never raw coverage, logs or paths (§5).
+        if: (success() || failure()) && steps.public-results.outcome == 'success'
+        # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-hang-${{ matrix.os }}
-          path: ${{ runner.temp }}/public-hang-sequences/sequence-*.xml
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep the public coverage counts and test results (one retry)
+        if: (success() || failure()) && steps.public-results.outcome == 'success' && steps.keep-results.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
+          retention-days: 14
+          # The failed attempt may have left the name taken.
+          overwrite: true
+      - name: Keep public hang outcomes, never raw sequences or dumps
+        if: failure() && steps.public-results.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-hang-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/public-product-results/trx/
           if-no-files-found: ignore
           retention-days: 14
       - name: The NativeAOT injector types into a real console
         # The same integration tests again, against the worker as it ships.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -486,17 +603,17 @@ jobs:
           dotnet test tests/AgentBridge.Host.Delivery.Tests -c Release --no-build --nologo --filter "FullyQualifiedName~InjectorIntegrationTests"
       - name: The shadow install leaves the previous one running when it fails
         # Against stand-ins for the scheduled tasks, dotnet and the host: nothing is registered.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-shadow-week.ps1
       - name: Publishing makes one pre-release per version and prunes only old pre-releases
         # Against stand-ins for gh, vpk and dotnet: nothing is uploaded or deleted.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-publish-prerelease.ps1
       - name: The NativeAOT hook replies and spools as an agent runs it
         # The hook every agent waits on, as it ships: NativeAOT, started fresh for each event.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -508,7 +625,7 @@ jobs:
         # Run as it ships: its own unprivileged user and a read-only file system. The first product
         # image built but crashed at start, which only running it shows. container-scan scans the image
         # this builds, so it needs this step too.
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
         run: |
           docker build -f src/AgentBridge.Relay/Dockerfile -t agent-bridge-relay .
           docker run -d --name relay --read-only --tmpfs /tmp -p 8080:8080 -e Relay__Version=ci agent-bridge-relay
@@ -521,16 +638,16 @@ jobs:
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
       # high or critical finding, fixed or not, when this was added (#433). To accept one for a
       # while, list it in .trivyignore with a reason and an exp: date. The database comes first,
-      # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
+      # from mirror.gcr.io or else ghcr.io (the quality CLI's trivy-db); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         uses: ./.github/actions/install-trivy
         with:
           vulnerability-db: 'true'
       - name: The relay image has no fixable high or critical vulnerability
         id: relay-scan
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         run: trivy image --scanners vuln --skip-db-update --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 agent-bridge-relay
       - name: The relay image's high and critical vulnerabilities, fixed or not, as SARIF
         # Also after the scan above fails: then most of all. relay-image-sarif sends it to code
@@ -545,10 +662,58 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
-      - name: Stop this job's build servers
-        # MSBuild's and the compiler's servers would otherwise outlive the job on a reused machine.
+      - name: Stop build servers and record this product leg
         if: always()
-        run: dotnet build-server shutdown
+        shell: pwsh
+        env:
+          PRODUCT_STATUS: ${{ job.status }}
+        run: |
+          dotnet build-server shutdown
+          $shutdown = $LASTEXITCODE
+          $out = New-Item -ItemType Directory "$env:RUNNER_TEMP/product-result"
+          @{ os = $env:PRODUCT_OS; shard = [int]$env:PRODUCT_SHARD; status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })
+             sha = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
+            ConvertTo-Json | Set-Content "$out/result.json"
+          exit $shutdown
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: product-result-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/product-result/result.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+  product-complete:
+    needs: [plan, product]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      PRODUCT_RESULT: ${{ needs.product.result }}
+      PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
+      PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
+      WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.product.result != 'skipped'
+        with:
+          pattern: product-result-*
+          path: ${{ runner.temp }}/product-results
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('nuget-{0}-{1}-{2}-', github.job, runner.os, runner.arch) || '' }}
+      - run: dotnet build tools/AgentBridge.Quality -c Release
+      - shell: bash
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results "$RUNNER_TEMP/product-results"
   relay-image-sarif:
     # The relay image's scan to code scanning (the Security tab), from main only. A pull request's
     # results would be compared with main's last upload, so a vulnerability published since then
@@ -576,7 +741,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
@@ -626,61 +791,6 @@ jobs:
       - name: Home Assistant's log
         if: failure()
         run: docker logs homeassistant 2>&1 | tail -n 300
-  spikes:
-    needs: plan
-    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.spikes == 'true'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
-      - name: NuGet packages from main's cache
-        id: nuget
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('nuget-{0}-{1}-{2}-', github.job, runner.os, runner.arch) || '' }}
-      - name: Build spike projects
-        shell: pwsh
-        run: |
-          $projects = Get-ChildItem spikes -Recurse -Filter *.csproj
-          foreach ($p in $projects) {
-            dotnet build $p.FullName -c Release --nologo
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.nuget/packages
-          key: ${{ steps.nuget.outputs.cache-primary-key }}
-      - name: Parse spike scripts
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in Get-ChildItem spikes -Recurse -Filter *.ps1) {
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { $errors | ForEach-Object { Write-Error "$($f.Name): $_" }; $bad++ }
-          }
-          exit $bad
-      - name: S3 publish carries the compiled XAML
-        # The build output runs either way; only a published copy fails at startup when
-        # the app's .pri is missing, so check the publish folder itself.
-        shell: pwsh
-        run: |
-          dotnet publish spikes/s3-winui-velopack/App/AgentBridgeS3.csproj -c Release -o "$env:RUNNER_TEMP/s3" --nologo
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if (-not (Test-Path "$env:RUNNER_TEMP/s3/AgentBridgeS3.pri")) { Write-Error 'AgentBridgeS3.pri is missing from the publish output'; exit 1 }
-      - name: S6 device keys
-        # A runner may have no TPM; the TPM checks then report SKIP and the DPAPI ones still run.
-        shell: pwsh
-        run: dotnet spikes/s6-tpm-keys/src/S6.Check/bin/Release/net10.0-windows/s6-check.dll check
-
   app:
     # The Windows app (docs/app-windows.md): published with the host into one folder, packed
     # with Velopack, then the published copy is started in demo mode to check that it draws
@@ -707,12 +817,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Before any local action or dotnet: CachePolicy holds a job that may land on a reused ab-ci machine to that. The same state as
+      # product's (above); a hosted runner discards it anyway.
+      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
       - uses: ./.github/actions/arm64-foreground
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet tool install -g vpk --version 1.2.161
+      # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
+      # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
+      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          . ./quality/nuget-mirror.ps1
+          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
+          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
+      - name: vpk, in a folder of this job's own
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'vpk'
+          dotnet tool install vpk --version 1.2.161 --tool-path $tools @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools | Add-Content $env:GITHUB_PATH
       - name: Publish and pack
         shell: pwsh
         env:
@@ -734,18 +869,20 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+      - name: Build native host identity reader
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
         shell: pwsh
         run: |
-          $packed = ./build/host-identity.ps1 ${{ matrix.out }}/publish/agent-bridge-host.dll
+          $packed = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path "${{ matrix.out }}/publish/agent-bridge-host.dll"; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $wanted = if ($env:APP_RELEASE -eq 'true') { 'release' } else { 'dev' }
           Write-Output "packed host: $packed build (APP_RELEASE=$env:APP_RELEASE)"
           if ($packed -ne $wanted) { Write-Error "the packed host is a $packed build; this run wants a $wanted build"; exit 1 }
           dotnet build src/AgentBridge.Host -c Release --nologo -v q -p:AgentBridgeRelease=true -o "$env:RUNNER_TEMP/release-host"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $release = ./build/host-identity.ps1 "$env:RUNNER_TEMP/release-host/agent-bridge-host.dll"
+          $release = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path "$env:RUNNER_TEMP/release-host/agent-bridge-host.dll"; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Output "-p:AgentBridgeRelease=true host: $release build"
           if ($release -ne 'release') { Write-Error "-p:AgentBridgeRelease=true built a $release host"; exit 1 }
       - name: The published app draws the demo's cards and answers one
@@ -755,7 +892,7 @@ jobs:
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
-        run: ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
       - uses: ./.github/actions/arm64-foreground
         if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
@@ -765,9 +902,7 @@ jobs:
         # and SBOM are uploaded. An Arm64 leg may be red but is never unpackaged (publish-gate, app-installer need those).
         continue-on-error: true
         shell: pwsh
-        run: |
-          Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
-          ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
       - name: The win-arm64 self-test passed on retry (flake notice, #2026)
         if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
         shell: pwsh
@@ -805,12 +940,7 @@ jobs:
         uses: ./.github/actions/install-trivy
       - name: SBOM of the published app (CycloneDX)
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/sbom" | Out-Null
-          trivy fs --format cyclonedx --output "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json" "${{ matrix.out }}/publish"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          . ./build/app-notices.ps1
-          Add-AppSbomLicences -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Sbom "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json"
+        run: dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish '${{ matrix.out }}/publish' --version $env:APP_VERSION --runtime '${{ matrix.runtime }}' --out "$env:RUNNER_TEMP/sbom"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-${{ matrix.runtime }}-${{ env.APP_VERSION }}
@@ -823,46 +953,22 @@ jobs:
         run: |
           Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); the package, installer input and SBOM above are uploaded"
           exit 1
-      - name: Stage named self-test text, never WER dumps or archives
+      - name: Rebuild public self-test counts and exit status
         if: always()
         id: selftest-text
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'result.json', 'app-exit-cause.json', 'app.stderr.log', 'app.log', 'app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            [IO.File]::WriteAllText((Join-Path $out $name), $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest" -RetryResults "$env:RUNNER_TEMP/selftest-retry" -Out "$env:RUNNER_TEMP/public-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
           name: app-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-selftest/result.json
-            ${{ runner.temp }}/public-selftest/app-exit-cause.json
-            ${{ runner.temp }}/public-selftest/app.stderr.log
-            ${{ runner.temp }}/public-selftest/app.log
-            ${{ runner.temp }}/public-selftest/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-selftest/
           retention-days: 7
+      # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
 
   app-installer:
     # Reuse app's tested unsigned pack, never a second build or a different run (#1766).
@@ -890,6 +996,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/arm64-foreground
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the native installed self-test evidence judge
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: The matching tested release files from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -942,51 +1053,18 @@ jobs:
       - name: A failed installed self-test includes the app process exit cause
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: ./build/test-app-self-test-cause.ps1 -Evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
-      - name: Stage named installed self-test text, never WER dumps or archives
+        run: dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
+      - name: Rebuild public installed self-test counts and exit status
         if: always()
         id: installed-selftest-text
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-installed-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'installer-input.json', 'installed/result.json', 'installed/app-exit-cause.json', 'installed/app.stderr.log', 'installed/app.log', 'installed/setup.log', 'installed/distribution-evidence.json', 'installed/app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            $target = Join-Path $out $name
-            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-            [IO.File]::WriteAllText($target, $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.installed-selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
           name: app-installer-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-installed-selftest/installer-input.json
-            ${{ runner.temp }}/public-installed-selftest/installed/result.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-exit-cause.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app.stderr.log
-            ${{ runner.temp }}/public-installed-selftest/installed/app.log
-            ${{ runner.temp }}/public-installed-selftest/installed/setup.log
-            ${{ runner.temp }}/public-installed-selftest/installed/distribution-evidence.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
 
   publish-gate:
@@ -1234,7 +1312,7 @@ jobs:
           $json = gh api "repos/$env:REPOSITORY/releases/tags/$env:MANIFEST_TAG"
           if ($LASTEXITCODE) { throw "couldn't read the published Beta metadata ($LASTEXITCODE)" }
           $json | Set-Content out/beta-release-input.json -Encoding utf8NoBOM
-          ./build/release-manifest.ps1 -ReleaseJson out/beta-release-input.json -Repository $env:REPOSITORY -Out out/beta-release.json -Publish
+          dotnet main-head/tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-manifest --release-json out/beta-release-input.json --repository $env:REPOSITORY --out out/beta-release.json --publish
 
   attest:
     # Build provenance and an SBOM attestation for each package publish uploaded (quality/README.md
@@ -1295,99 +1373,6 @@ jobs:
           subject-path: ${{ runner.temp }}/release/win-arm64/*
           sbom-path: ${{ runner.temp }}/sbom/agent-bridge-windows-win-arm64-${{ env.APP_VERSION }}.cdx.json
 
-  spikes-linux:
-    # The spikes' Linux checks, on one runner since both install the same Playwright browsers
-    # (they were two jobs, s2-noise-interop and s4-relay, until #459):
-    #  - S2: the .NET and WebCrypto Noise implementations must keep agreeing byte for byte, in
-    #    Node, Chromium and WebKit (Safari's engine), and live over a WebSocket;
-    #  - S4: the relay's security and routing checks against a fake GitHub, then the PWA in
-    #    Chromium and WebKit through the same relay, then the container build.
-    needs: plan
-    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.spikes-linux == 'true'
-    runs-on: ubuntu-24.04
-    # 35, as every job that runs `playwright install --with-deps` gets (#689): room for the five
-    # minutes the download step gives a slow apt mirror and a full download from Canonical's
-    # archive, on top of the checks.
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-      - name: S2 builds and checks its vectors
-        working-directory: spikes/s2-noise-interop
-        run: |
-          dotnet build dotnet/S2.Noise.csproj -c Release --nologo
-          dotnet dotnet/bin/Release/net10.0/s2-noise.dll check
-      - name: S2 fresh vectors from .NET, replayed in Node
-        working-directory: spikes/s2-noise-interop
-        run: |
-          dotnet dotnet/bin/Release/net10.0/s2-noise.dll vectors "$RUNNER_TEMP/vectors.json"
-          cp "$RUNNER_TEMP/vectors.json" web/vectors.json
-          node js/test-node.mjs
-      - name: S4 builds and checks the relay against a fake GitHub
-        working-directory: spikes/s4-relay
-        run: |
-          dotnet build src/S4.DevStack -c Release --nologo
-          dotnet build src/S4.Host -c Release --nologo
-          dotnet src/S4.DevStack/bin/Release/net10.0/s4-devstack.dll check
-          node js/test-sw.mjs
-      - name: npm ci, for both
-        run: |
-          npm ci --prefix spikes/s2-noise-interop
-          npm ci --prefix spikes/s4-relay
-      - name: Which Playwright
-        id: playwright
-        working-directory: spikes/s4-relay
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browsers come from a cache only main writes, keyed by the Playwright version
-      # npm ci installed (#459). The install below still runs every time: it fetches the browsers
-      # on a miss and installs their system packages either way.
-      - name: Playwright's browsers from main's cache
-        id: browsers
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
-      # Their system packages first, so a slow apt mirror can be left (as in pwa-ui; the action's
-      # download.sh says why). The second spike's finds them downloaded while the two agree.
-      - name: Download Playwright's system packages, S2
-        uses: ./.github/actions/playwright-system-packages
-        with:
-          browsers: chromium webkit
-          working-directory: spikes/s2-noise-interop
-      - name: Download Playwright's system packages, S4
-        uses: ./.github/actions/playwright-system-packages
-        with:
-          browsers: chromium webkit
-          working-directory: spikes/s4-relay
-      # In each spike, so a spike that moves to another Playwright still gets its own browsers;
-      # the second is quick while they agree.
-      - name: Playwright's browsers, for both
-        run: |
-          (cd spikes/s2-noise-interop && npx playwright install chromium webkit)
-          (cd spikes/s4-relay && npx playwright install chromium webkit)
-      - name: Save Playwright's browsers to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.browsers.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.browsers.outputs.cache-primary-key }}
-      - name: S2 in Chromium and WebKit
-        working-directory: spikes/s2-noise-interop
-        run: node js/test-browsers.mjs
-      - name: S4 the PWA through the relay
-        working-directory: spikes/s4-relay
-        run: node js/test-pwa.mjs
-      - name: S4 container builds
-        working-directory: spikes
-        run: docker build -f s4-relay/Dockerfile -t agent-bridge-relay-s4 .
-
   light:
     # The small Linux checks, on one runner instead of one each (#459): each step runs when its
     # suite is selected, and every selected one runs even after another fails. When the whole
@@ -1402,7 +1387,7 @@ jobs:
     #  - lab-scripts: the clean-VM lab's provisioning and runner-interface drafts, offline;
     #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
     #  - red-minutes-script: the red-minutes figure's spell counting, offline (quality/red-minutes.ps1);
-    #  - arm64-waiver-script: quality-gate's time-boxed win-arm64 waiver, offline (quality/arm64-waiver.ps1);
+    #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
     #  - forms-soak-scripts: the forms soak rig's redaction checks and a syntax check of its stub
     #    server, offline (tools/lab/forms-soak);
@@ -1445,20 +1430,19 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-post-receipt.ps1
-      - name: The wake watcher resumes comments across restarts
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'wake-watch-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
+        # A stub gh: nothing reaches GitHub.
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~FullRedCommandTests
       - name: The red-minutes figure counts spells the way the guardian does
         # A fixed run list: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-red-minutes.ps1
-      - name: "The waiver covers exactly three named jobs: app (win-arm64), app-installer (win-arm64), product (windows-11-arm), with no switch and no expiry"
-        # Fixed needs and jobs JSON: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'arm64-waiver-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-arm64-waiver.ps1
       - name: Known-flake re-runs refuse real failures
         # Against a stand-in for gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}
@@ -1476,6 +1460,23 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'revert-culprit')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-revert-culprit.ps1
+      - name: .NET for the native Quality command callers
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore native Quality dependencies from main's product cache
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+          restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
+      - name: dotnet build tools/AgentBridge.Quality -c Release
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Product crashes name the test without enabling hang dumps
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics')) }}
         shell: pwsh
@@ -1492,15 +1493,6 @@ jobs:
       - name: The forms soak rig's stub server parses
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'forms-soak-scripts')) }}
         run: node --check tools/lab/forms-soak/stub-mcp.js
-      - name: Beta download metadata accepts only complete published pre-releases
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'beta-release-manifest')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File build/test-release-manifest.ps1
-      - name: .NET for the installer input quality harness
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
       - name: Installer input refuses missing, foreign and altered artifacts
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         shell: pwsh
@@ -1524,7 +1516,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'epic-dashboard-unit')) }}
         run: python3 -m unittest discover -s tools/epic-dashboard -v
       # build-site.mjs bundles the app with esbuild (#609), and the unit tests build the site: the
-      # PWA's packages, as locked, without Playwright's browsers (only the pwa-ui jobs fetch those).
+      # PWA's packages, as locked, without Playwright's browsers (only full.yml's pwa-ui and pwa-e2e jobs fetch those).
       # Without install scripts, as pages.yml builds the published site (#650), so a build that
       # needed one fails here first.
       - name: The PWA's packages
@@ -1608,7 +1600,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-halts-upload.ps1
-      - name: The lab nightly's gate refuses every run today, and its verdict passes only a cut both roles pass
+      - name: The lab nightly's verdict passes only a cut both roles pass, and its workflow keeps the lab fenced
         # Offline: nothing reaches Azure or GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         shell: pwsh
@@ -1657,205 +1649,6 @@ jobs:
             echo "::warning title=docs-links::lychee found broken links or anchors (exit $rc); the job summary lists them."
           fi
 
-  pwa-ui:
-    # The product PWA in Chromium and WebKit against the published build (with its CSP), in demo
-    # mode. Split over runners (#457): one run of every spec took 11 to 16 minutes on one, and set
-    # the wall time of every PWA change. Both browsers now have three
-    # shards. Playwright's --shard splits what --project selects, so together the six run every
-    # spec in both browsers. Chromium is split by test with --fully-parallel like WebKit.
-    # By file, the first WebKit shard got axe, delegates and answer, and ran 5 minutes to the others'
-    # 2 (no spec shares state between its tests; each has its own page). Two workers, as before: a
-    # third made WebKit slower on these 4-CPU runners, not faster. test/e2e is pwa-e2e's
-    # (PWA_SKIP_E2E): left out here, not left to skip itself for want of the dev stack.
-    name: pwa-ui (${{ matrix.name }})
-    needs: plan
-    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.pwa-ui == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        # WebKit is post-merge (quality/catalog.yml pwa-ui suite, #3209): only main runs it.
-        include: >-
-          ${{ fromJSON(format('[{0}{1}]',
-          '{"name":"chromium 1/3","project":"chromium","shard":"1/3","renders":true},{"name":"chromium 2/3","project":"chromium","shard":"2/3"},{"name":"chromium 3/3","project":"chromium","shard":"3/3"}',
-          github.event_name != 'pull_request' && ',{"name":"webkit 1/3","project":"webkit","shard":"1/3"},{"name":"webkit 2/3","project":"webkit","shard":"2/3"},{"name":"webkit 3/3","project":"webkit","shard":"3/3"}' || '')) }}
-    runs-on: ubuntu-24.04
-    # 35 minutes for every leg, as for every job that runs `playwright install --with-deps`
-    # (#689). WebKit needs 181 system packages (114 MB), and on main run 41927187905 a slow apt
-    # mirror held webkit 3/3 in that download past 20 minutes, twice, before a test ran; Chromium's
-    # come from the same mirror. 35 leaves room for bounded update and download retries,
-    # Canonical fallback and the shard's tests. It bounds a
-    # stuck job, not a test: a leg that passes takes as long as before.
-    timeout-minutes: 35
-    defaults:
-      run:
-        working-directory: pwa
-    env:
-      PWA_SKIP_E2E: '1'
-      PROJECT: ${{ matrix.project }}
-      SHARD: ${{ matrix.shard }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-      - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browser from main's cache, as in spikes-linux, keyed by browser so each leg
-      # restores only the one it runs.
-      - name: Playwright's browsers from main's cache
-        id: browsers
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-${{ matrix.project }}
-      # Playwright's system packages, downloaded before its install so a slow apt mirror can be
-      # left after a bounded attempt for Canonical's HTTPS archive (#799; the action's download.sh says
-      # how). The install below then finds them all downloaded; it, and the packages, are as before.
-      # force-apt-fallback (workflow_dispatch, a branch only; quality/README.md §4.7) skips the first
-      # mirror's download and takes that fallback before any package is downloaded, to prove it once; the
-      # WebKit legs are the proof, so one that downloads nothing from Canonical fails. It is
-      # false on every push and pull request run, which run the action exactly as before.
-      - name: Download Playwright's system packages
-        uses: ./.github/actions/playwright-system-packages
-        with:
-          browsers: ${{ matrix.project }}
-          working-directory: pwa
-          force-apt-fallback: ${{ github.event_name == 'workflow_dispatch' && inputs.force-apt-fallback }}
-      - run: npx playwright install "$PROJECT"
-      - name: Save Playwright's browsers to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.browsers.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.browsers.outputs.cache-primary-key }}
-      - name: Select changed PWA specs
-        if: github.event_name == 'pull_request'
-        id: repeat-specs
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: node tools/repeat-changed-specs.mjs --select
-      - run: npx playwright test --project="$PROJECT" --shard="$SHARD" --fully-parallel
-      - name: Repeat changed PWA specs five times without retries
-        if: github.event_name == 'pull_request' && steps.repeat-specs.outputs.specs != '[]'
-        env:
-          CHANGED_SPECS: ${{ steps.repeat-specs.outputs.specs }}
-        run: node tools/repeat-changed-specs.mjs
-      # Every test that failed, then passed on the one WebKit retry (#1692): listed in the run's
-      # summary and as a warning, so a retry never hides a flake. Never fails the job.
-      - name: Flaky report
-        if: ${{ !cancelled() }}
-        run: node tools/flaky-report.mjs playwright-report/report.json --summary "$GITHUB_STEP_SUMMARY"
-      # Renders of the demo for design review (pwa/test/renders): captures, not checks, so they
-      # never fail the job, and they are kept whatever the tests did. Design signs a state off
-      # against what the product draws, and nothing runs on an owner's machine, so CI draws them.
-      # Chromium alone: the engine that emulates forced colours.
-      - name: Renders of the demo
-        if: ${{ !cancelled() && matrix.renders && hashFiles('pwa/test/renders/*.render.mjs') != '' }}
-        continue-on-error: true
-        run: npx playwright test --config playwright.renders.config.mjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && matrix.renders }}
-        with:
-          name: pwa-renders
-          path: pwa/renders/
-          if-no-files-found: ignore
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: pwa-test-results-${{ matrix.project }}-${{ strategy.job-index }}
-          path: pwa/test-results
-          retention-days: 7
-      # The sign-in captures test/sign-in.spec.mjs takes in Chromium (#800, #963), for Creative to
-      # look at on every run, not only a failed one.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && matrix.project == 'chromium' }}
-        with:
-          name: pwa-captures-${{ matrix.project }}-${{ strategy.job-index }}
-          path: |
-            pwa/test-results/**/signin-*.png
-            !pwa/test-results/**/attachments/**
-          if-no-files-found: warn
-          retention-days: 7
-
-  pwa-e2e:
-    # The PWA end to end through the spike dev stack's relay, in Chromium and WebKit
-    # (test/e2e/e2e.spec.mjs). The only job that needs the dev stack, so the only one that builds
-    # it (#457): built once, here, rather than in every shard or passed round as an artifact.
-    needs: plan
-    # Post-merge (quality/catalog.yml pwa-e2e suite, #3209): pull requests skip it.
-    if: github.event_name != 'pull_request' && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.pwa-e2e == 'true')
-    runs-on: ubuntu-24.04
-    # 35, as every job that runs `playwright install --with-deps` gets (#689): main run
-    # 41952998347 cancelled this job at its old 15 inside that install, fetching 126 of Chromium's
-    # and WebKit's packages from azure.archive.ubuntu.com at about 100 kB/s. Room for the download
-    # step's bounded retries on that mirror and a full download from Canonical's archive.
-    timeout-minutes: 35
-    defaults:
-      run:
-        working-directory: pwa
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-      - name: Build the dev stack
-        # The specs skip themselves without it, and pass, so its absence must fail here instead.
-        run: |
-          dotnet build ../spikes/s4-relay/src/S4.DevStack -c Release --nologo
-          test -f ../spikes/s4-relay/src/S4.DevStack/bin/Release/net10.0/s4-devstack.dll || { echo "::error::the dev stack built no s4-devstack.dll, so the e2e specs would skip"; exit 1; }
-      - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      - name: Playwright's browsers from main's cache
-        id: browsers
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
-      # As in pwa-ui: the system packages first, so a slow apt mirror can be left.
-      - name: Download Playwright's system packages
-        uses: ./.github/actions/playwright-system-packages
-        with:
-          browsers: chromium webkit
-          working-directory: pwa
-      - run: npx playwright install chromium webkit
-      - name: Save Playwright's browsers to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.browsers.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.browsers.outputs.cache-primary-key }}
-      - run: npx playwright test test/e2e
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: pwa-test-results-e2e
-          path: pwa/test-results
-          retention-days: 7
-      # The sign-in link's capture (test/e2e/e2e.spec.mjs, #969), for Creative on every run.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: pwa-captures-e2e
-          path: |
-            pwa/test-results/**/signin-*.png
-            !pwa/test-results/**/attachments/**
-          if-no-files-found: warn
-          retention-days: 7
-
   quality-gate:
     # The one check that sums up this workflow (quality/README.md §4.7), and the one to make
     # required. Every job the plan marked to run must have succeeded: when the whole ring runs,
@@ -1871,7 +1664,7 @@ jobs:
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, product, ha-integration, spikes, spikes-linux, app, app-installer, light, pwa-ui, pwa-e2e]
+    needs: [plan, runner-pool, product, product-complete, ha-integration, app, app-installer, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1893,7 +1686,13 @@ jobs:
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
           persist-credentials: false
-          sparse-checkout: quality
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        if: ${{ contains(needs.*.result, 'failure') }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the native waiver
+        if: ${{ contains(needs.*.result, 'failure') }}
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Waive the failed win-arm64 legs (permanent, #2454)
         id: waiver
         if: ${{ contains(needs.*.result, 'failure') }}
@@ -1916,7 +1715,7 @@ jobs:
             echo "::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived"
             exit 0
           fi
-          pwsh -NoProfile -File quality/arm64-waiver.ps1 -NeedsFile "$RUNNER_TEMP/needs.json" -JobsFile "$RUNNER_TEMP/jobs.json" -OutFile "$RUNNER_TEMP/waived.json" -SummaryFile "$GITHUB_STEP_SUMMARY"
+          dotnet run --project tools/AgentBridge.Quality -c Release --no-build -- arm64-waiver --needs "$RUNNER_TEMP/needs.json" --jobs "$RUNNER_TEMP/jobs.json" --out "$RUNNER_TEMP/waived.json" --summary "$GITHUB_STEP_SUMMARY"
           waived=$(cat "$RUNNER_TEMP/waived.json")
           if [ "$waived" != "[]" ]; then
             echo "Run: [$RUN_ID](https://github.com/$REPO/actions/runs/$RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
@@ -1934,7 +1733,7 @@ jobs:
           # The waiver's needs when it waived something, otherwise the real ones.
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
           # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
-          PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer pwa-e2e' || '' }}
+          PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
@@ -1948,7 +1747,7 @@ jobs:
           unknown=$(echo "$NEEDS" | jq -r '
             (.plan.outputs // {}) as $plan
             | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan")))
+                [("whole-ring", (keys[] | select(. != "plan" and . != "runner-pool" and . != "product-complete")))
                   | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
                 | join(", ") end')
           if [ -n "$unknown" ]; then
@@ -1962,7 +1761,7 @@ jobs:
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')

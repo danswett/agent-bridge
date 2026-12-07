@@ -209,6 +209,8 @@ public partial class App : Application
             }
             _ = options.LiveListReplay
                 ? SelfTest.RunLiveListAsync(window, main, demo!, options.SelfTest, finished)
+                : options.WheelNotch
+                ? SelfTest.RunWheelNotchAsync(window, main, demo!, options.SelfTest, finished)
                 : options.HistoryScrollPreserve
                 ? SelfTest.RunHistoryScrollPreserveAsync(window, main, demo!, options.SelfTest, finished)
                 : options.HistoryScrollBudget
@@ -217,7 +219,9 @@ public partial class App : Application
             return;
         }
 
-        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit);
+        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
+            () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
+            async session => tray?.ShowInfo(await session.PressAsync()));
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) =>
         {

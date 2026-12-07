@@ -8,48 +8,39 @@ public sealed class BusyQueueArmKeeperTests
 {
     readonly FakeTimeProvider clock = new();
 
-    (BusyQueueStore Store, string Request) Held()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Only_the_held_peers_arm_is_kept_each_minute_despite_callback_failure_until_delivery_or_release(bool failing, bool otherPeer)
     {
-        var s = new BusyQueueStore(clock); var r = Guid.NewGuid().ToString();
-        s.TryBegin(r, "p", "sess1"); s.KeysWent(r); s.Settle(r, BusyQueueStore.Unconfirmed, "noRow", held: true);
-        return (s, r);
-    }
-
-    [Fact]
-    public async Task The_arm_is_kept_every_minute_while_the_send_is_held_and_the_keeper_ends_when_it_is_freed()
-    {
-        var (s, r) = Held(); var kept = 0;
-        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => kept++);
+        var s = new BusyQueueStore(clock); var r = Guid.NewGuid().ToString(); var kept = 0;
+        await new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => kept++);
+        Assert.Equal(0, kept);
+        s.TryBegin(r, "agent:m/a", "sess1"); s.KeysWent(r, "agent:m/a"); s.Settle(r, BusyQueueStore.Unconfirmed, "noRow", held: true, "agent:m/a");
+        if (otherPeer) { s.TryBegin(r, "agent:m/b", "sess2"); }
+        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () =>
+        {
+            kept++;
+            if (failing) { throw new InvalidOperationException("arm gone"); }
+        }, principal: "agent:m/a");
         for (var i = 0; i < 5; i++) { clock.Advance(BusyQueueArmKeeper.Every); await Task.WhenAny(keeping, Task.Delay(5)); }
         Assert.True(kept >= 5);
         Assert.False(keeping.IsCompleted);
-        s.Settle(r, BusyQueueStore.Delivered, null, held: false);
+        if (failing) { s.Release(r, "agent:m/a"); }
+        else { s.Settle(r, BusyQueueStore.Delivered, null, held: false, "agent:m/a"); }
         clock.Advance(BusyQueueArmKeeper.Every);
         await keeping.WaitAsync(TimeSpan.FromSeconds(5));
-    }
-
-    [Fact]
-    public async Task A_record_that_is_not_held_or_unknown_is_never_kept_and_a_failing_keep_does_not_end_the_keeper()
-    {
-        var kept = 0;
-        await new BusyQueueArmKeeper(new BusyQueueStore(clock), clock).KeepAsync(Guid.NewGuid().ToString(), () => kept++);
-        Assert.Equal(0, kept);
-        var (s, r) = Held();
-        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => { kept++; throw new InvalidOperationException("arm gone"); });
-        for (var i = 0; i < 3; i++) { clock.Advance(BusyQueueArmKeeper.Every); await Task.WhenAny(keeping, Task.Delay(5)); }
-        Assert.True(kept >= 3);
-        Assert.False(keeping.IsCompleted);
-        s.Release(r);
-        clock.Advance(BusyQueueArmKeeper.Every);
-        await keeping.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(otherPeer, s.SlotHeld("sess2"));
     }
 
     // D2b-3 (#3856): the session ending stops the keeper and releases the slot, so a timer does not run for a session that is gone.
     [Fact]
     public async Task A_session_that_ends_stops_the_keeper_releases_the_slot_and_the_arm_is_not_kept_again()
     {
-        var (s, r) = Held(); var kept = 0; var ended = false;
-        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => kept++, default, () => ended);
+        var s = new BusyQueueStore(clock); var r = Guid.NewGuid().ToString(); var kept = 0; var ended = false;
+        s.TryBegin(r, "agent:m/a", "sess1"); s.KeysWent(r, "agent:m/a"); s.Settle(r, BusyQueueStore.Unconfirmed, "noRow", held: true, "agent:m/a");
+        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => kept++, default, () => ended, "agent:m/a");
         for (var i = 0; i < 2; i++) { clock.Advance(BusyQueueArmKeeper.Every); await Task.WhenAny(keeping, Task.Delay(5)); }
         Assert.False(keeping.IsCompleted);
         ended = true;
@@ -57,25 +48,8 @@ public sealed class BusyQueueArmKeeperTests
         clock.Advance(BusyQueueArmKeeper.Every);
         await keeping.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(before, kept);
-        var rec = s.Get(r)!;
+        var rec = s.Get(r, "agent:m/a")!;
         Assert.Equal((BusyQueueStore.Unconfirmed, "sessionEnded", false), (rec.State, rec.Reason, rec.Held));
         Assert.False(s.SlotHeld("sess1"));
-    }
-
-    // The keeper carries the peer of its send, so two peers that hold the same request id never touch each other's record (#3926 review P2).
-    [Fact]
-    public async Task A_keeper_with_the_peer_keeps_that_peers_send_even_when_another_peer_holds_the_same_request_id()
-    {
-        var s = new BusyQueueStore(clock); var r = Guid.NewGuid().ToString(); var kept = 0;
-        s.TryBegin(r, "agent:m/a", "sess1"); s.KeysWent(r, "agent:m/a"); s.Settle(r, BusyQueueStore.Unconfirmed, "noRow", held: true, "agent:m/a");
-        s.TryBegin(r, "agent:m/b", "sess2");
-        var keeping = new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => kept++, principal: "agent:m/a");
-        for (var i = 0; i < 3; i++) { clock.Advance(BusyQueueArmKeeper.Every); await Task.WhenAny(keeping, Task.Delay(5)); }
-        Assert.True(kept >= 3);
-        Assert.False(keeping.IsCompleted);
-        s.Settle(r, BusyQueueStore.Delivered, null, held: false, "agent:m/a");
-        clock.Advance(BusyQueueArmKeeper.Every);
-        await keeping.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(s.SlotHeld("sess2"));
     }
 }
