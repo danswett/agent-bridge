@@ -32,7 +32,7 @@ public static class ClaudeQueue
             {
                 var e = doc.RootElement;
                 if (e.ValueKind != JsonValueKind.Object || Flag(e, "isSidechain") || Flag(e, "isMeta")) { return; }
-                if (ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt && prompt.Request == requestId) { found = true; }
+                if (ClaudePrompts.Str(e, "type") == "user" && ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt && prompt.Request == requestId) { found = true; }   // root type, as in Unconsumed: an assistant quote is not taken
             }
         }
     }
