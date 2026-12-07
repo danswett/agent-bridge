@@ -289,6 +289,63 @@ public class DeviceRosterTests
     }
 
     [Fact]
+    public async Task A_retried_removal_updates_its_original_result_when_its_ancestors_are_persisted()
+    {
+        var (w, store, roster, parent) = await FullOrdinaryLog();
+        var entries = new List<string>();
+        for (var i = 0; i < 5; i++)
+        {
+            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
+            entries.Add(parent.Canonical());
+        }
+        var retry = Sized(w.Remove("retry", "G", "+H", "+H"), parent, Entry.MaxBytes);
+        var persist = Sized(w.Remove("persist", "G", "+H", "+H"),
+            Entry.Parse(System.Text.Encoding.UTF8.GetBytes(entries[3])), Entry.MaxBytes);
+        var results = (await roster.AppendAsync(w.AccountId, [.. entries, retry.Canonical(), persist.Canonical(), retry.Canonical()]))!;
+        Assert.Equal("accepted", results[^1].Verdict);
+        Assert.Equal(results[^1], results[5]);
+        Assert.Equal(1, (await Make(w, store).GetAsync(w.AccountId))!.Entries.Count(e => e == retry.Canonical()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Children_of_a_same_append_retried_removal_do_not_reuse_persisted_evidence(bool removalChild)
+    {
+        var w = Scenario();
+        var parent = "addB";
+        for (var i = 0; i < RosterVerifier.RenamesPerAdd; i++)
+        {
+            w.Rename($"fill{i}", "B", "addB", parent, $"fill{i}");
+            parent = $"fill{i}";
+        }
+        var store = new MemoryRosterStore();
+        var roster = Make(w, store);
+        Assert.All((await roster.AppendAsync(w.AccountId, w.Labels.Select(l => Wire(w, l)).ToList()))!,
+            r => Assert.Equal("accepted", r.Verdict));
+        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var entries = new List<string>();
+        for (var i = 0; i < 5; i++)
+        {
+            w.Rename($"e{i}", "B", "addB", parent, $"e{i}");
+            parent = $"e{i}";
+            entries.Add(Wire(w, parent));
+        }
+        w.Remove("retry", "G", "addB", parent);
+        w.Remove("persist", "G", "addB", "e3");
+        if (removalChild) { w.Remove("child", "G", "G", "retry"); }
+        else { w.Rename("child", "G", "G", "retry", "new name"); }
+        var results = (await roster.AppendAsync(w.AccountId,
+            [.. entries, Wire(w, "retry"), Wire(w, "persist"), Wire(w, "retry"), Wire(w, "child")]))!;
+        Assert.Contains(results[^1].Verdict, new[] { "accepted", "quarantined" });
+        Assert.Equal(before.Concat(entries.Take(4)).Append(Wire(w, "persist")).Append(entries[4])
+            .Concat(new[] { "retry", "child" }.Select(l => Wire(w, l))),
+            (await Make(w, store).GetAsync(w.AccountId))!.Entries);
+        Assert.Equal(results[7], results[5]);
+        Assert.All(results.Take(5), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
+    }
+
+    [Fact]
     public async Task A_removal_exceeding_the_hard_cap_does_not_roll_back_an_earlier_removal()
     {
         var (w, store, roster, parent) = await FullOrdinaryLog();
