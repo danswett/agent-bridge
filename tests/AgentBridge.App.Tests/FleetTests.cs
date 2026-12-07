@@ -415,6 +415,44 @@ public sealed class FleetTests : IAsyncLifetime
         });
     }
 
+    [Theory]
+    [InlineData(false, "ungrouped")]
+    [InlineData(false, "grouped")]
+    [InlineData(false, "pinned")]
+    [InlineData(true, "ungrouped")]
+    [InlineData(true, "grouped")]
+    [InlineData(true, "pinned")]
+    public async Task The_Needs_you_filter_excludes_offline_questions_unless_the_row_was_already_shown(bool alreadyShown, string placement)
+    {
+        await BothMachinesAsync();
+        ui.Post(() =>
+        {
+            if (placement != "ungrouped")
+            {
+                var group = main.CreateGroup("Work");
+                main.MoveToGroup(Card("there")!, group);
+                main.SetGroupCollapsed(group, true);
+            }
+            if (placement == "pinned") { main.SetPinned(Card("there")!, true); }
+            main.NeedsYouFilter = alreadyShown;
+        });
+        await GoneAsync();
+
+        TestUi.Read(() =>
+        {
+            Assert.NotNull(Card("there")!.Session.Question);
+            Assert.False(Remote().Current);
+            Assert.Equal(0, main.Waiting);
+            main.NeedsYouFilter = true;
+            Assert.Equal(alreadyShown ? new[] { "there" } : [], main.Sessions.Select(c => c.Id));
+            main.NeedsYouFilter = false;
+            main.NeedsYouFilter = true;
+            Assert.Empty(main.Sessions);
+            Assert.Empty(main.TrailingGroupHeaders);
+            return true;
+        });
+    }
+
     [Fact]
     public async Task Nothing_on_an_offline_machines_rows_can_be_answered_replied_to_ended_or_counted_as_waiting_on_you()
     {
