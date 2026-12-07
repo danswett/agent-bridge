@@ -13,8 +13,8 @@ public sealed class ManagedBundleTests : IDisposable
     string Manifest => Path.Combine(root, "manifest.json");
     static Caller Person() => new(CallerKind.HostCli, "person");
 
-    void WriteManifest(string commit) => File.WriteAllText(Manifest,
-        JsonSerializer.Serialize(new { repository = Repo, commit, installPath = Install }));
+    void WriteManifest(string commit, string repository = Repo) => File.WriteAllText(Manifest,
+        JsonSerializer.Serialize(new { repository, commit, installPath = Install }));
 
     Task<int> Pin(Func<string, string, string, CancellationToken, Task>? prepare = null,
         Func<Caller>? caller = null, bool credential = false) =>
@@ -62,6 +62,23 @@ public sealed class ManagedBundleTests : IDisposable
             ? new InvalidDataException("fake preparation failure") : new IOException("fake preparation failure"))));
         Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
         Assert.Contains("fake preparation failure", error.ToString());
+    }
+
+    [Fact]
+    public async Task Oversized_selection_keeps_the_active_pin_readable_and_switchable()
+    {
+        var repository = "https://example.test/" + new string('r', 34000);
+        WriteManifest(First, repository);
+        Assert.Equal(0, await Pin());
+        var before = File.ReadAllBytes(Path.Combine(Install, "current.json"));
+        WriteManifest(Second, repository);
+        Assert.Equal(1, await Pin());
+        Assert.Contains("Bundle metadata is too large.", error.ToString());
+        Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
+        using var current = await Show();
+        Assert.Equal(First, current.RootElement.GetProperty("current").GetProperty("commit").GetString());
+        WriteManifest(Second);
+        Assert.Equal(0, await Pin());
     }
 
     [Fact]

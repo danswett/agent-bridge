@@ -78,8 +78,10 @@ internal static class ManagedBundleCommands
             var selection = new Selection(next, previous?.Current);
             var statePath = Path.Combine(root, "current.json");
             Plain(statePath);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(selection, Json);
+            if (bytes.Length > 65536) { throw new InvalidDataException("Bundle metadata is too large."); }
             // Both directory identities change in one durable rename; no live directory is renamed or removed.
-            DurableFile.Replace(statePath, JsonSerializer.SerializeToUtf8Bytes(selection, Json), expected);
+            DurableFile.Replace(statePath, bytes, expected);
             Describe(root, selection, output);
             return 0;
         }

@@ -23,6 +23,7 @@ The install root must be new or empty on first use; existing content is never ad
 
 Content lives in separate `versions\<commit>-<slot>` directories. A flushed,
 atomically replaced `current.json` selects both current and previous directories.
+Manifest and selector metadata each have a 65,536-byte UTF-8 limit.
 Consumers resolve `agent-bridge-host bundles show <installPath>` once per operation,
 then use its `current.path`; there is deliberately no in-place checkout or mutable
 `current` junction. Existing readers keep their old directory. Writers are serialized
