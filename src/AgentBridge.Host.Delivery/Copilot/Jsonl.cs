@@ -146,9 +146,10 @@ internal sealed class JsonlMark
         {
             try
             {
-                Replaced = stream.Length < at || Identity(stream.SafeFileHandle) != id
+                // Only ever set: the late watch and the recovery fence may look at once, and neither may clear the other's latch.
+                if (stream.Length < at || Identity(stream.SafeFileHandle) != id
                     || !Hash(stream, 0, Math.Min(Window, at)).AsSpan().SequenceEqual(head)
-                    || !Hash(stream, Math.Max(0, at - Window), at).AsSpan().SequenceEqual(edge);
+                    || !Hash(stream, Math.Max(0, at - Window), at).AsSpan().SequenceEqual(edge)) { Replaced = true; }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Replaced = true; }
         }
@@ -179,8 +180,9 @@ internal sealed class JsonlMark
         {
             if (OperatingSystem.IsWindows())
             {
+                // Creation time too: a file recreated in place can be given a freed index again.
                 return GetFileInformationByHandle(handle, out var info)
-                    ? $"{info.VolumeSerialNumber:x8}:{info.FileIndexHigh:x8}{info.FileIndexLow:x8}" : null;
+                    ? $"{info.VolumeSerialNumber:x8}:{info.FileIndexHigh:x8}{info.FileIndexLow:x8}:{info.CreationHigh:x8}{info.CreationLow:x8}" : null;
             }
             if (!OperatingSystem.IsLinux()) { return null; }
             // Linux's struct stat (x64 and arm64 alike) begins with a 64-bit st_dev and st_ino.

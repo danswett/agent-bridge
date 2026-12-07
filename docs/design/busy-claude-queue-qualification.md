@@ -69,9 +69,10 @@ Each case lists the action, then the expected result. "Held" means the status st
   at the first `rate`; with 6 attempts to the pair already in its send log it sends nothing.
 
 **F. Lane interaction**
-- F1. `laneDelivery` on: a Copilot target goes through the lane while a Claude target takes the busy-queue path (owner option 2), in the
-  same run. Expect: each as designed; nothing about one changes the other.
-- F2. `laneDelivery` on, flag off: a Claude target is refused `notReplyTarget`, as today.
+- F1. `laneDelivery` on: Copilot and Claude use the host lane. A normal Claude send stays
+  held until idle even with `claudeBusyQueue` on; it never takes the native busy queue.
+- F2. `laneDelivery` on, `claudeBusyQueue` off: the same strict Claude host-held path applies.
+  These replace the historical option-2 coexistence cases; this plan grants no live test permission.
 
 **G. Safety**
 - G1. Search the host log, the status record and the send log for the test words: none appear. The status record holds ids, a state and

@@ -16,6 +16,7 @@ public sealed class Machine : IAsyncDisposable
         Host = host;
         Cards = cards;
         Toasts = toasts;
+        cards.EnrollmentOrigin = IsLocal ? EnrollmentOrigin.Local : EnrollmentOrigin.Remote;
         cards.SnapshotCurrent = () => SnapshotCurrent;
         // Nor are rows a gap in its events may have left out of date (#427): the recovery's snapshot
         // begins only once it has read hello, status and usage again, and until then the list looked
