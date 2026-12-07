@@ -96,6 +96,17 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
     static readonly Regex PermanentHttp = new(@"\bHTTP (?!(?:50[0-4]|429)\b)[0-9]{3}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
     static readonly Regex Transient = new(@"\bHTTP (?:50[0-4]|429)\b|\bconnection reset\b|\btimeout\b|\btimed out\b|\bEOF\b|TLS handshake|tls: handshake|context deadline exceeded|secondary rate limit",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly Regex RateLimited = new(@"rate limit|\bRATE_LIMITED\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    /// <summary>
+    /// Whether a failed read should pass on its own: gh's own failure for a rate limit (primary, secondary or GraphQL's) or a
+    /// transient error. A message built from data that was read (a record, a run) never is, nor is a permanent HTTP status.
+    /// </summary>
+    internal static bool Unavailable(string message) =>
+        (message.StartsWith("gh ", StringComparison.Ordinal) || message.StartsWith("gh:", StringComparison.Ordinal)
+            || message.StartsWith("GitHub's GraphQL API answered with errors:", StringComparison.Ordinal))
+        && (RateLimited.IsMatch(message) || !PermanentHttp.IsMatch(message) && Transient.IsMatch(message));
+
     static readonly Regex RetryAfter = new(@"(?:^|\n)\s*Retry-After:\s*([^\r\n]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     static TimeSpan Backoff(string stderr, int attempt)
@@ -641,8 +652,17 @@ static partial class MergeRuleCommand
             }
             if (judged.Any(j => j.Verdict.State == "error"))
                 problems++;
-            var unchanged = Unchanged(config, judged[0].Pr, combined);
-            var action = !post ? "dry run, not posted" : unchanged ? "unchanged, not posted again" : "posted";
+            // Main's CI unreadable for now (a rate limit, a 5xx) mustn't error every open pull request: a head keeps its
+            // earlier verdict, an earlier success is held as pending (still not mergeable), and only a head with none gets the error.
+            var kept = false;
+            if (combined.State == "error" && session.Main is { State: "error", Transient: true } && Previous(config, judged[0].Pr) is { } earlier)
+            {
+                if (earlier.State == "success") combined = combined with { State = "pending" };
+                else kept = true;
+            }
+            var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
+            var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
+                : unchanged ? "unchanged, not posted again" : "posted";
             if (post && !unchanged)
             {
                 if (combined.State == "success" && !invalidated)
@@ -892,7 +912,7 @@ static partial class MergeRuleCommand
         catch (Exception e) when (IsReadFailure(e))
         {
             log = $"Main: couldn't read {config.MainGreen.Workflow}'s runs on {config.Base}: {e.Message}";
-            return new MainFact("error", MergeRule.Printable($"couldn't read {config.Base}'s CI: {e.Message}"));
+            return new MainFact("error", MergeRule.Printable($"couldn't read {config.Base}'s CI: {e.Message}")) { Transient = GhCli.Unavailable(e.Message) };
         }
     }
 
@@ -1493,9 +1513,12 @@ static partial class MergeRuleCommand
     // Only the workflow's own post counts as already said: the ruleset requires merge-rule from one
     // poster, so the same words posted by a person (a local --post) don't satisfy it.
     static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict) =>
+        Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description;
+
+    // The head's latest merge-rule status, if the workflow's own poster posted it.
+    static StatusFact? Previous(MergeRuleConfig config, PullRequestFacts pr) =>
         pr.Statuses.Where(s => s.Context == MergeRule.StatusContext).OrderByDescending(s => s.CreatedAt).FirstOrDefault() is { } current
-        && current.Creator == config.StatusPoster
-        && current.State == verdict.State && current.Description == verdict.Description;
+        && current.Creator == config.StatusPoster ? current : null;
 
     static PullRequestFacts FetchOne(Session session, int number, bool checks, bool history) =>
         FetchOne(session, number, checks, history, out _);
