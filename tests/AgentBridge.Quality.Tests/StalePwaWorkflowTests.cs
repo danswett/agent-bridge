@@ -92,14 +92,47 @@ public class StalePwaWorkflowTests
 
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var project = Path.Combine(root, "tools", "AgentBridge.Quality");
-        var files = XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants()
+        AssertProjectInputsAreCheckedOut(XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")), root, project, cones);
+    }
+
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Update")]
+    public void It_rejects_an_external_project_item_missing_from_the_sparse_checkout(string attribute)
+    {
+        var root = Path.GetFullPath("sparse-checkout-root");
+        var project = Path.Combine(root, "tools", "AgentBridge.Quality");
+        var document = XDocument.Parse($"""<Project><ItemGroup><Compile {attribute}="..\..\src\Outside.cs" /></ItemGroup></Project>""");
+
+        AssertProjectInputsAreCheckedOut(document, root, project, ["tools/AgentBridge.Quality/", "src/"]);
+        var error = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
+            AssertProjectInputsAreCheckedOut(document, root, project, ["tools/AgentBridge.Quality/"]));
+        Assert.Contains("src/Outside.cs is outside the sparse checkout", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void It_rejects_a_project_without_any_cross_folder_input()
+    {
+        var root = Path.GetFullPath("sparse-checkout-root");
+        var project = Path.Combine(root, "tools", "AgentBridge.Quality");
+        var document = XDocument.Parse("""<Project><ItemGroup><Compile Include="Local.cs" /></ItemGroup></Project>""");
+
+        var error = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
+            AssertProjectInputsAreCheckedOut(document, root, project, ["tools/AgentBridge.Quality/"]));
+        Assert.Contains("no item outside the project", error.Message, StringComparison.Ordinal);
+    }
+
+    static void AssertProjectInputsAreCheckedOut(XDocument document, string root, string project, IReadOnlyList<string> cones)
+    {
+        var projectPrefix = Path.GetRelativePath(root, project).Replace('\\', '/') + "/";
+        var files = document.Descendants()
             .Where(e => e.Name.LocalName is "Compile" or "EmbeddedResource" or "Content" or "None" or "ProjectReference")
-            .Select(e => (string?)e.Attribute("Include")).OfType<string>()
+            .Select(e => (string?)e.Attribute("Include") ?? (string?)e.Attribute("Update")).OfType<string>()
             .Select(i => Path.GetRelativePath(root, Path.GetFullPath(Path.Combine(project, i.Replace('\\', Path.DirectorySeparatorChar)))).Replace('\\', '/'))
-            .Append("tools/AgentBridge.Quality/AgentBridge.Quality.csproj")
+            .Append(projectPrefix + "AgentBridge.Quality.csproj")
             .ToList();
 
-        Assert.True(files.Count > 1, "the csproj read found no item outside the project itself");
+        Assert.True(files.Any(f => !f.StartsWith(projectPrefix, StringComparison.Ordinal)), "the csproj read found no item outside the project itself");
         Assert.All(files, f => Assert.True(cones.Any(c => f.StartsWith(c, StringComparison.Ordinal)), $"{f} is outside the sparse checkout ({string.Join(", ", cones)})"));
     }
 }
