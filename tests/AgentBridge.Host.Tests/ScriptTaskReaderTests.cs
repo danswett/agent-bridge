@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using AgentBridge.Host;
 using AgentBridge.Host.Migration;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // The real reads behind a script credential bound to a scheduled task (docs/design/script-credentials.md section 6 rule 3,
@@ -74,10 +75,9 @@ public class ScriptTaskReaderTests
         Assert.Null(Locked("O:BAG:SYD:(XA;;FA;;;" + U + ";(WIN://SYSAPPID Contains \"x\"))"));
     }
 
-    [Fact]
+    [WindowsFact("Windows security descriptors require Windows")]
     public void An_unknown_ace_kind_is_undecided_unless_it_only_applies_to_children()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         const string objectType = "00112233-4455-6677-8899-aabbccddeeff";
         Assert.Null(Locked("O:BAG:SYD:(OA;;GW;" + objectType + ";;" + U + ")"));
         Assert.Null(TaskAccess.CanModify("O:BAG:SYD:(OA;;GW;" + objectType + ";;" + U + ")", User, []));
