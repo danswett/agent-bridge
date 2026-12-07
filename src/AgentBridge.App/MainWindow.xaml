@@ -313,6 +313,12 @@
                                                         TextWrapping="Wrap"
                                                         Text="{x:Bind Offline.Error, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineHostVersion"
+                                                        Text="{x:Bind HostVersionText, Mode=OneWay}" />
                                                     <!-- The machine's update (#51), inside its row. -->
                                                     <StackPanel Spacing="2" AutomationProperties.AutomationId="MachineUpdate" Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}">
                                                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Update.StatusText, Mode=OneWay}" />
