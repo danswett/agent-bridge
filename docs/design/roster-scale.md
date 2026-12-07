@@ -147,18 +147,21 @@ including captured messaging-connection reads, in one process-memory counter per
 reader. Each miss writes one `roster read miss read=<count> cause=<fixed-code>`
 host-log line; it contains no account, machine, session, message or exception text.
 Causes distinguish disconnection, unavailable/invalid publication, account or
-connection change, pending publication, membership change, cancellation, timeout
-and read failure. A late completion-fence refusal charges the
-original read at most once. Existing returned rows and refusal behavior stay intact.
+connection change, pending publication, membership change, cancellation, timeout,
+read failure, truncation and expiry. A late completion-fence refusal charges the
+original read at most once. Existing returned rows and refusal behavior stay intact;
+ordinary offline/known-only rows and absence from a complete, unexpired view are
+not read failures; a fresh online record refused as out of order is charged as
+stale. An incomplete peer never charges a positive exact-ID match.
 An invalid-record cause applies only to the connection and registry snapshot that
-failed; a reset or new connection reads as unavailable. Pin refusals charge the original read,
+failed; a reset or new connection reads as unavailable. Absent-ID expiry checks use current
+membership, machine scope and freshness; pin refusals charge the original read,
 but consumer result-building failures do not.
 
 `RosterSloMeasurements` uses the same counter and five-nines budget arithmetic.
 Zero observations are unknown, not a passing SLO; at 100,000 reads one miss
 exhausts the budget. These counters reset with the reader/process, not a durable
 fleet-wide production window. The remainder of
-[5563](https://github.com/danswett/agent-bridge/issues/5563) is truncated/expired
-publication accounting, consumer-level
+[5563](https://github.com/danswett/agent-bridge/issues/5563) is consumer-level
 incorrect/timeout accounting outside this relay-local boundary and a production
-availability-window/export check; this slice claims none of them.
+availability-window/export check; this slice claims neither.
