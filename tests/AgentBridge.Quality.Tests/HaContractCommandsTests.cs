@@ -94,6 +94,35 @@ public sealed class HaContractCommandsTests : IDisposable
         Assert.Equal(1, Publish("2").Code); Assert.Empty(calls);
     }
     [Theory, Trait("Category", "Process")]
+    [InlineData("upstream.txt")]
+    [InlineData("summary.md")]
+    [InlineData("contract.diff")]
+    [InlineData("directory")]
+    public void Linked_export_logs_preserve_diagnostics_or_refuse_directory_targets(string target)
+    {
+        var log = At("export.log"); var folder = target == "directory";
+        var source = At(folder ? "recorded" : "out\\" + target);
+        if (!folder) File.WriteAllText(source, "export diagnostics");
+        var args = OperatingSystem.IsWindows() ? new[] { "/c", "mklink", folder ? "/J" : "/H", log, source } :
+            new[] { folder ? "-s" : "--", source, log };
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            OperatingSystem.IsWindows() ? "cmd.exe" : "ln", args)
+        { CreateNoWindow = true })!;
+        process.WaitForExit(); Assert.Equal(0, process.ExitCode);
+        try
+        {
+            var result = Compare("--export-exit", "7", "--export-log", log);
+            Assert.Equal(folder ? 1 : 2, result.Code);
+            if (folder) Assert.StartsWith("ha-contract-compare: ", result.Text);
+            else
+            {
+                Assert.Equal("export diagnostics", File.ReadAllText(log)); Assert.Contains("export diagnostics", result.Text);
+                Assert.Equal(0, Publish("2").Code); Assert.Contains("export diagnostics", published);
+            }
+        }
+        finally { if (folder) Directory.Delete(log); else File.Delete(log); }
+    }
+    [Theory, Trait("Category", "Process")]
     [InlineData("upstream.txt", true, false)]
     [InlineData("summary.md", true, false)]
     [InlineData("contract.diff", true, false)]

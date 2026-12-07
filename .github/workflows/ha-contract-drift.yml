@@ -99,7 +99,7 @@ jobs:
             --recorded "$out/recorded" --upstream "$upstream" --out-dir "$out" \
             --export-exit "$exported" --export-log "$out/export.log" || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$out/summary.md" ]]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Keep what was recorded
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

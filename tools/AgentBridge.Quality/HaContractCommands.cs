@@ -106,6 +106,8 @@ static class HaContractCommands
             var pinned = Names.Select(name => File.ReadAllText(Path.Combine(fixtures, name))).ToArray();
             var pinnedCommit = Regex.Match(pinned[0], "\"commit\":\\s*\"([0-9a-f]{40})\"", RegexOptions.IgnoreCase).Groups[1].Value;
             var summary = $"agent-ha-bridge `{upstream}` against the fixtures pinned at `{pinnedCommit}`.\n\n";
+            // Unlink the output name so writing it cannot truncate a hard-linked export log.
+            File.Delete(Path.Combine(destination, "upstream.txt"));
             File.WriteAllText(Path.Combine(destination, "upstream.txt"), upstream);
             if (exported != 0)
             {
