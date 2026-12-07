@@ -28,6 +28,8 @@ public static partial class PackageProcesses
             var kind = p.Name switch { "AgentBridge" => "app", "agent-bridge-host" => "host", "agent-bridge-hostw" => "launcher", _ => null };
             if (kind is null) { continue; }
             if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { continue; }
+            // The exact stdio MCP child is a stateless agent client, not a profile's serving host.
+            if (kind == "host" && p.Image is not null && p.StartedAt is not null && PlainArguments(p.CommandLine) is ["mcp"]) { continue; }
             var other = Profile(p.CommandLine, kind, out var demo);
             // ownHost is a cached PID, not identity. Only fresh, readable process identity can
             // establish our profile; demo apps have independent instances even with its name.

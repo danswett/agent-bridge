@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Migration;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
@@ -66,7 +67,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
                 ? !(install && (JsonElement.DeepEquals(current, entry) || JsonElement.DeepEquals(current, manual)))
                 : !JsonElement.DeepEquals(current, owner.Entry)
                 && !(owner.Previous is { } previous && JsonElement.DeepEquals(current, previous))))
-            throw new InvalidOperationException("Copilot Slipgates MCP entry is foreign or edited; no changes made.");
+            throw new InvalidOperationException($"Copilot {Product.Name} MCP entry is foreign or edited; no changes made.");
         if (!install && existing == null && owner != null) owner = owner with { CreatedFile = false, CreatedMap = false };
         byte[]? after;
         byte[]? ownerAfter = null;

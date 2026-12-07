@@ -503,7 +503,10 @@ a new host does not blindly restore remembered roster rows.
 
 `PackageProcesses.Others` only refuses conflicting package profiles; it does
 not select processes to terminate. Agent images/arguments inside `current`
-do not make them another profile. `PackageHandoff` passes package/root arguments
+do not make them another profile. A readable packaged `agent-bridge-host.exe mcp`
+with no extra arguments is a stateless stdio agent client, not a serving profile,
+and does not block updates. Unknown process identity, noncanonical MCP arguments
+and other profiles' serving hosts still block. `PackageHandoff` passes package/root arguments
 to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
 the external updater's termination scope or explain an incident.
 The [message-delivery contract](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)

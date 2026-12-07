@@ -88,6 +88,30 @@ public sealed class PackageProcessesTests
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
     }
 
+    [Theory]
+    [InlineData("default")]
+    [InlineData("work")]
+    public void The_native_stdio_mcp_client_is_not_a_serving_profile(string updating)
+    {
+        var mcp = Process(20, "agent-bridge-host", "mcp");
+        Assert.Null(PackageProcesses.Others(Root, updating, 10, null, [mcp]));
+        Assert.Equal("bridge profile 'other' host (pid 30) runs from this installation",
+            PackageProcesses.Others(Root, updating, 10, null, [mcp, Process(30, "agent-bridge-host", "serve --profile other")]));
+    }
+
+    [Theory]
+    [InlineData("agent-bridge-host", "mcp", false, true)]
+    [InlineData("agent-bridge-host", "mcp", true, false)]
+    [InlineData("agent-bridge-host", "mcp --profile work", true, true)]
+    [InlineData("agent-bridge-host", "\"mcp\"", true, true)]
+    [InlineData("agent-bridge-hostw", "mcp", true, true)]
+    public void An_unreadable_or_noncanonical_mcp_process_still_blocks(string name, string args, bool image, bool started)
+    {
+        var observed = Process(20, name, args);
+        observed = observed with { Image = image ? observed.Image : null, StartedAt = started ? observed.StartedAt : null };
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [observed]));
+    }
+
     [Fact]
     public void Stale_profile_markers_without_running_processes_do_not_block()
     {
