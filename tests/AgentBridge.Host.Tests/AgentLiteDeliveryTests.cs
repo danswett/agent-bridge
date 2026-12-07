@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed class AgentLiteDeliveryTests
+public sealed partial class AgentLiteDeliveryTests
 {
     [Fact]
     public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
