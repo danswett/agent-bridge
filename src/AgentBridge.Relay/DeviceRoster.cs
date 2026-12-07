@@ -256,7 +256,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             if (offered.Verdict is Verdict.Accepted or Verdict.Quarantined)
             {
                 var removal = entry.Body.Op == EntryOp.Remove;
-                string? refusal = removal && evidence.Count > MaxRemovalAncestors ? "removal-ancestry" : null;
+                string? refusal = removal && (evidence.Count > MaxRemovalAncestors || evidence.Any(a => a.Entry.Size > Entry.MaxBytes))
+                    ? "removal-ancestry" : null;
                 var additions = evidence.Select(a => a.Entry).Append(entry).ToList();
                 var next = new Stored(1, generation, kept.Concat(additions.Select(e => e.Canonical())).ToList(), stored?.Mode);
                 if (refusal is null && ((!removal && evidence.Count > 0) ||
@@ -267,7 +268,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 if (refusal is not null)
                 {
                     results[index] = results[index] with { Verdict = "refused", Reason = refusal };
-                    if (!removal && aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash))) { aside.Add((index, entry)); }
+                    if (aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash))) { aside.Add((index, entry)); }
                     continue;
                 }
                 foreach (var (ai, ae) in evidence)
@@ -279,8 +280,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 replay.AddRange(additions);
                 changed = true;
             }
-            else if (offered.Verdict == Verdict.Refused && entry.Body.Op != EntryOp.Remove &&
-                verifier.Graph.Find(entry.Hash) is not null && aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
+            else if (offered.Verdict == Verdict.Refused && verifier.Graph.Find(entry.Hash) is not null &&
+                aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
             {
                 aside.Add((index, entry));
             }

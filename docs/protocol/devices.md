@@ -574,10 +574,10 @@ Both messages are text frames from an admitted device of any kind, counted again
 * `roster-get` is `{"error":"unavailable"}` too when the store cannot be reached. A stored log that does not decode or rebuild is never added to: an append says `unavailable`. So does an append that finds more than four others waiting on the account, and a request while the connection already has two roster requests running. Offering only entries already kept answers `duplicate` without replaying the log.
 * The log stays bounded at 224 KiB (229,376 bytes) stored. Ordinary entries stop at
   116 KiB stored (`cap`), reserving space for one maximum-size removal and up to four
-  unstored, non-removal ancestors sent before it in the same append. The fixed-content
+  unstored ancestors, each at most 8 KiB fixed content, sent before it in the same append. The fixed-content
   reserve is 46 KiB + 4 x 8 KiB = 78 KiB; base64url expansion and escaped wrapper JSON
   raise the stored reserve to 108 KiB, including 4 KiB of encoding overhead.
-  A valid removal requiring more than four unstored ancestors is refused
+  A valid removal requiring more than four unstored ancestors, or any larger ancestor, is refused
   `removal-ancestry`, never truncated. Only ancestors needed by an accepted removal
   enter the reserve; their results become `accepted` with reason `evidence`.
   Removals can use the full hard cap; once that reserve is spent, a removal that

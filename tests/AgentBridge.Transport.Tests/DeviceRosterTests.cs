@@ -304,6 +304,44 @@ public class DeviceRosterTests
         Assert.Equal(DeviceRoster.Admission.Removed, await again.AdmissionAsync(w.AccountId, w.Id("H")));
     }
 
+    [Theory]
+    [InlineData(Entry.MaxBytes)]
+    [InlineData(Entry.MaxRemoveBytes)]
+    public async Task Removal_ancestors_preserve_budget_evidence_within_the_eight_KiB_ancestry_budget(int ancestorSize)
+    {
+        var w = new World();
+        w.Genesis();
+        w.Add("+H", "G", "H", "G");
+        w.Add("+F", "H", "F", "+H");
+        var store = new MemoryRosterStore();
+        var roster = Make(w, store);
+        await roster.AppendAsync(w.AccountId, w.Labels.Select(l => Wire(w, l)).ToList());
+        var removals = Enumerable.Range(0, RosterVerifier.SignerBudget)
+            .Select(i => w.Remove($"r{i}", "H", "+F", "+F").Wire).ToList();
+        foreach (var batch in removals.Chunk(DeviceRoster.MaxPerAppend))
+        {
+            Assert.All((await roster.AppendAsync(w.AccountId, batch))!, r => Assert.Equal("accepted", r.Verdict));
+        }
+        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var ancestor = Sized(w.Remove("overflow", "H", "+F", "+F"), w.Entry("+F"), ancestorSize);
+        var removal = Sized(w.Remove("revokeH", "G", "+H", "overflow"), ancestor, Entry.MaxRemoveBytes);
+        var results = (await roster.AppendAsync(w.AccountId, [ancestor.Canonical(), removal.Canonical()]))!;
+        if (ancestorSize == Entry.MaxBytes)
+        {
+            Assert.Equal("accepted", results[0].Verdict);
+            Assert.Contains(results[1].Verdict, new[] { "accepted", "quarantined" });
+            Assert.Equal("evidence", results[0].Reason);
+            Assert.Equal("duplicate", Assert.Single((await Make(w, store).AppendAsync(w.AccountId, [removal.Canonical()]))!).Verdict);
+        }
+        else
+        {
+            Assert.Equal("budget", results[0].Reason);
+            Assert.Equal("refused", results[1].Verdict);
+            Assert.Equal("removal-ancestry", results[1].Reason);
+            Assert.Equal(before, (await Make(w, store).GetAsync(w.AccountId))!.Entries);
+        }
+    }
+
     [Fact]
     public void A_stored_roster_needs_a_token_key_so_names_survive_a_restart()
     {
