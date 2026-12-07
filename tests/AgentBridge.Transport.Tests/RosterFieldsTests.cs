@@ -542,6 +542,35 @@ public sealed class RosterFieldsTests
         Assert.Contains(AgentBridge.Protocol.MachineHealth.LaneDeliveryCapability, host.Relay.Capabilities);
     }
 
+    // #5656 (native launcher 4.4): a claimed session's row carries its opaque claim key, sent only to a relay that says it takes it.
+    [Fact]
+    public async Task The_relay_advertises_that_it_takes_a_claim_on_a_session_row()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
+    }
+
+    [Fact]
+    public async Task Screen_proof_and_a_launch_claim_share_the_same_registry_row()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(AgentBridge.Protocol.RosterScreenProof.RelayCapability, host.Relay.Capabilities);
+        var record = Record(host.Id);
+        var row = record["sessions"]![0]!;
+        row["claim"] = "agent-bridge#5793|builder";
+        row["screenIdle"] = true;
+        row["mainInputReady"] = false;
+        row["screenObservedAt"] = "2026-12-01T01:00:00.000Z";
+        await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        var published = Assert.Single(await host.Relay.RegistryGetAsync()).GetProperty("record").GetProperty("sessions")[0];
+        Assert.Equal("agent-bridge#5793|builder", published.GetProperty("claim").GetString());
+        Assert.Equal(new AgentBridge.Protocol.RosterScreenProof(true, false, DateTimeOffset.Parse("2026-12-01T01:00:00Z")),
+            AgentBridge.Protocol.RosterScreenProof.Read(published));
+    }
+
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
     // any device of the account returns all of them, each machine's session count equal to what that host published.
     [Fact]
@@ -602,5 +631,36 @@ public sealed class RosterFieldsTests
         Assert.Equal(3, removed.GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(strangerWire.Drain());
+    }
+
+    // HA retirement row 15 (forget machine), HA off (#1396): once a person forgets an offline machine it is in no read (neither a record
+    // nor the known list), and when it comes back its old sequence does not bind it: the relay kept no history of it.
+    [Fact]
+    public async Task A_forgotten_machine_is_in_no_read_and_its_old_sequence_does_not_bind_it_when_it_comes_back()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var person = await relay.ConnectAsync(token, "win", "app");
+        var reader = new Wirer(person);
+        var host = await relay.ConnectAsync(token, "dev-box", "host");
+        var (id, key) = (host.Id, host.Key);
+        Assert.Null(await new Wirer(host).PutAsync(host, Record(id, seq: 50)));
+        await host.DisposeAsync();
+        await Wait.UntilAsync(() => person.Relay.Known?.Any(k => k.Id == id) == true, "the host listed as offline");
+
+        Assert.Null(await person.Relay.ForgetAsync(id));
+        await Wait.UntilAsync(() => person.Relay.Known?.All(k => k.Id != id) == true, "the forgotten host not listed");
+
+        var frames = await reader.GetAsync(person);
+        Assert.DoesNotContain(frames, f => f.TryGetProperty("machine", out var m) && m.GetString() == id);
+        var known = frames.Single(f => f.TryGetProperty("known", out _)).GetProperty("known");
+        Assert.DoesNotContain(known.EnumerateArray(), k => k.GetProperty("machine").GetString() == id);
+
+        await using var back = await relay.ConnectAsync(token, "dev-box", "host", key);
+        Assert.Null(await new Wirer(back).PutAsync(back, Record(back.Id, seq: 1)));
+        var again = (await reader.GetAsync(person)).Single(f => f.TryGetProperty("machine", out _));
+        Assert.Equal(id, again.GetProperty("machine").GetString());
+        Assert.Equal(1, again.GetProperty("record").GetProperty("seq").GetInt64());
+        Assert.True(again.GetProperty("online").GetBoolean());
     }
 }

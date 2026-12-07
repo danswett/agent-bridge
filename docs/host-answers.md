@@ -470,6 +470,21 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     never plain `redone`). Its
     keys keep their order and names; new ones are only added at the end, so what reads it
     (#1132's feedback reports) keeps reading it.
+  * Each new answer delivery also ends with one JSON `delivery-record/v1` line, including
+    approvals and refusals before typing. Cached resends join the original attempt rather
+    than creating another record. Its closed schema holds UTC receipt time, request GUID,
+    a domain-separated session HMAC using the existing local attempt key (null when unavailable),
+    agent, numeric CLI version, the host's version as hello reports it, bounded field kinds/option counts
+    of the question answered (unknown when the session asks another by then),
+    read counts (approval screen reads included), reached timing stages, elapsed time, outcome,
+    reason and fields completed: a Copilot form's own count, even when delivered (the person may
+    finish it at the machine), otherwise all of them once the answer was fully typed.
+    It copies no question, answer, option, title, path, sender or English refusal text.
+    Form failures use `form.not-shown.<CopilotFormScreen.Name>` unless the form was then resumed
+    whole or asked afresh; other outcomes use fixed
+    `answer.<outcome>` keys, and delivered attempts have no refusal reason. This adds no
+    persistence, upload, client send id or reply recording; those remain separate slices.
+    A record that cannot be written is dropped; it never changes the answer's outcome.
   * It fails closed: such an answer is not typed at all into a screen the host cannot
     read, nor words made only of spaces and line-drawing characters, which leave nothing to
     look for (`refused`, nothing typed); and a field or words that do not show, or a screen

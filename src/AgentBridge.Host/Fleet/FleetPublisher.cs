@@ -111,8 +111,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(), launch,
                     health = observedHealth?.Fresh(at),
                 }, ProtocolJson.Options);
-                // Reserve the relay's maximum signature field before invoking a hardware signer.
-                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 265) <= recordBudget) { break; }
+                // P-256 DER takes at most 96 base64url characters plus 9 JSON bytes; fit before hardware signing.
+                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 105) <= recordBudget) { break; }
                 // Session routing takes priority; offers must not evict an otherwise fitting session.
                 if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
                 if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
