@@ -8,21 +8,25 @@ namespace AgentBridge.Host;
 // the fingerprint of the rejected history an acceptance or repair was made under (#5895), absent while intact.
 public sealed record MailboxFields(string Route, long? M = null, string? Class = null, string? SenderId = null,
     string? Account = null, int? Pid = null, long? StartedAt = null, long? Size = null, string? Batch = null,
-    int? Tag = null, long? First = null, long? Position = null, string? Page = null, string? Damage = null);
+    int? Tag = null, long? First = null, long? Position = null, string? Page = null, string? Damage = null,
+    int[]? Ends = null, int? Part = null, int? End = null);
 
-// Parts: a durable `parts` record fixed this message's split (design section 3), so it is mid-parts until read.
+// Ends: a durable `parts` record fixed this message's split as UTF-16 end offsets of its prepared body (design
+// section 3), so it is mid-parts until read; ReadParts counts the parts whose page committed (`read-part`).
 // Page: the committed page that read it or reported its expiry (MailboxReader's evidence), so pages survive a restart;
 // Order: when that was applied, in journal order, the same live and on replay.
 internal sealed record MailboxEntry(DeliveryJournalRecord Accepted, string State = "mailboxed", string? Reason = null,
-    DateTimeOffset? Closed = null, bool Parts = false, string? Page = null, long Order = 0)
+    DateTimeOffset? Closed = null, int[]? Ends = null, int ReadParts = 0, string? Page = null, long Order = 0)
 {
+    public bool Parts => Ends is not null;
     public Guid Id => Guid.Parse(Accepted.Header.Id);
     public long M => Accepted.Mailbox!.M!.Value;
     public string Class => Accepted.Mailbox!.Class!;
     public long Size => Accepted.Mailbox!.Size!.Value;
 }
 
-internal sealed record MailboxChange(Guid Id, string State, string? Reason = null, string? Page = null);
+internal sealed record MailboxChange(Guid Id, string State, string? Reason = null, string? Page = null, int[]? Ends = null,
+    int? Part = null, int? End = null);
 
 // The journal stays the only authority for mailbox state: bodies stay in DeliveryQueueStore,
 // and the index is a cache rebuilt from these records.
@@ -95,7 +99,8 @@ public sealed partial class DeliveryJournal
         {
             var batch = Guid.NewGuid().ToString("D");
             var members = changes.Select(c => mailbox.TryGetValue(c.Id.ToString("D"), out var e) && e.Accepted.Session == session
-                ? Sealed(session, e.Accepted.Header, c.State, "", new("mailbox", Batch: batch, Page: c.Page), c.Reason) : null).ToArray();
+                ? Sealed(session, e.Accepted.Header, c.State, "",
+                    new("mailbox", Batch: batch, Page: c.Page, Ends: c.Ends, Part: c.Part, End: c.End), c.Reason) : null).ToArray();
             if (Uncertain || members.Length == 0 || members.Any(r => r is null) || !Valid(members!))
             { throw new InvalidOperationException("Mailbox transition lacks durable evidence."); }
             AppendBatch(session, batch, members!);
@@ -228,11 +233,18 @@ public sealed partial class DeliveryJournal
             return mailbox.TryGetValue(r.Header.Id, out var d) && d.Accepted.Session == r.Session &&
                 d is { State: "dropped", Reason: "ttl", Page: null } && r.Reason is null && r.Mailbox?.Page is not null;
         }
-        // Read and dropped are terminal; parts is not, and is fixed once. Owner words never take the TTL drop,
-        // and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
+        // Read and dropped are terminal; parts is not, and is fixed once: ascending positive UTF-16 ends. Each read-part
+        // names the next part, never the last, and its end; read comes only with the last part. Owner words never take
+        // the TTL drop, and a message mid-parts is dropped only when its sender's authority is revoked. A changed binding drops
+        // with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
-            (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
+            (r.State == "read" && r.Reason is null && (e.Ends is null || e.ReadParts == e.Ends.Length - 1) ||
+                r.State == "parts" && r.Reason is null && !e.Parts && r.Mailbox?.Ends is [> 0, ..] ends &&
+                    ends.Zip(ends.Skip(1)).All(p => p.First < p.Second) ||
+                r.State == "read-part" && r.Reason is null && e.Ends is { } have && e.ReadParts + 1 < have.Length &&
+                    r.Mailbox?.Part == e.ReadParts + 1 && r.Mailbox.End == have[e.ReadParts] ||
+                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" ||
+                    r.Reason is "ttl" && e.Class != "owner")));
     }
 
     void Apply(DeliveryJournalRecord r)
@@ -242,7 +254,8 @@ public sealed partial class DeliveryJournal
             mailbox[r.Header.Id] = new(r);
             mailboxSeq[r.Session] = r.Mailbox!.M!.Value;
         }
-        else if (r.State == "parts") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Parts = true }; }
+        else if (r.State == "parts") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Ends = r.Mailbox!.Ends }; }
+        else if (r.State == "read-part") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { ReadParts = r.Mailbox!.Part!.Value }; }
         else if (r.State == "reported") { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { Page = r.Mailbox!.Page, Order = ++mailboxOrder }; }
         else { mailbox[r.Header.Id] = mailbox[r.Header.Id] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt, Page = r.Mailbox!.Page, Order = ++mailboxOrder }; }
     }
