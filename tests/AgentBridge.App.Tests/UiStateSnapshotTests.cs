@@ -135,4 +135,29 @@ public sealed class UiStateSnapshotTests
         Assert.EndsWith("pointer capture: Popup 'P1', Popup 'P2', Popup 'P3', Popup 'P4', Popup 'P5', Popup 'P6', Popup 'P7', Popup 'P8', +5 more",
             text, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Sixty_five_pointer_holders_stop_at_sixty_four_and_say_the_search_is_incomplete()
+    {
+        var roots = Enumerable.Range(1, 65).Select(i => new Node("Popup", "P" + i, true)).ToArray();
+
+        var holders = Find(roots);
+        var text = UiStateSnapshot.Describe([], null, holders);
+
+        Assert.Equal(64, holders.Found.Count);
+        Assert.Equal(64, holders.StoppedAfter);
+        Assert.EndsWith("Popup 'P8', +56 more (searched only the first 64 elements)", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Exactly_sixty_four_pointer_holders_finish_the_search_without_an_incomplete_warning()
+    {
+        var roots = Enumerable.Range(1, 64).Select(i => new Node("Popup", "P" + i, true)).ToArray();
+
+        var holders = Find(roots);
+
+        Assert.Equal(64, holders.Found.Count);
+        Assert.Null(holders.StoppedAfter);
+        Assert.EndsWith("Popup 'P8', +56 more", UiStateSnapshot.Describe([], null, holders), StringComparison.Ordinal);
+    }
 }
