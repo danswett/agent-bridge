@@ -75,8 +75,9 @@ ambiguous and other-account targets (including an optional `account` naming
 another account) fail as `target-unknown`, `target-ambiguous` and
 `target-other-account`; an unreadable roster is `unavailable`. None is rerouted.
 A host-less put binds its request id, sender, principal and session to the first
-accepting host in the same atomic account-document write, so a retry returns
-that host's receipt even after the session moves or the roster stops listing it.
+accepting host with an explicit flag in the same atomic account-document write
+(named-host entries never bind), so a retry returns that host's receipt, checking
+only that host's legacy mailbox, even after the session moves or the roster stops listing it.
 No production roster adapter or caller configures it yet.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.

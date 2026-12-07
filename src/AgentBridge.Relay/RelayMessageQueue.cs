@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Transport;
 using Azure;
 using Azure.Identity;
@@ -28,7 +29,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     public sealed record Receipt(Guid Request, string State, string? Reason = null);
     public sealed record Delivery(Offer Message, DateTimeOffset AcceptedAt);
     sealed record Entry(Guid Request, string TargetHost, string SenderHost, string Principal, string Session,
-        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null);
+        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Hostless = false);
     sealed record Document(int Version, List<Entry> Entries);
 
     public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default) =>
@@ -41,7 +43,6 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     {
         var bound = new StrongBox<string>();
         var receipt = await AcceptCore(account, host, offer, bound, ct);
-        if (bound.Value != host.ToLowerInvariant()) { await RunAsync(t => CheckLegacyAsync(account, bound.Value!, t), ct); }
         return (bound.Value!, receipt);
     }
 
@@ -73,9 +74,11 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     Task<Receipt> AcceptCore(string account, string host, Offer offer, StrongBox<string>? bound, CancellationToken ct)
     {
         (offer, var capsule, var digest) = Prepare(offer);
+        string Route(List<Entry> entries) => (bound is null ? null : entries.Find(e => Binds(e, offer))?.TargetHost) ??
+            host.ToLowerInvariant();
         return ChangeAsync(account, host, entries =>
         {
-            var mailbox = (bound is null ? null : entries.Find(e => Binds(e, offer))?.TargetHost) ?? host.ToLowerInvariant();
+            var mailbox = Route(entries);
             if (bound is not null) { bound.Value = mailbox; }
             var target = entries.Where(e => e.TargetHost == mailbox).ToList();
             if (target.Find(e => e.Request == offer.Request) is { } prior)
@@ -83,18 +86,22 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 if (prior.SenderHost != offer.SenderHost || prior.Principal != offer.Principal ||
                     prior.Session != offer.Session || prior.Digest != digest)
                 { throw new RelayQueueException("request-conflict"); }
-                return (ReceiptFor(prior), false);
+                if (bound is null || prior.Hostless) { return (ReceiptFor(prior), false); }
+                // A named entry a host-less put lands on becomes its explicit binding, so later retries stay here.
+                entries[entries.IndexOf(prior)] = prior with { Hostless = true };
+                return (ReceiptFor(prior), true);
             }
             if (target.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
             CheckAdmissionBounds(target, offer);
             CheckAccountBounds(entries, offer);
             entries.Add(new(offer.Request, mailbox, offer.SenderHost, offer.Principal, offer.Session,
-                digest, capsule, clock.GetUtcNow(), Queued));
+                digest, capsule, clock.GetUtcNow(), Queued, Hostless: bound is not null));
             return (new Receipt(offer.Request, Queued), true);
-        }, ct);
+        }, ct, bound is null ? null : Route);
     }
 
-    static bool Binds(Entry e, Offer offer) => e.Request == offer.Request &&
+    // Only an explicit host-less binding counts: named puts may reuse one request id across several mailboxes.
+    static bool Binds(Entry e, Offer offer) => e.Hostless && e.Request == offer.Request &&
         string.Equals(e.SenderHost, offer.SenderHost, StringComparison.OrdinalIgnoreCase) &&
         e.Principal == offer.Principal && e.Session == offer.Session;
     // At most the oldest unacknowledged offer of each session; a reconnect reads the same heads.
@@ -165,12 +172,15 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     Task<Receipt> ChangeAsync(string account, string host, Func<List<Entry>, (Receipt Receipt, bool Changed)> change,
-        CancellationToken ct) => RunAsync(async token =>
+        CancellationToken ct, Func<List<Entry>, string>? route = null) => RunAsync(async token =>
         {
             var name = Name(account, host);
             for (var attempt = 0; attempt < 4; attempt++)
             {
-                var (stored, document) = await ReadMailboxAsync(account, host, token);
+                if (route is null) { await CheckLegacyAsync(account, host, token); }
+                var (stored, document) = await ReadAsync(name, token);
+                // A host-less retry checks its bound host's legacy mailbox, not the one the roster resolves now.
+                if (route is not null) { await CheckLegacyAsync(account, route(document.Entries), token); }
                 var result = change(document.Entries);
                 if (!result.Changed) { return result.Receipt; }
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(document);

@@ -128,6 +128,20 @@ public class RelayMessageQueueTests
         Assert.Equal("queued", (await Queue(store).AcceptAsync("7", other, offer)).State);
     }
 
+    [Fact]
+    public async Task Named_entries_never_bind_a_hostless_put_and_its_retry_checks_only_the_bound_hosts_legacy_mailbox()
+    {
+        var store = new Store(); var offer = Offer(); var queued = new RelayMessageQueue.Receipt(offer.Request, "queued");
+        await Queue(store).AcceptAsync("7", Host, offer); await Queue(store).AcknowledgeAsync("7", Host, offer.Request);
+        await Queue(store).AcceptAsync("7", Sender, offer);
+        Assert.Null(await Queue(store).BoundAsync("7", offer));
+        Assert.Equal((Sender, queued), await Queue(store).AcceptHostlessAsync("7", Sender, offer));
+        await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("7\n" + Host))), [1], null, default);
+        Assert.Equal((Sender, queued), await Queue(store).AcceptHostlessAsync("7", Host, offer));
+        Assert.Equal((Sender, queued), (await Queue(store).BoundAsync("7", offer))!.Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
