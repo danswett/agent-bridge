@@ -19,14 +19,14 @@ public class TelemetryMergesTests
             pull_requests = JsonSerializer.Deserialize<JsonElement>(pulls)
         });
 
-    static string Invoke(string snapshot, params string[] extra)
+    static string Invoke(string snapshot, string repo = Repo, params string[] extra)
     {
         var path = Path.GetTempFileName();
         try
         {
             File.WriteAllText(path, snapshot);
             using var output = new StringWriter();
-            Assert.Equal(0, Program.Run(["telemetry-merges", "--repo", Repo, "--now", Now,
+            Assert.Equal(0, Program.Run(["telemetry-merges", "--repo", repo, "--now", Now,
                 "--snapshot", path, .. extra], output));
             return output.ToString();
         }
@@ -59,7 +59,7 @@ public class TelemetryMergesTests
     [Fact]
     public void Fractional_windows_and_empty_complete_samples_remain_supported()
     {
-        using var result = JsonDocument.Parse(Invoke(Snapshot("[]", days: 0.5), "--days", "0.5"));
+        using var result = JsonDocument.Parse(Invoke(Snapshot("[]", days: 0.5), Repo, "--days", "0.5"));
         Assert.Empty(result.RootElement.GetProperty("merges_by_hour").EnumerateArray());
         Assert.Equal(0.5, result.RootElement.GetProperty("window_days").GetDouble());
     }
@@ -102,10 +102,14 @@ public class TelemetryMergesTests
     [InlineData("--repo", "sample/product")]
     [InlineData("--unexpected", "value")]
     public void Invalid_or_duplicate_options_fail_before_producing_a_report(string name, string value) =>
-        Assert.Throws<ArgumentException>(() => Invoke(Snapshot("[]"), name, value));
+        Assert.Throws<ArgumentException>(() => Invoke(Snapshot("[]"), Repo, name, value));
 
     [Theory]
     [InlineData("../product")]
+    [InlineData("owner/.")]
+    [InlineData("owner/..")]
+    [InlineData("own.er/repo")]
+    [InlineData("own_er/repo")]
     [InlineData("owner/repo is:open")]
     [InlineData("owner/repo/extra")]
     public void Invalid_repository_input_never_reaches_GitHub(string repo)
@@ -117,17 +121,23 @@ public class TelemetryMergesTests
         Assert.Equal("", output.ToString());
     }
 
-    [Fact]
-    public void The_real_transport_keeps_the_GraphQL_document_distinct_from_search_variables()
+    [Theory]
+    [InlineData(Repo)]
+    [InlineData("sample/.github")]
+    [InlineData("sample/_tools")]
+    [InlineData("sample/-tools")]
+    public void Repository_punctuation_works_with_live_transport_and_snapshot_replay(string repo)
     {
         var github = new GhCli((args, _) =>
         {
             Assert.Single(args, arg => arg.StartsWith("query=", StringComparison.Ordinal));
-            Assert.Contains($"search=repo:{Repo} is:pr is:merged merged:>=2026-12-05", args);
+            Assert.Contains($"search=repo:{repo} is:pr is:merged merged:>=2026-12-05", args);
             return (0, Page(0, 0, 0), "");
         });
         using var output = new StringWriter();
-        Assert.Equal(0, Collect(github, output));
+        Assert.Equal(0, TelemetryMergesCommand.Run(["--repo", repo], output, github, DateTimeOffset.Parse(Now)));
+        using var replay = JsonDocument.Parse(Invoke(Snapshot("[]", repo: repo), repo));
+        Assert.Equal(repo, replay.RootElement.GetProperty("repo").GetString());
     }
 
     [Fact]

@@ -2,8 +2,8 @@
 
 Part of [native telemetry retirement](https://github.com/danswett/agent-bridge/issues/4954).
 `agent-bridge-quality telemetry-merges --repo OWNER/REPO [--days 2]` replaces the
-read/aggregate behavior of Fleet `telemetry/github_merges.ps1`. It runs once,
-reads merged PRs through the existing native GitHub client, and prints JSON.
+read/aggregate behavior of Fleet `telemetry/github_merges.ps1`. Repository names may
+start with punctuation (`.github`, `_tools`, `-tools`). It reads merged PRs once and prints JSON.
 It reads no Actions runs/jobs and writes no GitHub or host state. Authentication
 stays with the caller's existing GitHub environment/login; it grants no new identity.
 This repo-specific KPI belongs in the blueprint pack, not the host engine.
@@ -14,7 +14,7 @@ The window includes both endpoints; buckets use UTC and are sorted. Missing
 hours mean zero only inside a complete reported window. At the 1000-PR cap,
 on a count mismatch or changing search totals, `truncated` is true: consumers
 must treat derived rates as unknown, not as low counts. Invalid records,
-foreign repositories or non-progressing pagination fail without a report.
+foreign repositories, duplicate PRs or non-progressing pagination fail without a report; retry collection.
 
 For offline replay, `--snapshot FILE` accepts an object with `repo`,
 `generated_at_utc`, `window_days`, boolean `truncated`, and `pull_requests`:

@@ -35,7 +35,7 @@ static class TelemetryMergesCommand
                 || !options.TryAdd(args[i], args[++i]))
                 throw new ArgumentException("Expected unique telemetry-merges options with values.");
         var repo = options.GetValueOrDefault("--repo") ?? throw new ArgumentException("--repo is required.");
-        if (!Regex.IsMatch(repo, @"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z",
+        if (!Regex.IsMatch(repo, @"\A[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}\z)[A-Za-z0-9_.-]+\z",
             RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             throw new ArgumentException("--repo must be OWNER/REPO.");
         if (!double.TryParse(options.GetValueOrDefault("--days") ?? "2", NumberStyles.AllowDecimalPoint,
