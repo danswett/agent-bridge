@@ -2,7 +2,7 @@
 
 **Retired:** [5739](https://github.com/danswett/agent-bridge/issues/5739) deletes the optional rig
 and its CI/catalog checks. The description below and linked README/results are historical evidence,
-not runnable recipes or beta acceptance. No installed tasks or live machines were changed.
+not runnable recipes or beta acceptance. Existing tasks are not inspected or removed; cleanup needs separate authorization.
 
 The forms soak in [`tools/lab/forms-soak`](../tools/lab/forms-soak/README.md) draws Copilot CLI
 forms of each shape (choice, choice with text, choice with yes/no and text, number, long title,

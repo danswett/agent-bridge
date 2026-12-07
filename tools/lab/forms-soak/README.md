@@ -4,7 +4,7 @@
 PowerShell scripts, MCP stub and CI/catalog callers are deleted; no native replacement is claimed.
 This directory retains [first-run evidence](results-first-run.md) and the historical description
 below. All run, trust and scheduled-task recipes below are archived, not supported instructions.
-No installed task or live machine was changed; these results are not product beta acceptance.
+Existing tasks are not inspected or removed and need separate authorized cleanup; these results are not beta acceptance.
 
 Draws Copilot CLI `ask_user`-style forms from a stub MCP server, in consoles of fixed sizes,
 and answers them with the host's own form reader, planner, screen check and injector. No model
