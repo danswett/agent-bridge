@@ -133,6 +133,31 @@ public sealed partial class FleetListTests : IDisposable
         FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));
 
     [Theory]
+    [InlineData(true, "idle")]
+    [InlineData(false, "unknown")]
+    public void Declared_decision_error_support_is_parsed_without_legacy_error_validation(bool support, string expected)
+    {
+        var frame = JsonSerializer.SerializeToElement(new
+        { machine = "m2", online = true, record = new { sessions = new[] { DecisionRow(support: support) } } });
+        var session = Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions);
+        Assert.Equal(expected, session.Decisions!.State(Started.AddSeconds(90)));
+        Assert.False(session.Evidence!.Copy().ContainsKey("error"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"errorSupport\":\"future-v2\"")]
+    public void Undeclared_decision_error_support_preserves_legacy_error_validation(string support)
+    {
+        var frame = Body($$$"""
+            {"machine":"m2","online":true,"record":{"sessions":[
+              {"node":"n1","since":"2026-11-07T12:00:00Z","error":null{{{support}}}}
+            ]}}
+            """);
+        Assert.Throws<InvalidDataException>(() => RelayFleetRoster.Parse([frame]));
+    }
+
+    [Theory]
     [InlineData("known", 0, true)]
     [InlineData("partial", 0, false)]
     [InlineData("unknown", 0, false)]

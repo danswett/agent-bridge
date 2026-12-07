@@ -240,7 +240,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
 
     static SessionEvidence? ReadDisplayEvidence(JsonElement row)
     {
-        if (!row.TryGetProperty("errorSupport", out var support) || support.ValueKind != JsonValueKind.String || support.GetString() != "durable-v1")
+        if (!row.TryGetProperty("errorSupport", out var support) || support.ValueKind != JsonValueKind.String || support.GetString() is not ("durable-v1" or "unknown"))
         { return SessionEvidence.Read(row, futureAttention: true); }
         // Durable errors belong to decision evidence, not the legacy lane-parked wire shape.
         var buffer = new ArrayBufferWriter<byte>();
