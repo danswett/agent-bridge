@@ -375,6 +375,12 @@ Estimates are WHOLE additions plus deletions including tests and dependent docs;
 every slice targets less than 400 and splits again if its measured delta exceeds
 that reservation. Accept the held-draft mechanism, retention/privacy treatment,
 cap and timing choices before commissioning automatic delivery.
+Storage and draft-lifecycle cuts may land as disabled foundations, not an enabled
+hold feature. Enable Starting Send interception, new held-draft persistence and
+**Will send when ready** only with that client's gated drain (20 for PWA, 22 for
+Windows), all its implemented prerequisites and accepted policies. Until then,
+preserve existing manually initiated reply behavior. Each foundation cut tests
+that missing drain enablement cannot accept a held draft or promise future dispatch.
 Every cut includes its own transition/failure vectors, not just the final test cut.
 Prerequisite P means the complete pending-launch gate and separately commissioned
 13.6 helpers above. B comprises a negotiated binding contract (200 WHOLE) and
