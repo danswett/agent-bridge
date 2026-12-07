@@ -21,6 +21,58 @@ public sealed class AgentAuditLogTests : IDisposable
     static AgentAuditEntry Entry(string action = "send", string outcome = "ok") =>
         new("local", "req-1", "agent:m1/s1", ["agent:m1/s1"], action, "m2/s2", outcome, "fine");
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Permanent_audit_open_errors_are_not_retried(int kind)
+    {
+        var opens = 0;
+        var log = new AgentAuditLog(profile, clock, said.Add)
+        {
+            OpenAppendStream = (_, _) =>
+            {
+                opens++;
+                Exception failure = kind switch
+                {
+                    0 => new UnauthorizedAccessException("fixture denied"),
+                    1 => new DirectoryNotFoundException("fixture missing path"),
+                    2 => new IOException("fixture disk full", unchecked((int)0x80070070)),
+                    _ => new System.Runtime.InteropServices.ExternalException("fixture non-IO contention code", unchecked((int)0x80070020)),
+                };
+                throw failure;
+            },
+        };
+        Assert.False(log.Append(Entry()));
+        Assert.Equal(1, opens);
+        Assert.Empty(Directory.GetFiles(Audit, "*.jsonl"));
+    }
+
+    [Fact]
+    public void An_ambiguous_flush_failure_is_refused_without_replaying_the_written_line()
+    {
+        var opens = 0;
+        var log = new AgentAuditLog(profile, clock, said.Add)
+        {
+            OpenAppendStream = (file, options) => { opens++; return new FailedFlush(file, options); },
+        };
+        Assert.False(log.Append(Entry()));
+        Assert.Equal(1, opens);
+        var lines = File.ReadAllLines(Assert.Single(Directory.GetFiles(Audit, "*.jsonl")));
+        Assert.Single(lines.Skip(1));
+        Assert.Contains(said, l => l.Contains("fixture flush failure", StringComparison.Ordinal) && l.Contains("0x80070020", StringComparison.Ordinal));
+    }
+
+    sealed class FailedFlush(string file, FileStreamOptions options) : FileStream(file, options)
+    {
+        public override void Flush(bool flushToDisk)
+        {
+            base.Flush(flushToDisk);
+            throw new IOException("fixture flush failure", unchecked((int)0x80070020));
+        }
+    }
+
     [Fact]
     public void A_second_writer_is_refused_while_the_folder_lock_is_held_and_can_retry_after_release()
     {
@@ -276,9 +328,12 @@ public sealed class AgentAuditLogTests : IDisposable
         }
         Assert.False(log.Append(entry, prompt));
         Assert.Equal(over == 0 ? quota : before, new FileInfo(file).Length);
-        var refusal = Assert.Single(said);
-        Assert.DoesNotContain(prompt, refusal);
-        Assert.DoesNotContain(profile, refusal);
+        Assert.Equal(over == 0 ? 1 : 2, said.Count);
+        Assert.All(said, refusal =>
+        {
+            Assert.DoesNotContain(prompt, refusal);
+            Assert.DoesNotContain(profile, refusal);
+        });
     }
 
     [Fact]
@@ -346,7 +401,7 @@ public sealed class AgentAuditLogTests : IDisposable
     }
 
     [Fact]
-    public void A_write_that_fails_is_said_once_and_never_thrown_and_a_later_success_is_said()
+    public void Each_IO_refusal_is_logged_without_throwing_and_a_later_success_is_said()
     {
         Directory.CreateDirectory(profile);
         File.WriteAllText(Audit, "a file where the folder should be");
@@ -354,12 +409,13 @@ public sealed class AgentAuditLogTests : IDisposable
 
         Assert.False(log.Append(Entry()));
         Assert.False(log.Append(Entry()));
-        Assert.Single(said);
+        Assert.Equal(2, said.Count);
+        Assert.All(said, line => Assert.Contains("IOException: HResult=0x", line));
 
         File.Delete(Audit);
         Assert.True(log.Append(Entry()));
-        Assert.Equal(2, said.Count);
-        Assert.Contains("writing again", said[1]);
+        Assert.Equal(3, said.Count);
+        Assert.Contains("writing again", said[2]);
     }
 
     [Fact]
@@ -435,7 +491,8 @@ public sealed class AgentAuditLogTests : IDisposable
         using (new FileStream(oldest, FileMode.Open, FileAccess.Read, FileShare.None))
         {
             Assert.True(Log(max: 600).Append(Entry()));
-            Assert.Contains("could not trim old files", Assert.Single(said));
+            // A file that cannot be read is held like one that cannot be deleted (it may hold an active gate run's rows, #2971).
+            Assert.Contains("kept agents-2026-11-08.jsonl", Assert.Single(said));
             Assert.Equal(3, Directory.GetFiles(Audit).Length);
             Assert.All(Directory.GetFiles(Audit), file => Assert.True(new FileInfo(file).Length > 0));
         }
