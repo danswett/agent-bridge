@@ -1,6 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Xunit;
@@ -13,7 +14,8 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (no resume for Claude/Codex handoffs, a dim suggestion read as a draft, and Copilot sends the
+    // Cases main fails today (no resume for Claude/Codex handoffs, a dim suggestion read as a draft in a Claude session the
+    // host did not start, and Copilot sends the
     // agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only the
     // floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a (#5977).
     static readonly (AgentKind, ComposerFault)[] Red =
@@ -22,14 +24,15 @@ public sealed class TypedDeliveryContractTests
         (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
         (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.ScreenChangePartway),
         (AgentKind.Claude, ComposerFault.ForeignParagraph), (AgentKind.Claude, ComposerFault.UnreadableScreen),
-        (AgentKind.Claude, ComposerFault.DimSuggestion),
+        (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
         (AgentKind.Codex, ComposerFault.EnterSwallowed), (AgentKind.Codex, ComposerFault.ScreenChangePartway),
         (AgentKind.Codex, ComposerFault.ForeignParagraph), (AgentKind.Codex, ComposerFault.UnreadableScreen),
     ];
 
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
         new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(a => Shared.Select(f => (a, f)))
-            .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion));
+            .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion))
+            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion));
 
     public static TheoryData<AgentKind, ComposerFault> Meets() => Data(c => !Red.Contains(c));
     public static TheoryData<AgentKind, ComposerFault> RedOnMain() => Data(Red.Contains);
@@ -82,8 +85,8 @@ public sealed class TypedDeliveryContractTests
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
         // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
-        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion ? Delivered
-            : NothingTyped || Parked;
+        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+            ? Delivered : NothingTyped || Parked;
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault)
@@ -93,7 +96,10 @@ public sealed class TypedDeliveryContractTests
         await using var source = fixture.Source();
         await source.RefreshAsync();
         await using var clock = new PollClock();
-        var console = new ComposerConsole(agent, transcript, fault);
+        // A session the host started has the environment LaunchService gives it; one it did not start has the person's own.
+        var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
+            : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
+        var console = new ComposerConsole(agent, transcript, fault, environment);
         var gate = new DeliveryGate();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
         {
