@@ -42,9 +42,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
-        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/"], app);
-        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime\n!@#$%^&*\n)(*&"), LaunchExitDiagnostics.PrivateOutput(spec));
-        Assert.Contains("file-not-found app.dll /runtime", result); Assert.DoesNotContain("!@#$%^&*", result); Assert.DoesNotContain(")(*&", result);
+        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'"], app);
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime\n!@#$%^&*\n)(*&\n%^&!"), LaunchExitDiagnostics.PrivateOutput(spec));
+        Assert.Contains("file-not-found app.dll /runtime", result); Assert.DoesNotContain("!@#$%^&*", result); Assert.DoesNotContain(")(*&", result); Assert.DoesNotContain("%^&!", result);
     }
     [Theory]
     [InlineData("http", "alice:orchard")]
@@ -81,7 +81,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("!@#$%^&*", 4)]
     [InlineData("!@#$%^&*()[]{}:;<>?", 15, "API_KEY", 16)]
     [InlineData("!@#$%^&*()[]{}  token", 21, "API_KEY", 16)]
-    [InlineData("orchard7", 4, "PWD")]
+    [InlineData("orchard7", 4, "PWD"), InlineData("!@#$\n%^&*", 4, "DB_PASSWORD", 16)]
     [InlineData("orchard7", 4, "ACCESS_KEY")]
     [InlineData("https://alice:orchard@proxy.invalid/?sig=!@#$%^&*", 16)]
     [InlineData("https://alice:orchard@proxy.invalid/?sig=!@#$%^&*", 16, "API_KEY", 16)]
@@ -135,7 +135,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         foreach (var text in new[] { output, "shortkeytail\n-----END PRIVATE KEY-----\nnormal failure",
             Snapshot("-----BEGIN PRIV\nATE KEY-----\nshortkeytail\n-----END PRIVAT\nE KEY-----\n\nnormal failure", 16),
             "-----BEGIN PRI\nVATE KEY-----\nshortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
-            "shortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
+            "shortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure", "shortkeytail\n-----END PGP PRIVATE KEY BLOCK\n-----\nnormal failure", "shortkeytail\n-----END RSA PRIVATE KEY\n-----\nnormal failure",
             "-----BEGIN\nPRIVATE KEY-----\nshortkeytail\n-----END\nPRIVATE KEY-----\nnormal failure" })
         {
             var result = LaunchExitDiagnostics.Describe((5, text), ([], []));
@@ -173,29 +173,29 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.NotNull(Preflight()); time.Advance(TimeSpan.FromSeconds(20));
         Assert.Equal(0, await bootstrap.WaitAsync(Patience)); Assert.Null(Preflight());
     }
-    [Theory, InlineData(false, 0), InlineData(false, 1), InlineData(false, 2), InlineData(false, 3), InlineData(true, 0)]
+    [Theory, InlineData(false, 0), InlineData(false, 1), InlineData(false, 2), InlineData(false, 3), InlineData(false, 4), InlineData(true, 0)]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public void Diagnostics_disconnect_after_capture_selection_preserves_the_handed_off_session(bool disconnectBeforeRegistration, int failure)
+    public void Diagnostics_disconnect_or_stall_after_capture_selection_preserves_the_handed_off_session(bool disconnectBeforeRegistration, int failure)
     {
         using var transport = new DisconnectedDiagnostics(disconnectBeforeRegistration, failure);
         var resumed = false; var pauses = 0; var counts = new Queue<uint>([1, 1, 0]);
         var result = SessionConsole.Run("fixture", _ => new(4242, DateTimeOffset.UtcNow), () => resumed = true,
-            connect: (_, _) => transport, diagnostics: _ => Task.FromResult<(int?, string)>((42, "fixture stderr")));
+            connect: (_, _) => transport, diagnostics: _ => Task.FromResult<(int?, string)>((42, "fixture stderr")), time: transport.Time);
         if (result == 0) { SessionConsole.WaitForSession(() => counts.Dequeue(), () => pauses++); }
         Assert.Equal((disconnectBeforeRegistration ? 1 : 0, !disconnectBeforeRegistration, disconnectBeforeRegistration ? 0 : 2), (result, resumed, pauses));
         Assert.True(transport.PendingRead is null || transport.PendingRead.IsCanceled);
     }
     sealed class DisconnectedDiagnostics(bool early, int failure) : MemoryStream(Encoding.UTF8.GetBytes("{\"Application\":\"fixture.exe\",\"CommandLine\":\"fixture\",\"Hidden\":false,\"Caps\":{},\"CaptureExit\":true}\nregistered\n"))
     {
-        int writes;
-        public Task<int>? PendingRead;
+        int writes; readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<int>? PendingRead; public readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider Time = new();
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
-        { if (early || writes++ > 0 && failure == 0) { throw new IOException("fixture host disconnected"); } return ValueTask.CompletedTask; }
+        { if (early || writes++ > 0 && failure == 0) { throw new IOException("fixture host disconnected"); } if (failure != 4 || writes != 2) { return ValueTask.CompletedTask; } Time.Advance(TimeSpan.FromSeconds(20)); return new(closed.Task.WaitAsync(TimeSpan.FromSeconds(10))); }
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) =>
             Position < Length ? base.ReadAsync(buffer, ct) : failure == 1 ? ValueTask.FromException<int>(new IOException("fixture read disconnected"))
                 : new(PendingRead = Task.Delay(Timeout.InfiniteTimeSpan, ct).ContinueWith(_ => 0, ct));
         protected override void Dispose(bool disposing)
-        { base.Dispose(disposing); if (disposing && writes == 2 && failure >= 2) { writes++; if (failure == 2) { throw new IOException("fixture dispose disconnected"); } throw new ObjectDisposedException("fixture"); } }
+        { closed.TrySetResult(); base.Dispose(disposing); if (disposing && writes == 2 && failure is 2 or 3) { writes++; if (failure == 2) { throw new IOException("fixture dispose disconnected"); } throw new ObjectDisposedException("fixture"); } }
     }
     [Theory, InlineData(false), InlineData(true)]
     public async Task Diagnostics_keep_only_twenty_lines_and_four_KiB_of_UTF8(bool wide)

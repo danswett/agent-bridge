@@ -105,7 +105,7 @@ internal static class SessionConsole
                 try { exit = await capture; }
                 catch (Exception e) when (e is Win32Exception or InvalidOperationException or ArgumentException)
                 { exit = (null, $"console diagnostics unavailable ({e.GetType().Name})"); }
-                await writer.WriteLineAsync(JsonSerializer.Serialize(new Exit(exit.Code, exit.Output)));
+                using (stopped.Token.Register(pipe.Dispose)) { await writer.WriteLineAsync(JsonSerializer.Serialize(new Exit(exit.Code, exit.Output)).AsMemory(), stopped.Token); }
                 await stopped.CancelAsync();
                 try { await closed; } catch (OperationCanceledException) { }
             }

@@ -11,7 +11,7 @@ internal static partial class LaunchExitDiagnostics
         var credentials = (spec.Environment?.Where(e => Sensitive.IsMatch(e.Key)).Select(e => e.Value ?? "") ?? [])
             .Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? "")).Concat(spec.Arguments.Zip(spec.Arguments.Skip(1).Append(""))
-            .Select(a => a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim('"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : ""));
+            .Select(a => a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : ""));
         return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
     public static string? Describe((int? Code, string Output) exit, (string[] Words, string[] Values) privateOutput)
@@ -40,10 +40,10 @@ internal static partial class LaunchExitDiagnostics
         return $"exit code {exit.Code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unavailable"}; console stdout/stderr:\n{output}";
     }
     static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant);
-    static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => c == ' ' ? @"[ \n\u2028\u2029]*" : Regex.Escape(c.ToString())));
-    static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----");
-    static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
-    static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyEnd);
+    static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => char.IsWhiteSpace(c) ? @"\s*" : Regex.Escape(c.ToString())));
+    static string KeyLine(string start) => Wrapped("-----" + start + " ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY") + "(?:" + Wrapped(" BLOCK") + @")?[\n\u2028\u2029]*" + Wrapped("-----");
+    static readonly Regex PrivateKey = new(KeyLine("BEGIN") + @"[\s\S]*?(?:" + KeyLine("END") + "|$)");
+    static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyLine("END"));
     const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|access.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
         .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}"
