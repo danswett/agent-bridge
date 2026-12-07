@@ -87,6 +87,10 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
         }
         catch (RelayQueueException e) { error = e.Code; }
         catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
+        // An approval or store failure gets the put path's correlated reply; the result send below stays
+        // outside, so a failed send is never answered twice, and disconnect still propagates.
+        catch (Exception e) when (!lifetime.IsCancellationRequested &&
+            e is IOException or TimeoutException or OperationCanceledException) { error = "unavailable"; }
         if (error is not null) { log.LogWarning("Relay message control refused: {Code}", error); }
         var result = new Dictionary<string, object?>
         {

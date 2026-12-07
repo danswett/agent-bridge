@@ -22,8 +22,10 @@ using AgentBridge.Transport;
 // agent-bridge-host: the Bridge Host. A console front for the read-only core, and the
 // server that shows its sessions to the user's other devices through the relay:
 //
-//   agent-bridge-host sessions [--compact]      one scan, the SessionList as JSON
+//   agent-bridge-host sessions [--compact]      the host's SessionList as JSON (offline scan if absent)
 //   agent-bridge-host get <id>                  one session with its tool history
+//   agent-bridge-host history <id> [--before <cursor>] [--limit <n>]
+//   agent-bridge-host reply <id> <request-uuid> "<text>"
 //   agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]
 //                                               answer one ordinary person approval
 //   agent-bridge-host stop <id> [--confirm <token>] [--profile <name>]
@@ -45,7 +47,7 @@ using AgentBridge.Transport;
 //   agent-bridge-host devices descriptor        dormant: refuses until the pinned reader is wired
 //   agent-bridge-host roster-pin set|show       pin this host to the genesis a person compared out
 //                                               of band, or read the pin back (docs/runbooks/roster-pin.md)
-//   agent-bridge-host usage                     ask each agent for its allowance once, as JSON
+//   agent-bridge-host usage                     the host's allowance report, as JSON
 //                                               (serve does it on a timer; docs/protocol/v1-usage.md)
 //   agent-bridge-host workspace list|add|remove the folders sessions may be launched in from
 //                                               other devices, approved here at the machine
@@ -141,6 +143,17 @@ if (Flag("--read-root"))
     catch (ArgumentException e) { Console.Error.WriteLine(e.Message); return 2; }
 }
 var isolatedRead = Flag("--read-root");
+if (!isolatedRead && command is ("sessions" or "get" or "watch" or "usage" or "history" or "reply"))
+{
+    using var stop = new CancellationTokenSource();
+    ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+    Console.CancelKeyPress += cancel;
+    try
+    {
+        if (await SessionCommands.TryRunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error, stop.Token) is { } code) { return code; }
+    }
+    finally { Console.CancelKeyPress -= cancel; }
+}
 
 if (command == "audit")
 {
@@ -311,7 +324,7 @@ switch (command)
             {
                 await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
                 {
-                    Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : Describe(ev));
+                    Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
                 }
             }
             catch (OperationCanceledException) { }
@@ -464,7 +477,7 @@ switch (command)
                 FindDevBox, AgentHaBridgeKeepAwakeOwner, () => NewKeepAwake(devCenter), Console.Out, Console.Error, stop.Token);
         }
     default:
-        Console.Error.WriteLine("usage: agent-bridge-host sessions [--compact] | get <id> | watch [--json] | usage | sign-in --relay <url> | serve [--relay <url>] [--name <name>] [--local-only] | whoami");
+        Console.Error.WriteLine("usage: agent-bridge-host sessions [--compact] | get <id> | watch [--json] | usage | history <id> [--before <cursor>] [--limit <n>] | reply <id> <request-uuid> \"<text>\" | sign-in --relay <url> | serve [--relay <url>] [--name <name>] [--local-only] | whoami");
         Console.Error.WriteLine(SendCommands.Usage);
         Console.Error.WriteLine("       agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host rename <session-id> \"<fleet name>\" [--profile <name>] (empty name clears)");
@@ -1282,7 +1295,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsHealth: relay.Capabilities.Contains(MachineHealth.RelayCapability), relayRecordMaxBytes: relay.RegistryRecordMaxBytes,
                 relaySupportsLaneErrors: relay.Capabilities.Contains(LaneErrors.RelayCapability),
                 relaySupportsFieldObservedAt: relay.Capabilities.Contains(RosterFieldObservedAt.RelayCapability),
-                relaySupportsLaneDelivery: relay.Capabilities.Contains(MachineHealth.LaneDeliveryCapability)));
+                relaySupportsLaneDelivery: relay.Capabilities.Contains(MachineHealth.LaneDeliveryCapability),
+                relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");
@@ -1540,7 +1554,7 @@ static string OsName() =>
     Log($"approving Copilot permission prompts from other devices is {(settings.RemoteApproval ? "on" : "off")} (permissions.remoteApproval)");
     var attachments = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, Log, blobs: blobs);
     return (
-        new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes }, Log),
+        new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion() }, Log),
         new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5) }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome }, Log));
@@ -1566,14 +1580,6 @@ static bool IsDevBuild() =>
     !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
 
 static void Log(string message) => HostLog.Write(message);
-
-static string Describe(SessionEvent ev) => ev.Data switch
-{
-    Session s => $"{DateTimeOffset.UtcNow:HH:mm:ss.fff} upsert {s.Id} {s.Agent} {s.Status} since {s.StatusSince:HH:mm:ss} tool={s.Activity.CurrentTool?.Name ?? "-"} question={(s.Question is null ? "-" : s.Question.Kind.ToString())} \"{s.Title}\"",
-    SessionRemoved r => $"{DateTimeOffset.UtcNow:HH:mm:ss.fff} remove {r.Id}",
-    SessionsSynced y => $"{DateTimeOffset.UtcNow:HH:mm:ss.fff} synced revision {y.Revision}",
-    _ => ev.Name,
-};
 
 // Off Windows a launch is refused before anything would read a screen or ask after agent-ha-bridge.
 sealed class NoAgentHaBridge : IAgentHaBridgeProbe

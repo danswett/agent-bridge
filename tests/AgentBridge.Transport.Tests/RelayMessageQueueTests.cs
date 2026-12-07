@@ -224,6 +224,47 @@ public class RelayMessageQueueTests
         Assert.Empty(await Queue(store).PendingAsync("7", Host));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_host_restart_before_or_after_its_lane_commit_reoffers_the_same_bytes_without_duplicating_or_dropping(bool committed)
+    {
+        var store = new Store(); var first = Offer(); var second = Offer(); var other = Offer("session-b");
+        foreach (var offer in new[] { first, second, other }) { await Queue(store).AcceptAsync("7", Host, offer); }
+        // The fake host lane dedupes by request id, as the durable host journal does; a reoffer must carry identical bytes.
+        var lane = new Dictionary<Guid, byte[]>(); var order = new List<Guid>(); var offered = new List<Guid>();
+        Task<bool> Commit(RelayMessageQueue.Delivery delivery)
+        {
+            offered.Add(delivery.Message.Request);
+            if (lane.TryGetValue(delivery.Message.Request, out var saved)) { Assert.Equal(saved, delivery.Message.Capsule); }
+            else { lane.Add(delivery.Message.Request, delivery.Message.Capsule.ToArray()); order.Add(delivery.Message.Request); }
+            return Task.FromResult(true);
+        }
+        using (var crash = new CancellationTokenSource())
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Queue(store).ForwardAsync("7", Host, async (delivery, ct) =>
+            {
+                if (committed) { await Commit(delivery); }
+                crash.Cancel(); // The host process dies inside its first lane write, before any relay ACK.
+                ct.ThrowIfCancellationRequested();
+                return true;
+            }, crash.Token));
+        }
+        foreach (var offer in new[] { first, second, other })
+        { Assert.Equal("queued", (await Queue(store).LookupAsync("7", Host, Sender, "principal", offer.Request))!.State); }
+        var late = Offer(); await Queue(store).AcceptAsync("7", Host, late);
+        Assert.Equal(4, await Queue(store).ForwardAsync("7", Host, (delivery, _) => Commit(delivery)));
+        Assert.Equal(new[] { first.Request, other.Request, second.Request, late.Request }, order);
+        Assert.Equal(committed ? 2 : 1, offered.Count(r => r == first.Request));
+        Assert.All(new[] { second, other, late }, o => Assert.Single(offered, o.Request));
+        Assert.All(lane.Values, capsule => Assert.Equal(new byte[] { 1, 2, 3 }, capsule));
+        foreach (var offer in new[] { first, second, other, late })
+        { Assert.Equal("delivered-to-host", (await Queue(store).LookupAsync("7", Host, Sender, "principal", offer.Request))!.State); }
+        var before = offered.Count;
+        Assert.Equal(0, await Queue(store).ForwardAsync("7", Host, (delivery, _) => Commit(delivery)));
+        Assert.Equal(before, offered.Count);
+    }
+
     [Fact]
     public async Task An_unconfirmed_host_does_not_block_another_session_or_advance_its_own_session()
     {
