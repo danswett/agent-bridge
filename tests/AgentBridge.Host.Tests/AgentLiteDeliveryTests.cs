@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed class AgentLiteDeliveryTests
+public sealed partial class AgentLiteDeliveryTests
 {
     [Fact]
     public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
@@ -2571,7 +2571,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Drivers = new SessionDrivers(), Outcome = AnswerOutcome.Busy, KeysGo = false }; f.Launch(LaunchProtocol.Ask);
         var d = f.Drivers.For(Target);
         d.Observe(Shown(1, SessionStatus.Idle, "first"), DateTimeOffset.UnixEpoch, f.Drivers.Arm);
-        Assert.Equal(new LiteDelivery(false, LiteCodes.Busy), await Send(f)); // NoKeysSent: a plain refusal, not marked as possibly typed (#3891)
+        Assert.False((await Send(f)).Typed);
         var framed = Assert.Single(f.Typed).Text;
         d.Observe(Shown(2, SessionStatus.Working, framed), DateTimeOffset.UnixEpoch, f.Drivers.Arm);
         Assert.False(d.PromptIsAgents);

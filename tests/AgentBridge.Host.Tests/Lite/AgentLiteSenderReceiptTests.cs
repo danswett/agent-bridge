@@ -17,10 +17,7 @@ public partial class AgentLiteSenderTests
         r.Link.Reply = async (req, ct) =>
         {
             if (++calls == 1)
-            {
-                if (reaches) { await receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct); }
-                throw new TimeoutException();
-            }
+            { if (reaches) { await receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct); } throw new TimeoutException(); }
             return await receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct);
         };
         return receiver;
@@ -144,32 +141,21 @@ public partial class AgentLiteSenderTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var opening = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var probes = 0;
-        var closes = 0;
+        var (probes, closes) = (0, 0);
         r.Link.Reply = (_, ct) =>
         {
             entered.SetResult();
-            return RelayLiteLink.SendAfterOpenAsync(opening.Task, _ =>
-            {
-                probes++;
-                return Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
-            }, _ => { closes++; closed.SetResult(); return Task.CompletedTask; }, ct);
+            return RelayLiteLink.SendAfterOpenAsync(opening.Task,
+                _ => { probes++; return Task.FromResult(new LiteAck("receipt", "delivered", request, 0)); },
+                _ => { closes++; closed.SetResult(); return Task.CompletedTask; }, ct);
         };
         var lookup = sender.ReceiptAsync(Caller, request, caller.Token);
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             if (reason == "off") { r.Mode.On = false; }
-            if (reason == "caller") { caller.Cancel(); }
-            if (reason == "caller")
-            {
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup.WaitAsync(TimeSpan.FromSeconds(5)));
-            }
-            else
-            {
-                Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + (reason == "off" ? "off" : AgentLiteSender.TimedOut), request),
-                    await lookup.WaitAsync(TimeSpan.FromSeconds(5)));
-            }
+            if (reason == "caller") { caller.Cancel(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup.WaitAsync(TimeSpan.FromSeconds(5))); }
+            else { Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + (reason == "off" ? "off" : AgentLiteSender.TimedOut), request), await lookup.WaitAsync(TimeSpan.FromSeconds(5))); }
             Assert.False(opening.Task.IsCompleted);
             Assert.Equal((0, 0), (probes, closes));
         }
@@ -209,11 +195,7 @@ public partial class AgentLiteSenderTests
     {
         using var r = new Rig(); LostAck(r);
         var (sender, request) = await Unconfirmed(r);
-        r.Link.Reply = (_, _) =>
-        {
-            r.Mode.On = false;
-            return Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
-        };
+        r.Link.Reply = (_, _) => { r.Mode.On = false; return Task.FromResult(new LiteAck("receipt", "delivered", request, 0)); };
         Assert.Equal(new LiteReceiptReply("unknown", "lookup: off", request), await sender.ReceiptAsync(Caller, request, default));
     }
 
@@ -300,9 +282,7 @@ public partial class AgentLiteSenderTests
         var sender = r.Sender();
         var requests = new List<string>();
         for (var i = 0; i < AgentLiteSender.MaxReceiptRecords + 1; i++)
-        {
-            requests.Add((await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello " + i), default)).Request);
-        }
+        { requests.Add((await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello " + i), default)).Request); }
         Assert.Null(await sender.ReceiptAsync(Caller, requests[0], default));
         Assert.NotNull(await sender.ReceiptAsync(Caller, requests[^1], default));
         Assert.NotNull(await sender.ReceiptAsync(Caller, requests[1], default));
