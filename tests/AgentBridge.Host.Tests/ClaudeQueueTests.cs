@@ -101,17 +101,18 @@ public sealed class ClaudeQueueTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void An_incomplete_or_unreadable_existing_transcript_cannot_prove_the_queue_empty(bool unreadable)
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void An_incomplete_unreadable_or_malformed_existing_transcript_cannot_prove_the_queue_empty(int kind)
     {
-        File.WriteAllText(path, unreadable ? "" : Enqueue(Req));
-        using (var locked = unreadable ? File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+        File.WriteAllText(path, kind == 1 ? "" : kind == 2 ? Enqueue(Req).TrimEnd('}') + "\n" : Enqueue(Req));
+        using (var locked = kind == 1 ? File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
         {
             Assert.True(ClaudeQueue.Unconsumed(path, Since));
         }
         File.AppendAllText(path, "\n" + QueuedTaken(Req) + "\n");
-        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+        Assert.Equal(kind == 2, ClaudeQueue.Unconsumed(path, Since));   // a malformed relay enqueue row's request is unknown: still held
     }
 
 }

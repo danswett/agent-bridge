@@ -2192,11 +2192,12 @@ public sealed class AgentLiteDeliveryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Keys_going_after_restart_settlement_cannot_rehold_a_prekey_or_delivered_record(bool delivered)
+    public void A_stale_older_process_start_frees_nothing_and_keys_going_after_restart_settlement_cannot_rehold_a_prekey_or_delivered_record(bool delivered)
     {
         var f = BusyClaude(); f.Store.TryBegin(Req, "p", Target);
         f.Store.Track(Req, null, 0, DateTimeOffset.UnixEpoch, "p");
         var held = f.Store.Holder(Target);
+        Assert.False(LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(-1)) || f.Store.Get(Req, "p")!.State != BusyQueueStore.InFlight);
         if (delivered) { f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, "p"); }
         LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(1));
         f.Store.KeysWent(Req, "p");
