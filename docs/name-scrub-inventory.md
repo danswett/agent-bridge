@@ -47,7 +47,7 @@ Consumers are source paths relative to the repository; tests/docs also count. Th
 | Old name | Proposed new name | Consumers / meaning | Break | Rule |
 |---|---|---|---|---|
 | `AGENT_BRIDGE_TOKEN` | `SLIPGATES_TOKEN` | `src/AgentBridge.Host.Delivery/Launch/Launchers.cs`, `mcp/src/server.mjs`; fleet `messenger/FleetRelay.ps1` and tests/roster reader (#277); session credential, not an account/HA token | Yes | E; never log either value |
-| `AGENT_BRIDGE_SESSION` | `SLIPGATES_SESSION` | `Launchers.cs`, `src/AgentBridge.Local/AgentAncestry.cs`, host guards, `build/measure-update-gap.ps1`, adoption/launch/guard tests; fleet `meter/gh.cs` and Test-Meter.ps1 | Yes | E; preserve refusal guards, not authentication |
+| `AGENT_BRIDGE_SESSION` | `SLIPGATES_SESSION` | `Launchers.cs`, `src/AgentBridge.Local/AgentAncestry.cs`, host guards, `tools/AgentBridge.Quality/UpdateGap.cs`, adoption/launch/guard tests; fleet `meter/gh.cs` and Test-Meter.ps1 | Yes | E; preserve refusal guards, not authentication |
 | `AGENT_BRIDGE_PIPE` | `SLIPGATES_PIPE` | `mcp/src/pipe.mjs`, `mcp/test/mcp.test.mjs`, local-pipe doc; explicit endpoint override | Yes | E; preserve endpoint precedence |
 | `AGENT_BRIDGE_ROOT` | `SLIPGATES_ROOT` | `mcp/src/pipe.mjs`, local-pipe doc; profile root used to derive pipe | Yes | E + I; do not hash a different folder prematurely |
 | `AGENT_BRIDGE_PROFILE` | `SLIPGATES_PROFILE` | `mcp/src/pipe.mjs`, local-pipe doc; fleet `messenger/FleetRelay.ps1` pipe derivation | Yes | E; same profile and endpoint |
