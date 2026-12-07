@@ -559,30 +559,42 @@ delivery cannot be established. If that terminal append fails, `auditUnwritable`
 takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
 
-### `agent.receipt` (AP5-lite)
+<a id="agentreceipt-ap5-lite"></a>
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
-The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+### `agent.receipt` (receipt lookup)
 
-Windows only, pipe only, after `agent.hello` with a live session credential;
-script credentials are refused. The connection alone selects the principal:
-extra body fields cannot select a caller, target or text. Missing credentials,
-receipt support or Windows support refuses `agent.receipt isn't available on this host`;
-a connection without a live hello credential is refused before lookup.
+Windows only, pipe only, a connection that has passed `agent.hello` (otherwise `refused: agent.receipt is for
+an agent connection that has passed agent.hello`; a host without agent credentials or a sender answers `refused: agent.receipt isn't
+available on this host`). No additional scope check is made: the credential must own a retained unconfirmed send.
+Only `request` is read; extra body fields cannot select a principal, target or text.
+A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
+validation, like `agent.send`, the host appends an `attempted` audit entry before asking, then the terminal outcome. Early caller and
+input refusals in the handler (not hello, `badRequest`) are not audited; a script credential's refusal is audited by the LocalApi script gate. If the `attempted` entry cannot be written nothing is asked
+(`auditUnwritable`); if the terminal entry cannot be written the lookup was already attempted (a probe may have been sent), so
+`auditUnwritable` is returned and any answer is lost.
 
 ```json
-{ "id": 3, "op": "agent.receipt", "data": { "request": "<agent.send request UUID>" } }
+{ "id": 3, "op": "agent.receipt", "data": { "request": "<the request id agent.send returned>" } }
 ```
 
-`request` must be a canonical lowercase hyphenated GUID, else `refused: badRequest`.
-Sender B must look up only this credential's still-retained unconfirmed send; an
-unknown, expired or other credential's id is refused locally as `refused: unknownRequest`.
-No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
-`delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
-`unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
-`lookup:<reason>`; a receiver with no record returns `unknown` without a code.
-Neither is a recorded refusal, proof of non-delivery or permission to resend,
-reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
+`request` must be a canonical lowercase hyphenated GUID returned by an `agent.send` that ended `unconfirmed` on this connection's credential. Lookup must start before
+the original signed `issuedAt + 120 s`; the acknowledgement wait does not extend that deadline. The host keeps at most 64 records per credential and 256 total
+per sender, in memory; either cap drops the oldest remembered entry in its scope. Every record insertion and lookup prunes expired records
+across all credentials, and restart forgets them all. Anything else is refused locally, sent nowhere: `badRequest` for a malformed id,
+`unknownRequest` for an expired, evicted or missing record. The host sends the target a signed probe that never types (docs/protocol/agent-lite.md
+"Receipt lookup") and answers `{ "outcome", "code", "request" }`:
+
+| `outcome` | Meaning |
+|---|---|
+| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; the current receiver sends only the outcome for these receipts, so `code` is null even when the journal holds a detail code such as `deliveryFailed` |
+| `refused` | the first attempt was refused, with `code` set to its refusal code; **only an answered receipt can say this**, and only then was nothing typed |
+| `unknown` | the target has no record (`code` is null), or the lookup itself failed (`code` starts `lookup:`, e.g. `lookup: timeout`, `lookup: offline`, `lookup: refused:rate`); the send stays uncertain and must not be resent |
+
+A confirmed refusal requires a `status: "receipt"` acknowledgement with `code: "refused:<nonempty code>"`. Bare `refused` or `refused:`
+is unreadable and returns `unknown` with `lookup: unreadable acknowledgement`, never a definitive refusal.
+The sender also rejects any suffix on a non-refused receipt outcome as an unreadable acknowledgement.
+Neither `unknown` nor a lookup failure permits a resend, reoffer or Home Assistant fallback.
+See [receipt semantics and outstanding sender requirements](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 
 With receipt support supplied, after caller/input validation an `attempted` audit
 must succeed before lookup. A terminal audit records the reply outcome, `refused`
