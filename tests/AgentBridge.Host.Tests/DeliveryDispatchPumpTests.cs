@@ -436,6 +436,38 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Empty(replacement.Sent);
     }
 
+    // A lane doubt that already cleared must not back-date a later pump crash.
+    [Fact]
+    public async Task A_pump_crash_after_a_cleared_worker_doubt_is_stamped_when_it_crashed()
+    {
+        await using var f = new Fake { Idle = false, BeforeHandoff = () => throw new IOException("replier failed") };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        var worker = new TaskCompletionSource();
+        f.Gate.MarkWorkerUncertain(worker.Task);
+        Assert.Equal("worker", f.Lane.DeliveryStopped?.Reason);
+        worker.SetResult();
+        f.Clock.Advance(TimeSpan.FromMinutes(5)); await f.Pump.WhenIdleAsync();
+        f.Idle = true; f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
+        Assert.Contains(f.Logs, line => line.Contains("lane pump failed (IOException)"));
+        Assert.Equal(("pump-exception", f.Clock.GetUtcNow()), f.Lane.DeliveryStopped);
+    }
+
+    [Fact]
+    public async Task A_journal_failure_after_a_worker_stop_is_reported_as_journal_since_the_first_stop()
+    {
+        await using var f = new Fake();
+        f.Sending = () => { f.Gate.MarkWorkerUncertain(null); return Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)); };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromSeconds(4));
+        f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true); await f.Pump.WhenIdleAsync();
+        var stop = f.Lane.DeliveryStopped;
+        Assert.Equal("worker", stop?.Reason);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.FailWrite = true;
+        try { f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true); } catch (IOException) { }
+        Assert.True(f.Lane.JournalUncertain);
+        Assert.Equal(("journal", stop!.Value.Since), f.Lane.DeliveryStopped);
+    }
+
     [Theory]
     [InlineData("Pending")]
     [InlineData("Delivered")]

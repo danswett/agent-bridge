@@ -35,6 +35,7 @@ internal sealed class LaneComposition : IDisposable
     readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
     readonly Func<DeliveryQueueStore> openQueue;
     readonly object sync = new();
+    readonly object stopSync = new();
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
@@ -114,7 +115,8 @@ internal sealed class LaneComposition : IDisposable
             if (!Enabled()) { return null; }
             Func<(string, DateTimeOffset)?>? pump;
             lock (sync) { pump = pumpStopped; }
-            if (pump?.Invoke() is { } stop) { return stop; }
+            // A journal failure after a worker stop is the stickier cause; keep the first stop time.
+            if (pump?.Invoke() is { } stop) { return stop.Item1 == "worker" && JournalUncertain ? ("journal", stop.Item2) : stop; }
             NoteStop();
             lock (sync) { return laneStopped; }
         }
@@ -123,10 +125,10 @@ internal sealed class LaneComposition : IDisposable
     internal DateTimeOffset? StoppedSince { get { lock (sync) { return laneStopped?.Since; } } }
 
     // Stamps the stop when an admission or journal write raises the doubt, not when health is next read; the first time is kept.
+    // stopSync is outermost (never taken under sync, a scheduler or the gate) so concurrent notes cannot write a stale read.
     void NoteStop()
     {
-        var reason = Uncertain ? UncertainReason : null;
-        lock (sync) { laneStopped = reason is null ? null : (reason, laneStopped?.Since ?? Time.GetUtcNow()); }
+        lock (stopSync) { var reason = Uncertain ? UncertainReason : null; lock (sync) { laneStopped = reason is null ? null : (reason, laneStopped?.Since ?? Time.GetUtcNow()); } }
     }
 
     // A scheduler's own doubt is raised with the gate's journal or worker doubt, so these two name every cause.

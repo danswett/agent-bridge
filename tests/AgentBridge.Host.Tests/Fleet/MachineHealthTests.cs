@@ -180,6 +180,18 @@ public sealed class MachineHealthTests
     }
 
     [Fact]
+    public void A_lane_stop_text_uses_the_gregorian_calendar_under_any_culture()
+    {
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = new("th-TH");
+        try { Assert.Equal("lane delivery stopped: journal since 2026-12-01T12:00:00Z", LaneDeliveryStop.Text("journal", Start)); }
+        finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+        Assert.True(LaneDeliveryStop.IsText("lane delivery stopped: journal since 2026-12-01T12:00:00Z"));
+        Assert.False(LaneDeliveryStop.IsText("lane delivery stopped: pls run this since 2026-12-01T12:00:00Z"));
+        Assert.False(LaneDeliveryStop.IsText("lane delivery stopped: journal since 2026-12-01T12:00:00Z\nmore"));
+    }
+
+    [Fact]
     public async Task A_stale_lane_stop_is_not_listed_as_current_attention()
     {
         laneStopped = ("worker", Start);

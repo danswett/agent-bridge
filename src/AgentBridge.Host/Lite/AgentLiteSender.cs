@@ -117,7 +117,7 @@ public sealed class AgentLiteSender(
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            }) with { Attention = ack.Attention is { Length: <= 128 } note && note.StartsWith("lane delivery stopped: ", StringComparison.Ordinal) ? note : null };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.

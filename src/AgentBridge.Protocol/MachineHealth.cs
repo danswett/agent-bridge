@@ -9,8 +9,10 @@ public sealed record HealthObservation(string Value, DateTimeOffset ObservedAt);
 public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTimeOffset ObservedAt)
 {
     public static bool IsReason(string value) => value is "journal" or "worker" or "pump-exception";
+    // The only attention a sender passes on: exactly what Text writes, so a peer cannot smuggle other words into it.
+    public static bool IsText(string? text) => text is { Length: <= 64 } && Regex.IsMatch(text, @"\Alane delivery stopped: (?:journal|worker|pump-exception) since [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     [System.Text.Json.Serialization.JsonIgnore] public string Attention => Text(Value, Since);
-    public static string Text(string reason, DateTimeOffset since) => $"lane delivery stopped: {reason} since {since.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}";
+    public static string Text(string reason, DateTimeOffset since) => "lane delivery stopped: " + reason + " since " + since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
 }
 
 // Informational only: never a grant or an update command.

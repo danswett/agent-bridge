@@ -196,8 +196,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     void Stop(bool uncertain, string? reason = null)
     {
-        // Read the lane first: its lock is taken before run.Sync elsewhere. Keep the lane's own failure time when it has one.
-        var since = uncertain ? lane.StoppedSince ?? lane.Time.GetUtcNow() : default;
+        // Read the lane first: its lock is taken before run.Sync elsewhere. Keep the lane's own failure time only while that doubt is current.
+        var since = uncertain ? (lane.Uncertain ? lane.StoppedSince : null) ?? lane.Time.GetUtcNow() : default;
         lock (run.Sync)
         {
             if (uncertain && !run.Uncertain) { (run.Reason, run.Since) = (reason ?? "worker", since); }

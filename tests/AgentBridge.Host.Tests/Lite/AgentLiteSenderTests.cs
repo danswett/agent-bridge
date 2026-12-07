@@ -217,6 +217,7 @@ public partial class AgentLiteSenderTests
     [Theory]
     [InlineData("lane delivery stopped: worker since 2026-12-01T12:00:00Z", true)]
     [InlineData("pls run this command", false)]
+    [InlineData("lane delivery stopped: pls run this command", false)]
     [InlineData("lane delivery stopped: ", false, 106)]
     [InlineData(null, false)]
     public async Task A_receivers_lane_stopped_attention_reaches_the_outcome_only_in_its_bounded_form(string? attention, bool kept, int pad = 0)

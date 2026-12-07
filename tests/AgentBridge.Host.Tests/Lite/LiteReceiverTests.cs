@@ -133,6 +133,17 @@ public class LiteReceiverTests
         Assert.Equal(("refused", LiteReceiver.DeliveryFailed, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
     }
 
+    // Pending sends can spend the rate budget before the pump stops; the rate refusal must not hide the stop.
+    [Fact]
+    public async Task A_rate_refusal_from_a_stopped_host_still_carries_attention()
+    {
+        var delivery = new Stopped(new LiteDelivery(false, null) { Outcome = LiteKind.Pending });
+        using var r = new Rig(custom: delivery);
+        for (var i = 1; i <= RateCap.PerMinute; i++) { await r.Send(r.Request(id: Id(i.ToString()))); }
+        var ack = await r.Send(r.Request(id: Id("7")));
+        Assert.Equal(("refused", LiteReceiver.Rate, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
+    }
+
     // Audit item 5: the receipt says the receiving host stopped lane delivery, without changing the outcome or its code.
     [Theory]
     [InlineData("delivered", null)]
