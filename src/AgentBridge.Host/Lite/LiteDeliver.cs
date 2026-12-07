@@ -154,11 +154,13 @@ public sealed class LiteDeliver(
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
         if (stillAllowed is { } listed && FleetFence?.Invoke(id, body.Principal.Machine) is { } fleet) { stillAllowed = () => listed() || fleet(); }
-        var allowed = await AllowedAsync(envelope, id);
+        var (allowed, fleetOnly) = await AllowedAsync(envelope, id);
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
         var busyQueue = lane is null && session.Agent == AgentKind.Claude && BusyQueueOn();
+        // A fleet-target-only admission never types over a person's draft: the box must be positively empty, here and at the replier.
+        var emptyBox = busyQueue || fleetOnly;
         if (!SubmitGuard.Supports(session.Agent) || session.ProcessId is not { } pid ||
             lane is null && session.Agent == AgentKind.Codex)
         { return Refused(LiteCodes.NotReplyTarget); }
@@ -184,7 +186,7 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var composer = await ComposerAsync(session, pid, busyQueue, ct);
+        var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
             // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
@@ -226,7 +228,7 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
-        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
@@ -350,8 +352,8 @@ public sealed class LiteDeliver(
         },
     };
 
-    // Any gate allowing is enough (forced-ask OR allowlisted); one that throws allows nothing.
-    async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
+    // Any gate allowing is enough (forced-ask OR allowlisted OR fleet target); one that throws allows nothing. FleetOnly: only the fleet gate allowed.
+    async Task<(bool Allowed, bool FleetOnly)> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
         foreach (var gate in gates)
         {
@@ -359,11 +361,11 @@ public sealed class LiteDeliver(
             {
                 var decision = await gate.CheckAsync(envelope, target);
                 log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: {(decision.Allowed ? "allowed" : "refused")}{(decision.Reason is { } reason ? ": " + Clean(reason) : "")}");
-                if (decision.Allowed) { return true; }
+                if (decision.Allowed) { return (true, gate is FleetTargetGate); }
             }
             catch (Exception e) when (e is not OperationCanceledException) { log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: failed: {e.GetType().Name}"); }
         }
-        return false;
+        return (false, false);
     }
 
     // The roster and fleet.find publish only the lossy HA node id, so a fleet sender can name no
@@ -446,14 +448,14 @@ public sealed class LiteDeliver(
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
     // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
-    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
+    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool busyQueue, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
             if (screen.Rows is not { } rows) { return (null, null); }
             if (session.Agent == AgentKind.Claude)
-            { return (Ready(session, strictClaude), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
             var read = SubmitGuard.ReadCopilot(rows);
             return read.Readings(session);
         }

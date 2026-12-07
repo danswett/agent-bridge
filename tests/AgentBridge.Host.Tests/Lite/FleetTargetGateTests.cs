@@ -148,6 +148,14 @@ public sealed class FleetTargetGateTests
         Assert.Equal(allowed, await Allowed());
         Assert.Equal(allowed, await Allowed());
     }
+    [Fact]
+    public async Task Another_process_found_during_a_concurrent_older_removal_still_ends_the_launch()
+    {
+        Note(At, seen: 6);
+        current = new(42, At.AddTicks(1)); duringOwns = () => targets.Forget(Target, 5);
+        Assert.False(await Allowed());
+        current = new(42, At); Assert.False(await Allowed()); // the original back must not be admitted again
+    }
     [Theory, InlineData("off", false), InlineData("observe", true), InlineData("enforce", true), InlineData("bogus", false)]
     public void Only_a_host_refreshing_its_roster_supplies_one_to_the_fleet_gate(string mode, bool supplied) =>
         Assert.Equal(supplied ? signed : null, FleetTargetGate.Refreshed(() => mode, () => signed)());

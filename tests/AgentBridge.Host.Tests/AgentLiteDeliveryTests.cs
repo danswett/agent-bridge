@@ -182,6 +182,18 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal((change == "unchanged", change == "unchanged" ? 1 : 0), (sent.Typed, f.Typed.Count));
         Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await f.Build().DeliverAsync(Envelope("hi", Guid.NewGuid().ToString(), sender: host), "hi", default));
     }
+    // A Claude admitted only as a fleet target, with the lane and busy queue off, is typed only into a positively empty box, checked again by the replier.
+    [Theory, InlineData("> ", true), InlineData("> Try \"fix lint errors\"", false), InlineData("> half a thought", false)]
+    public async Task A_claude_admitted_only_as_a_fleet_target_is_typed_only_into_an_empty_box(string row, bool typed)
+    {
+        var (signed, host) = FleetTargetGateTests.Serving(new World());
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], row, .. ClaudeBox.Skip(2)] };
+        var targets = new FleetTargets(f.ProcessOf, (started, process) => process.StartedAt == started.StartedAt);
+        targets.Launched(Target, new(new(f.ProcessId, f.ProcessAt), 1, 0));
+        var sent = await f.Build(fleet: new FleetTargetGate(targets, () => signed)).DeliverAsync(Envelope("hi", sender: host), "hi", default);
+        Assert.Equal(typed ? new LiteDelivery(true, null) : new LiteDelivery(false, LiteCodes.ComposerNotEmpty), sent);
+        Assert.Equal(typed, f.Typed.SingleOrDefault()?.RequireEmptyBox ?? false);
+    }
     static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false,
         Func<SessionProcess, bool>? processEnded = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
