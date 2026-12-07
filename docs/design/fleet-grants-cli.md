@@ -71,6 +71,19 @@ the holds, even if a final fence suppresses all typing. Holds may then persist
 without a process action; they are not rolled back because an earlier uncertain
 recovery may already depend on them.
 
+Errored sessions with error/not-responding attention and locally lane-parked idle
+or working sessions use this same recovery gate. Stop reads include the live local
+lane error without replacing discovered questions or changing delivery eligibility;
+clearing that error fences further recovery immediately. Roster `errored` and
+`parked` states remain discoverable, but roster state alone never authorizes an end.
+Recovery never types `/exit` into a parked lane; it uses the safely bound tree path
+instead. A lane error arriving at the injector fence suppresses typing and leaves
+the operation unconfirmed with its recovery holds retained.
+The same injector fence also refuses an ordinary idle end if a lane error appears
+after its initial safety read; it does not submit that draft or escalate to recovery.
+If the typing wait times out instead, the pre-termination check refuses that lane
+error too, so an ordinary end never terminates a parked lane.
+
 ## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
@@ -92,6 +105,20 @@ recovery may already depend on them.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. Input must be UTF-8, with an optional BOM that is not prompt text.
+Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
+
+`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is only
+stored on the host's request record; nothing ends a session yet (S13 in
+[native-launcher.md section 7](native-launcher.md#7-slice-plan)). With display role
+`lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
+also exits 2.
 
 ```json
 {

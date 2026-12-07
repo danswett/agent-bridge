@@ -60,16 +60,23 @@ public static class SessionsFindCommands
                 if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
                     && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
                 { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
-                var candidates = snapshot.Sessions.Where(s => FleetListCommands.Name(s) == name
-                    && (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
+                var candidates = snapshot.Names.Find(name).Where(s =>
+                    (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
                     && FleetSessionMatch.Active(Text(s, "state"))
                     && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
-                foreach (var candidate in candidates)
+                var nameResult = candidates.Count switch { 0 => "notFound", 1 => "found", _ => "ambiguous" };
+                if (json)
                 {
-                    if (json) { output.WriteLine(JsonSerializer.Serialize(candidate, ProtocolJson.Options)); }
-                    else { FleetListCommands.WriteSession(candidate, output); }
+                    object nameReply = candidates.Count switch
+                    {
+                        0 => new { result = nameResult },
+                        1 => new { result = nameResult, session = candidates[0] },
+                        _ => new { result = nameResult, candidates }
+                    };
+                    output.WriteLine(JsonSerializer.Serialize(nameReply, ProtocolJson.Options));
                 }
-                if (candidates.Count != 1) { error.WriteLine($"sessions find: {(candidates.Count == 0 ? "notFound" : "ambiguous")}: {JsonSerializer.Serialize(name)}"); }
+                else { foreach (var candidate in candidates) { FleetListCommands.WriteSession(candidate, output); } }
+                if (candidates.Count != 1) { error.WriteLine($"sessions find: {nameResult}: {JsonSerializer.Serialize(name)}"); }
                 return candidates.Count switch { 0 => 3, 1 => 0, _ => 4 };
             }
             stage = FleetList.FindOp;
