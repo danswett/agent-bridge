@@ -29,7 +29,7 @@ public sealed class GhCliProcessTests
         Assert.InRange(elapsed.Elapsed, timeout - TimeSpan.FromMilliseconds(100), timeout + TimeSpan.FromSeconds(5));
         Assert.True(File.Exists(shim.ChildFile), "The shim did not finish starting before the timeout; termination is unverified.");
         using var child = shim.FindChild();
-        Assert.True(child is null || child.WaitForExit(5000), "The timed-out gh child is still running.");
+        Assert.Null(child);
         Assert.False(File.Exists(shim.Completed), "The blocking shim completed instead of being terminated.");
     }
 
@@ -97,7 +97,8 @@ public sealed class GhCliProcessTests
             catch (ArgumentException) { return null; }
             try
             {
-                if (child.HasExited) { child.Dispose(); return null; }
+                // Kill is asynchronous; an exiting process can lose its main module before exit is observed.
+                if (child.WaitForExit(5000)) { child.Dispose(); return null; }
                 if (string.Equals(child.MainModule?.FileName, Executable,
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                     return child;
