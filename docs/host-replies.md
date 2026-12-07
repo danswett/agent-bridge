@@ -21,7 +21,8 @@ Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparis
 
 The optional host lane uses the shared strict readiness and generation fences for
 all three adapters; Claude normal sends wait for idle even with its legacy busy
-queue enabled. Journaled handoffs never retry Enter. Codex's prepared native key is
+queue enabled. Journaled handoffs never retry Enter, except the one owner-approved
+Copilot Enter in [message delivery](message-delivery.md). Codex's prepared native key is
 Tab, still refused without exact adapter/terminal qualification. See
 [message delivery](message-delivery.md); no capability or flag default changes.
 
