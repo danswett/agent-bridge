@@ -124,7 +124,15 @@ internal sealed partial class DeliveryLaneScheduler
             }
             if (QueueStore is not null && durable is not null)
             {
-                if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
+                if (!QueueStore.Save(durable))
+                {
+                    // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
+                    // A colliding offer is refused unrecorded, as a journaled collision is: a Refused record bound to the collision
+                    // would answer the original's own reoffer as another offer, so it could never recover.
+                    if (QueueStore.TryLoad(request) is not null)
+                    { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
+                    return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable");
+                }
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);

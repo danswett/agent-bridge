@@ -115,6 +115,46 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
         host.Dispose();
     }
 
+    // After payload, before journal: the saved payload is the only proof of the original, so a conflict that arrives first
+    // must not bind the UUID to itself with a Refused record, or the original could never recover.
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_conflicting_reoffer_that_arrives_first_after_the_payload_was_saved_leaves_the_original_to_queue_and_type_once(bool impostor)
+    {
+        var sender = new DeliverySender("agent:sender");
+        var message = Message(sender, "the original body");
+        relay.Queued.Add(message);
+        crash = Crash.AfterPayload;
+        var (dead, deadLane) = Start();
+        await deadLane.TickAsync(CancellationToken.None);
+        dead.Dispose();
+        crash = Crash.None;
+        relay.Queued.Clear();
+
+        var (host, lane) = Start();
+        var conflict = impostor ? Message(new("agent:impostor"), message.Body, message.Request) : Message(sender, "a changed body", message.Request);
+        relay.Queued.Add(conflict);
+        Assert.Equal(new RelayLaneTick(true, 1, 0, 1), await lane.TickAsync(CancellationToken.None));
+        Assert.Same(conflict, Assert.Single(relay.Queued));
+        relay.Queued.Clear();
+        Assert.Empty(relay.Acks);
+        Assert.Empty(disk);
+        Assert.Equal(1, Payloads());
+
+        relay.Queued.Add(message);
+        Assert.Equal(new RelayLaneTick(true, 1, 1, 0), await lane.TickAsync(CancellationToken.None));
+        Assert.Equal(message.Request, Assert.Single(relay.Acks));
+        Assert.Equal(message.Request.ToString("D"), Assert.Single(host.ReadQueue("t").Messages).Request);
+        Assert.Equal(1, Enqueued(message.Request));
+        var scheduler = host.Resolve().Scheduler!;
+        await host.Screens.RefreshAsync("t");
+        await scheduler.DeliverNextAsync("t");
+        Assert.Contains(message.Body, Assert.Single(typed), StringComparison.Ordinal);
+        Assert.DoesNotContain(impostor ? "agent:impostor" : "a changed body", typed[0], StringComparison.Ordinal);
+        host.Dispose();
+    }
+
     RelayLaneMessage Message(DeliverySender sender, string body, Guid? request = null)
     {
         var id = request ?? Guid.NewGuid();
@@ -133,15 +173,17 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
         return (host, new RelayMessageLane(relay, new Handoff(host, () => crash), new AckSink(relay, () => crash), log.Add));
     }
 
-    // The same key each run, over only the journal lines that were written before the host died.
+    // The same key each run, over only the journal lines that were written before the host died. The after-payload crash
+    // fails only the Enqueued record, so any other record the lane may add still lands as it would on a live host.
     DeliveryJournal Journal() => new(new byte[32], line =>
     {
-        if (crash == Crash.AfterPayload) { throw new IOException("the host died before its journal record"); }
+        if (crash == Crash.AfterPayload && Record(line).State == "enqueued") { throw new IOException("the host died before its journal record"); }
         disk.Add(line);
-    }, log.Add, [.. disk.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!)]);
+    }, log.Add, [.. disk.Select(Record)]);
 
-    int Enqueued(Guid request) => disk.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!)
-        .Count(r => r.State == "enqueued" && r.Header.Id == request.ToString("D"));
+    static DeliveryJournalRecord Record(byte[] line) => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!;
+
+    int Enqueued(Guid request) => disk.Select(Record).Count(r => r.State == "enqueued" && r.Header.Id == request.ToString("D"));
 
     int Payloads() => Directory.Exists(Path.Combine(root, "delivery-queue")) ? Directory.GetFiles(Path.Combine(root, "delivery-queue"), "*.bin").Length : 0;
 
