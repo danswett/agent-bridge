@@ -25,6 +25,34 @@ public class CompletenessTests
         Assert.Empty(Check());
     }
 
+    // A skipped guard cannot report its own Skip or Category trait, so check reads its source (#4791).
+    [Fact]
+    public void A_skipped_or_tagged_typed_delivery_guard_fails_check()
+    {
+        var guard = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), Completeness.ContractGuardFile));
+        Assert.Empty(Completeness.ContractGuard(guard));
+        var fact = new System.Text.RegularExpressions.Regex(@"\[Fact\](?=\s*public void TypedDeliveryContractIsNeverSkipped\(\))");
+        foreach (var bad in new[] { fact.Replace(guard, "[Fact(Skip = \"red on main\")]"), fact.Replace(guard, ""), fact.Replace(guard, "// [Fact]"),
+            guard.Replace("public sealed class", "[Trait(\"Category\", \"Slow\")]\npublic sealed class", StringComparison.Ordinal),
+            guard.Replace("public sealed class", "[Xunit.TraitAttribute(\"Category\", \"Process\")]\npublic sealed class", StringComparison.Ordinal),
+            guard.Replace("[Theory]", "[Theory(Skip = \"x\")]", StringComparison.Ordinal),
+            guard.Replace("[Theory]", "[Xunit.TheoryAttribute(Skip = \"x\")]", StringComparison.Ordinal),
+            guard.Replace("var type = typeof", "Skip.If(true);\n        var type = typeof", StringComparison.Ordinal),
+            guard.Replace("using Xunit;", "using Xunit;\nusing RingTag = Xunit.TraitAttribute;", StringComparison.Ordinal),
+            fact.Replace(guard, "/* [Fact]").Replace("    [Theory]", "*/\n    [Theory]", StringComparison.Ordinal), null })
+            Assert.Single(Completeness.ContractGuard(bad), p => p.Kind == "contract-guard");
+    }
+
+    // A filter matching the guard's own name drops the guard with the contract, so it can never report itself.
+    [Theory]
+    [InlineData("run: dotnet test --filter \"FullyQualifiedName!~TypedDelivery\"", true)]
+    [InlineData("$exclude = \"Name!=TypedDeliveryContractIsNeverSkipped\"", true)]
+    [InlineData("$t = 'Contract'\n$exclude = \"FullyQualifiedName!~$t\"", true)]
+    [InlineData("$test = 'DiscoveryTests.Windows_names_the_process'\n$exclude = \"FullyQualifiedName!=$test\"", false)]
+    [InlineData("if: github.event_name != 'push'", false)]
+    public void A_filter_that_drops_the_typed_delivery_guard_fails_check(string text, bool fails) =>
+        Assert.Equal(fails, Completeness.ContractFilters([("quality/run.ps1", text)]).Any(p => p.Kind == "contract-guard"));
+
     // The merge waits on the FAST lane only (S2, #4104): main_green's jobs are ci.yml's, never a FULL-lane job of full.yml.
     static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> TwoLanes = new Dictionary<string, IReadOnlyList<string>>
     {

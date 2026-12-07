@@ -22,14 +22,14 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null) =>
-                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox);
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null) =>
+                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
-        Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox) => async (channel, op, data) =>
+        Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers) => async (channel, op, data) =>
     {
         try
         {
@@ -67,6 +67,26 @@ public static class LocalApi
                 actual => credentials.FleetGrant.CheckDispatch(actual, request));
         }
         if (op is "launches.status" or "launches.list") { return sessions.LaunchStatus(data, op == "launches.list"); }
+        if (op == FleetRoleLaunchSettings.Op)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            var read = data.ValueKind == JsonValueKind.Object && !data.EnumerateObject().Any();
+            var person = caller.Kind == CallerKind.App && credentials?.IsCredentialed(channel) != true;
+            var policyReader = read && caller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } held
+                && held.Scope != AgentPolicy.ScopeNone;
+            if (channel is not LocalChannel || !person && !policyReader)
+            { throw Refuse(op, caller, "person-only: only the local app may change role launch settings; reads need the app or a live session read credential", log); }
+            void AuthorizeChange()
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the setting change", log); }
+            }
+            var result = control.RoleLaunchSettings(data, AuthorizeChange);
+            if (policyReader && credentials?.Of(channel) is null)
+            { throw Refuse(op, caller, "the credential is no longer live", log); }
+            return result;
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -182,7 +202,7 @@ public static class LocalApi
             {
                 var attempted = false;
                 bool Append(AgentAuditEntry entry, string? text) { attempted = true; return audit?.Append(entry, text) == true; }
-                try { return await AgentBridge.Host.Lite.LiteAgentSend.HandleAsync(credentials, lite, channel, data, appendAttempt: Append); }
+                try { return await AgentBridge.Host.Lite.LiteAgentSend.HandleAsync(credentials, lite, channel, data, appendAttempt: Append, replies: replyMarkers); }
                 catch (Exception) when (!attempted && credentials?.ScriptPrincipal(channel) is not null)
                 {
                     AuditScriptAction(credentials.ScriptPrincipal(channel), op, "refused", audit);
