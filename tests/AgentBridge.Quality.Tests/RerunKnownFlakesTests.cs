@@ -59,6 +59,18 @@ public sealed class RerunKnownFlakesTests
     }
 
     [Theory]
+    [InlineData("TypedDeliveryContractTests.Delivers")] [InlineData("AgentBridge.Host.Tests.TypedDeliveryContractGuardTests.Guard")]
+    [InlineData("Outer+typeddeliverycontracttests.Delivers")]
+    public void A_typed_delivery_contract_failure_stays_red_even_with_a_flake_issue(string test)
+    {
+        OpenIssue[] issues = [new(5, "flaky: " + test, "", [], "danswett")];
+        Assert.NotNull(RerunKnownFlakesCommand.FindIssue(test, issues));
+        var decision = RerunKnownFlakesCommand.Decide(new Dictionary<string, string[]> { ["w"] = [test] }, issues);
+        Assert.False(decision.Rerun);
+        Assert.EndsWith("is a never-retried contract test", decision.Reason);
+    }
+
+    [Theory]
     [InlineData("known", "owner/repo", true)] [InlineData("known", ".github/workflows/ci.yml", true)]
     [InlineData("known", "push", true)] [InlineData("known", "main", true)]
     [InlineData("known", "failure", true)] [InlineData("timeout-run", "timed_out", true)]
@@ -93,7 +105,7 @@ public sealed class RerunKnownFlakesTests
     [InlineData("linux-flake", true)] [InlineData("windows-timeout", true)] [InlineData("arm-timeout", true)]
     [InlineData("timeout-run", true)] [InlineData("timeout-attempt", false)] [InlineData("timeout-dry", true)]
     [InlineData("mixed", true)] [InlineData("mixed-unknown", false)] [InlineData("mixed-build", false)]
-    [InlineData("mixed-winui", false)] [InlineData("cancelled-job", false)]
+    [InlineData("mixed-winui", false)] [InlineData("cancelled-job", false)] [InlineData("contract-timeout", false)]
     [InlineData("wrong-workflow", false)] [InlineData("wrong-event", false)] [InlineData("wrong-branch", false)]
     [InlineData("wrong-repository", false)] [InlineData("green-run", false)] [InlineData("no-jobs", false)]
     public void Offline_scenarios_preserve_rerun_comments_and_evidence(string scenario, bool eligible)
@@ -182,6 +194,7 @@ public sealed class RerunKnownFlakesTests
                 case "arm-timeout": job["labels"] = new JsonArray("windows-11-arm"); break;
                 case "linux-timeout": case "linux-flake": job["labels"] = new JsonArray("ubuntu-latest"); break;
                 case "no-jobs": jobs.Clear(); break;
+                case "contract-timeout": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]"; break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
             if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));

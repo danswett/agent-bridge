@@ -749,6 +749,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
      Quality's Dec 8 band decision changes config values only, not evaluator code.
+   - **Delivery outcome guard (#4791):** `outcome_guard` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read head that touches a guarded delivery file (lane scheduler, dispatch pump,
+     Lite lanes, replies, submit guard) unless it also changes a test under
+     `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
+     An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -1152,6 +1157,11 @@ bounded child processes (four hosted, the existing share cap self-hosted), retai
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+**The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
+`TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
+even when a flake issue names it. The `typed-delivery-contract` catalog suite
+names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
+in a workflow or `quality/` file holds a negated filter, a skip or a quarantine.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner

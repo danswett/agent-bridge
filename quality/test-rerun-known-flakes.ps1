@@ -42,6 +42,11 @@ Assert ((Decide ([ordered]@{ w = @('A.B.C.Method'); p = @('file.spec.mjs:430') }
 Assert (-not (Decide ([ordered]@{ w = @('A.B.C.Method', 'New.Real.Failure') })).Rerun) 'one unknown test among known ones: stay red'
 Assert (-not (Decide ([ordered]@{ w = @('A.B.C.Method'); b = @() })).Rerun) 'a failed job with no test failure: stay red'
 Assert (-not (Decide ([ordered]@{})).Rerun) 'no failed job: nothing to re-run'
+$contract = 'AgentBridge.Host.Tests.TypedDeliveryContractGuardTests.Guard'
+$contractIssues = @([pscustomobject]@{ number = 5; title = "flaky: $contract"; body = ''; author = [pscustomobject]@{ login = 'danswett' } })
+Assert ((Find-FlakyIssue $contract $contractIssues).number -eq 5) 'a contract test can carry a flake issue'
+$decision = Get-RerunDecision ([ordered]@{ w = @($contract) }) $contractIssues
+Assert ((-not $decision.Rerun) -and $decision.Reason -like '*never-retried contract test') 'a contract failure stays red even with a flake issue'
 
 # --- Invoke-RerunKnownFlakes against a fake gh ---
 $script:GhCommand = 'Fake-Gh'
@@ -162,6 +167,8 @@ foreach ($badLog in '  Failed New.Real.Failure [1 s]', 'error CS1002: ; expected
 }
 $x = Run-Scenario @{ jobConclusion = 'timed_out'; extraJobs = @(@{ id = 9; name = 'cancelled'; conclusion = 'cancelled' }) }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a cancellation beside a Windows timeout refuses'
+$x = Run-Scenario @{ jobConclusion = 'timed_out'; log = "  Failed $contract(lane: 1) [1 s]" }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*never-retried contract test') 'a Windows timeout after a contract failure stays red'
 $workflow = Get-Content (Join-Path $PSScriptRoot '..\.github\workflows\rerun-known-flakes.yml') -Raw
 Assert ($workflow -match "workflow_run.conclusion == 'timed_out'") 'the workflow also admits a timed-out CI conclusion'
 

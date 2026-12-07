@@ -62,7 +62,8 @@ function Find-FlakyIssue([string]$Test, $Issues) {
 
 # $FailedByJob maps a failed job's name to the tests its log shows failed. Re-run only when
 # there is at least one failed job, every one has at least one failed test, and every failed
-# test has a flake issue.
+# test has a flake issue. The typed-delivery contract stays red even with one (#4791).
+$script:NeverRerun = '(^|[.+])TypedDeliveryContract(Guard)?Tests\.[^.]+$'
 function Get-RerunDecision($FailedByJob, $Issues) {
     $matched = [System.Collections.Generic.List[object]]::new()
     $why = $null
@@ -71,6 +72,8 @@ function Get-RerunDecision($FailedByJob, $Issues) {
         $tests = @($FailedByJob[$job])
         if ($tests.Count -eq 0) { $why = "job '$job' failed with no failed test in its log"; continue }
         foreach ($test in $tests) {
+            # The typed-delivery contract stays red even with a flake issue (#4791).
+            if ($test -match $script:NeverRerun) { $why = "'$test' (job '$job') is a never-retried contract test"; continue }
             $issue = Find-FlakyIssue $test $Issues
             if ($null -eq $issue) { $why = "'$test' (job '$job') has no open flake issue"; continue }
             $matched.Add([pscustomobject]@{ Job = $job; Test = $test; Issue = [int]$issue.number })
@@ -113,6 +116,11 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -notin $gateJobs })) {
         $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
         $failedByJob[$job.name] = Get-FailedTests $log
+    }
+    foreach ($job in $timeouts) {
+        $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
+        $held = @(Get-FailedTests $log | Where-Object { $_ -match $script:NeverRerun }) | Select-Object -First 1
+        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = "'$held' (job '$($job.name)') is a never-retried contract test"; Matched = @() } }
     }
     $issues = Invoke-Gh issue list --repo $Repository --label flaky --state open --limit 200 --json 'number,title,body,author' | ConvertFrom-Json
     $decision = if ($timeouts.Count -gt 0 -and $failedByJob.Count -eq 0) {

@@ -23,3 +23,13 @@ nuget.config                      @danswett
 NuGet.config                      @danswett
 NuGet.Config                      @danswett
 Nuget.config                      @danswett
+# Typed delivery (owner Q1, Dec 6, #4791): what a message reaches and the contract that proves it.
+# merge-rule.yml's outcome_guard and sensitive_paths name the same files.
+/src/AgentBridge.Host/DeliveryLaneScheduler*.cs @danswett
+/src/AgentBridge.Host/DeliveryDispatchPump.cs @danswett
+/src/AgentBridge.Host/Lite/Lane*.cs @danswett
+/src/AgentBridge.Host/Lite/LiteDeliver.cs @danswett
+/src/AgentBridge.Host.Delivery/ReplyService*.cs @danswett
+/src/AgentBridge.Host.Delivery/SubmitGuard.cs @danswett
+/src/AgentBridge.Host.Delivery/AgentReplies/ @danswett
+/tests/AgentBridge.Host.Tests/TypedDelivery/ @danswett
