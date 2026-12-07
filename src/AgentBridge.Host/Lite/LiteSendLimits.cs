@@ -14,8 +14,10 @@ public sealed class LiteSendLimits(ILiteSender inner, AgentCredentials credentia
     // Pair-only: no per-target window, so callers sharing a target add no target bookkeeping.
     readonly AgentLimits limits = new(clock, messagesPerPairPerMinute: 6, messagesPerTargetPerMinute: null);
 
+    // The refusal echoes a valid caller request ID (#5839), so the caller can correlate it; else it gets a fresh one.
     public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
         limits.CheckMessage(credentials.PrincipalOf(caller), input.Machine + "/" + input.Session).Allowed
             ? inner.SendAsync(caller, input, ct)
-            : Task.FromResult(new LiteOutcome(LiteKind.Refused, Code, Guid.NewGuid().ToString("D")) { NothingSent = true });
+            : Task.FromResult(new LiteOutcome(LiteKind.Refused, Code,
+                AgentLiteSender.ValidRequest(input.Request) ? input.Request! : Guid.NewGuid().ToString("D")) { NothingSent = true });
 }
