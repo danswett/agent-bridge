@@ -74,7 +74,7 @@ public sealed class TypedDeliveryContractTests
     {
         var refused = await DeliverAsync(agent, ComposerFault.None, DamagedHistory());
         Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (refused.Offered.State, refused.Offered.Code));
-        Assert.True(refused is { Recorded: false, Typed: false, Pending: false, Uncertain: false }, refused.ToString());
+        Assert.True(refused is { Recorded: false, Saved: false, Typed: false, Pending: false, Uncertain: false }, refused.ToString());
         var owner = await DeliverAsync(agent, ComposerFault.None, DamagedHistory(), new DeliverySender("person", Owner: true));
         owner.AssertFloor();
         Assert.True(owner.MeetsContract && !owner.Uncertain, owner.ToString());
@@ -94,7 +94,7 @@ public sealed class TypedDeliveryContractTests
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Typed, bool Pending, bool Uncertain)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -131,7 +131,9 @@ public sealed class TypedDeliveryContractTests
             SubmitAfter = TimeSpan.FromMilliseconds(200), ImageWait = TimeSpan.FromMilliseconds(500), Time = clock,
         });
         var screens = LaneScreens.Create(source, console, fixture.Time);
-        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, history);
+        var appended = 0;
+        using var journal = new DeliveryJournal(new byte[32], _ => appended++, _ => { }, history);
+        var replayed = appended;
         var notices = new List<LaneNotice>();
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             notices.Add, fixture.Time)
@@ -169,7 +171,7 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain);
     }
 
     static (string Id, string Transcript) Session(Fixture fixture, AgentKind agent)
