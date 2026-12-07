@@ -145,22 +145,27 @@ public sealed class SessionReaperService : IAsyncDisposable
         SessionReaperReceipt receipt, IReadOnlyList<SessionReaperHealthFact>? facts)
     {
         var next = new Dictionary<SessionHealthIdentity, SessionHealthState>();
-        if (facts is null || facts.Select(fact => fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != facts.Count)
+        if (facts is null || facts.Select(fact =>
+                Guid.TryParseExact(fact.Identity.Session, "D", out var id) || Guid.TryParseExact(fact.Identity.Session, "N", out id)
+                    ? id.ToString("N") : fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != facts.Count)
         {
             // Unknown or ambiguous evidence cannot carry an age forward.
             staleHealth.Clear();
             return (receipt with { Stale = [], StaleProblem = "health evidence unavailable; no stale intents" }, next);
         }
         var intents = new List<SessionReaperStaleIntent>();
+        string? problem = null;
         foreach (var (identity, observation) in facts)
         {
             var plan = stalePlanner.Plan(identity, staleHealth.GetValueOrDefault(identity), observation, enabled: true);
+            if (plan.Decision?.BlockedReason is not null)
+                problem = "health evidence unavailable for some sessions; their stale intents omitted";
             // The reducer keeps a prior entry time through unverified facts; drop it so a gap restarts the age.
             if (plan.Decision is { Health.Evidence: SessionHealthEvidence.Current } decision) { next[identity] = decision.Health; }
             intents.AddRange(plan.Intents.Select(intent => new SessionReaperStaleIntent(identity.Session,
                 intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, intent.Reason)));
         }
-        return (receipt with { Stale = intents }, next);
+        return (receipt with { Stale = intents, StaleProblem = problem }, next);
     }
 
     async Task LoopAsync()

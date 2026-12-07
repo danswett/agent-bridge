@@ -267,10 +267,12 @@ display state alone never authorizes ending.
 the shared stale planner into each reaper cycle at a 15-minute threshold on the
 reaper's own cadence, with no second timer. When on, the receipt adds `stale`
 (the planner's proposed intents per session, with state, revision and entry time)
-or `staleProblem`; when off, the receipt is unchanged. It never probes, marks,
+and a sanitized `staleProblem` for rejected health observations, retaining valid
+sessions' proposals; when off, the receipt is unchanged. It never probes, marks,
 notifies or ends a session, even with `live: true`. The host has no verified
 native health producer yet, so cycles record `staleProblem` and no intents.
-Unavailable or unverified evidence, duplicate session ids, a cycle without a written
+Unavailable or unverified evidence, duplicate session ids (including dashed/undashed
+GUID aliases), a cycle without a written
 receipt or turning the policy off forgets the prior health states, so no state age
 survives an evidence gap.
 

@@ -627,6 +627,88 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("D")]
+    [InlineData("N")]
+    public async Task Equivalent_session_guids_reject_ambiguous_evidence_and_forget_its_age(string format)
+    {
+        var duplicate = false;
+        var first = Target with { Session = Guid.Parse(Target.Session).ToString("D") };
+        var second = Target with { Session = Guid.Parse(Target.Session).ToString(format).ToUpperInvariant() };
+        await using var service = Service(_ =>
+        {
+            var evidence = Unresponsive();
+            var observation = evidence.Health![0].Observation! with { Identity = first };
+            return Task.FromResult(evidence with { Health = duplicate
+                ? [new(first, observation), new(second, observation with { Identity = second })]
+                : [new(first, observation)] });
+        }, () => Settings with { StalePolicy = true });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        duplicate = true;
+        var rejected = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(rejected.Stale!);
+        Assert.Equal("health evidence unavailable; no stale intents", rejected.StaleProblem);
+        Assert.Null(rejected.Problem);
+        Assert.Empty(rejected.Ended);
+        duplicate = false;
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Empty(Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(2, Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!.Count);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("incomplete")]
+    [InlineData("expired")]
+    [InlineData("held")]
+    [InlineData("gap")]
+    [InlineData("revision")]
+    public async Task Rejected_health_is_receipted_without_losing_valid_sessions_proposals(string problem)
+    {
+        var reject = false;
+        var other = Target with { Session = Guid.NewGuid().ToString("N"), Profile = "private fixture detail" };
+        await using var service = Service(_ =>
+        {
+            var evidence = Unresponsive();
+            var observation = evidence.Health![0].Observation! with { Identity = other };
+            SessionHealthObservation? invalid = !reject ? observation : problem switch
+            {
+                "null" => null,
+                "incomplete" => observation with { Complete = false },
+                "expired" => observation with { At = clock.GetUtcNow().AddMinutes(-2),
+                    ValidUntil = clock.GetUtcNow().AddMinutes(-1) },
+                "held" => observation with { Held = true },
+                "gap" => observation with { Gap = true },
+                _ => observation with { CompletedRevision = -1 },
+            };
+            return Task.FromResult(evidence with { Health = [evidence.Health[0], new(other, invalid)] });
+        }, () => Settings with { StalePolicy = true });
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(first.Stale!);
+        Assert.Null(first.StaleProblem);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        reject = true;
+        var partial = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.NotNull(partial.StaleProblem);
+        Assert.DoesNotContain("private fixture detail", partial.StaleProblem);
+        Assert.Equal(2, partial.Stale!.Count);
+        Assert.All(partial.Stale!, intent => Assert.Equal(Target.Session, intent.Session));
+        Assert.Null(partial.Problem);
+        Assert.Empty(partial.Ended);
+        using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", partial.Id + ".json")));
+        Assert.Equal(partial.StaleProblem, json.RootElement.GetProperty("staleProblem").GetString());
+        reject = false;
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var resumed = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(resumed.StaleProblem);
+        Assert.Equal(2, resumed.Stale!.Count);
+        Assert.All(resumed.Stale!, intent => Assert.Equal(Target.Session, intent.Session));
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(4, Assert.IsType<SessionReaperReceipt>(await service.CycleAsync()).Stale!.Count);
+    }
+
+    [Theory]
     [InlineData("disabled")]
     [InlineData("unavailable")]
     [InlineData("invalid")]
