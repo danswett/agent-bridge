@@ -102,6 +102,21 @@ internal sealed class ReplyExpectations : IDisposable
         }
     }
 
+    // A send proven not to have left withdraws its own fresh marker (S12b); once delivery evidence exists only Observe or a
+    // person stop clears it.
+    internal bool NotSent(Guid correlation)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (!entries.TryGetValue(correlation, out var entry) || entry.Delivered.Length != 0) { return false; }
+            var next = new Dictionary<Guid, Entry>(entries);
+            next.Remove(correlation);
+            Commit(next);
+            return true;
+        }
+    }
+
     // Person-only stop integration is deliberately separate from agent delivery evidence.
     internal int PersonStopped(string account, string sender, SessionProcess incarnation)
     {

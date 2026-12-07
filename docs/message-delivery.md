@@ -53,6 +53,26 @@ Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
 No expiry, eviction, routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
+`send --session-id <full id> --expects-reply` has the host write the marker
+before delivery and print its `correlation`. Only an agent session caller with
+a full session id and live incarnation may ask; the full id must name the routed node.
+Off, undeliverable or a refusal the sending host made before anything left it
+withdraws the fresh marker. Any receiver refusal (`deliveryFailed`, or `busy`
+or `notReplyTarget` when keys may have been typed), any other outcome or an
+error keeps it. `expectsReply` must be a
+JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
+A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
+code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+A refusal the sending host made before anything left it carries
+`nothingSent: true` and stays `refused` (exit 1). An older host ignores
+`expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
+reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
+`notReplyTarget`) as `unconfirmed`, keeping its code. Any other possibly sent
+reply without a correlation also reports `unconfirmed`.
+Limits: the host checks only that the full id names the routed node, and a
+marker binds the account signed in when it is written, even if a sign-in
+switch lands mid-send. Delivery attribution and Observe wiring come later.
 `HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
 https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
 An incomplete process binding returns unknown (`null`), not a false clear signal.
