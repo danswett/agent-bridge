@@ -78,13 +78,14 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 | --- | --- | --- |
 | `incomplete` | No live ID match was observed and a live machine in scope published a truncated list, so absence is unknown | `machines`: ids |
 | `unverified` | A live unverified match without own-account messaging trust exists, even beside a verified match | `machines`: `{ machine, online }`, no node |
-| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust? }` |
+| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust?, startedAt? }` |
 | refusal | Unknown, stale or offline ID; nothing routable | Readable `refused:` reason naming the requested ID |
-| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust? }` |
+| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust?, startedAt? }` |
 
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
 - Truncation does not suppress observed matches: `unverified` and `ambiguous` still refuse routing, while one trusted exact-ID match returns `found`. This establishes positive membership, not uniqueness against omitted rows; the send still checks the target machine/channel. V1 publication remains bounded; [roster scale](../design/roster-scale.md) specifies the follow-on page scheme.
 - Sessions, `found.session` and candidates may carry `sessionRole` (`one-shot` or `lead`) with `sessionRoleTrust` (`verified` or `untrusted`; none is verified until #1776, so today it reads `untrusted`), both only from a live row whose host published a known word ([roster.md](roster.md)). Absent means unknown, never a default, and a reader must refuse unknown. A reader must use the role only to refuse: it grants nothing, and own-account trust still never authorizes a stop.
+- `startedAt`, when present, is the session's process start exactly as its host published it in the live row (`YYYY-MM-DDTHH:mm:ssZ`, [fleet-registry-extension.md](fleet-registry-extension.md)); any other form is omitted. A resume as a new process under the same session ID publishes a new value unless it started in the same whole second, so `send --session-id` compares it across its two reads ([agent-lite.md](agent-lite.md)). Absent means unknown; it is not the roster's `activationId`, which no host produces yet.
 - Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. A reconnect during the read is read once more wholly from the new connection, or refused, never mixing scopes.
 - ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
 - `found.session.sessionId`, when present, is the full lowercase hyphenated UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`). The publisher carries the source session ID, only to a relay whose `ready` advertises the `rosterSessionId` capability ([roster.md](roster.md)), and the finding host verifies `node == "agent_bridge_" + sessionId.Replace("-", "")[..16]` before exposing it. Missing, noncanonical or mismatched values are omitted; consumers must refuse an unverified ID, never truncate or prefix-match a caller UUID. Existing 16-hex `id` and `node` are unchanged; no role ID or name-derived value is used.
@@ -100,7 +101,7 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
-`waiting`, `idle`, `ending`, `agents`, `shell`, `errored` or `parked`.
+`waiting`, `idle`, `ending`, `awaitingAnswer`, `agents`, `shell`, `errored` or `parked`.
 Combining this selector with `sessionId`, `machine`, `name` or `machineName`
 refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
