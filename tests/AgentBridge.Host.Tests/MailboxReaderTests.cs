@@ -184,6 +184,42 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Contains("after words", reader.Read("s1", InS1).Text);
     }
 
+    // #5966: a sender revoked between parts drops the message; its part's commit is then refused, never thrown, and no
+    // further part is served while other mail still is.
+    [Fact]
+    public void A_message_revoked_between_its_parts_drops_and_its_part_commit_is_refused_revoked()
+    {
+        var big = Offer("agent", new string('"', 30000)); Offer("agent", "after words", sender: "other");
+        var first = reader.Read("s1", InS1);
+        Assert.Contains("|part=1/", first.Text);
+        Assert.Null(reader.Commit("s1", InS1, first.Page!).Refused);
+        revoked.Add("peer");
+        store.Commit("s1", [new(big.Request, "dropped", "revoked")]);
+        var count = lines.Count;
+        Assert.Equal("revoked", reader.Commit("s1", InS1, first.Page!).Refused);
+        Assert.Equal(count, lines.Count);
+        Assert.Contains(logs, l => l.Contains("reason=revoked", StringComparison.Ordinal) && l.Contains($"id={big.Request:D}", StringComparison.Ordinal));
+        var next = reader.Read("s1", InS1);
+        Assert.DoesNotContain("|part=", next.Text); Assert.Contains("after words", next.Text);
+    }
+
+    // A message an unacked page served whole keeps that eligibility past its TTL when a larger expiry summary splits it.
+    [Fact]
+    public void A_message_served_whole_and_split_by_a_later_summary_is_served_in_parts_past_its_ttl()
+    {
+        Offer("system", "x");
+        var probe = reader.Read("s1", InS1);
+        Assert.Null(reader.Commit("s1", InS1, probe.Page!).Refused);
+        // Within 16 bytes of the page budget; the summary line below is longer.
+        var x = Offer("system", new string('"', (ProtocolJson.MaxMessageBytes - Wire(probe)) / 2 - 8)); Offer("system", "late", sender: "late");
+        var whole = reader.Read("s1", InS1);
+        Assert.DoesNotContain("|part=", whole.Text); Assert.Contains($"|id={x.Request:D}|", whole.Text);
+        time.Advance(TimeSpan.FromMinutes(61));
+        var split = reader.Read("s1", InS1);
+        Assert.Contains("expired from=system count=1", split.Text);
+        Assert.Contains($"|id={x.Request:D}|", split.Text); Assert.Contains("|part=1/", split.Text);
+    }
+
     [Fact]
     public void Through_limits_a_page_eviction_keeps_unread_messages_in_flight_and_a_page_is_only_for_its_binding()
     {

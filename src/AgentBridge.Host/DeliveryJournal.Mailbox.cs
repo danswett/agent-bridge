@@ -206,14 +206,16 @@ public sealed partial class DeliveryJournal
         }
         // Read and dropped are terminal; parts is not, and is fixed once: ascending positive UTF-16 ends. Each read-part
         // names the next part, never the last, and its end; read comes only with the last part. Owner words never take
-        // the TTL drop, and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
+        // the TTL drop, and a message mid-parts is dropped only when its sender's authority is revoked. A changed binding drops
+        // with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null && (e.Ends is null || e.ReadParts == e.Ends.Length - 1) ||
                 r.State == "parts" && r.Reason is null && !e.Parts && r.Mailbox?.Ends is [> 0, ..] ends &&
                     ends.Zip(ends.Skip(1)).All(p => p.First < p.Second) ||
                 r.State == "read-part" && r.Reason is null && e.Ends is { } have && e.ReadParts + 1 < have.Length &&
                     r.Mailbox?.Part == e.ReadParts + 1 && r.Mailbox.End == have[e.ReadParts] ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" ||
+                    r.Reason is "ttl" && e.Class != "owner")));
     }
 
     void Apply(DeliveryJournalRecord r)

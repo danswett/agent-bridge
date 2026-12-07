@@ -131,7 +131,7 @@ internal sealed class MailboxReader
             if (e.Parts || Size(Math.Max(top, e.M), used + cost) > ProtocolJson.MaxMessageBytes)
             {
                 if (chosen.Count > 0) { more = true; break; }
-                if (Part(bound, token, e, fenced.Head, fenced.Body) is not { } p) { continue; }
+                if (Part(bound, token, e, fenced.Head, fenced.Body, flight) is not { } p) { continue; }
                 var (k, ends) = p;
                 var start = k == 1 ? 0 : ends[k - 2];
                 chosen.Add((e, $"{fenced.Head}|part={k}/{ends.Length}] {fenced.Body[start..ends[k - 1]]}"));
@@ -173,6 +173,9 @@ internal sealed class MailboxReader
         var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Reply.Text!)}";
         // A summary-only page's expiry count is not bounded by its wire size, so membership is a set lookup.
         var (entries, ids, expired) = (journal.Mailbox(bound.Id), page.Ids.ToHashSet(), page.Expired.ToHashSet());
+        // A part of a message whose sender's authority was revoked mid-parts is refused, never acked: the rest is never served.
+        if (page.Part > 0 && entries.FirstOrDefault(e => ids.Contains(e.Id)) is { State: "dropped", Reason: "revoked" } gone)
+        { return Refuse("revoked", $"session={bound.Id} seq=m{gone.M} id={gone.Id:D}"); }
         var changes = entries.Where(e => e.State == "mailboxed" && ids.Contains(e.Id) && (page.Part == 0 ? !e.Parts : e.ReadParts == page.Part - 1))
             .Select(e => page.Part == 0 || page.Part == e.Ends!.Length ? new MailboxChange(e.Id, "read", Page: evidence)
                 : new MailboxChange(e.Id, "read-part", Part: page.Part, End: e.Ends![page.Part - 1]))
@@ -269,14 +272,15 @@ internal sealed class MailboxReader
     }
 
     // Design section 3, Parts: the split is fixed once, durably and by a page holding the message, before its first
-    // part is served; then each read serves the part after the last one acked, also after a restart.
-    (int K, int[] Ends)? Part(InboxSession bound, string token, MailboxEntry e, string head, string body)
+    // part is served; then each read serves the part after the last one acked, also after a restart. A message an unacked
+    // page already serves whole (`served`) keeps that eligibility when a later page must split it, even past its TTL.
+    (int K, int[] Ends)? Part(InboxSession bound, string token, MailboxEntry e, string head, string body, IReadOnlySet<Guid> served)
     {
         var ends = e.Ends ?? Split(head, body);
         if (ends[^1] != body.Length) { log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}"); return null; }
         if (e.Ends is null)
         {
-            if (store.Hold(bound.Id, token, [e.Id]).Count == 0) { return null; }
+            if (store.Hold(bound.Id, token, [e.Id], served).Count == 0) { return null; }
             try { store.Commit(bound.Id, [new(e.Id, "parts", Ends: ends)]); } finally { store.Release(bound.Id, token); }
         }
         return (e.ReadParts + 1, ends);
