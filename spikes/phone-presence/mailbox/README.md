@@ -37,17 +37,28 @@ on an approved VM, BelowNormal, one CPU. Tests use fake DO storage and injected
 fetch only. No Wrangler install/deploy, network service, credentials or live
 app/relay/profile/key/roster is used. No third-party dependency or workflow file.
 
-**NO DEPLOY WITHOUT RATE LIMITING.** The helper MUST apply a Cloudflare
-rate-limiting rule on `proof-mailbox.slipgates.com`: match POST, limit
+**NO DEPLOY WITHOUT RATE LIMITING.** The required gate on
+`proof-mailbox.slipgates.com` is POST-only: limit
 **2 POST requests per 10 seconds per IP**, block excess with 429 for **10 seconds**
 (nominally 12 requests/minute, not a strict ceiling). Cloudflare documents
 [counter-update delays](https://developers.cloudflare.com/waf/rate-limiting-rules/)
-that can allow excess requests through. The zone is on Free, which only allows 10-second
-rate-limit periods. Pro allows the 1-minute form; it is not this Free-plan gate.
-The helper verifies that rule before deployment; it is not optional or implemented
-by this code. Signed ids are not required for this temporary spike.
-Helper ONLY, after exact-head Quality receipts and the required rate rule: deploy from this reviewed head
-with `wrangler deploy` in this directory; its DO migration/binding is `MAILBOX`;
+that can allow excess requests through.
+
+**DEPLOYMENT BLOCKED on the current Free zone.** Cloudflare's
+[availability table](https://developers.cloudflare.com/waf/rate-limiting-rules/#availability)
+allows only Path and Verified Bot in Free rate-limit expressions. Free supports
+the required 10-second period, but matching POST requires Method, available on
+Business or higher. Pro supports 1-minute periods but still lacks Method.
+Before deployment, obtain approval for a method-aware enforcement approach or
+a compatible plan, then have the helper verify the required gate above.
+A path-only rule covering all methods is not an approved substitute.
+The gate is mandatory and is not implemented by this code; this documentation
+does not authorize an enforcement change, plan upgrade or deployment.
+Signed ids are not required for this temporary spike.
+
+Helper ONLY, after clearing this blocker, exact-head Quality receipts and
+verification of the required rate gate: deploy from this reviewed head with
+`wrangler deploy` in this directory; its DO migration/binding is `MAILBOX`;
 attach custom domain `proof-mailbox.slipgates.com`, never the Pages domain.
 The phone page at `proof.slipgates.com` may use GitHub Pages or Cloudflare Pages
 if the GitHub certificate never issues; the Origin/rpId remains unchanged.
