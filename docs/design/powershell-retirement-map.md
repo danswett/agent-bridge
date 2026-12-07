@@ -125,6 +125,13 @@ cutover also [4952][i4952]. Reuse the existing self-registering
 `post-receipt`, `red-minutes`, `rerun-known-flakes`, `revert-culprit`,
 `merge-rule-backstop` and `pages-gate`.
 Pure evaluators are not whole gather/publish/execute parity.
+The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
+which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
+generate the strict, byte-identical config before package restore without
+downloading a tool or weakening package/audit/signature policy. The retained
+mirror script's other callers and the signed-tool delivery boundary are unchanged.
+The allow-listed environment input keeps the source in memory and avoids stdin
+encoding/newline changes; its value is never a command-line argument.
 [PR 5359][p5359] owns the known-flake workflow caller, not deletion of its
 retained script/tests. [PR 5264][p5264] owns preparatory public-result predicates,
 not the whole stager. Proposed remaining work: native runners, adapters,
@@ -178,10 +185,13 @@ paths only after the HA evidence gates. No legacy installation is changed.
 
 `Invoke-FormsSoak.ps1`, `Redaction.ps1`, `Test-Redaction.ps1`.
 
+This slice, [5739](https://github.com/danswett/agent-bridge/issues/5739), removes scripts, stub and
+CI/catalog callers; README/task recipe is archived and first-run evidence retained, not a merged receipt.
+The counts above remain the pinned December 5 inventory, not current installed state.
+
 Owner: native lab/support parity, [4956][i4956]; task recipe [4951][i4951].
-Proposed native console/screen-reader harness and shared redaction tests,
-or gated retirement of the optional recipe with its evidence retained.
-No live rig run, load test or test-session launch follows from this map.
+Native replacement and installed-task cleanup remain separate work. The optional
+recipe is historical; no live rig run, load test or test-session launch follows.
 
 ### `spikes/s1-console-injection`: historical experiment (4)
 
@@ -205,7 +215,7 @@ The [inventory's task/payload rows][tasks] are the canonical detailed evidence.
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Native bounded rehearsal process/jobs, with expiry, outcomes and cleanup ownership. |
 | Same file: `Rehearsal WSL Docker` | Keep needed non-PS payload; replace PS registration orchestration, not blanket deletion. |
 | `tools/AgentBridge.Rehearsal/SoakDriver.cs` | Remove embedded pwsh task restart through a native scheduler boundary; a C# driver alone is not PS-free. |
-| `tools/lab/forms-soak/README.md`: `FormsSoak` | Native rig lifecycle or gated retirement of this doc-only recipe. |
+| `tools/lab/forms-soak/README.md`: `FormsSoak` | Historical recipe; existing tasks are not inspected or removed and need separate authorized cleanup. |
 | `host-transport-evidence-runbook.md`: `SG-relay-drop-revert` | Native fail-safe rollback before removing the elevated firewall dead-man recipe. |
 | `src/AgentBridge.Local/ScriptTaskPlan.cs`: user-named task in `\Slipgates\` | Open product-scope question: remove fleet dependence without silently deleting the person's optional script-credential feature. |
 | `src/AgentBridge.App.Core/HostManager.cs`: `AgentBridgeHost_<profile>_<sid-hash>` | Preserve existing native executable autostart; it is not PS debt. |
