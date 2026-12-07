@@ -59,17 +59,26 @@ try {
             Assert ($state.waits -ge 60 -and $state.activeWaits -eq 0) 'Waits leaked or events were emitted without waiting.'
         }
         'cancel' {
-            # Use the production wait: cancellation must interrupt a pending two-second wait.
-            $options.Remove('Elapsed'); $options.Remove('Wait')
-            $options.AttachViewer = { $cts.CancelAfter(100); [EfficiencyViewerLease]::new($state) }
-            $watch = [Diagnostics.Stopwatch]::StartNew()
+            # Cancel inside a fake pending wait without advancing to the next event.
+            $options.Wait = {
+                param($seconds, $token)
+                Assert ($seconds -gt 0 -and $seconds -le 2) 'Wait missed the next due event.'
+                $state.waits++; $state.activeWaits++
+                try {
+                    Assert ($state.waits -eq 1) 'Cancellation started another wait.'
+                    $cts.Cancel()
+                    Assert $token.IsCancellationRequested 'Wait did not receive the driver cancellation token.'
+                } finally { $state.activeWaits-- }
+            }
             Invoke-CancelledDriver
-            Assert ($watch.Elapsed.TotalSeconds -lt 1.5) 'Cancellation waited until the next event.'
+            Assert ($state.waits -eq 1 -and $state.activeWaits -eq 0) 'Cancellation did not dispose the pending wait.'
+            Assert ($state.seconds -lt 2) 'Cancellation advanced to the next event.'
             Assert ($state.lines.Count -eq 0 -and $state.hooks.Count -eq 0 -and $state.questions.Count -eq 0) 'Work escaped cancellation.'
             Assert ($state.viewers -eq 0 -and $state.detached -eq 1) 'Cancellation left the viewer attached.'
             Assert (@(Get-Job).Count -eq 0 -and @(Get-EventSubscriber).Count -eq 0) 'Background work survived cancellation.'
             $options.AttachViewer = { throw 'A pre-cancelled run must not attach.' }
             Invoke-CancelledDriver
+            Assert ($state.waits -eq 1 -and $state.detached -eq 1) 'A pre-cancelled run created work.'
         }
         'viewer' {
             foreach ($cycle in 1..3) {

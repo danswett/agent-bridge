@@ -14,9 +14,9 @@ internal sealed record InboxSession(string Id, SessionProcess Process, string Ac
 internal sealed record InboxReply(string? Text = null, string? Page = null, string? Through = null, bool? More = null,
     string? Refused = null);
 
-// docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, replay
-// and the commit ack; committed pages replay after a restart from their journal evidence. The CLI and MCP doors and
-// parts are later slices of #5870.
+// docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, parts, replay
+// and the commit ack; committed whole-message pages replay after a restart from their journal evidence. Part pages
+// replaying after a restart and the CLI and MCP doors are later slices of #5870.
 internal sealed class MailboxReader
 {
     const int MaxPages = 16, MaxSummarySenders = 16;
@@ -35,7 +35,7 @@ internal sealed class MailboxReader
     readonly HashSet<(InboxSession Bound, Guid Id)> held = [];
     readonly Dictionary<InboxSession, DateTimeOffset> missing = [];
 
-    sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply)
+    sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply, int Part = 0)
     { public bool Committed { get; set; } public bool Empty => Ids.Length + Expired.Length == 0; }
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, Func<Guid, DeliveryQueueItem?> load, Func<DeliveryQueueItem, bool> authorized,
@@ -111,7 +111,7 @@ internal sealed class MailboxReader
         if (store.Expire(bound.Id) > 0) { entries = journal.Mailbox(bound.Id); }
         var open = entries.Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet(); held.RemoveWhere(h => h.Bound == bound && !open.Contains(h.Id));
         var ordered = Ordered(entries.Where(e => e.State == "mailboxed" && e.M <= limit &&
-            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e))).ToArray());
+            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e))).ToArray()).ToArray();
         var token = "p" + RandomNumberGenerator.GetHexString(16, lowercase: true);
         // Unreported TTL expiries of this binding inside the retention window; a commit stamps them reported.
         var expired = entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && e.Closed > store.RetainedSince &&
@@ -122,15 +122,21 @@ internal sealed class MailboxReader
         int Size(long last, int text) =>
             Wire(new(Text: "", Page: token, Through: "m" + last, More: false)) + text + Escaped(summary + End(token, last, false));
         List<(MailboxEntry Entry, string Frame)> chosen = [];
-        var (more, used, top) = (false, 0, 0L);
+        var (more, used, top, part) = (false, 0, 0L, 0);
         foreach (var e in ordered)
         {
-            if (Frame(e, bound) is not { } frame) { continue; }
+            if (Fenced(e, bound) is not { } fenced) { continue; }
+            var frame = $"{fenced.Head}] {fenced.Body}";
             var cost = Escaped(frame + "\n\n") + (chosen.Any(c => c.Entry.Class == e.Class) ? 0 : Escaped(Heading(e.Class)));
-            if (Size(Math.Max(top, e.M), used + cost) > ProtocolJson.MaxMessageBytes)
+            if (e.Parts || Size(Math.Max(top, e.M), used + cost) > ProtocolJson.MaxMessageBytes)
             {
-                if (chosen.Count == 0) { return Refuse("pageBudget", $"session={bound.Id} seq=m{e.M}"); }
-                more = true; break;
+                if (chosen.Count > 0) { more = true; break; }
+                if (Part(bound, token, e, fenced.Head, fenced.Body, flight) is not { } p) { continue; }
+                var (k, ends) = p;
+                var start = k == 1 ? 0 : ends[k - 2];
+                chosen.Add((e, $"{fenced.Head}|part={k}/{ends.Length}] {fenced.Body[start..ends[k - 1]]}"));
+                (more, top, part) = (k < ends.Length || ordered.Length > 1, e.M, k);
+                break;
             }
             (used, top) = (used + cost, Math.Max(top, e.M));
             chosen.Add((e, frame));
@@ -141,7 +147,7 @@ internal sealed class MailboxReader
         chosen = Ordered(chosen.Select(c => c.Entry).OrderBy(e => e.M).ToArray()).Select(e => (e, frames[e.Id])).ToList();
         var reply = new InboxReply(Body(chosen) + summary + End(token, last, more), token, "m" + last, more);
         if (Wire(reply) > ProtocolJson.MaxMessageBytes) { return Refuse("pageBudget", $"session={bound.Id} page={token}"); }
-        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(), reply));
+        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(), reply, part));
         // Per session, never the newest; empty pages go first, then committed ones. An evicted unread page may hold
         // messages no newer page has (a narrower `through`), so they stay in flight until they leave mailboxed.
         var kept = pages.Where(p => p.Bound == bound).SkipLast(1).ToArray();
@@ -153,18 +159,26 @@ internal sealed class MailboxReader
     // Exactly the stored page text (`last`: the newest page with messages) while the journal is certain and every message is
     // still mailboxed or read and passes Frame (SameOffer stays true after a drop, whose blob is kept); commits nothing.
     internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) => Find(bound, token) is { } p &&
-        !journal.Uncertain && journal.Mailbox(bound.Id).Count(e => p.Ids.Contains(e.Id) && e.State is "mailboxed" or "read" && Frame(e, bound) is not null) == p.Ids.Length
+        !journal.Uncertain && journal.Mailbox(bound.Id).Count(e => p.Ids.Contains(e.Id) && e.State is "mailboxed" or "read" && Fenced(e, bound) is not null) == p.Ids.Length
             ? p.Reply : Refuse("page", $"session={bound.Id}"));
 
     // The ack boundary: the reader emitted the page, so in one batch its still-unread messages become read and its
-    // expiries reported, each stamped with the page's evidence so the page replays after a restart.
+    // expiries reported, each stamped with the page's evidence so the page replays after a restart. A part page acks
+    // only the part after the last one acked, so a reused or older token for it changes nothing; a whole-message page
+    // served before the message's split was fixed acks nothing for it, and its parts are served next. A part page's
+    // evidence never rebuilds (Durable frames whole messages), so after a restart it is refused, never changed.
     internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
         var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Reply.Text!)}";
         // A summary-only page's expiry count is not bounded by its wire size, so membership is a set lookup.
         var (entries, ids, expired) = (journal.Mailbox(bound.Id), page.Ids.ToHashSet(), page.Expired.ToHashSet());
-        var changes = entries.Where(e => e.State == "mailboxed" && ids.Contains(e.Id)).Select(e => new MailboxChange(e.Id, "read", Page: evidence))
+        // A part of a message whose sender's authority was revoked mid-parts is refused, never acked: the rest is never served.
+        if (page.Part > 0 && entries.FirstOrDefault(e => ids.Contains(e.Id)) is { State: "dropped", Reason: "revoked" } gone)
+        { return Refuse("revoked", $"session={bound.Id} seq=m{gone.M} id={gone.Id:D}"); }
+        var changes = entries.Where(e => e.State == "mailboxed" && ids.Contains(e.Id) && (page.Part == 0 ? !e.Parts : e.ReadParts == page.Part - 1))
+            .Select(e => page.Part == 0 || page.Part == e.Ends!.Length ? new MailboxChange(e.Id, "read", Page: evidence)
+                : new MailboxChange(e.Id, "read-part", Part: page.Part, End: e.Ends![page.Part - 1]))
             .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && expired.Contains(e.Id))
                 .Select(e => new MailboxChange(e.Id, "reported", Page: evidence))).ToArray();
         if (changes.Length > 0) { store.Commit(bound.Id, changes); }
@@ -196,7 +210,7 @@ internal sealed class MailboxReader
         { return null; }
         List<(MailboxEntry Entry, string Frame)> chosen = [];
         foreach (var e in Ordered(members.Where(e => e.State == "read").ToArray()))
-        { if (Frame(e, bound) is not { } frame) { return null; } chosen.Add((e, frame)); }
+        { if (Fenced(e, bound) is not { } f) { return null; } chosen.Add((e, $"{f.Head}] {f.Body}")); }
         var expired = members.Where(e => e.State == "dropped").ToArray();
         var text = Body(chosen) + Summary(expired) + $"end page={token} through={through} more={more}";
         return journal.PageHash(text) != hash ? null : new(token!, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(),
@@ -237,7 +251,8 @@ internal sealed class MailboxReader
         return null;
     }
     // Checked from the journal (never the index); anything unverifiable is held, logged by id, and not shown.
-    string? Frame(MailboxEntry e, InboxSession bound)
+    // Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
+    (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound)
     {
         var f = e.Accepted.Mailbox!;
         var item = load(e.Id);
@@ -252,8 +267,40 @@ internal sealed class MailboxReader
         }
         // DeliveryEnvelope.Format only admits u/q seqs, so the m frame is written here in the same layout.
         var (h, body) = DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body);
-        return string.Create(CultureInfo.InvariantCulture,
-            $"[ab:from={h.From}|id={h.Id}|seq={h.Seq}|at={h.At:yyyy-MM-ddTHH:mm:sszzz}|pri={h.Priority}|n={h.N}] {body}");
+        return (string.Create(CultureInfo.InvariantCulture,
+            $"[ab:from={h.From}|id={h.Id}|seq={h.Seq}|at={h.At:yyyy-MM-ddTHH:mm:sszzz}|pri={h.Priority}|n={h.N}"), body);
+    }
+
+    // Design section 3, Parts: the split is fixed once, durably and by a page holding the message, before its first
+    // part is served; then each read serves the part after the last one acked, also after a restart. A message an unacked
+    // page already serves whole (`served`) keeps that eligibility when a later page must split it, even past its TTL.
+    (int K, int[] Ends)? Part(InboxSession bound, string token, MailboxEntry e, string head, string body, IReadOnlySet<Guid> served)
+    {
+        var ends = e.Ends ?? Split(head, body);
+        if (ends[^1] != body.Length) { log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}"); return null; }
+        if (e.Ends is null)
+        {
+            if (store.Hold(bound.Id, token, [e.Id], served).Count == 0) { return null; }
+            try { store.Commit(bound.Id, [new(e.Id, "parts", Ends: ends)]); } finally { store.Release(bound.Id, token); }
+        }
+        return (e.ReadParts + 1, ends);
+    }
+
+    // Greedy UTF-16 end offsets, never inside a surrogate pair; each part fits the budget less the 4 KiB fixed cap and its
+    // own frame head at the widest part field, so later summaries never move a boundary.
+    static int[] Split(string head, string body)
+    {
+        var room = ProtocolJson.MaxMessageBytes - 4096 - Escaped(head + "|part=9999/9999] \n\n");
+        List<int> ends = [];
+        for (int at = 0, used = 0; at < body.Length;)
+        {
+            var len = char.IsHighSurrogate(body[at]) && at + 1 < body.Length && char.IsLowSurrogate(body[at + 1]) ? 2 : 1;
+            var cost = Escaped(body.Substring(at, len));
+            if (used > 0 && used + cost > room) { ends.Add(at); used = 0; }
+            (used, at) = (used + cost, at + len);
+        }
+        ends.Add(body.Length);
+        return [.. ends];
     }
 
     // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
