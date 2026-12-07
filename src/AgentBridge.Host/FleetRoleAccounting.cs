@@ -15,11 +15,8 @@ internal sealed record FleetRoleAccountingResult(string Problem, FleetRoleReserv
 internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? time = null)
 {
     sealed record State(int Version, DateTimeOffset ObservedAt, FleetRoleReservation[] Reservations);
-    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-    {
-        PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
-        RespectRequiredConstructorParameters = true, MaxDepth = 12
-    };
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, MaxDepth = 12 };
     readonly TimeProvider clock = time ?? TimeProvider.System;
     internal Action<int>? Step { get; init; }
     internal int MaxBytes { get; init; } = 4 * 1024 * 1024;
@@ -27,11 +24,9 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
     string PathFor(string suffix) => Path.Combine(audit.Profile, "fleet-role-accounting." + suffix);
     static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     static bool Digest(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
-    static bool Target(StopTarget? value) => value is not null && GrantValidator.Target(value)
-        && FleetSessionId.IsCanonical(value.Session);
+    static bool Target(StopTarget? value) => value is not null && GrantValidator.Target(value) && FleetSessionId.IsCanonical(value.Session);
 
-    internal FleetRoleAccountingResult Reserve(FleetRoleCaller caller, FleetRoleRequest request,
-        string binding, FleetRoleLaunchPolicy policy)
+    internal FleetRoleAccountingResult Reserve(FleetRoleCaller caller, FleetRoleRequest request, string binding, FleetRoleLaunchPolicy policy)
     {
         if (!policy.Enabled || !FleetRoleAuthorization.Valid(policy)
             || !policy.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)) { return new("policy"); }
@@ -103,8 +98,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
             using var held = new FileStream(PathFor("lock"), options);
-            if (!audit.Bootstrap() || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
-            { throw new IOException("audit unavailable"); }
+            if (!audit.Bootstrap() || !audit.Verify().Intact || !audit.Verify(launch: true).Intact) { throw new IOException("audit unavailable"); }
             var now = clock.GetUtcNow();
             var state = Load(now);
             if (now < state.ObservedAt) { return new("clock"); }
@@ -135,9 +129,14 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
 
     State Load(DateTimeOffset now)
     {
-        var (rows, complete) = GateAuditProjection.Load(audit.Profile);
-        if (!complete) { throw new IOException("accounting audit incomplete"); }
+        long retained = 0; bool adopted = false, anchored = false;
+        // Adopted history is unproven and per-stream chains miss a one-stream rollback: require the launch anchor and one gated sequence.
+        var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, unproven) => (retained, adopted, anchored) =
+            (floor, unproven, File.Exists(Path.Combine(audit.Profile, AgentAuditLog.FolderName, "launches.head"))));
         var latest = rows.LastOrDefault(r => r.Action == "fleet.role.accounting");
+        var gated = rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).Order().ToArray();
+        if (!complete || adopted || latest is not null && !anchored || gated.Distinct().Count() != gated.Length
+            || gated.Where(s => s > retained).Where((s, i) => s != retained + i + 1L).Any()) { throw new IOException("accounting audit incomplete"); }
         var saved = Read(PathFor("bin"));
         var pending = Read(PathFor("pending"));
         if (latest is null)
@@ -148,11 +147,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
         }
         if (!Digest(latest.Target)) { throw new IOException("invalid accounting digest"); }
         if (pending is not null && Hash(pending) == latest.Target)
-        {
-            File.Move(PathFor("pending"), PathFor("bin"), overwrite: true);
-            saved = pending;
-            pending = null;
-        }
+        { File.Move(PathFor("pending"), PathFor("bin"), overwrite: true); (saved, pending) = (pending, null); }
         if (saved is null || Hash(saved) != latest.Target) { throw new IOException("accounting binding mismatch"); }
         var state = JsonSerializer.Deserialize<State>(saved, Json);
         if (state is null || !Valid(state)) { throw new IOException("invalid accounting state"); }
@@ -168,8 +163,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (stream.Length > MaxBytes) { throw new IOException("accounting state full"); }
-            var bytes = new byte[checked((int)stream.Length)];
-            stream.ReadExactly(bytes);
+            var bytes = new byte[checked((int)stream.Length)]; stream.ReadExactly(bytes);
             return bytes;
         }
         catch (FileNotFoundException) { return null; }
@@ -177,11 +171,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
 
     static void Plain(string path)
     {
-        try
-        {
-            if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
-            { throw new IOException("accounting path is not a regular file"); }
-        }
+        try { if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { throw new IOException("accounting path is not a regular file"); } }
         catch (FileNotFoundException) { }
     }
 
@@ -191,11 +181,9 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
         && rows.All(r => r is not null && r.Request != Guid.Empty
             && r.Principal is { Length: > 0 and <= AgentAuditLog.MaxField }
             && Digest(r.SubjectBinding) && Digest(r.Binding) && LaunchProtocol.IsRole(r.CallerRole)
-            && r.Chain is { Length: <= AgentAuditLog.MaxChain }
-            && r.Chain.All(c => c is not null && c.Length <= AgentAuditLog.MaxField)
+            && r.Chain is { Length: <= AgentAuditLog.MaxChain } && r.Chain.All(c => c is not null && c.Length <= AgentAuditLog.MaxField)
             && r.Role is "builder" or "reviewer" && r.AdmittedAt != default && r.AdmittedAt <= state.ObservedAt
-            && (r.State is "pending" or "no-start" ? r.Target is null
-                : r.State is "started" or "exited" && Target(r.Target)))
+            && (r.State is "pending" or "no-start" ? r.Target is null : r.State is "started" or "exited" && Target(r.Target)))
         && rows.Where(r => r.Target is not null).Select(r => r.Target!.Session).Distinct().Count() == rows.Count(r => r.Target is not null)
         && rows.Where(r => r.Target is not null).Select(r => r.Target!.ProcessInstance).Distinct().Count() == rows.Count(r => r.Target is not null);
 }

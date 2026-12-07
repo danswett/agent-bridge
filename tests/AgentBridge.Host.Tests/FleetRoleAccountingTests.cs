@@ -28,6 +28,8 @@ public sealed class FleetRoleAccountingTests : IDisposable
         AgentProtocol.Principal(Caller.Subject.SourceHost, Caller.Subject.Session), [], "fleet.role.accounting",
         Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Bin))).ToLowerInvariant(), outcome)));
     sealed class FixedClock(DateTimeOffset now) : TimeProvider { public override DateTimeOffset GetUtcNow() => now; }
+    void Gate(string action) { var op = Guid.NewGuid(); Assert.True(Audit().Append(new("local", op.ToString(), "agent:fixture/session", [],
+        action, op.ToString(), "reserved", Gate: new GateAuditMetadata(1, op, op, 0, "intent", "local", "agent", op, "none")))); }
     static string Binding(char c = 'a') => new(c, 64);
     public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
 
@@ -163,16 +165,24 @@ public sealed class FleetRoleAccountingTests : IDisposable
     [InlineData("tamper")]
     [InlineData("rollback")]
     [InlineData("history")]
+    [InlineData("head")]
+    [InlineData("gap")]
+    [InlineData("adopted")]
     public void Missing_tampered_rolled_back_or_unanchored_accounting_is_not_reinitialized(string damage)
     {
         var request = Request();
         Assert.Equal("none", Store().Reserve(Caller, request, Binding(), Policy).Problem);
         var old = File.ReadAllBytes(Bin);
+        var launches = Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches*").ToDictionary(f => f, File.ReadAllBytes);
+        // Restoring launch history beside newer agents evidence, or without its head, must not refund the confirmed launch.
+        if (damage is "head" or "gap") { if (damage == "gap") { Gate("session.launch"); } Gate("session.stop"); }
         // The first snapshot anchors launch history, so deleting all of it right then cannot reset accounting.
         if (damage == "history") { Array.ForEach(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl"), File.Delete); }
         else { Assert.Equal("none", Store().Confirm(request.Request, Target).Problem); }
         if (damage is "delete" or "history") { File.Delete(Bin); }
-        else { File.WriteAllBytes(Bin, damage == "rollback" ? old : [1, 2, 3]); }
+        else { File.WriteAllBytes(Bin, damage == "tamper" ? [1, 2, 3] : old); }
+        if (damage is "head" or "gap" or "adopted") { foreach (var (file, bytes) in launches) { File.WriteAllBytes(file, bytes); } }
+        if (damage is "head" or "adopted") { File.Delete(Path.Combine(folder, AgentAuditLog.FolderName, "launches.head")); }
         Assert.Equal("accounting-unavailable", Store().Reserve(Caller, Request(), Binding(), Policy).Problem);
         Assert.NotEmpty(messages);
     }
