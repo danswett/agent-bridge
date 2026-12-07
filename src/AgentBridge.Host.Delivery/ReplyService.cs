@@ -976,7 +976,8 @@ public sealed partial class ReplyService : ISessionReplier
                     || (result.SubmitWritten ?? result.EnterWritten) == false || confirmed.Outcome != AnswerOutcome.Unconfirmed
                     || seen.Ended || seen.Advanced
                     || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unchanged(hook: true) ? confirmed
-                    : confirmed with { ResumeHandoff = AgentResumeHandoff(session, requestId, plan.Composed, Fence, () => Unchanged(hook: true) && !seen.Advanced) };
+                    : confirmed with { ResumeHandoff = AgentResumeHandoff(session, requestId, plan.Composed, Fence, () => Unchanged(hook: true) && !seen.Advanced,
+                        () => ConfirmAgentAsync(agent, transcript, from, plan, timeline, new Seen(agent, () => default))) };
             });
 
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
