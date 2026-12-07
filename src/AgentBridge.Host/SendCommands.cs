@@ -96,6 +96,7 @@ public static class SendCommands
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
                 await exchange(Ops.Hello, null);
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+                Func<Task<LiteSendReply?>>? recheckTarget = null;
                 if (byId)
                 {
                     var pin = machine;
@@ -110,25 +111,32 @@ public static class SendCommands
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
                     var target = Target(found);
-                    // Roster cut 12b: the first answer can be a cached read, and in the gap the session may move, end, or another
-                    // execution may take over the same node. Deliver only if a fresh read still names the exact same execution.
-                    JsonElement? again;
-                    try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
-                    catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
-                    // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
-                    if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
-                        && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
-                    {
-                        error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
-                        return new("refused", reason, "");
-                    }
-                    if (again is not { } recheck || !Same(recheck))
-                    {
-                        error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
-                        return new("refused", "targetChanged", "");
-                    }
+                    if (await RecheckAsync() is { } changed) { return changed; }
+                    recheckTarget = RecheckAsync;
                     machine = target.Machine;
                     session = target.Node;
+
+                    // Roster cut 12b: the first answer can be a cached read, and in the gap the session may move, end, or another
+                    // execution may take over the same node. Deliver only if a fresh read still names the exact same execution.
+                    async Task<LiteSendReply?> RecheckAsync()
+                    {
+                        JsonElement? again;
+                        try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                        catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
+                        // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
+                        if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
+                            && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                        {
+                            error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
+                            return new("refused", reason, "");
+                        }
+                        if (again is not { } fresh || !Same(fresh))
+                        {
+                            error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
+                            return new("refused", "targetChanged", "");
+                        }
+                        return null;
+                    }
 
                     // startedAt is the host's published process start: a resume as a new process under the same session ID changes it,
                     // unless it started in the same whole second. A host that publishes none cannot be told apart this way (roster
@@ -198,6 +206,8 @@ public static class SendCommands
                     var delay = BusyRetryDelays[attempt];
                     error.WriteLine($"send: receiver busy; retrying in {delay.TotalSeconds:0} s");
                     await (busyRetryDelay is null ? Task.Delay(delay) : busyRetryDelay(delay));
+                    // Minutes may have passed: a by-id retry re-checks the exact execution first, as before the first send.
+                    if (recheckTarget is not null && await recheckTarget() is { } changed) { return changed; }
                 }
             }
         }

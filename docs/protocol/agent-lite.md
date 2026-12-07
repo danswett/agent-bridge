@@ -95,7 +95,8 @@ There is no HA path, fallback or automatic replay on any outcome. The only retry
 (#5412) is a `refused` reply with code exactly `busy` (nothing was typed): the
 command resends the same text at most three more times, 30, 90 and 180 seconds
 apart, each carrying `sentAt` = the first attempt's Unix seconds, and writes one
-stderr line per wait. A fourth `busy` ends as `refused` code `busyExhausted` with
+stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
+(above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth `busy` ends as `refused` code `busyExhausted` with
 the last request ID, exit 8. Every other outcome or code, including `rate` and
 `senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
 (exit 2) and is not retried. An `--expects-reply` send never retries: there a receiver refusal,

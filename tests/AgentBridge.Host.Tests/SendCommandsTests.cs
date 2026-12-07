@@ -985,6 +985,29 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain("private transport detail", run.Error);
     }
 
+    // A retry can follow minutes later: by session id it re-checks the exact execution first and never reaches a replacement.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_busy_retry_by_session_id_rechecks_the_target_and_never_reaches_a_replacement(bool resumed)
+    {
+        var finds = 0;
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(++finds > 2 && resumed ? With(Found(), "startedAt", "2026-12-07T10:00:05Z") : Found()); }
+            if (op == LiteAgentSend.Op) { sends++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(sends == 1 ? "refused" : "delivered", sends == 1 ? "busy" : null,
+                Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, new StringReader("hello"), busyRetryDelay: _ => Task.CompletedTask);
+        Assert.Equal(3, finds);
+        Assert.Equal(resumed ? 1 : 0, exit);
+        Assert.Equal(resumed ? 1 : 2, sends);
+        Assert.Equal(resumed ? "targetChanged" : "delivered", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
+    }
+
     [Fact]
     public async Task Four_busy_refusals_end_as_busyExhausted_exit_8()
     {
