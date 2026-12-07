@@ -10,7 +10,7 @@
     { "name": "listing follows the capabilities: reply adds reply", "host": { "caps": ["sessions.read", "sessions.reply"], "principal": "p" }, "tools": ["list_agent_sessions", "read_agent_session", "reply_to_agent_session"] },
     { "name": "listing follows the capabilities: launch adds end, launch, result, options", "host": { "caps": ["sessions.launch"], "principal": "p" },
       "tools": ["end_agent_session", "get_launch_options", "launch_agent_session", "read_launch_result"] },
-    { "name": "every capability lists exactly the eight tools, none to stop, answer, approve or trust", "host": { "caps": ["sessions.read", "sessions.reply", "sessions.launch", "usage"], "principal": "p" },
+    { "name": "every capability lists the shared tools, none to stop, answer, approve or trust", "host": { "caps": ["sessions.read", "sessions.reply", "sessions.launch", "usage"], "principal": "p" },
       "tools": ["end_agent_session", "get_launch_options", "launch_agent_session", "list_agent_sessions", "read_agent_session", "read_agent_usage", "read_launch_result", "reply_to_agent_session"] },
     { "name": "unattributed lists only list and read, and refuses the rest with no pipe call", "host": { "caps": ["sessions.read", "sessions.reply", "sessions.launch", "usage"], "token": false },
       "tools": ["list_agent_sessions", "read_agent_session"],

@@ -18,6 +18,34 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const contract = JSON.parse(readFileSync(path.join(here, 'contract', 'cases.json'), 'utf8'));
 const command = process.env.SLIPGATES_MCP_COMMAND ? JSON.parse(process.env.SLIPGATES_MCP_COMMAND) : [process.execPath, realpathSync.native(path.join(here, '..', 'src', 'server.mjs'))]  // real-cased path: the server starts only when import.meta.url equals argv[1];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TOKEN = 'abat1_contract';
+
+function matchesTools(actual, spec, shared = Boolean(process.env.SLIPGATES_MCP_COMMAND)) {
+  const expected = [...spec.tools];
+  const authenticated = !spec.hostless && spec.host && spec.host.token !== false && !spec.host.helloError && Boolean(spec.host.principal ?? 'agent:test/1');
+  if (shared && authenticated && actual.includes('send_to_agent_session')) expected.push('send_to_agent_session');
+  assert.deepEqual([...actual].sort(), expected.sort());
+}
+
+test('shared tool listings accept only the authenticated send extension', () => {
+  const spec = { host: { caps: ['sessions.read'] }, tools: ['list_agent_sessions', 'read_agent_session'] };
+  matchesTools([...spec.tools, 'send_to_agent_session'], spec, true);
+  assert.throws(() => matchesTools(['list_agent_sessions', 'send_to_agent_session'], spec, true));
+  assert.throws(() => matchesTools([...spec.tools, 'reply_to_agent_session'], spec, true));
+  assert.throws(() => matchesTools([...spec.tools, 'session_stop'], spec, true));
+  assert.throws(() => matchesTools([...spec.tools, 'send_to_agent_session', 'send_to_agent_session'], spec, true));
+  for (const host of [{ token: false }, { helloError: true }, { principal: '' }]) {
+    assert.throws(() => matchesTools([...spec.tools, 'send_to_agent_session'], { ...spec, host }, true));
+  }
+  assert.throws(() => matchesTools(['send_to_agent_session'], { hostless: true, tools: [] }, true));
+});
+
+test('the default Node listing still requires exactly the eight contract tools', () => {
+  const spec = contract.cases.find((c) => c.tools?.length === 8);
+  matchesTools(spec.tools, spec, false);
+  assert.throws(() => matchesTools([...spec.tools, 'send_to_agent_session'], spec, false));
+  assert.throws(() => matchesTools(spec.tools.slice(1), spec, false));
+});
 
 // Ids named in the file ("$s", "$r") are replaced before use, in arguments and expectations alike.
 const ids = (v) => (v === '$long' ? 'x'.repeat(17000) : typeof v === 'string' ? (contract.ids[v.slice(1)] && v.startsWith('$') && v.length === 2 ? contract.ids[v.slice(1)] : v)
@@ -111,7 +139,7 @@ async function fakeHost(spec) {
       machine: { id: '00000000000000000000000000000001', name: 'test', os: process.platform, hostVersion: '0.0.0' },
       capabilities: spec.caps ?? [],
     }],
-    ['agent.hello', spec.helloError ? { $error: 'refused' } : { principal: spec.principal ?? 'agent:test/1' }],
+    ['agent.hello', { principal: spec.principal ?? 'agent:test/1' }],
     ...Object.entries(spec.replies ?? {}),
   ]);
   const server = net.createServer((socket) => {
@@ -128,7 +156,8 @@ async function fakeHost(spec) {
         if (request.op !== 'hello' && request.op !== 'agent.hello') seen.push({ op: request.op, data: request.data });
         if (spec.hang?.includes(request.op)) continue;
         if (spec.close?.includes(request.op)) { socket.destroy(); return; }
-        const reply = answer.get(request.op);
+        const reply = request.op === 'agent.hello' && (spec.helloError || request.data?.token !== TOKEN)
+          ? { $error: 'refused' } : answer.get(request.op);
         if (reply === undefined) socket.write(frame({ re: request.id, ok: false, error: 'unknown op' }));
         else if (reply?.$error) socket.write(frame({ re: request.id, ok: false, error: reply.$error }));
         else socket.write(frame({ re: request.id, ok: true, result: reply }));
@@ -168,6 +197,23 @@ test('the fake host sends a complete protocol-v1 hello and preserves capabilitie
         capabilities: ['sessions.read'],
       },
     });
+  } finally {
+    socket.destroy();
+    await host.close();
+  }
+});
+
+test('the fake host accepts only the contract token for agent.hello', async () => {
+  const host = await fakeHost({ principal: 'accepted-principal' });
+  const socket = net.connect(host.env);
+  try {
+    await once(socket, 'connect');
+    for (const data of [undefined, {}, { token: null }, { token: 'wrong' }, { token: [TOKEN] }]) {
+      socket.write(frame({ id: 'auth', op: 'agent.hello', data }));
+      assert.deepEqual(await readFrame(socket), { re: 'auth', ok: false, error: 'refused' });
+    }
+    socket.write(frame({ id: 'auth', op: 'agent.hello', data: { token: TOKEN } }));
+    assert.deepEqual(await readFrame(socket), { re: 'auth', ok: true, result: { principal: 'accepted-principal' } });
   } finally {
     socket.destroy();
     await host.close();
@@ -218,19 +264,56 @@ test('the fake host refuses inherited operation names without invoking them', as
   }
 });
 
-async function connect(spec) {
-  const host = spec.hostless ? null : await fakeHost(spec.host);
-  const env = { AGENT_BRIDGE_PIPE: host?.env ?? `slipgates-contract-absent-${process.pid}`, AGENT_BRIDGE_TOKEN: spec.host?.token === false || spec.hostless ? '' : 'abat1_contract' };
-  const client = new Client({ name: 'contract', version: '0' });
-  await client.connect(new StdioClientTransport({ command: command[0], args: command.slice(1), env, stderr: process.env.CONTRACT_STDERR ? 'inherit' : 'ignore' }));
-  return { host, client, close: async () => { await client.close().catch(() => {}); await host?.close(); } };
+async function connect(spec, { client = new Client({ name: 'contract', version: '0' }), openHost = fakeHost } = {}) {
+  const host = spec.hostless ? null : await openHost(spec.host);
+  const env = { AGENT_BRIDGE_PIPE: host?.env ?? `slipgates-contract-absent-${process.pid}`, AGENT_BRIDGE_TOKEN: spec.host?.token === false || spec.hostless ? '' : TOKEN };
+  const close = async () => {
+    try { await client.close(); } finally { await host?.close(); }
+  };
+  try {
+    await client.connect(new StdioClientTransport({ command: command[0], args: command.slice(1), env, stderr: process.env.CONTRACT_STDERR ? 'inherit' : 'ignore' }));
+    return { host, client, close };
+  } catch (error) {
+    try { await close(); } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'MCP connection and cleanup failed');
+    }
+    throw error;
+  }
 }
+
+test('a failed stdio handshake closes the client and fake host', async (t) => {
+  const failure = new Error('handshake failed');
+  let host, clientClosed = false, hostClosed = false;
+  t.after(() => hostClosed ? undefined : host?.close());
+  const client = { connect: async () => { throw failure; }, close: async () => { clientClosed = true; } };
+  await assert.rejects(connect({ host: {} }, {
+    client,
+    openHost: async (spec) => {
+      host = await fakeHost(spec);
+      return { ...host, close: async () => { await host.close(); hostClosed = true; } };
+    },
+  }), (error) => error === failure);
+  assert.equal(clientClosed, true);
+  assert.equal(hostClosed, true);
+});
+
+test('closing a client still closes the host and reports a client cleanup failure', async () => {
+  const failure = new Error('client close failed');
+  let hostClosed = false;
+  const client = { connect: async () => {}, close: async () => { throw failure; } };
+  const run = await connect({ host: {} }, {
+    client,
+    openHost: async () => ({ close: async () => { hostClosed = true; } }),
+  });
+  await assert.rejects(run.close(), (error) => error === failure);
+  assert.equal(hostClosed, true);
+});
 
 for (const spec of contract.cases) {
   test(spec.name, { timeout: spec.slow ? 60000 : 20000 }, async () => {
     const run = await connect(spec);
     try {
-      if (spec.tools) assert.deepEqual((await run.client.listTools()).tools.map((t) => t.name).sort(), spec.tools);
+      if (spec.tools) matchesTools((await run.client.listTools()).tools.map((t) => t.name), spec);
       for (const [i, step] of (spec.steps ?? []).entries()) {
         const where = `step ${i + 1} (${step.tool})`;
         const before = run.host?.seen.length ?? 0;
