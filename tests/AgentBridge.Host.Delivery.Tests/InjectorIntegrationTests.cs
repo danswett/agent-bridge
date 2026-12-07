@@ -310,6 +310,23 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     }
 
     [WindowsFact]
+    public async Task The_attached_worker_types_a_send_only_on_the_hosts_go_after_its_final_check()
+    {
+        // #5993: the final check runs once the worker is attached, before each send; a refusal stops that send and the rest.
+        var echo = StartEcho();
+        var injector = new WorkerInjector(Worker);
+        var refused = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0)]) { Final = () => "no longer current" });
+        Assert.Equal((InjectionStatus.NothingTyped, "stopped before typing: no longer current"), (refused.Status, refused.Detail));
+        var asked = 0;
+        var partway = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("a", false, 0, 0), new KeySend("b", false, 0, 0)])
+        { Final = () => ++asked == 1 ? null : "recorded meanwhile" });
+        Assert.Equal((InjectionStatus.Interrupted, "stopped part way: recorded meanwhile", 2), (partway.Status, partway.Detail, asked));
+        Assert.Equal(InjectionStatus.Typed, (await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("z", false, 0, 0)]))).Status);
+        var got = WaitFor(echo.Log, lines => Keys(lines) is { Count: >= 4 } k ? k : null);
+        Assert.Equal(new[] { 'a', 'z' }, got.Where(k => k.StartsWith("key 1", StringComparison.Ordinal)).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture)));
+    }
+
+    [WindowsFact]
     public async Task A_Claude_multi_select_and_a_Codex_approval_reach_the_console_as_their_digits_arrows_letters_and_Enters()
     {
         var echo = StartEcho();

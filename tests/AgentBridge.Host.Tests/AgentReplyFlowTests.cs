@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
@@ -934,6 +935,101 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(0, Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None).EnterDelayMs);
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
+        if (record || parked) { return; }
+        // Audit item 3: the same unconfirmed result, returned to the lane, parks it typed-unconfirmed and a person sees it.
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, new DeliveryGate(), _ => (true, true), (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, time) { Dispatch = (lane, _) => { lane.HandoffText!(); return Task.FromResult(result); } };
+        source.QueueDeferral = scheduler.ReadDeferral;
+        var sender = new DeliverySender("agent"); var queued = Guid.NewGuid();
+        scheduler.Offer(queued, id, sender, "next", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.True(scheduler.CanResume(id));
+        await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Errored, "lane-parked", "composer-unverified"),
+            (source.Get(id)!.Status, source.Get(id)!.Attention?.Code, source.Get(id)!.Attention?.Reason));
+        Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
+    }
+    // MSGREL-4B (owner Q2, Dec 6): the Copilot own-Enter rule for Claude and Codex lane handoffs.
+    [Theory]
+    [InlineData(ClaudeId, "own")]
+    [InlineData(CodexId, "own")]
+    [InlineData(ClaudeId, "nbsp")]
+    [InlineData(ClaudeId, "foreign")]
+    [InlineData(CodexId, "foreign")]
+    [InlineData(ClaudeId, "recorded")]
+    [InlineData(CodexId, "recorded")]
+    [InlineData(ClaudeId, "revoked")]
+    [InlineData(CodexId, "revoked")]
+    [InlineData(ClaudeId, "wrapped")]
+    [InlineData(CodexId, "wrapped")]
+    [InlineData(ClaudeId, "dialog")]
+    [InlineData(CodexId, "dialog")]
+    [InlineData(ClaudeId, "empty")]
+    [InlineData(CodexId, "empty")]
+    [InlineData(ClaudeId, "advanced")]
+    [InlineData(CodexId, "advanced")]
+    // #5993: what changes while the worker starts and attaches, after Proceed and before the Enter, stops it too.
+    [InlineData(ClaudeId, "late-revoked")]
+    [InlineData(CodexId, "late-revoked")]
+    [InlineData(ClaudeId, "late-recorded")]
+    [InlineData(CodexId, "late-recorded")]
+    [InlineData(ClaudeId, "late-uncertain")]
+    [InlineData(CodexId, "late-uncertain")]
+    public async Task An_unrecorded_lane_handoff_presses_one_fenced_Enter_only_on_its_own_exact_words(string id, string mode)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var words = "short reserved words";
+        var current = true;
+        var gate = new DeliveryGate();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+        console.OnInject = plan =>
+        {
+            console.Rows = Shows(Typed(console.Plans[0].Plan));
+            if (mode == "advanced" && plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.Assistant(second++, "end_turn", Claude.Text("Noted.")) : Codex.Event(new { type = "task_complete" }, second++)); }
+        };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = words,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => words };
+        var service = Replier(gate);
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        int Enters() => console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None);
+        Assert.Equal(1, Enters());
+        if (mode == "advanced") { Assert.Null(result.ResumeHandoff); return; }
+        Assert.NotNull(result.ResumeHandoff);
+        switch (mode)
+        {
+            case "nbsp": console.Rows[5] = "❯\u00A0" + words; break;
+            case "foreign": console.Rows = Shows("someone else's words"); break;
+            case "recorded": Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
+            case "revoked": current = false; break;
+            case "wrapped":
+                console.Rows = Shows("short reserved");
+                console.Rows.Insert(id == ClaudeId ? 6 : 5, "words");
+                break;
+            case "dialog": console.Rows = id == ClaudeId ? ClaudePermission() : CodexApproval(); break;
+            case "empty": console.Rows = Shows(id == ClaudeId ? "" : null!); break;
+            case "late-revoked": console.Attached = () => current = false; break;
+            case "late-recorded": console.Attached = () => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
+            case "late-uncertain": console.Attached = () => gate.MarkWorkerUncertain(null); break;
+            case "own": console.OnInject = _ => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
+        }
+        var reason = await result.ResumeHandoff!();
+        var own = mode is "own" or "nbsp";
+        // #4791 item 4: an own Enter the agent records ("own") delivers; one it does not ("nbsp") keeps the lane parked.
+        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : mode == "own" ? ReplyResult.ResumeDelivered : "composer-unverified", reason);
+        Assert.Equal(own ? 2 : 1, Enters());
+        Assert.Equal(own ? 1 : 0, logged.Count(line => line.Contains("lane recovered", StringComparison.Ordinal)));
+        if (own) { Assert.Equal(0, console.Plans[^1].Plan.Sends.Single().EnterDelayMs); }
+        // At most once per attempt: a second resume, even with the words still there, presses nothing.
+        console.Rows = Shows(words);
+        Assert.Equal(mode == "foreign" ? "foreign-draft" : "composer-unverified", await result.ResumeHandoff!());
+        Assert.Equal(own ? 2 : 1, Enters());
     }
     [Theory]
     [InlineData(ClaudeId, "authority", true)]
@@ -1211,6 +1307,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         public readonly List<KeyPlan> Typed = [];
         public Action<KeyPlan>? OnInject;
         public Action? BeforeInject;
+        // Runs once Proceed has passed, while the worker starts and attaches; Final is asked after it (#5993).
+        public Action? Attached;
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -1218,6 +1316,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             BeforeInject = null;
             // As the real injector: a fence that fails stops the keys before any are typed.
             if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
+            Attached?.Invoke();
+            if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
                 plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
