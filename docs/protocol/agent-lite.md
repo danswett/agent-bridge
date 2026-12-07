@@ -318,7 +318,7 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 
 ### Durable request claim (cut 3, #5724)
 
-A direct (non-lane) Lite delivery claims its peer-scoped request id in the host's durable reply claim ledger before any
+A direct (non-lane) Lite delivery claims its request id, keyed by the canonical local target session, in the host's durable reply claim ledger before any
 delivery gate, so the claim outlives the 150 s replay memory and a restart. A claimed id types at most once. A resend of
 an id that was `delivered` answers `delivered` and types nothing; one still in flight or ended uncertain answers
 `unconfirmed` (code `deliveryUnconfirmed`) and types nothing. The same id with other text is refused `requestReused`; an
@@ -328,6 +328,13 @@ acknowledged `unconfirmed`, never `refused`. A delivered reply the ledger cannot
 delivery that throws after keys may have gone also settles the claim `unconfirmed`, but keeps the receiver's existing
 `deliveryFailed` acknowledgement. Within the 150 s replay memory a same-id resend is still refused `replay` before the
 ledger, as above; the ledger answers resends after it. Lane deliveries and Home Assistant do not claim yet (cut 4).
+
+The ledger journal is bounded (8 MiB). Before an append would cross the bound, the host compacts it: it rewrites only
+live claims (not released or expired, and under 24 hours old) behind an authenticated snapshot frame that links to the
+prior chain tip and commits to its live-claim count, then atomically replaces the journal. A restored older journal still
+fails the high-water marker, a snapshot missing any committed claim is refused, and
+the ledger holds (`claimUnavailable`) if live claims alone would fill half the bound. Binaries from before compaction
+cannot read a compacted journal and hold rather than reuse claims.
 
 ### Durable lane terminal prerequisite
 
