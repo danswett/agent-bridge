@@ -1,0 +1,154 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+static class ReceiptCommand
+{
+    internal const string Usage = """
+          post-receipt --pr N --head SHA --comment-url URL --receipt context=model[,context=model]
+                       [--key-path FILE] [--app-id ID] [--repo owner/name] [--summary TEXT] [--dry-run]
+              Explicit key pin or AGENT_BRIDGE_RECEIPTS_KEY_PATH required. Dry run signs offline.
+              Records approved reviews only; never judges, arms or merges. No effect is retried.
+        """;
+
+    [QualityCommand("post-receipt", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+        return Run([.. args], output, http);
+    }
+
+    internal static int Run(string[] args, TextWriter output, HttpClient http,
+        Func<string, string?>? environment = null, Func<string, string>? readKey = null)
+    {
+        try { return Publish(args, output, http, environment ?? Environment.GetEnvironmentVariable, readKey ?? ReadKey); }
+        catch (Refusal e) { output.WriteLine($"post-receipt: {e.Message}"); return 2; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException
+            or ArgumentException or HttpRequestException or OperationCanceledException or JsonException
+            or InvalidOperationException or KeyNotFoundException or FormatException or OverflowException)
+        {
+            output.WriteLine("post-receipt: key, transport or response failure; any attempted effect is unconfirmed. Do not retry blindly.");
+            return 2;
+        }
+    }
+
+    static int Publish(string[] args, TextWriter output, HttpClient http, Func<string, string?> environment, Func<string, string> readKey)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var name = args[i];
+            if (name == "--dry-run") { if (!options.TryAdd("dry-run", "")) throw new Refusal("Duplicate option."); continue; }
+            if (name is not ("--pr" or "--head" or "--comment-url" or "--receipt" or "--key-path" or "--app-id" or "--repo" or "--summary")
+                || ++i == args.Length) throw new Refusal("Unknown option or missing value.");
+            if (!options.TryAdd(name[2..], args[i])) throw new Refusal("Duplicate option.");
+        }
+        string Need(string name) => options.GetValueOrDefault(name) ?? throw new Refusal($"Missing --{name}.");
+        static bool Matches(string value, string pattern) => Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant);
+        var head = Need("head");
+        var repo = options.GetValueOrDefault("repo") ?? "danswett/agent-bridge";
+        var summary = options.GetValueOrDefault("summary") ?? "read in full, no findings";
+        var appId = options.GetValueOrDefault("app-id") ?? "5676335";
+        var comment = Need("comment-url");
+        if (!int.TryParse(Need("pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr <= 0
+            || !Matches(head, "\\A[0-9a-f]{40}\\z") || !Matches(repo, "\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z")
+            || !Matches(summary, "\\A[A-Za-z0-9 ,.;:()+/_-]{1,60}\\z") || !Matches(appId, "\\A[0-9]+\\z")
+            || !Matches(comment, "\\Ahttps://github\\.com/" + Regex.Escape(repo) + "/pull/" + pr + "#issuecomment-[0-9]+\\z"))
+            throw new Refusal("Invalid PR, full lowercase head, repository, summary, App ID or exact-PR comment URL.");
+        var posts = new List<(string Context, string Description)>();
+        foreach (var receipt in Need("receipt").Split(','))
+        {
+            var pair = receipt.Split('=');
+            if (pair.Length != 2 || pair[0] is not ("independent-review" or "independent-review-2")
+                || !Matches(pair[1], "\\A[A-Za-z0-9._-]{1,40}\\z") || posts.Any(p => p.Context == pair[0]))
+                throw new Refusal("Receipts must name each allowed context once with a valid model.");
+            var description = $"Reviewed by {pair[1]}; {summary}";
+            if (description.Length > 140) throw new Refusal("Receipt description exceeds 140 characters.");
+            posts.Add((pair[0], description));
+        }
+        var key = options.GetValueOrDefault("key-path") ?? environment("AGENT_BRIDGE_RECEIPTS_KEY_PATH");
+        if (string.IsNullOrWhiteSpace(key)) throw new Refusal("An App key must be pinned explicitly with --key-path or AGENT_BRIDGE_RECEIPTS_KEY_PATH.");
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(readKey(key));
+        static string B64(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var unsigned = B64(Encoding.UTF8.GetBytes("""{"alg":"RS256","typ":"JWT"}""")) + "." +
+            B64(JsonSerializer.SerializeToUtf8Bytes(new { iat = now - 60, exp = now + 540, iss = appId }));
+        var jwt = unsigned + "." + B64(rsa.SignData(Encoding.ASCII.GetBytes(unsigned), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        if (options.ContainsKey("dry-run"))
+        {
+            output.WriteLine($"jwt ok: 3 parts. Would post on {repo} @ {head[..8]} (PR {pr}):");
+            foreach (var post in posts) output.WriteLine($"  {post.Context} = success: {post.Description} -> {comment}");
+            return 0;
+        }
+
+        HttpResponseMessage Send(HttpMethod method, string path, string credential, object? body = null)
+        {
+            using var request = new HttpRequestMessage(method, new Uri("https://api.github.com" + path));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+            request.Headers.UserAgent.ParseAdd("agent-bridge-receipts");
+            if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            return http.SendAsync(request).GetAwaiter().GetResult();
+        }
+        JsonElement Read(HttpMethod method, string path, string credential, int expected, object? body = null)
+        {
+            using var response = Send(method, path, credential, body);
+            if ((int)response.StatusCode != expected) throw new Refusal($"GitHub request refused: HTTP {(int)response.StatusCode}; no automatic retry.");
+            using var json = JsonDocument.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            return json.RootElement.Clone();
+        }
+        var installation = Read(HttpMethod.Get, $"/repos/{repo}/installation", jwt, 200).GetProperty("id").GetInt64();
+        var token = Read(HttpMethod.Post, $"/app/installations/{installation}/access_tokens", jwt, 201,
+            new { repositories = new[] { repo.Split('/')[1] }, permissions = new { statuses = "write", pull_requests = "read", metadata = "read" } })
+            .GetProperty("token").GetString();
+        if (string.IsNullOrWhiteSpace(token)) throw new Refusal("Token mint response missing token; mint outcome unconfirmed.");
+        var failed = false;
+        try
+        {
+            var pull = Read(HttpMethod.Get, $"/repos/{repo}/pulls/{pr}", token, 200);
+            if (pull.GetProperty("state").GetString() != "open" || pull.GetProperty("head").GetProperty("sha").GetString() != head)
+                throw new Refusal("PR is closed or head changed; no receipt posted.");
+            foreach (var post in posts)
+            {
+                using var response = Send(HttpMethod.Post, $"/repos/{repo}/statuses/{head}", token,
+                    new { state = "success", context = post.Context, description = post.Description, target_url = comment });
+                if ((int)response.StatusCode != 201)
+                {
+                    failed = true;
+                    output.WriteLine($"{post.Context}: FAILED, HTTP {(int)response.StatusCode}; not retried.");
+                }
+                else output.WriteLine($"{post.Context}: posted on {head[..8]} (PR {pr})");
+            }
+        }
+        finally
+        {
+            try
+            {
+                using var response = Send(HttpMethod.Delete, "/installation/token", token);
+                if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+                {
+                    failed = true;
+                    output.WriteLine($"token revocation FAILED, HTTP {(int)response.StatusCode}.");
+                }
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException)
+            {
+                failed = true;
+                output.WriteLine("token revocation unconfirmed; do not retry receipt effects.");
+            }
+        }
+        return failed ? 1 : 0;
+    }
+
+    static string ReadKey(string path) => File.Exists(path) ? File.ReadAllText(path)
+        : throw new Refusal("No App key found: the explicit pin must name an existing file; no fallback.");
+
+    sealed class Refusal(string message) : Exception(message);
+}

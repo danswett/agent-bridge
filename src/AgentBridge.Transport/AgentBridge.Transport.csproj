@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AgentBridge.Protocol\AgentBridge.Protocol.csproj" />
     <!-- DPAPI for device keys on Windows without a TPM. Every call is behind an OS check. -->
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.2" />
   </ItemGroup>
