@@ -13,6 +13,7 @@ public sealed partial class FleetList
 {
     // Under SecureChannel.MaxMessageBytes with room to spare, counted as the whole response.
     const int PageBytes = 60_000;
+    const int MaxPageRows = 256;
     static readonly TimeSpan PageLifetime = TimeSpan.FromSeconds(15);
     readonly ConditionalWeakTable<IProtocolChannel, HeldPages> held = new();
 
@@ -84,10 +85,14 @@ public sealed partial class FleetList
         var clock = time ?? TimeProvider.System;
         if (!page.TryGetProperty("cursor", out var cursor))
         {
+            var size = MaxPageRows;
+            if (page.TryGetProperty("size", out var requested)
+                && (requested.ValueKind != JsonValueKind.Number || !requested.TryGetInt32(out size) || size is < 1 or > MaxPageRows))
+            { throw new InvalidOperationException($"refused: fleet.list page size must be an integer from 1 to {MaxPageRows}"); }
             var snapshot = await ReadAsync(ct);
             laps.Lap("read");
             var id = RandomNumberGenerator.GetHexString(16, lowercase: true);
-            var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow());
+            var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow(), size);
             laps.Lap("project");
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
@@ -99,6 +104,8 @@ public sealed partial class FleetList
             HoldPages(channel, taken!, clock);
             return first;
         }
+        if (page.TryGetProperty("size", out _))
+        { throw new InvalidOperationException("refused: fleet.list page size belongs on the first request, not a cursor"); }
         // A cursor is good only on the connection and credential that took the snapshot, and only briefly.
         var text = cursor.ValueKind == JsonValueKind.String ? cursor.GetString() : null;
         var kept = KeptPages(channel, clock);
@@ -121,8 +128,8 @@ public sealed partial class FleetList
         page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow()),
             (kept, current) => kept with { Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()) }).ToList() };
 
-    // Keep fitting machines whole; split only oversized machines, retaining the unpaged order.
-    internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
+    // Keep machines whole when both bounds permit; otherwise split their rows in the unpaged order.
+    internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now, int pageSize = MaxPageRows)
     {
         var (sessions, machines) = Project(roster, withNames, now);
         // Sized with the widest numbers and cursor, so filling them in later cannot grow a page.
@@ -134,7 +141,8 @@ public sealed partial class FleetList
         void Append(List<FleetListSession> rows, int bytes)
         {
             if (bytes > budget) { throw new InvalidOperationException("refused: fleet.list page session exceeds the response budget"); }
-            if (cut[^1].Count > 0 && (long)used + 1 + bytes > budget) { cut.Add([]); used = 0; }
+            if (cut[^1].Count > 0 && (cut[^1].Count + rows.Count > pageSize || (long)used + 1 + bytes > budget))
+            { cut.Add([]); used = 0; }
             used += bytes + (cut[^1].Count > 0 ? 1 : 0);
             cut[^1].AddRange(rows);
         }
@@ -142,7 +150,7 @@ public sealed partial class FleetList
         {
             var rows = machine.ToList();
             var bytes = ProtocolJson.ByteCount(rows) - 2;
-            if (bytes <= budget) { Append(rows, bytes); }
+            if (rows.Count <= pageSize && bytes <= budget) { Append(rows, bytes); }
             else { foreach (var row in rows) { Append([row], ProtocolJson.ByteCount(row)); } }
         }
         return cut.Select((rows, i) => new Page(rows, machines, new(id, i, cut.Count, sessions.Count, i + 1 < cut.Count ? Cursor(id, i + 1) : null))).ToList();

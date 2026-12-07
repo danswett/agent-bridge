@@ -855,6 +855,9 @@ launch lineage may come later, on top of this, once hosts report it.
   holding a row that matches shows open, and its header reports expanded, as drawn; it can't
   be collapsed until the filter or search is off. Then it is collapsed again: the stored state
   is unchanged.
+  *Windows (#1618 G6):* the view model's Needs you filter (`NeedsYouFilter`) does this, and a row it showed stays until the
+  filter is off; a focused row that folds away as it goes off gives focus to its group's header. The toggle that turns it
+  on is not built yet (#253), nor is search as a list filter.
 - **The header** is a §5.3 Disclosure, 36 px tall on a desktop and 44 on a phone, with the
   list's leading inset: a chevron (→ collapsed, ↓ expanded), the name in the body face,
   semibold, then "· N", the rows shown in it on the machine chosen, in `text2`. A pinned row
@@ -867,6 +870,7 @@ launch lineage may come later, on top of this, once hosts report it.
   - otherwise nothing.
   Expanded, the trailing edge is empty, since its rows show their own state. A header has no
   status glyph, age or second line: a group isn't a session.
+  *Windows (#1618 G6):* built as above; the header's name reads "· unread" for the dot.
 - **Toggling:** a click or tap on the header, Enter or Space, → and ← (§9.2). It changes at
   once, as §5.3's Disclosure: its rows' space opens or closes and neighbours ease aside over
   `shift`, without laying out again on every frame.
@@ -875,6 +879,9 @@ launch lineage may come later, on top of this, once hosts report it.
 - **Its menu** (the ⋯ button that shows on hover or focus, a right-click, a long press on
   touch, or Shift+F10 / the menu key): Rename group, Move up, Move down, Delete group. Alt+↑/↓
   on the header moves the whole group among your groups; a drag by its handle does the same.
+  *Windows (#1618 G6):* right-click and Shift+F10 / the menu key give Rename group (the New group rules, its own name
+  allowed) and Delete group. Not built yet: the ⋯ button, Move up, Move down, Alt+↑/↓ and the drag, which need the groups'
+  order kept in the order record.
 - **Making and filling a group:** a row's Move to group lists your groups, then "New group…";
   Remove from group is beside it in the row's menu. On a phone it is a sheet (§5.3's Sheet) with the
   same items, the row's current group checked. "New group…" asks for a name (an inline field
@@ -883,7 +890,8 @@ launch lineage may come later, on top of this, once hosts report it.
   shown as plain text, and unique among your groups ignoring case; at most 32 groups.
   *Windows (#1618 G5b):* the row menu has Move to group (each group with its count, the row's own checked, then
   New group…) and Remove from group for a grouped row; Create stays off, with the reason shown, for an empty or duplicate
-  name. The moved row keeps focus; focus going to a collapsed group's header is not built yet.
+  name. The moved row keeps focus; moved, unpinned or Alt+↑/↓-moved into a collapsed group, it folds away and focus goes to
+  that group's header, which says "Moved to *name*" or "Unpinned into *name*" (G6). A drop on a header is not built yet.
 - **Where a moved row lands:** Move to group, a drop on a header, or New group… put the row
   at the top of the group. A row moved into a collapsed group leaves its place as §5.3's
   Arriving and leaving says, and keyboard focus goes to that group's header, whose name says
@@ -899,6 +907,9 @@ launch lineage may come later, on top of this, once hosts report it.
   the group, focus goes to the first of the moved rows (or, with none, the next header or row,
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
+  *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
+  are scrolled into view, with New as the empty-list fallback (Sort when launch is unavailable or New cannot take focus);
+  stale header snapshots cannot reclaim focus after it leaves.
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
   which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and
@@ -1347,6 +1358,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   centred in the pane once the pane is wider than the measure, as the PWA's is; it follows the
   pane's width as it changes, a divider being dragged included (§5.2). The scroll bar is at the
   pane's edge, not the column's.
+- **Wide tables (#490):** scroll horizontally inside their own block, never the conversation
+  column. Tab and Shift+Tab reach the scroller even without links; Left and Right scroll it.
+  Windows shows its horizontal scrollbar; the PWA keeps a semantic table inside a named,
+  focus-visible scroll region. Cell-width caps and a new cell-wrapping layout remain deferred.
 - **A list of blocks** (#765): the response's top-level blocks (a paragraph, a heading, a list,
   a table, a code block, a quote, a rule) are the items of a virtualised list, so only those near
   the viewport are laid out and a live resize re-wraps those alone. Everything else in the column
@@ -1379,10 +1394,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     keeps Shift and the arrows, and with caret browsing every arrow). A key with Alt is left to the
     window, and one pressed in a text input or a control that uses it (a combo box, a slider, a
     list of its own) to that control, Ctrl+Home and Ctrl+End included. Tab and Shift+Tab stop at
-    every link and Copy button in order, a block not
+    every link, Copy button and table scroller in order, a block not
     fully in view included, laid out or not: it is brought into view with its start at the leading
     edge (at once, without animation, so under reduced motion as well), and focus goes to its first
-    stop (its last, going back), whether that is a link or a Copy button; a block fully in view
+    stop (its last, going back), whether that is a link, Copy button or table scroller; a block fully in view
     doesn't move; a block with none is passed. That holds when Tab or
     Shift+Tab wraps round the window too: when nothing after the response is a stop, Shift+Tab from
     the window's first control goes to the response's last block with a stop, laid out or not. A
