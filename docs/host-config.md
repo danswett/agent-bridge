@@ -263,6 +263,18 @@ here enables them. Stuck Agent-error and idle-reader stops
 ([#2910](https://github.com/danswett/agent-bridge/issues/2910)) still require the
 same native evidence and verified host-enforced stop path in a later slice;
 display state alone never authorizes ending.
+`reaper.stalePolicy` (default false; any non-boolean value is refused) composes
+the shared stale planner into each reaper cycle at a 15-minute threshold on the
+reaper's own cadence, with no second timer. When on, the receipt adds `stale`
+(the planner's proposed intents per session, with state, revision and entry time)
+and a sanitized `staleProblem` for rejected health observations, retaining valid
+sessions' proposals; when off, the receipt is unchanged. It never probes, marks,
+notifies or ends a session, even with `live: true`. The host has no verified
+native health producer yet, so cycles record `staleProblem` and no intents.
+Unavailable or unverified evidence, duplicate session ids (including dashed/undashed
+GUID aliases), a cycle without a written
+receipt or turning the policy off forgets the prior health states, so no state age
+survives an evidence gap.
 
 
 ```jsonc
@@ -763,13 +775,18 @@ unsupported major version or read failure returns nonzero with a content-free er
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
 
 `agent-bridge-host sends list [--since <ISO timestamp with explicit offset or Z>]
-[--json] [--profile <name>]` reports retained `agent.send` records and per-outcome
-counts through the same read-only audit reader. The start time is inclusive.
+[--json] [--profile <name>]` reports retained `agent.send` records, per-outcome
+counts and per sender-receiver pair history through the same read-only audit reader.
+The start time is inclusive.
 Counts are audit records, not unique messages: an attempt and its terminal outcome
 can share a request ID. Records expose only Pacific time, direction, request,
 principal, target and outcome, never message text, reasons or unknown fields.
-Text output shows counts followed by JSON metadata lines; `--json` returns one
-object with `complete`, `counts` and `records`. Missing profiles give empty results
+Each pair (`principal` and `target`; a refusal recorded before the target was read
+has a null target) gives its own per-outcome counts (`attempted`, `delivered`,
+`queued`, `refused` and so on) and its `first` and `last` record times in Pacific,
+replacing the retired `Get-SendLog*` per-pair reports (#5413).
+Text output shows counts, then one `pair` JSON line per pair, then JSON metadata
+lines; `--json` returns one object with `complete`, `counts`, `pairs` and `records`. Missing profiles give empty results
 without creating anything. Malformed files fail without a report; incomplete-log
 warnings mark the report incomplete and return exit 1. This is not a
 chain-integrity verdict or proof of delivery beyond the recorded outcomes.
