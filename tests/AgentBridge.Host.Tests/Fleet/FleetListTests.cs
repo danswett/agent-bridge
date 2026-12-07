@@ -99,10 +99,9 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal("unknown", Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions).State);
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
     public async Task Legacy_idle_and_unrecognised_states_are_unknown_capacity_not_idle_slots()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = [new FleetMachine("m2", true,
             [new("n1", null, "idle", Started), new("n2", null, "future-state", Started)],
             HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)))];
@@ -114,11 +113,11 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
-        string error = "null", bool support = true, string extra = "", string? stateQuality = null)
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60)
     {
         var observed = new { quality, revision = 1, source = "host-observed",
             observedAt = Started.AddSeconds(90 - age).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
-            expiresAt = Started.AddSeconds(150).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
+            expiresAt = Started.AddSeconds(90 + expiresIn).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
         var observations = JsonSerializer.Serialize(new { state = observed with { quality = stateQuality ?? quality }, errorSupport = observed, error = observed,
             finished = observed, unsentLength = observed, senderVerified = observed });
         return Body($$"""
@@ -197,9 +196,20 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     [Fact]
+    public void An_explicit_early_expiry_makes_young_decision_evidence_unknown()
+    {
+        var fields = FleetDecisionFields.Read(DecisionRow(expiresIn: 10));
+        Assert.True(fields.Get("finished", Started.AddSeconds(99)).HasValue);
+        Assert.Equal("idle", fields.State(Started.AddSeconds(99)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(100)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(100)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(120)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(120)));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public async Task Decision_counts_separate_errored_unknown_and_idle_and_recheck_held_pages()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
         var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(90));
         var rows = new[]
@@ -219,7 +229,8 @@ public sealed partial class FleetListTests : IDisposable
             Order: ("aaaaaaaaaaaaaaaa", 1, clock.GetUtcNow().AddSeconds(65)))];
         var op = new FleetList(store, roster, clock, new AgentAuditLog(root));
         var chan = Hello(AgentProtocol.ScopeRead);
-        var first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{},"include":"content"}""")), Web);
+        var first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{"size":1},"include":"content"}""")), Web);
+        Assert.Single(first.GetProperty("sessions").EnumerateArray());
         var counts = first.GetProperty("machines")[0].GetProperty("sessionsByState");
         Assert.Equal(1, counts.GetProperty("idle").GetInt32());
         Assert.Equal(1, counts.GetProperty("errored").GetInt32());
@@ -232,6 +243,7 @@ public sealed partial class FleetListTests : IDisposable
         var cursor = first.GetProperty("page").GetProperty("next").GetString();
         Assert.NotNull(cursor);
         var next = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body(JsonSerializer.Serialize(new { page = new { cursor } }))), Web);
+        Assert.Single(next.GetProperty("sessions").EnumerateArray());
         var expired = next.GetProperty("machines")[0].GetProperty("sessionsByState");
         Assert.Equal(0, expired.GetProperty("idle").GetInt32());
         Assert.Equal(0, expired.GetProperty("errored").GetInt32());
