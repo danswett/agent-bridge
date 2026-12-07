@@ -1,8 +1,23 @@
-# Offline native CI timings
+# Native CI timings
 
 `agent-bridge-quality ci-speed --runs-file runs.json --jobs-file jobs.json`
-exposes the existing native timing evaluator as JSON. Both files are required;
-it never invokes GitHub, starts a host, writes a cache or changes runner settings.
+exposes the native timing evaluator as JSON without invoking GitHub. Both snapshot
+files are required in offline mode.
+`agent-bridge-quality ci-speed --repo OWNER/REPO` instead collects `ci.yml` push
+runs on `main` and their observed latest-attempt jobs through read-only `gh api`.
+The explicit repository opts into network reads, using gh's existing login or
+process token without changing credentials. Do not mix `--repo` with snapshots.
+Both modes share validation, evaluation and JSON/summary/CSV output.
+
+Online collection is serial, at most ten pages of 100 runs (1-1000 requested)
+and ten pages per measured run's jobs. It skips job reads for cancelled, skipped,
+unfinished and unselected runs. Jobs are pinned to each run's observed
+`run_attempt`, not combined across attempts. Each read is bounded to 30 seconds.
+It reads the free `rate_limit` endpoint first and checks core budget headers on
+every response; missing/invalid headers or a budget at the 10% floor stop further
+reads. HTTP errors, malformed evidence and incomplete/over-limit pagination fail
+without printing a partial report or writing CSV files. There is no cache,
+polling, automatic retry, runner change, host start or GitHub write.
 This is an additive measurement slice of
 [the CI epic](https://github.com/danswett/agent-bridge/issues/4104), not proof of
 runner performance or a replacement for `quality/ci-speed.ps1` callers.
@@ -10,7 +25,7 @@ runner performance or a replacement for `quality/ci-speed.ps1` callers.
 Runs use the retained `{"workflow_runs":[...]}` API envelope. Each run needs a
 positive numeric `id`, `status` and offset-bearing `created_at`; measured completed
 runs also need `run_started_at` and `updated_at`. `conclusion` may be null;
-`run_attempt`, when present, must be a positive integer. The caller supplies only
+`run_attempt`, when present, must be a positive integer. Offline callers supply
 the desired workflow/branch/event population and the latest-attempt jobs.
 
 Jobs use the existing offline format: `{"123":[{"name":"quality-gate",...}]}`.
@@ -43,5 +58,5 @@ remains.
 
 The pinned offline fixture in `CiSpeedCommandTests` compares the summary and both
 CSV files directly against the unchanged `quality/ci-speed.ps1`. JSON remains the
-default; native collection and caller cutover remain separate work. This command
-makes no online quota, runner reservation or acceptance claim.
+default; existing script caller cutover remains separate work. This command
+makes no runner reservation, performance or acceptance claim.
