@@ -52,18 +52,26 @@ const ids = (v) => (v === '$long' ? 'x'.repeat(17000) : typeof v === 'string' ? 
   : Array.isArray(v) ? v.map(ids) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, ids(x)])) : v);
 
 /** Subset match: objects by the expected keys, arrays by length then element, strings exactly unless a placeholder. */
-export function matches(actual, want, where = 'value') {
+export function matches(actual, want, where = 'value', bindings = new Map()) {
   if (want === '$any') return assert.notEqual(actual, undefined, `${where} must be present`);
   if (want === '$absent') return assert.equal(actual, undefined, `${where} must be absent`);
-  if (want === '$uuid') return assert.match(actual, UUID, `${where} must be a UUID`);
+  const binding = typeof want === 'string' && want.startsWith('$uuid:') ? want.slice(6) : null;
+  if (want === '$uuid' || binding) {
+    assert.match(actual, UUID, `${where} must be a UUID`);
+    if (binding) {
+      if (bindings.has(binding)) assert.equal(actual, bindings.get(binding), `${where} must equal $uuid:${binding}`);
+      else bindings.set(binding, actual);
+    }
+    return;
+  }
   if (typeof want === 'string' && want.startsWith('re:')) return assert.match(String(actual), new RegExp(want.slice(3), 'i'), where);
   if (Array.isArray(want)) {
     assert.ok(Array.isArray(actual) && actual.length === want.length, `${where}: expected ${want.length} items, got ${JSON.stringify(actual)}`);
-    return want.forEach((w, i) => matches(actual[i], w, `${where}[${i}]`));
+    return want.forEach((w, i) => matches(actual[i], w, `${where}[${i}]`, bindings));
   }
   if (want && typeof want === 'object') {
     assert.ok(actual && typeof actual === 'object', `${where}: expected an object, got ${JSON.stringify(actual)}`);
-    return Object.entries(want).forEach(([k, w]) => matches(actual[k], w, `${where}.${k}`));
+    return Object.entries(want).forEach(([k, w]) => matches(actual[k], w, `${where}.${k}`, bindings));
   }
   assert.deepEqual(actual, want, where);
 }
@@ -309,6 +317,37 @@ test('closing a client still closes the host and reports a client cleanup failur
   assert.equal(hostClosed, true);
 });
 
+function matchesStep(result, want, ops, where) {
+  const bindings = new Map();
+  assert.equal(Boolean(result.isError), Boolean(want.error), `${where}: isError, got ${JSON.stringify(result.content)}`);
+  if (want.text) matches(result.content?.[0]?.text, want.text, `${where} text`, bindings);
+  if (want.out) matches(result.structuredContent, want.out, `${where} output`, bindings);
+  if (want.ops) matches(ops, want.ops, `${where} ops`, bindings);
+  for (const prefix of want.noOps ?? []) assert.equal(ops.some((o) => o.op.startsWith(prefix)), false, `${where}: sent ${prefix}*`);
+}
+
+for (const tool of ['launch_agent_session', 'end_agent_session']) {
+  test(`${tool} contract rejects different returned and sent request ids`, () => {
+    const step = contract.cases.flatMap((c) => c.steps ?? []).find((s) => s.tool === tool && s.expect.out?.request?.startsWith('$'));
+    const want = ids(step.expect);
+    const request = contract.ids.s;
+    const result = { structuredContent: tool === 'launch_agent_session'
+      ? { request } : { id: contract.ids.s, request, outcome: 'ended' } };
+    const ops = [{ op: tool === 'launch_agent_session' ? 'session.launch' : 'fleet.end',
+      data: tool === 'launch_agent_session' ? { role: 'reviewer', request }
+        : { version: 1, request, grant: '00000000-0000-0000-0000-000000000000', session: contract.ids.s } }];
+    matchesStep(result, want, ops, tool);
+    assert.throws(() => matchesStep({ structuredContent: { ...result.structuredContent, request: contract.ids.r } }, want, ops, tool), /request/);
+    assert.throws(() => matchesStep(result, want, [{ ...ops[0], data: { ...ops[0].data, request: contract.ids.r } }], tool), /request/);
+    matchesStep({ structuredContent: { ...result.structuredContent, request: contract.ids.r } }, want,
+      [{ ...ops[0], data: { ...ops[0].data, request: contract.ids.r } }], tool);
+    for (const invalid of [undefined, null, [request], 'not-a-uuid']) {
+      assert.throws(() => matchesStep({ structuredContent: { ...result.structuredContent, request: invalid } }, want,
+        [{ ...ops[0], data: { ...ops[0].data, request: invalid } }], tool), /request/);
+    }
+  });
+}
+
 for (const spec of contract.cases) {
   test(spec.name, { timeout: spec.slow ? 60000 : 20000 }, async () => {
     const run = await connect(spec);
@@ -320,11 +359,7 @@ for (const spec of contract.cases) {
         const result = await callTool(run.client, { name: step.tool, arguments: ids(step.args) });
         const want = ids(step.expect);
         const ops = run.host?.seen.slice(before) ?? [];
-        assert.equal(Boolean(result.isError), Boolean(want.error), `${where}: isError, got ${JSON.stringify(result.content)}`);
-        if (want.text) matches(result.content?.[0]?.text, want.text, `${where} text`);
-        if (want.out) matches(result.structuredContent, want.out, `${where} output`);
-        if (want.ops) matches(ops, want.ops, `${where} ops`);
-        for (const prefix of want.noOps ?? []) assert.equal(ops.some((o) => o.op.startsWith(prefix)), false, `${where}: sent ${prefix}*`);
+        matchesStep(result, want, ops, where);
       }
       if (spec.onlyOps) {
         const allowed = Array.isArray(spec.onlyOps) ? spec.onlyOps : contract[spec.onlyOps];

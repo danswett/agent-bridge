@@ -40,6 +40,8 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
 
 `test/contract/cases.json` is the language-neutral contract for this server and for the .NET port (docs/design/beta-messaging.md section 5):
 each case names the host's capabilities and principal, the fake host's replies by pipe op, the tool calls, and the expected result or local refusal.
+Named `$uuid:<name>` expectations require the same UUID in the tool output and pipe
+payload within that step; bindings reset before the next step.
 `test/contract.test.mjs` runs the file against any stdio server command (`SLIPGATES_MCP_COMMAND`, a JSON array; default: this Node server) with a fake host on `AGENT_BRIDGE_PIPE`.
 The default Node run requires each exact tool list, including its eight-tool full surface.
 Custom-command runs require the same shared tools and permit only the .NET
