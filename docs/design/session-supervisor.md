@@ -145,12 +145,19 @@ After a source restart or clock rollback, the reducer can retain a null state ag
 until the state changes; planning stays blocked. The wiring slice must reconcile
 that evidence discontinuity rather than supply a fabricated age.
 
-**Runtime integration remains outside this slice:** there is no shared supervisor
-scheduler composing this evaluator with verified fact producers and an audited,
-episode-deduplicated probe/notify executor. Nothing starts it or changes the wire
-schema or `fleet.list`'s status `since`/`secondsInState`. Runtime wiring, configuration
-and roster projection await that shared boundary; no second timer, borrowed
-credential or HA fallback. This evaluator can land without activating supervision.
+**Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
+session reaper passes each cycle's verified health facts through the shared dry-run
+planner at a 15-minute threshold on its own cadence, and records the proposed intents
+in its receipt. It performs no probe, mark, notice or end. Until a verified native
+health producer supplies the exact launch and host-run identity, cycles record a
+`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+a cycle without a written receipt discards the prior states, reconciling the
+discontinuity rather than carrying an age across it.
+
+**Runtime execution remains outside this slice:** there is no verified native fact
+producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
+the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
+borrowed credential or HA fallback.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
