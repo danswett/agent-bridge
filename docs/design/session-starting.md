@@ -253,6 +253,13 @@ current activation or disclose a replacement's cached outcome. A change after
 possible key handoff remains uncertain, never proven no-send. An older host or
 unnegotiated command pauses automatic dispatch, with no legacy-command fallback;
 existing manually initiated reply behavior stays under its existing gates.
+B's receiver-fence cut also owns the normalized state/error check at the final
+typing fence for both ingress routes, including late-error refusal tests. It
+depends on the roster contract's implemented durable-v1 error producer and
+structured recovery observations for the same activation; that design alone is
+not a shipped producer. Missing/unsupported evidence remains unknown and blocks
+automatic delivery. Both drains wait for that producer and receiver check as
+part of B, not just for activation binding or their own client-side checks.
 
 Allocate one stable request UUID before the first handoff, with exact content and
 target; preserve it across transports and safe retries. After a proven no-key
@@ -356,7 +363,8 @@ and stale releases; possible keys never permit release or replay.
 For each client drain, test Ready plus usable input with errored/unknown state,
 missing or unsupported error support, and absent/expired error evidence: no
 dispatch or queue admission. An error appearing after Ready but before typing
-must also refuse at the host's final effect fence.
+must also refuse at the host's final effect fence; B's receiver-fence cut owns
+that test on both ingress routes, not either client-drain slice.
 Across two PWA tabs and two Windows windows/processes, hold two distinct ordered
 drafts for one target. Accept/queue the first without confirming delivery: the
 second cannot dispatch, including after owner loss or lease expiry. Confirming
@@ -371,6 +379,9 @@ Every cut includes its own transition/failure vectors, not just the final test c
 Prerequisite P means the complete pending-launch gate and separately commissioned
 13.6 helpers above. B comprises a negotiated binding contract (200 WHOLE) and
 receiver validation/final-key fencing (300), each with replacement/legacy vectors.
+The receiver cut owns final state/error checks and late-error vectors and depends
+on the separately implemented durable-v1 error producer/recovery contract above;
+it cannot assume today's launch gate supplies that check.
 D includes the dedup cuts above plus separate local `session.reply` integration
 (250) and person-relay integration (250), each with generation/no-key/cache vectors;
 both ingress cuts depend on B and the shared migrated claim ledger.
