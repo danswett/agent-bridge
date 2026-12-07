@@ -23,7 +23,7 @@ public sealed class MailboxReaderTests : IDisposable
         started = time.GetUtcNow().AddHours(-1).AddTicks(1234567);
         journal = new(new byte[32], b => { lines.Add(b); if (torn) { throw new IOException("torn"); } }, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
-        reader = new(store, journal, id => blobs.GetValueOrDefault(id), i => !revoked.Contains(i.Sender.Id), () => live, logs.Add);
+        reader = new(store, journal, id => blobs.GetValueOrDefault(id), i => !revoked.Contains(i.Sender.Id), () => live, logs.Add, time);
         live.Add(new("s1", new(42, started), "account"));
         live.Add(new("s2", new(43, started), "account"));
     }
@@ -335,9 +335,6 @@ public sealed class MailboxReaderTests : IDisposable
         var good = Offer("agent", "good words"); var tampered = Offer("agent", "tampered words");
         blobs[tampered.Request] = tampered with { Body = "changed words" };
         var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
-        var account = Offer("agent", "account words", account: "other");
-        var incarnation = Offer("agent", "incarnation words", at: started.AddTicks(1));
-        var pid = Offer("agent", "pid words", pid: 41);
         var authority = Offer("agent", "revoked words", sender: "gone"); revoked.Add("gone");
         // Blob-only mutations: the journal record still names the bound process and sender.
         DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
@@ -347,7 +344,7 @@ public sealed class MailboxReaderTests : IDisposable
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text);
-        foreach (var held in (DeliveryQueueItem[])[tampered, missing, account, incarnation, pid, authority, .. blobs3])
+        foreach (var held in (DeliveryQueueItem[])[tampered, missing, authority, .. blobs3])
         {
             Assert.DoesNotContain(held.Request.ToString("D"), reply.Text);
             Assert.Contains(logs, l => l.Contains("held", StringComparison.Ordinal) && l.Contains(held.Request.ToString("D"), StringComparison.Ordinal));
@@ -355,11 +352,120 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(new[] { good.Request }, reader.InFlight("s1"));
         Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused);
         Assert.Equal(count + 3, lines.Count);
-        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 9)], States());
+        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 6)], States());
         var purged = Offer("agent", "purged words"); torn = true;
         Assert.Throws<IOException>(() => store.Commit("s1", [new(purged.Request, "dropped", "purged")]));
         Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1)); Assert.Equal("page", reader.Replay("s1", InS1, reply.Page!).Refused);
         Assert.All(logs, l => Assert.DoesNotContain("words", l));
         Assert.DoesNotContain(lines, l => Encoding.UTF8.GetString(l).Contains("words"));
+    }
+
+    [Fact]
+    public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
+    {
+        var good = Offer("agent", "good words"); var account = Offer("owner", "account words", account: "other");
+        var incarnation = Offer("system", "incarnation words", at: started.AddTicks(-1)); var pid = Offer("agent", "pid words", pid: 41);
+        var newer = Offer("agent", "newer words", at: started.AddTicks(5));
+        var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddTicks(5));
+        var reply = reader.Read("s1", InS1);
+        Assert.Contains("good words", reply.Text); Assert.DoesNotContain("newer words", reply.Text);
+        foreach (var (item, reason) in new[] { (account, "account-changed"), (incarnation, "target-ended"), (pid, "target-ended") })
+        {
+            var e = journal.Mailbox("s1").Single(x => x.Id == item.Request);
+            Assert.Equal(("dropped", reason), (e.State, e.Reason));
+            Assert.DoesNotContain(item.Request.ToString("D"), reply.Text);
+            Assert.Contains($"inbox message dropped: session=s1 seq=m{e.M} id={item.Request:D} reason={reason}", logs);
+        }
+        (string, string)? Outcome(DeliveryQueueItem i) => journal.MailboxOutcome(i.Request, "s1", i.Sender) is { } o ? (o.Outcome, o.Older) : null;
+        Assert.Equal((("accountChanged", "deliveryDropped"), ("targetEnded", "targetEnded")), (Outcome(account), Outcome(pid)));
+        var count = lines.Count;
+        reader.Read("s1", InS1);
+        Assert.Equal((count, false), (lines.Count, journal.Uncertain));
+        // A new incarnation: the old one's served page keeps its message in flight until that binding's grace ends.
+        live[0] = live[0] with { Process = new(42, started.AddTicks(1)) };
+        Assert.DoesNotContain("good words", reader.Read("s1", InS1).Text);
+        Assert.Equal([good.Request], reader.InFlight("s1"));
+        Assert.Equal(count, lines.Count);
+        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", InS1);
+        Assert.Equal(("dropped", "target-ended"), journal.Mailbox("s1").Where(e => e.Id == good.Request).Select(e => (e.State, e.Reason)).Single());
+        // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
+        Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
+    }
+
+    [Fact]
+    public void A_message_accepted_with_an_unknown_start_is_held_never_dropped_as_a_changed_binding()
+    {
+        DeliveryQueueItem[] unknown = [new(Guid.NewGuid(), "s1", "s1", new("peer", Owner: true), "unknown words", "account", new(42, null), time.GetUtcNow()),
+            new(Guid.NewGuid(), "s1", "s1", new("peer"), "unknown other words", "other", new(42, null), time.GetUtcNow())];
+        Assert.All(unknown, i => Assert.Equal(MailboxAdmission.Queued, store.Accept(i, i.Sender.Owner ? "owner" : "agent", "normal")));
+        var count = lines.Count;
+        var reply = reader.Read("s1", InS1);
+        Assert.Equal(count, lines.Count); Assert.Equal(["mailboxed", "mailboxed"], States());
+        Assert.All(unknown, i => Assert.Contains($"inbox message held: session=s1 seq=m{journal.Mailbox("s1").Single(e => e.Id == i.Request).M} id={i.Request:D}", logs));
+        Assert.DoesNotContain(logs, l => l.Contains("dropped", StringComparison.Ordinal));
+        Assert.DoesNotContain("words", reply.Text);
+    }
+
+    [Fact]
+    public void A_session_refused_while_omitted_ages_its_own_pages_without_another_session_calling()
+    {
+        live.RemoveAt(1); Offer("agent", "alone words"); var page = reader.Read("s1", InS1); var s1 = live[0];
+        live.Clear();
+        Assert.Equal("session-mismatch", reader.Read("s1", InS1).Refused);
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal("session-mismatch", reader.Replay("s1", InS1, page.Page!).Refused);
+        live.Add(s1);
+        Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+    }
+
+    [Fact]
+    public void A_brief_live_omission_keeps_a_sessions_pages_and_only_an_absence_past_the_grace_prunes_them()
+    {
+        Offer("agent", "flap words"); var page = reader.Read("s1", InS1); var s1 = live[0]; var s2 = Caller(new PeerProcess(43, started, "b"));
+        void Gone(int seconds) { live.Remove(s1); reader.Read("s2", s2); time.Advance(TimeSpan.FromSeconds(seconds)); reader.Read("s2", s2); live.Insert(0, s1); }
+        Gone(29); Assert.Same(page, reader.Replay("s1", InS1, page.Page!));
+        // Seeing the binding again ends its absence, so a second brief omission starts a new grace.
+        Gone(29); Assert.Same(page, reader.Replay("s1", InS1, page.Page!));
+        Gone(30); Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+        // Returning past the grace, with no call between, still ends the old page: its absence is aged before it is cleared.
+        page = reader.Read("s1", InS1); live.Remove(s1); reader.Read("s2", s2); time.Advance(TimeSpan.FromSeconds(31)); live.Insert(0, s1);
+        Assert.Equal("page", reader.Replay("s1", InS1, page.Page!).Refused);
+        Assert.Empty(reader.InFlight("s1"));
+    }
+
+    [Fact]
+    public void A_first_read_after_the_ttl_never_shows_the_stale_body_even_while_its_expiry_waits_and_its_sender_sees_expired()
+    {
+        var first = Offer("agent", "first words"); var stale = Offer("agent", "stale words", sender: "late"); Offer("owner", "owner words");
+        time.Advance(TimeSpan.FromMinutes(61));
+        // A TTL batch already closed in this journal millisecond defers the read's own expiry.
+        store.Commit("s1", [new(first.Request, "dropped", "ttl")]);
+        var page = reader.Read("s1", InS1);
+        Assert.Contains("owner words", page.Text); Assert.DoesNotContain("stale words", page.Text);
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        Assert.Equal(["dropped", "mailboxed", "read"], States());
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        var next = reader.Read("s1", InS1);
+        Assert.DoesNotContain("stale words", next.Text); Assert.Contains("expired from=late count=1", next.Text);
+        Assert.Equal(["dropped", "dropped", "read"], States());
+        Assert.Equal("expired", journal.MailboxOutcome(stale.Request, "s1", stale.Sender)?.Outcome);
+    }
+
+    [Fact]
+    public void Expiry_and_the_sweep_never_drop_a_message_on_a_served_uncommitted_page()
+    {
+        Offer("agent", "served words"); var page = reader.Read("s1", InS1); Offer("agent", "idle words");
+        time.Advance(TimeSpan.FromMinutes(61));
+        Assert.Equal((1, 0), (store.Sweep(), store.Expire("s1")));
+        Assert.Equal(["mailboxed", "dropped"], States());
+        Assert.Same(page, reader.Replay("s1", InS1, page.Page!));
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        Assert.Equal(["read", "dropped"], States());
+        // Once its session ends, the sweep alone ages the page out after the grace and then expires its message.
+        Offer("agent", "orphan words"); reader.Read("s1", InS1); live.Clear(); time.Advance(TimeSpan.FromMinutes(61));
+        Assert.Equal(0, store.Sweep());
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, store.Sweep());
+        Assert.Equal(["read", "dropped", "dropped"], States());
     }
 }

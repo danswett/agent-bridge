@@ -189,10 +189,10 @@ public sealed partial class DeliveryJournal
                 d is { State: "dropped", Reason: "ttl", Page: null } && r.Reason is null && r.Mailbox?.Page is not null;
         }
         // Read and dropped are terminal; parts is not, and is fixed once. Owner words never take the TTL drop,
-        // and a message mid-parts is never dropped.
+        // and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)
