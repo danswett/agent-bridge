@@ -14,19 +14,15 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (no resume for Claude/Codex handoffs, a dim suggestion read as a draft in a Claude session the
-    // host did not start, and Copilot sends the
-    // agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only the
-    // floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a (#5977).
+    // Cases main fails today (a dim suggestion read as a draft in a Claude session the host did not start, and Copilot sends
+    // the agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only
+    // the floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a
+    // (#5977); Claude/Codex handoffs with no resume of their own park typed-unconfirmed since item 3.
     static readonly (AgentKind, ComposerFault)[] Red =
     [
         (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
         (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
-        (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.ScreenChangePartway),
-        (AgentKind.Claude, ComposerFault.ForeignParagraph), (AgentKind.Claude, ComposerFault.UnreadableScreen),
         (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
-        (AgentKind.Codex, ComposerFault.EnterSwallowed), (AgentKind.Codex, ComposerFault.ScreenChangePartway),
-        (AgentKind.Codex, ComposerFault.ForeignParagraph), (AgentKind.Codex, ComposerFault.UnreadableScreen),
     ];
 
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>

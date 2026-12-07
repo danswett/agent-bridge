@@ -241,6 +241,10 @@ public sealed class DeliveryDispatchPumpTests
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
         f.Idle = true; f.Empty = true; f.Clock.Advance(TimeSpan.FromSeconds(2));
         await f.Pump.WhenIdleAsync();
+        // Audit item 3: keys went, so the lane stays parked until an empty composer read that began after the park.
+        Assert.Single(f.Sent);
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        await f.Pump.WhenIdleAsync();
         Assert.Equal(["t", "t"], f.Sent);
         Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(second, "t", new("agent"))!.State);
         Assert.DoesNotContain(first.ToString(), f.SentText[1]);
@@ -269,6 +273,8 @@ public sealed class DeliveryDispatchPumpTests
         };
         var first = f.Offer(); await f.Pump.WhenIdleAsync();
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        // Past the typed-unconfirmed park (audit item 3): only the worker proof decides what follows.
+        f.Clock.Advance(TimeSpan.FromSeconds(4));
         var offered = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
         await f.Pump.WhenIdleAsync();
         Assert.Equal(exited ? 2 : 1, f.Sent.Count);
@@ -292,6 +298,8 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)) };
         var old = f.Offer(); await f.Pump.WhenIdleAsync();
+        // Past the typed-unconfirmed park (audit item 3), so "t" may type again once the worker proof allows.
+        f.Clock.Advance(TimeSpan.FromSeconds(4)); await f.Pump.WhenIdleAsync();
         Task? proof = worker switch
         {
             "unknown" => null,
