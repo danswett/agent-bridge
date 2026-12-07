@@ -117,6 +117,23 @@ Adopt all three below, with **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**:
    registry/resolver design due 10:30 PT. Until rollout, retain current transport,
    messaging and custody protections; this is not a helper implementation or launch grant.
 
+## Build conventions
+
+Engineering conventions recorded Dec 6, 2026 (Chief S37, 14:25 PT). The Fleet register
+still controls; these restate how to build within it.
+
+- **Native first.** A new fleet or host capability is an `agent-bridge-host` verb, setting
+  or MCP tool. Add no new slipgates-fleet PowerShell: that repo is thin glue being retired
+  ([#3237](https://github.com/danswett/agent-bridge/issues/3237), [#5568](https://github.com/danswett/agent-bridge/issues/5568); owner Dec 4, 17:51 PT, [register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md#native-fleet-commands)).
+- **Carry rule.** Refresh a published head with a plain `git merge origin/main`; never rebase
+  or force-push it (register, Nov 12 22:25 PT). On shared seams keep main's side. Stop and
+  report a design conflict, or a merge that takes the PR over its size cap.
+- **Retries.** A retry never latches scheduler or shared-gate uncertainty as a result, and
+  an unchanged retry changes nothing. An admission refusal is not a journal failure
+  ([#5940](https://github.com/danswett/agent-bridge/pull/5940), [#5930](https://github.com/danswett/agent-bridge/issues/5930)).
+- **Fix packets.** A fix packet restates the exact head it fixes. Batch its fixes into one
+  push; the new head voids earlier receipts, so it needs fresh reads (AGENTS.md rule 5).
+
 ## Readiness and review evidence
 
 Use [AGENTS.md's current merge requirements](../AGENTS.md#pull-requests). Copilot

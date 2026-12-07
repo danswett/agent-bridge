@@ -154,7 +154,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
 | `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow/helper cutover remains | [4956][i4956] | not started |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
-| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | CI, smoke workflow, `quality/run.ps1` | `nuget-mirror-config` [PR 5010][p5010]; wrappers remain | [4956][i4956] | not started |
+| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1`; legacy parity tests retained | `nuget-mirror-config` [PR 5010][p5010]; `ab-ci-smoke.yml` uses the signed exact-commit tool, no source-build fallback | [4956][i4956] | smoke caller cutover; other callers remain |
 | `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | `pages.yml`, gate fixtures | QA native candidate selection; FULL lookup alone is insufficient | [4956][i4956] | not started |
 | `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | `pages-gate` evaluator [PR 5181][p5181]; caller/removal remain | [4956][i4956] | not started |
 | `quality/plan.ps1` | Project selector output into CI job outputs | CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294], script retirement remains | [4956][i4956] | not started |
@@ -296,6 +296,14 @@ Two historical workflow shell cuts are already merged: `full-red.yml`
 ([PR 5210][p5210]) and `workflow-lint.yml` ([PR 5196][p5196]).
 Their files/automation remain; their retired PowerShell invocation is the closed
 unit, not deletion of either workflow.
+
+After the pinned inventory cut, `rerun-known-flakes.yml` now builds and calls the
+native `rerun-known-flakes` command with bash, without a PowerShell wrapper.
+Its existing trigger, permissions, concurrency and workflow-token scope remain;
+build and command failures still fail the job. This is a caller-only cutover,
+not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
+fixtures still use it. The snapshot counts above and source-retirement rows
+remain open until reconciled with merged-PR evidence.
 
 ### Weekly-report caller follow-on
 
