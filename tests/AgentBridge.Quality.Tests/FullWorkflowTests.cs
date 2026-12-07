@@ -243,7 +243,7 @@ public class FullWorkflowTests
         var guard = steps.Single(s => s.Children.ContainsKey("name") && Scalar(s, "name").StartsWith("A run by hand is", StringComparison.Ordinal));
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"guard-{Guid.NewGuid():N}")).FullName;
         // A failed request exits nonzero with no output, the way gh does, so a missing `|| fail` would let an empty answer through.
-        var stub = "gh() { case \"$*\" in *git/ref/heads/main*) [ -z \"$MAIN_FAILS\" ] || return 1; echo \"$MAIN\";; *pulls*) [ -z \"$PULLS_FAIL\" ] || return 1; printf '%s\\n' $PR_HEADS;;"
+        var stub = "gh() { case \"$*\" in *git/ref/heads/main*) [ -z \"$MAIN_FAILS\" ] || return 1; echo \"$MAIN\";; *pulls*) [ -z \"$PULLS_FAIL\" ] || return 1; if [ -n \"$PR_HEADS\" ]; then printf '%s\\n' \"$PR_HEADS\"; fi;;"
             + " *ci.yml/runs*) if [ -n \"$FAST\" ]; then printf '%s\\n' \"$FAST\"; fi;; esac; }\n";
         var script = fastRun is null ? stub + Scalar(guard, "run")
             : stub + "(\n" + Scalar(guard, "run") + "\n) || exit $?\n(\n" + Scalar(steps.Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "commit"), "run") + "\n)";
@@ -310,6 +310,21 @@ public class FullWorkflowTests
         Assert.Contains($"tested={older}", proof.Output, StringComparison.Ordinal);
         Assert.Equal(0, freshGuardOnly.Code);
         Assert.All(new[] { freshCommit, atMainHead, atPrHead }, r => { Assert.NotEqual(0, r.Code); Assert.DoesNotContain("tested=", r.Output, StringComparison.Ordinal); });
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData("", true)]
+    [InlineData("\n", false)]
+    [InlineData("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\neeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", true)]
+    [InlineData("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndddddddddddddddddddddddddddddddddddddddd", false)]
+    public void A_fallback_proof_allows_no_open_pull_requests_but_refuses_malformed_or_matching_heads(string openPrHeads, bool accepted)
+    {
+        string older = new('d', 40), main = new('a', 40);
+        var proof = RunGuard("true", "refs/heads/proof", older, main, openPrHeads, fastRun: FastRun(older));
+
+        Assert.True(accepted == (proof.Code == 0), proof.Output);
+        if (accepted) Assert.Contains($"tested={older}", proof.Output, StringComparison.Ordinal);
+        else Assert.DoesNotContain("tested=", proof.Output, StringComparison.Ordinal);
     }
 
     [Fact]
