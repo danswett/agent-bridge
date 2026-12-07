@@ -128,8 +128,9 @@ internal static class PhoneApprovalEvidence
         var missing = expectedClients.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
             .Where(c => clients.Single(x => x.Client == c).AnsweredAway == 0).ToArray();
         var unattributed = ops.Count(o => o.Label is null);
+        // This answer-only projection leaves Delivered and Notices unset; push notices have no client attribution.
         return new(clients, missing, sound && unattributed == 0, [], unattributed)
-        { Passed = sound && unattributed == 0 && missing.Length == 0 };
+        { Passed = sound && unattributed == 0 && expectedClients.Count > 0 && missing.Length == 0 };
     }
 
     // The relay person answers, and whether the log is sound: an adopted, trimmed or coverage-broken log, or one whose rows fail operation

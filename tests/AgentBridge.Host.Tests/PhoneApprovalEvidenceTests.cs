@@ -109,9 +109,10 @@ public sealed class PhoneApprovalEvidenceTests
     {
         Assert.False(ByClient(AnsweredBy("phone-a", "pwa", "ios"), false, ["pwa/ios"]).Passed);
         var empty = ByClient([], true, []);
-        Assert.True(empty.Passed);
+        Assert.False(empty.Passed);
         Assert.Empty(empty.Clients);
     }
+
     [Fact]
     public void A_phone_that_never_answered_an_approval_is_missing_and_the_check_fails()
     {
