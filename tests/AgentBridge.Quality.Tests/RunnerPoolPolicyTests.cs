@@ -50,7 +50,7 @@ public sealed class RunnerPoolPolicyTests
     [InlineData("busy -eq $false", "busy -eq $true")]
     [InlineData("throw 'overlapping runner pools'", "$null")]
     [InlineData("$shards = @()", "$shards = @(1, 2, 3, 4)")]
-    [InlineData("@($pages.runners).Count -ne $pages[0].total_count", "$false")]
+    [InlineData("@($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count", "$false")]
     public void Capacity_cannot_admit_busy_overlapping_or_unreadable_inventory(string before, string after)
     {
         var yaml = Rewrite(s =>

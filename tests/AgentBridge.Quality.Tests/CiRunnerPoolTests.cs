@@ -93,6 +93,16 @@ public class CiRunnerPoolTests
     }
 
     [Theory]
+    [InlineData("push")]
+    [InlineData("pull_request")]
+    public void A_complete_empty_inventory_reports_known_zero_counts_and_no_eligible_runners(string eventName)
+    {
+        var result = RunPool(eventName, """[{"total_count":0,"runners":[]}]""");
+        Assert.Equal("[]", result.Shards);
+        Assert.Equal("Runner pool: ab-ci-main=0; ab-ci-pr=0; hosted fallback reason: no eligible runners", result.Summary);
+    }
+
+    [Theory]
     [InlineData("not json", false)]
     [InlineData("[{}]", false)]
     [InlineData("[]", true)]
