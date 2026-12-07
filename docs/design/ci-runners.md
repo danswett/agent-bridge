@@ -113,8 +113,9 @@ claimed here.
    [offline queue-window report](#offline-queue-window-report).
    Hosted-capacity attestations must independently cover the relevant wait
    intervals; runner counts or missing observations cannot stand in for them.
-   The report is offline only: collection and historical capacity evidence
-   remain follow-up work, not capabilities implied by this checklist.
+   The [read-only collector](ci-queue-collection.md) supplies paginated run/job
+   evidence and attempt provenance; historical hosted-capacity attestations
+   remain caller-supplied. Neither mode infers them or claims live qualification.
 
 7. **Record the qualification decision.** Main queue p95 must be strictly
    below two minutes, and no measured PR Windows leg may wait more than ten
@@ -127,7 +128,9 @@ claimed here.
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
    This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
-   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If all-hosted
+   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
+   crowded main, the owner explicitly decides whether to disable
+   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing
