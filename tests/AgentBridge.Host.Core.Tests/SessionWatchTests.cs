@@ -258,6 +258,25 @@ public class SessionWatchTests
         Assert.Equal((WatchRule.Missing, Boss, TimeSpan.Zero), (n.Rule, n.Owner, n.InState));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Losing_the_owner_record_while_live_requires_a_new_owned_observation_before_missing(bool alreadyMissing)
+    {
+        string? owner = Boss;
+        var w = new SessionWatch(new WatchSettings(), _ => owner, _ => false);
+        var working = S(SessionStatus.Working, T.AddHours(-1));
+        w.Evaluate([working], T.AddMinutes(-1));
+        if (alreadyMissing) Assert.Equal(WatchRule.Missing, Assert.Single(w.Evaluate([], T)).Rule);
+        owner = null;
+        Assert.Empty(w.Evaluate([working], T.AddMinutes(31)));
+        owner = Boss;
+        Assert.Empty(w.Evaluate([], T.AddMinutes(32)));
+        Assert.Empty(w.Evaluate([working], T.AddMinutes(33)));
+        var n = Assert.Single(w.Evaluate([], T.AddMinutes(34)));
+        Assert.Equal((WatchRule.Missing, Boss, TimeSpan.Zero), (n.Rule, n.Owner, n.InState));
+    }
+
     [Fact]
     public void A_session_that_ended_on_purpose_or_has_no_owner_or_has_no_end_source_is_never_missing()
     {

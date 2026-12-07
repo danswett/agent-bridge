@@ -48,7 +48,9 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
             var delivery = Track(s);
             var inState = now - s.StatusSince;
             var owner = ownerOf(s.Id);
-            if (owner is not null && ended is not null) { owned.Add(s.Id); missingSince.Remove(s.Id); }
+            missingSince.Remove(s.Id);
+            if (owner is null) owned.Remove(s.Id);
+            else if (ended is not null) owned.Add(s.Id);
             WatchRule? rule = s.Status switch
             {
                 SessionStatus.Waiting when inState >= settings.PromptAfter => WatchRule.Prompt,
