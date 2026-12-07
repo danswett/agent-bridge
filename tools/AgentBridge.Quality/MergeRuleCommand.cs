@@ -294,6 +294,7 @@ static partial class MergeRuleCommand
         public int? GraphQLRemaining { get; private set; }
         public int RestCalls { get; private set; }
         public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete, long? Whole)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, List<JsonElement>> CheckpointStatuses { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Main's job lists of COMPLETED runs, one read per run for the whole evaluation (#4604): each reliance hop walks main's history again from
@@ -464,10 +465,11 @@ static partial class MergeRuleCommand
         {
             try
             {
-                var current = RestPages(session, $"repos/{slug}/commits/{origin.BaseCommit}/statuses")
-                    .FirstOrDefault(s => s.GetProperty("context").GetString() == "merge-rule-generation"
-                        && Login(s.GetProperty("creator")) == config.StatusPoster);
-                return current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
+                if (origin.BaseCommit is null) return false;
+                var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
+                var current = history.Current;
+                return history.Count < CheckpointStatusLimit - 1
+                    && current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() == "success";
             }
             catch (Exception e) when (IsReadFailure(e))
@@ -507,14 +509,15 @@ static partial class MergeRuleCommand
             try
             {
                 if (origin.BaseCommit is null) throw new InvalidOperationException("main's commit is not fetched");
-                var current = RestPages(session, $"repos/{slug}/commits/{origin.BaseCommit}/statuses")
-                    .FirstOrDefault(s => s.GetProperty("context").GetString() == "merge-rule-generation"
-                        && Login(s.GetProperty("creator")) == config.StatusPoster);
+                var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
+                if (RetainPendingCheckpoint(history, state, "merge-rule-generation", output)) return true;
+                var current = history.Current;
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
                     && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success")) return true;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
+                RecordCheckpoint(session, origin.BaseCommit, "merge-rule-generation", state, generation);
                 return true;
             }
             catch (Exception e) when (IsReadFailure(e))

@@ -37,7 +37,7 @@ public sealed class LaunchRequestStore
     public const int Version = 1;
     public const int MaxIdLength = 64;
     public const int MaxRecords = 1024;
-    public static readonly TimeSpan Retention = TimeSpan.FromMinutes(15);
+    public static readonly TimeSpan Retention = TimeSpan.FromHours(24);
 
     // How long, and how many, used ids are remembered after their outcome expires. 30 days far
     // outlasts any caller's retry of one request, and 4096 ids (under 1 MB of file) is over
