@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"quality-arm-request: expected unique","Usage":[
+  "  quality-arm-request --draft FILE --checks FILE",
+  "      Offline SHADOW ARM REQUEST formatter for SG Quality Lead; never sends or arms.",
+  "      Draft uses the existing PascalCase receipt fields. Checks requires CurrentHead,",
+  "      ChecksHead, ChecksState, HoldState and ChecksEvidence.",
+  "      Supplied metadata is not authenticated; Quality independently rechecks and decides. Exit 1 = refused,",
+  "      2 = invalid arguments, JSON or unreadable input. No usable request on failure."
+]}

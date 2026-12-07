@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 public static class FleetListCommands
 {
     public const string Usage = "agent-bridge-host fleet list [--json] [--profile <name>]";
-    internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines);
+    internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines, FleetNameIndex<JsonElement> Names);
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null) =>
@@ -92,6 +92,7 @@ public static class FleetListCommands
     internal static async Task<Snapshot> ReadAsync(Func<string, object?, Task<JsonElement>> request)
     {
         var sessions = new List<JsonElement>();
+        var names = new FleetNameIndex<JsonElement>();
         var machines = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null, snapshot = null;
@@ -116,11 +117,13 @@ public static class FleetListCommands
                     || row.TryGetProperty("name", out var name) && name.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
                 { throw new InvalidDataException("invalid fleet session"); }
                 SessionsFindCommands.Text(row, "state");
-                sessions.Add(row.Clone());
+                var accepted = row.Clone();
+                sessions.Add(accepted);
+                if (Name(accepted) is { } label) { names.Add(label, accepted); }
             }
             if (!reply.TryGetProperty("page", out var info))
             {
-                if (index == 0) { return new(sessions, machines.Values.ToList()); }
+                if (index == 0) { return new(sessions, machines.Values.ToList(), names); }
                 throw new InvalidDataException("missing fleet page");
             }
             var current = SessionsFindCommands.Text(info, "snapshot");
@@ -132,7 +135,7 @@ public static class FleetListCommands
             if (next.ValueKind == JsonValueKind.Null)
             {
                 if (index + 1 != count || sessions.Count != rows) { throw new InvalidDataException("incomplete fleet snapshot"); }
-                return new(sessions, machines.Values.ToList());
+                return new(sessions, machines.Values.ToList(), names);
             }
             cursor = SessionsFindCommands.Text(info, "next");
             if (index + 1 >= count || !cursors.Add(cursor)) { throw new InvalidDataException("invalid fleet cursor"); }

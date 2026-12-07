@@ -20,7 +20,7 @@ public sealed class FreshInstallConfigTests : IDisposable
         Assert.True(settings.LaneDelivery);
         Assert.True(settings.RemoteEnabled);
         Assert.False(settings.AllowAllTargets);
-        Assert.False(settings.AllowAllLaunchedTargets);
+        Assert.True(settings.AllowAllLaunchedTargets);
         Assert.False(settings.ClaudeBusyQueue);
         Assert.Null(HostSettings.Load(root).Problem);
         Assert.True(LiteKill.IsOn(root));
