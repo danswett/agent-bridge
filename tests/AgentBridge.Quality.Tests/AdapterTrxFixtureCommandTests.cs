@@ -43,7 +43,7 @@ public sealed class AdapterTrxFixtureCommandTests : IDisposable
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
-        await process.WaitForExitAsync(timeout.Token);
+        await WaitForFixtureExitAsync(process, timeout.Token);
         Assert.Equal(0, process.ExitCode);
         Assert.Empty(await stdout);
         Assert.Empty(await stderr);
@@ -51,6 +51,61 @@ public sealed class AdapterTrxFixtureCommandTests : IDisposable
             "--passed", passed.ToString(), "--skipped", skipped.ToString()).Code);
         Assert.Equal(Normalize(Path.Combine(scriptDirectory, FileName)), Normalize(Path.Combine(nativeDirectory, FileName)));
         Assert.Equal(ProductTrx.Read(scriptDirectory).ToArray(), ProductTrx.Read(nativeDirectory).ToArray());
+    }
+
+    static async Task WaitForFixtureExitAsync(Process process, CancellationToken cancellationToken)
+    {
+        try { await process.WaitForExitAsync(cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (process.HasExited) { }
+            await process.WaitForExitAsync();
+            throw;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task A_timed_out_fixture_process_and_its_child_exit_before_cleanup()
+    {
+        var start = new ProcessStartInfo("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "$start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe')); " +
+            "if (-not $IsWindows) { $start.FileName = Join-Path $PSHOME 'pwsh' }; " +
+            "$start.UseShellExecute = $false; $start.CreateNoWindow = $true; " +
+            "foreach ($arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 10')) " +
+            "{ $start.ArgumentList.Add($arg) }; " +
+            "$child = [Diagnostics.Process]::Start($start); [Console]::WriteLine($child.Id); $child.WaitForExit()"])
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+        var stderr = process.StandardError.ReadToEndAsync();
+        Process? child = null;
+        try
+        {
+            var id = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(120));
+            Assert.NotNull(id);
+            child = Process.GetProcessById(int.Parse(id, System.Globalization.CultureInfo.InvariantCulture));
+            using var timeout = new CancellationTokenSource();
+            timeout.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WaitForFixtureExitAsync(process, timeout.Token));
+            Assert.True(process.HasExited, "The timed-out fixture process is still running.");
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await process.WaitForExitAsync();
+            if (child is not null)
+            {
+                await child.WaitForExitAsync();
+                child.Dispose();
+            }
+        }
+        Assert.Empty(await stderr);
     }
 
     static string Normalize(string path)
