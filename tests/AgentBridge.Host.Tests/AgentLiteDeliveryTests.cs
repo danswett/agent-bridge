@@ -2680,15 +2680,35 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(AgentKind.Claude, true, false)]
     [InlineData(AgentKind.Claude, false, true)]
     [InlineData(AgentKind.Claude, true, true)]
-    public async Task Raw_attribution_preserves_transcript_trailing_spaces_instead_of_the_display_trim(AgentKind agent, bool changed, bool blocks)
+    // #5406: Codex's legacy user_message (blocks false) and newer item_completed UserMessage (blocks true) records.
+    [InlineData(AgentKind.Codex, false, false)]
+    [InlineData(AgentKind.Codex, true, false)]
+    [InlineData(AgentKind.Codex, false, true)]
+    [InlineData(AgentKind.Codex, true, true)]
+    // padded: the recorded prompt is the armed text plus a space, which the display trim would hide.
+    [InlineData(AgentKind.Copilot, true, false, true)]
+    [InlineData(AgentKind.Claude, true, false, true)]
+    [InlineData(AgentKind.Codex, true, false, true)]
+    [InlineData(AgentKind.Codex, true, true, true)]
+    public async Task Raw_attribution_preserves_transcript_trailing_spaces_instead_of_the_display_trim(AgentKind agent, bool changed, bool blocks, bool padded = false)
     {
         using var home = new global::Fixture();
         var drivers = new SessionDrivers();
-        var events = agent == AgentKind.Copilot ? home.CopilotSession(Target, 42) : home.ClaudeTranscript(Target);
+        var events = agent switch { AgentKind.Copilot => home.CopilotSession(Target, 42), AgentKind.Codex => home.CodexTranscript(Target), _ => home.ClaudeTranscript(Target) };
         if (agent == AgentKind.Claude) { home.ClaudeRegistration(Target, 42, events); }
+        if (agent == AgentKind.Codex) { home.CodexRegistration(Target, 42, events); }
         string User(string text, int at)
         {
             if (agent == AgentKind.Copilot) { return Copilot.User(text, at); }
+            if (agent == AgentKind.Codex)
+            {
+                var said = blocks
+                    ? Codex.Event(new { type = "item_completed", item = new { type = "UserMessage", id = $"u{at}", content = text.StartsWith(' ')
+                        ? new object[] { new { type = "text", text = "" }, new { type = "text" }, new { type = "local_image", path = "a.png" }, new { type = "text", text = text[1..] } }
+                        : [new { type = "text", text }] } }, at)
+                    : Codex.Event(new { type = "user_message", message = text }, at);
+                return Codex.Event(new { type = "task_started" }, at) + "\n" + said;
+            }
             var entry = System.Text.Json.Nodes.JsonNode.Parse(Claude.User(text, at))!;
             if (blocks && text.StartsWith(' '))
                 entry["message"]!["content"] = new System.Text.Json.Nodes.JsonArray(
@@ -2701,12 +2721,14 @@ public sealed class AgentLiteDeliveryTests
         home.Processes.Run(agent, 42);
         await using var source = home.Source(drivers: drivers);
         await source.RefreshAsync();
-        var typed = " " + new string('x', 2600) + "  ";
+        var typed = padded ? new string('x', 2600) : " " + new string('x', 2600) + "  ";
         drivers.For(Target).ArmAgent(home.Time.GetUtcNow(), "sender", typed, "sender");
-        global::Fixture.Append(events, User(changed ? typed[..^1] : typed, 5));
+        global::Fixture.Append(events, User(!changed ? typed : padded ? typed + " " : typed[..^1], 5));
         await source.RefreshAsync();
         Assert.Equal(!changed, drivers.For(Target).PromptIsAgents);
         Assert.Equal(!changed, source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+        var prompt = (await source.HistoryAsync(Target, null, 20)).Turns!.Last().Prompt!;
+        Assert.Equal(!changed, prompt.From == UserMessageFrom.Agent);
     }
 
     [Theory]

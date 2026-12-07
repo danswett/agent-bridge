@@ -107,10 +107,10 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                         S.Prompt(Json.Time(e, "timestamp"));
                         break;
                     case "user_message" when Text.NonBlank(Json.Str(payload, "message")) is { } said:
-                        Skimmed(said, Json.Time(e, "timestamp"));
+                        Skimmed(said, Json.Time(e, "timestamp"), Json.Str(payload, "message"));
                         break;
                     case "item_completed" when Json.Obj(payload, "item") is { } item && Json.Str(item, "type") == "UserMessage" && ContentText(item) is { } said:
-                        Skimmed(said, Json.Time(e, "timestamp"));
+                        Skimmed(said, Json.Time(e, "timestamp"), RawContentText(item));
                         break;
                     case "item_completed" when Json.Obj(payload, "item") is { } item && Json.Str(item, "type") == "CollabAgentToolCall":
                         Collab(item, Json.Time(e, "timestamp"));
@@ -186,7 +186,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                 S.Activity(at);
                 break;
             case "user_message" when Text.NonBlank(Json.Str(p, "message")) is { } text:
-                UserMessage(text, at, reply);
+                UserMessage(text, at, reply, Json.Str(p, "message"));
                 break;
             case "agent_message" when Text.NonBlank(Json.Str(p, "message")) is { } text:
                 Replied(text);
@@ -245,7 +245,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
         switch (Json.Str(item, "type"))
         {
             case "UserMessage" when ContentText(item) is { } text:
-                UserMessage(text, at, reply);
+                UserMessage(text, at, reply, RawContentText(item));
                 break;
             case "AgentMessage" when ContentText(item) is { } text:
                 Replied(text, reply);
@@ -453,9 +453,10 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
     // agent's.
     static string? Key(DateTimeOffset? at) => at?.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    void Skimmed(string text, DateTimeOffset? at)
+    // raw: the prompt exactly as recorded, for Lite's exact attribution; text is trimmed for display.
+    void Skimmed(string text, DateTimeOffset? at, string? raw)
     {
-        S.UserSaid(text);
+        S.UserSaid(text, raw);
         S.FirstUserMessage ??= text;
         S.UserMessageKey = Key(at);
         TurnStarts();
@@ -514,10 +515,10 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
         _ => null,
     };
 
-    void UserMessage(string text, DateTimeOffset? at, CodexReplyKey reply)
+    void UserMessage(string text, DateTimeOffset? at, CodexReplyKey reply, string? raw)
     {
         // task_started counted the turn; a user message only says what it is.
-        Skimmed(text, at);
+        Skimmed(text, at, raw);
         _replyIds.Reset(!reply.Ambiguous, reply.Turn);
         S.Pending.Clear();
         S.SetStatus(SessionStatus.Working);
@@ -573,6 +574,18 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
             sb.Append(text);
         }
         return Text.NonBlank(sb.ToString());
+    }
+
+    // A UserMessage's prompt exactly as recorded, for Lite's exact attribution (#5406): every text
+    // ContentText reads, empty ones included and untrimmed, joined by a space as CodexPrompts reads
+    // the typed line. Display trimming once let a prompt with extra edge spaces pass as the sent one.
+    internal static string? RawContentText(JsonElement item)
+    {
+        if (Json.Arr(item, "content") is not { } content) { return Json.Str(item, "text"); }
+        var parts = content.EnumerateArray()
+            .Select(c => c.ValueKind == JsonValueKind.String ? Json.Text(c) : Json.Str(c, "text"))
+            .Where(t => t is not null);
+        return string.Join(' ', parts);
     }
 
     internal static string? OutputText(JsonElement p)
