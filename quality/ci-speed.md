@@ -29,11 +29,17 @@ day grouping. Cancelled/skipped and unfinished runs are counted apart. Missing o
 unfinished gate measurements remain null, never zero.
 
 `--format summary` prints the script-compatible single-line summary instead of
-JSON. Optional `--csv runs.csv` and `--days-csv days.csv` write the script's run
-and Pacific-day CSV columns, with quoted fields and UTF-8 without a BOM; empty
-populations produce empty files. CSV destinations must differ from both snapshots
-and each other. Invalid input is refused before writing CSV files. Output failures
-are errors, not a successful report.
+JSON; like the script, its overall red percent formats the raw ratio while daily
+and JSON percents are rounded. Numbers always use invariant-culture decimals,
+matching the script under en-US culture. Optional `--csv runs.csv` and
+`--days-csv days.csv` write the script's run and Pacific-day CSV columns, with
+quoted fields (null cells bare, as `Export-Csv` writes them) and UTF-8 without a
+BOM; empty populations produce empty files. Unlike the script, which
+overwrites, each CSV destination must not already exist: an existing file, link
+or alias (including a snapshot or the other CSV) is refused, never overwritten.
+Invalid input is refused before writing CSV files. A refused or failed write is an
+error with no report printed, though a runs CSV written before a failed days CSV
+remains.
 
 The pinned offline fixture in `CiSpeedCommandTests` compares the summary and both
 CSV files directly against the unchanged `quality/ci-speed.ps1`. JSON remains the

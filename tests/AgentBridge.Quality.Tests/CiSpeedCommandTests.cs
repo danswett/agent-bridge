@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -73,38 +74,61 @@ public sealed class CiSpeedCommandTests
     }
 
     [Theory, Trait("Category", "Process")]
-    [InlineData("^(product|quality-gate)( \\(|$)", 100, false)]
-    [InlineData("^absent$", 1, false)]
-    [InlineData("^(product|quality-gate)( \\(|$)", 100, true)]
-    [InlineData("^product", 100, true)]
-    public async Task Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, bool fullFixture)
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, "pinned")]
+    [InlineData("^absent$", 1, "pinned")]
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, "full")]
+    [InlineData("^product", 100, "full")]
+    [InlineData("^product", 100, "midpoint")]
+    public async Task Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, string fixture)
     {
         var folder = Fixture.ScratchFolder();
         try
         {
             var runs = Path.Combine(folder, "runs.json");
             var jobs = Path.Combine(folder, "jobs.json");
-            File.WriteAllText(runs, fullFixture ? JsonSerializer.Serialize(new
+            // One red in sixteen is 6.25%: the script prints the raw overall ratio (6.3%) but rounded days (6.2%).
+            var midpoint = Enumerable.Range(1, 16).ToArray();
+            if (fixture == "midpoint")
             {
-                workflow_runs = CiSpeedTests.Runs.Select(r => new
+                File.WriteAllText(runs, JsonSerializer.Serialize(new
                 {
-                    id = r.Id,
-                    status = r.Status,
-                    conclusion = r.Conclusion,
-                    created_at = r.Created,
-                    run_started_at = r.Started,
-                    updated_at = r.Updated,
-                    run_attempt = r.Attempt
-                })
-            }) : Runs);
-            File.WriteAllText(jobs, fullFixture ? JsonSerializer.Serialize(CiSpeedTests.Jobs.ToDictionary(
-                p => p.Key.ToString(), p => p.Value.Select(j => new
+                    workflow_runs = midpoint.Select(i => new
+                    {
+                        id = i,
+                        status = "completed",
+                        conclusion = i == 1 ? "failure" : "success",
+                        created_at = $"2026-11-24T20:{i:00}:00Z",
+                        run_started_at = $"2026-11-24T20:{i:00}:00Z",
+                        updated_at = $"2026-11-24T20:{i:00}:00Z"
+                    })
+                }));
+                File.WriteAllText(jobs, JsonSerializer.Serialize(midpoint.ToDictionary(i => i.ToString(), _ => Array.Empty<object>())));
+            }
+            else
+            {
+                var full = fixture == "full";
+                File.WriteAllText(runs, full ? JsonSerializer.Serialize(new
                 {
-                    name = j.Name,
-                    created_at = j.Created,
-                    started_at = j.Started,
-                    completed_at = j.Completed
-                }))) : Jobs);
+                    workflow_runs = CiSpeedTests.Runs.Select(r => new
+                    {
+                        id = r.Id,
+                        status = r.Status,
+                        conclusion = r.Conclusion,
+                        created_at = r.Created,
+                        run_started_at = r.Started,
+                        updated_at = r.Updated,
+                        run_attempt = r.Attempt
+                    })
+                }) : Runs);
+                File.WriteAllText(jobs, full ? JsonSerializer.Serialize(CiSpeedTests.Jobs.ToDictionary(
+                    p => p.Key.ToString(), p => p.Value.Select(j => new
+                    {
+                        name = j.Name,
+                        created_at = j.Created,
+                        started_at = j.Started,
+                        completed_at = j.Completed
+                    }))) : Jobs);
+            }
             var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "ci-speed.ps1");
             var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script,
                 "-RunsFile", runs, "-JobsFile", jobs, "-GatePattern", pattern,
@@ -115,7 +139,14 @@ public sealed class CiSpeedCommandTests
             var legacy = process.StandardOutput.ReadToEndAsync();
             var error = process.StandardError.ReadToEndAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            await process.WaitForExitAsync(timeout.Token);
+            try { await process.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync();
+                throw;
+            }
             Assert.True(process.ExitCode == 0, await error);
             using var output = new StringWriter();
             Assert.Equal(0, Program.Run(["ci-speed", "--runs-file", runs, "--jobs-file", jobs,
@@ -142,7 +173,7 @@ public sealed class CiSpeedCommandTests
             Assert.Equal("\"run_id\",\"created_at\",\"day\",\"conclusion\",\"attempt\",\"gate_jobs\",\"gate_names\","
                 + "\"gate_from_created_min\",\"gate_from_started_min\",\"full_min\",\"queue_min\"", lines[0]);
             Assert.Equal("\"1\",\"2026-11-24T07:59:00Z\",\"2026-11-23\",\"failure\",\"2\",\"1\","
-                + "\"product \"\"quoted\"\", name\",\"\",\"\",\"28\",\"\"", lines[1]);
+                + "\"product \"\"quoted\"\", name\",,,\"28\",", lines[1]);
         });
 
     [Theory]
@@ -159,6 +190,40 @@ public sealed class CiSpeedCommandTests
             Assert.Equal(Jobs, File.ReadAllText(j));
             Assert.Equal("", output.ToString());
         });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Linked_or_existing_CSV_destinations_are_refused_not_overwritten(bool linkSnapshot)
+        => WithFiles(Runs, Jobs, (r, j) =>
+        {
+            var folder = Path.GetDirectoryName(r)!;
+            var first = Path.Combine(folder, "a.csv");
+            var second = Path.Combine(folder, "b.csv");
+            if (linkSnapshot) first = r;
+            else File.WriteAllText(first, "retained");
+            HardLink(first, second);
+            var original = File.ReadAllText(first);
+            using var output = new StringWriter();
+            var error = Assert.Throws<IOException>(() => Program.Run(["ci-speed", "--runs-file", r, "--jobs-file", j,
+                "--format", "summary", .. linkSnapshot ? new[] { "--csv", second } : ["--csv", first, "--days-csv", second]], output));
+            Assert.StartsWith("Cannot write CI-speed CSV", error.Message);
+            Assert.Equal(original, File.ReadAllText(first));
+            Assert.Equal(original, File.ReadAllText(second));
+            Assert.Equal("", output.ToString());
+        });
+
+    static void HardLink(string target, string link)
+    {
+        if (!(OperatingSystem.IsWindows() ? CreateHardLinkW(link, target, 0) : HardLinkUnix(target, link) == 0))
+            throw new IOException($"Cannot create hard link '{link}': {Marshal.GetLastPInvokeError()}");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLinkW(string link, string target, nint security);
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    static extern int HardLinkUnix(string target, string link);
 
     [Fact]
     public void Invalid_evidence_leaves_requested_CSV_files_untouched()
