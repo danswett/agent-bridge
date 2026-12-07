@@ -57,9 +57,50 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
+    // #5979 F4: owed mail waiting out its re-ring backoff is not pending work, so a wake then does not refresh the console;
+    // the pump's WakeAt timer returns when it is due.
     internal bool HasPending(string session)
     {
-        lock (sync) { return Head(session) is not null; }
+        lock (sync)
+        {
+            return Head(session) is not null || parked.ContainsKey(session) ||
+                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null;
+        }
+    }
+
+    internal DateTimeOffset? WakeAt(string session) => Mailbox?.WakeAt(session);
+
+    // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
+    // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
+    readonly Dictionary<string, (string Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
+    QueueDeferral? RingParked(string session)
+    {
+        if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
+        if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
+        var now = time.GetUtcNow();
+        // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
+        ringParked[session] = (ring, new("doorbell-parked", now, now, 0, false) { LaneError = "composer-unverified" });
+        return ringParked[session].Deferral;
+    }
+
+    // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
+    // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
+    DoorbellTarget? RingReady(string session, MailboxDelivery mail, bool admitted)
+    {
+        lock (sync)
+        {
+            using var snapshot = BeginFence?.Invoke();
+            // #5968 F2: a failed revoked-mail drop inside Authorized latches the scheduler and the shared gate, as a ring's would.
+            try
+            {
+                if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null || parked.ContainsKey(session) ||
+                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
+                    screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
+                dispatching.Add(session);
+                return target;
+            }
+            finally { LatchJournalUncertainty(); }
+        }
     }
 
     // True once a journal write failed or a handoff is unconfirmed: nothing more is admitted or dispatched.
