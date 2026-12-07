@@ -75,12 +75,12 @@ internal static partial class LaunchExitDiagnostics
             }
         }
         Find(PrivateKey); Find(OrphanPrivateKeyEnd); Find(UrlCredentials(), "info");
-        ranges.AddRange(privateOutput.Values.SelectMany(value => Regex.Matches(output, Wrapped(value), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        ranges.AddRange(privateOutput.Values.SelectMany(value => Regex.Matches(output, Wrapped(value), Ignore))
             .Where(m => m.Length > 0).Select(m => (m.Index, m.Index + m.Length)));
         Find(SensitiveRows);
         output = RedactUnion(output, ranges);
         foreach (var value in privateOutput.Words.Where(word => word.Length >= 3).OrderByDescending(value => value.Length))
-        { output = Regex.Replace(output, Wrapped(value), "[redacted]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
+        { output = Regex.Replace(output, Wrapped(value), "[redacted]", Ignore); }
         output = Words.Replace(output, m => privateOutput.Words.Concat(privateOutput.Values).Any(word =>
             word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
         output = output.Replace("\u2028", "", StringComparison.Ordinal).Replace('\u2029', '\n');
@@ -107,23 +107,24 @@ internal static partial class LaunchExitDiagnostics
         return builder.Append(text, at, text.Length - at).ToString();
     }
 
+    const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant);
     // A control character in a value (a decoded \n or \t) is a row break, expanded blanks or nothing on the console.
     static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => c == ' ' || char.IsControl(c) ? @"[ \t\n\u2028\u2029]*" : Regex.Escape(c.ToString())));
     static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----");
     static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
     static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyEnd);
-    // Dots split a JWT into runs too short for the 48-character detector, so it has its own shape
-    // (FeedbackRedactor's eyJ header with 8/8/4-character segments). Like that detector it follows
-    // only soft wraps: a JWT has no spaces, so it always fills the rows it wraps across, and
+    // Dots split a JWT into runs too short for the 48-character detector, so it has its own shape: an
+    // eyJ header, then two segments of at least 3 (e30 is an empty payload). Like that detector it
+    // follows only soft wraps: a JWT has no spaces, so it always fills the rows it wraps across, and
     // allowing hard row ends let the last segment swallow the next line.
-    static readonly string Jwt = string.Join(@"\u2028*", "eyJ".ToCharArray()) + string.Join(@"\u2028*\.", new[] { 8, 8, 4 }.Select(n => @"(?:\u2028*[A-Za-z0-9_-]){" + n + ",}"));
+    const string Jwt = @"e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:\u2028*\.(?:\u2028*[A-Za-z0-9_-]){3,}){2}";
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|access.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
         .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + "|" + Jwt + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        Ignore);
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
-        RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        RegexOptions.Multiline | Ignore);
     [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n\u2028\u2029]*[a-z0-9+.-]){0,31}[\r\n\u2028\u2029]*:[\r\n\u2028\u2029]*/[\r\n\u2028\u2029]*/)(?<info>(?:[^\s/?#]|[\r\n\u2028\u2029])*)@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]

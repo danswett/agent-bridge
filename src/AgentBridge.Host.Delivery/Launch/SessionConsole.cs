@@ -9,8 +9,14 @@ namespace AgentBridge.Host.Delivery.Launch;
 [SupportedOSPlatform("windows")]
 internal static class SessionConsole
 {
-    internal sealed record Client(string Application, string CommandLine, bool Hidden, bool CaptureExit = false);
+    internal sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps, bool CaptureExit = false);
     internal static readonly ConsoleCancelEventHandler KeepAlive = (_, e) => e.Cancel = true;
+
+    internal static void WaitForSession(Func<uint> activeProcesses, Action pause)
+    {
+        while (activeProcesses() != 0) { pause(); }
+    }
+
     public static NamedPipeServerStream Server(out string name)
     {
         name = "AgentBridge.SessionConsole." + Guid.NewGuid().ToString("N");
@@ -29,7 +35,7 @@ internal static class SessionConsole
         Started started;
         try
         {
-            await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden, captureExit)).AsMemory(), deadline.Token);
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden, plan.Caps, captureExit)).AsMemory(), deadline.Token);
             var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
             started = JsonSerializer.Deserialize<Started>(reply) ?? throw new IOException("The session console returned no client identity.");
             if (started.ProcessId <= 0 || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }
@@ -40,14 +46,15 @@ internal static class SessionConsole
         return started;
     }
 
-    public static int Run(string name, Func<Client, Started> start, Action? registered = null, Func<string, PipeOptions, NamedPipeClientStream>? connect = null,
+    public static int Run(string name, Func<Client, Started> start, Action? registered = null, Func<string, PipeOptions, Stream>? connect = null,
         Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics = null, TimeProvider? time = null)
     {
-        try { RunAsync(name, start, registered, connect, diagnostics, time).GetAwaiter().GetResult(); return 0; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException or JsonException or Win32Exception)
+        var ready = false;
+        try { RunAsync(name, start, () => { registered?.Invoke(); ready = true; }, connect, diagnostics, time).GetAwaiter().GetResult(); return 0; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException or JsonException or Win32Exception || ready && e is ObjectDisposedException)
         {
-            Console.Error.WriteLine($"session console startup failed: {e.GetType().Name}");
-            return 1;
+            Console.Error.WriteLine($"session console {(ready ? "diagnostics" : "startup")} failed: {e.GetType().Name}");
+            return ready ? 0 : 1;
         }
     }
 
@@ -66,13 +73,13 @@ internal static class SessionConsole
 
     sealed record Exit(int? Code, string Output);
 
-    static async Task RunAsync(string name, Func<Client, Started> start, Action? registered, Func<string, PipeOptions, NamedPipeClientStream>? connect,
+    static async Task RunAsync(string name, Func<Client, Started> start, Action? registered, Func<string, PipeOptions, Stream>? connect,
         Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics, TimeProvider? time)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var options = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
         using var pipe = connect is null ? new NamedPipeClientStream(".", name, PipeDirection.InOut, options) : connect(name, options);
-        await pipe.ConnectAsync(deadline.Token);
+        if (pipe is NamedPipeClientStream native) { await native.ConnectAsync(deadline.Token); }
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe) { AutoFlush = true };
         var request = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console received no client command.");
@@ -84,23 +91,25 @@ internal static class SessionConsole
         if (client.CaptureExit && diagnostics is not null)
         {
             using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(20), time ?? TimeProvider.System);
-            var capture = diagnostics(stopped.Token);
-            var closed = reader.ReadLineAsync(stopped.Token).AsTask();
-            if (await Task.WhenAny(capture, closed) == closed || stopped.IsCancellationRequested)
+            try
             {
+                var capture = diagnostics(stopped.Token);
+                var closed = reader.ReadLineAsync(stopped.Token).AsTask();
+                if (await Task.WhenAny(capture, closed) == closed || stopped.IsCancellationRequested)
+                {
+                    await stopped.CancelAsync();
+                    try { await capture; } catch (OperationCanceledException) { }
+                    return;
+                }
+                (int? Code, string Output) exit;
+                try { exit = await capture; }
+                catch (Exception e) when (e is Win32Exception or InvalidOperationException or ArgumentException)
+                { exit = (null, $"console diagnostics unavailable ({e.GetType().Name})"); }
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new Exit(exit.Code, exit.Output)));
                 await stopped.CancelAsync();
-                try { await capture; } catch (OperationCanceledException) { }
-                // Expiry or host disconnect ends observation, never the already-started child.
-                try { writer.Dispose(); } catch (IOException) { }
-                return;
+                try { await closed; } catch (OperationCanceledException) { }
             }
-            (int? Code, string Output) exit;
-            try { exit = await capture; }
-            catch (Exception e) when (e is Win32Exception or InvalidOperationException or ArgumentException)
-            { exit = (null, $"console diagnostics unavailable ({e.GetType().Name})"); }
-            await writer.WriteLineAsync(JsonSerializer.Serialize(new Exit(exit.Code, exit.Output)));
-            await stopped.CancelAsync();
-            try { await closed; } catch (OperationCanceledException) { }
+            finally { await stopped.CancelAsync(); }
         }
     }
 }

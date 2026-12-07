@@ -11,6 +11,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 // what) the host's own environment the agent inherits. A null value removes a variable.
 public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null, bool CaptureExit = false);
 
+internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
+
 internal static class ConsoleStartup
 {
     public const int UseShowWindow = 0x1;
@@ -37,16 +39,23 @@ internal static class ConsoleStartup
             .Select(row => row.Length > 0 && row.Length >= columns - 1 ? row + "\u2028" : row + (row.Length == 0 ? "\u2029\u2029" : "\u2029")));
     }
 
-    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
-    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
+    internal static T Runtime<T>(Func<T> prepare)
+    {
+        try { return prepare(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        { throw new SessionConsoleUnavailableException(e); }
+    }
+
+    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null, Func<string>? runtime = null)
     {
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe");
+        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
-        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden) : null;
+        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
 }
 
@@ -96,7 +105,7 @@ public interface IAgentStarter
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
 {
     readonly System.Collections.Concurrent.ConcurrentDictionary<Started, (System.IO.Pipes.NamedPipeServerStream Pipe, Task<(int?, string)> Exit)> captures = new();
     public async Task<(int? Code, string Output)> ExitAsync(Started started)
@@ -122,18 +131,19 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem)?.Console.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem, caps)?.Console.CommandLine;
 
     public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
+        using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         var pipe = SessionConsole.Server(out var name);
         var retained = false;
         nint environment = 0;
         try
         {
-            var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+            var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
             var line = plan.Console;
             var shape = ConsoleStartup.For(hidden);
             var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -161,19 +171,26 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
     public static int RunConsoleClient(string pipe)
     {
         Console.CancelKeyPress += SessionConsole.KeepAlive;
+        SessionJob? job = null;
         ProcessInformation child = default;
         var resumed = false;
         try
         {
-            return SessionConsole.Run(pipe, client =>
+            var result = SessionConsole.Run(pipe, client =>
             {
                 var shape = ConsoleStartup.For(client.Hidden);
                 var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
                 ShowWindow(GetConsoleWindow(), shape.Show);
                 SizeConsole();
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (!CreateProcessW(client.Application, new StringBuilder(client.CommandLine), 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child))
-                { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (client.Caps is not null) { job = new SessionJob(client.Caps); }
+                var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
+                extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
+                var command = new StringBuilder(client.CommandLine);
+                var created = job is null
+                    ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
+                    : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
+                if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return Finish(child);
             }, () =>
             {
@@ -190,7 +207,10 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
                 if (!GetExitCodeProcess(child.Process, out var code)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return ((int?)unchecked((int)code), ReadExitOutput());
             });
+            if (result == 0 && job is not null) { SessionConsole.WaitForSession(job.ActiveProcesses, () => Thread.Sleep(250)); }
+            return result;
         }
+        catch (Win32Exception) { Console.Error.WriteLine("session console could not wait for its job"); return 1; }
         finally
         {
             if (child.Process != 0)
@@ -198,6 +218,8 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
                 if (!resumed) { TerminateProcess(child.Process, 1); }
                 CloseHandle(child.Thread); CloseHandle(child.Process);
             }
+            job?.Dispose();
+            Console.CancelKeyPress -= SessionConsole.KeepAlive;
         }
     }
 
@@ -382,6 +404,13 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         public nint Process, Thread;
         public int ProcessId, ThreadId;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct StartupInfoEx { public StartupInfo Startup; public nint Attributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
+        uint flags, nint environment, string? currentDirectory, ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
 
     [StructLayout(LayoutKind.Sequential)]
     struct Coord { public short X, Y; }

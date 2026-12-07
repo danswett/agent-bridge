@@ -28,7 +28,8 @@ namespace AgentBridge.Injector;
 // "~<row>" shows none of the given parts (split at '·' and at runs of two or more spaces,
 // trimmed), "+<row>" contains one of the given texts, "-<row>" contains none of them, "_<row>"
 // is blank (ASCII spaces at most) and so is every row below it, "^<row>" starts, leading
-// spaces aside, with none of them. With --screen nothing is typed at all: it says "row <base64>" for each row
+// spaces aside, with none of them; "!<row>" contains none ignoring case. With --screen
+// nothing is typed at all: it says "row <base64>" for each row
 // of the visible window, top to bottom, then "ok". With --widen nothing is typed either: only
 // while <pid> is still the process created at <created> (a FILETIME), held open throughout,
 // else "fail process <code>", the console's screen buffer is made at least <columns> wide
@@ -108,7 +109,7 @@ internal static unsafe partial class Program
                 for (var k = 5; k < parts.Length; k += 2)
                 {
                     var value = Encoding.UTF8.GetString(Convert.FromBase64String(parts[k + 1]));
-                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
+                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
                     else { expect.Add((int.Parse(parts[k], NumberStyles.None, CultureInfo.InvariantCulture), value)); }
                 }
                 sends.Add(new KeySend(text, submit,
@@ -532,6 +533,7 @@ internal static unsafe partial class Program
         '~' => !Parts(rows[row]).Any(values.Contains),
         '+' => values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
         '-' => !values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
+        '!' => !values.Any(v => rows[row].Contains(v, StringComparison.OrdinalIgnoreCase)),
         _ => !values.Any(v => rows[row].TrimStart(' ').StartsWith(v, StringComparison.Ordinal)),
     };
 

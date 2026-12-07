@@ -21,6 +21,9 @@ public interface ISessionLauncher
     Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default);
 
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default);
+    // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
+    Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAsync(request, peer, cancellationToken);
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) =>
@@ -36,6 +39,7 @@ public interface ISessionLauncher
     bool IsAgentLaunched(string session, SessionProcess? process) => IsFleetWorker(session, process);
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool WasFleetLaunched(string session) => false;
+    bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
@@ -148,8 +152,8 @@ public sealed class LaunchServiceOptions
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
-    // Test-only: observes the whole follower task, including its cleanup.
-    internal Action<Task>? FollowingStarted { get; init; }
+    // Test-only: observes the follower and its decision before LaunchAsync's continuation.
+    internal Action<Task, Task<LaunchResult>>? FollowingStarted { get; init; }
 
     // Folders no session is launched in (Folders.IsSystemDirectory). Temp is one, which is
     // where tests keep their workspaces, so they replace it.
@@ -289,10 +293,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))
-        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile }); }
+        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
     }
     void PublishStatus(string principal, Guid request, string outcome, LaunchResult? result = null) =>
-        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile });
+        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
 
     public IReadOnlyList<Started> LaunchedProcesses()
     {
@@ -834,18 +838,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     _ => "the launch could not be completed; check details at the machine",
                 },
             Launched = result.Launched is { } launched ? launched with
-                { Cwd = null, Resume = null, Transfer = null, Profile = null } : null,
+                { Cwd = null, Resume = null, Transfer = null, Profile = null, McpProfiles = null } : null,
         };
     }
 
     public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
         LaunchOnceAsync(request, peer, null);
+    public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        LaunchOnceAsync(request, peer, null, dispatch: dispatch);
     public Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) => LaunchOnceAsync(request, principal, prepare, fleet: true);
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool IsAgentLaunched(string session, SessionProcess? process) => provenance.IsAgentLaunched(session, process);
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
+    public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
@@ -1033,7 +1040,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                 }
                 return await StartAsync(plan, claim, key, peer, handed, fetched, ct, restoring,
-                    fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null, prepare: prepare, fleet: fleet, dispatch: dispatch);
+                    fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null, prepare: prepare, fleet: fleet, dispatch: dispatch, mcpProfiles: request.McpProfiles);
             }
             finally
             {
@@ -1045,6 +1052,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return Refused(Withdrawn);
+        }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"launch {Short(key)}: {e.Message}");
+            return Refused("the session console runtime is unavailable; repair the host installation before retrying");
         }
         catch (Exception e)
         {
@@ -1216,7 +1228,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     async Task<LaunchResult> StartAsync(Plan plan, Claim? claim, Guid key, string principal, StrongBox<bool> handed, FetchedBundle? fetched, CancellationToken ct = default, bool restoring = false, string? agentPrincipal = null,
-        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null)
+        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, IReadOnlyList<string>? mcpProfiles = null)
     {
         Pending follow = null!;
         Pending? preparing = null;
@@ -1227,6 +1239,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
+            var isolatedAgency = plan.Launcher.Id == "agency" && (agentPrincipal is not null || plan.Resume is { } resumed && provenance.AgentOriginKept(resumed.Id));
+            if (mcpProfiles is not null && !isolatedAgency) { return Refused("mcpProfiles requires an Agency fleet launch; nothing was started"); }
+            IReadOnlyList<string>? appliedProfiles = null;
             // Checked again: agent-ha-bridge may have started while this one waited its turn.
             if (probe.Active() is { } active) { return Refused(active); }
             if (BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
@@ -1330,15 +1345,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (token is not null) { (reservation, reserved) = (token, worktree); }
             }
 
-            if (plan.Launcher.Id == "agency" && (agentPrincipal is not null || plan.Resume is { } resumed && provenance.AgentOriginKept(resumed.Id)))
+            if (isolatedAgency)
             {
-                if (await WorkerMcp.AgencyRefusalAsync(agency, plan.Executable, directory, extras, ct) is { } why) { return Refused(why); }
+                var tasks = mcpProfiles ?? [];
+                if (await WorkerMcp.AgencyRefusalAsync(agency, plan.Executable, directory, extras, tasks, ct) is { } why) { return Refused(why); }
+                appliedProfiles = [WorkerMcp.AgencyProfile, .. tasks];
                 plan = plan with
                 {
                     Profile = WorkerMcp.AgencyProfile,
-                    Prompt = restoring || plan.Prompt.Length == 0 ? plan.Prompt : $"Applied Agency profile: {WorkerMcp.AgencyProfile}; {plan.Prompt}"
+                    Prompt = restoring || plan.Prompt.Length == 0 ? plan.Prompt : $"Applied Agency profile: {string.Join(", ", appliedProfiles)}; {plan.Prompt}"
                 };
-                extras = [.. extras, .. WorkerMcp.AgencyArguments];
+                extras = [.. extras, .. WorkerMcp.AgencyArguments, .. tasks.SelectMany(p => new[] { "--profile-only", p })];
             }
             var prompt = plan.Prompt;
             if (claim is not null)
@@ -1403,6 +1420,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Cwd = directory,
                 Worktree = plan.Isolated is not null ? true : null,
                 Profile = plan.Profile.Length > 0 ? plan.Profile : null,
+                McpProfiles = mcpProfiles is null ? null : appliedProfiles,
                 Model = plan.Model.Length > 0 ? plan.Model : null,
                 Effort = plan.Effort.Length > 0 ? plan.Effort : null,
                 Context = plan.Context.Length > 0 ? plan.Context : null,
@@ -1486,6 +1504,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
+                if (e is SessionConsoleUnavailableException) { throw; }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
@@ -1522,8 +1541,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
 
         var following = Task.Run(() => FollowAsync(follow));
-        options.FollowingStarted?.Invoke(following);
-        var waited = await Task.WhenAny(follow.Decided.Task, Task.Delay(options.RegistrationWait, options.Time));
+        var registrationWait = Task.Delay(options.RegistrationWait, options.Time);
+        options.FollowingStarted?.Invoke(following, follow.Decided.Task);
+        var waited = await Task.WhenAny(follow.Decided.Task, registrationWait);
         if (waited == follow.Decided.Task) { return await follow.Decided.Task; }
         // A session that registered but whose window is not yet seen ready (Copilot) did appear;
         // it is the window that is not known.
