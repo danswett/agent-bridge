@@ -257,7 +257,9 @@ public sealed partial class ReplyService : ISessionReplier
     sealed class KeyTrack
     {
         public bool MayHaveBeenSent;
-        public Action Watch(Action? keysGoing) => () => { MayHaveBeenSent = true; keysGoing?.Invoke(); };
+        // Only the reply's own keys can carry attachment paths; a composer clear never does.
+        public bool ReplyMayHaveBeenSent;
+        public Action Watch(Action? keysGoing) => () => { MayHaveBeenSent = ReplyMayHaveBeenSent = true; keysGoing?.Invoke(); };
     }
 
     async Task<ReplyResult> DeliverAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline)
@@ -306,11 +308,16 @@ public sealed partial class ReplyService : ISessionReplier
                     if (problem is not null) { return Refused(problem); }
                 }
                 // The injector proved nothing typed: taken before any fallible log, keeping a cleared composer's evidence.
-                void NothingTyped() => track.MayHaveBeenSent = cleared is not null;
+                void NothingTyped()
+                {
+                    track.ReplyMayHaveBeenSent = false;
+                    track.MayHaveBeenSent = cleared is not null;
+                }
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
                     : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped);
+                track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
                 typed = outcome.Typed!;
@@ -328,7 +335,7 @@ public sealed partial class ReplyService : ISessionReplier
                 // copies go, and the attachments stay for another try.
                 if (claim is not null)
                 {
-                    if (track.MayHaveBeenSent) { attachments!.Consume(claim); }
+                    if (track.ReplyMayHaveBeenSent) { attachments!.Consume(claim); }
                     else { attachments!.Release(claim); }
                 }
                 gate.Release(session.Id, key);

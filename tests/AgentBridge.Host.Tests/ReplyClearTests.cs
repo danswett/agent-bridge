@@ -7,6 +7,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -802,6 +803,34 @@ public sealed class ReplyClearTests
         Assert.Equal(0, h.Replies);
     }
 
+    // Clearing a draft may have typed keys, but not the reply's attachment paths: only possible reply typing consumes an upload.
+    [Theory]
+    [InlineData("stuck")]
+    [InlineData("throws")]
+    [InlineData("refused")]
+    public async Task A_cleared_composer_whose_reply_never_typed_keeps_the_upload_for_another_try(string failure)
+    {
+        await using var h = await Harness.Create();
+        h.Stuck = failure == "stuck";
+        h.BeforeKeys = () =>
+        {
+            if (failure == "throws" && h.Attempts == 1) throw new IOException("fixture clear injector failed");
+            if (failure == "refused" && h.Attempts == 2) h.Draft = "late draft";
+        };
+        const string Peer = "phone-device";
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        var start = new AttachmentStart { Attachment = Guid.NewGuid().ToString(), Name = "shot.png", Type = "image/png", Size = png.Length,
+            Sha256 = Attachments.Base64Url(SHA256.HashData(png)) };
+        h.Attachments.Start(Peer, start);
+        Assert.True(h.Attachments.Chunk(Peer, new() { Attachment = start.Attachment, Offset = 0, Data = Convert.ToBase64String(png) }).Complete);
+        var result = await h.Replier.ReplyAsync(h.Request() with { Attachments = [new() { Id = start.Attachment }] }, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.NotNull(result.Cleared);
+        Assert.Equal(0, h.Replies);
+        Assert.Equal(1, h.Attachments.Count);
+        Assert.Empty(Directory.GetFiles(h.Attachments.StagingRoot));
+    }
+
     [Fact]
     public async Task An_empty_composer_needs_no_clear_and_wire_fields_cannot_supply_clear_authority()
     {
@@ -855,8 +884,10 @@ public sealed class ReplyClearTests
         public int Clears, Replies, EmptyReads, DelayedEmpty, Attempts;
         public Action? BeforeKeys, BeforeEnter;
         public Func<Task>? AfterClear;
+        public readonly AttachmentStore Attachments;
         Harness(TimeProvider? time)
         {
+            Attachments = new(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "staging") }, sweep: false);
             events = f.CopilotSession(Id, 100);
             Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
             f.Processes.Run(AgentKind.Copilot, 100);
@@ -866,7 +897,7 @@ public sealed class ReplyClearTests
                 CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false,
                 ConfirmTimeout = TimeSpan.FromSeconds(1), PollInterval = TimeSpan.FromMilliseconds(10),
                 Time = time ?? (polling = new PollClock()),
-            }, Log.Add);
+            }, Log.Add, Attachments);
         }
         public static async Task<Harness> Create(TimeProvider? time = null)
         {
@@ -964,6 +995,7 @@ public sealed class ReplyClearTests
         public async ValueTask DisposeAsync()
         {
             if (polling is not null) await polling.DisposeAsync();
+            Attachments.Dispose();
             await source.DisposeAsync();
             f.Dispose();
         }
