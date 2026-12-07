@@ -156,10 +156,7 @@ public sealed partial class DeliveryJournal : IDisposable
         {
             var owner = header.From.StartsWith("owner:", StringComparison.Ordinal);
             if (Mailed(header.Id, session, owner))
-            {
-                throw Refused(header.Id, session, owner) ? new MailboxDamagedException()
-                    : new InvalidOperationException("A mailboxed delivery is never typed.");
-            }
+            { throw Refused(header.Id, session, owner) ? new MailboxDamagedException() : new InvalidOperationException("A mailboxed delivery is never typed."); }
             (header, body) = DeliveryEnvelope.Prepare(header, body);
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);

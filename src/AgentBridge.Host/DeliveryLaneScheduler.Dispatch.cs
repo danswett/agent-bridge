@@ -15,6 +15,7 @@ internal sealed partial class DeliveryLaneScheduler
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     readonly HashSet<Guid> recoverable = [];
+    readonly HashSet<Guid> damageRefused = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
@@ -126,6 +127,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
                 return new(mailed, $"Mailbox: {mail.Outcome}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
+            if (damageRefused.Contains(request)) { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refused this route.", "mailbox-damaged"); }
             var terminal = journal.Terminal(request, target, sender);
             var state = terminal?.Outcome switch
             {
@@ -180,12 +182,12 @@ internal sealed partial class DeliveryLaneScheduler
         if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
-    // Damage or a held UUID refuses admission: the item leaves the lane unwritten (any write would throw) and nothing latches.
-    void DropRefused(string session)
+    // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
+    void DropRefused(string session, string? only = null)
     {
         if (!sessions.TryGetValue(session, out var lanes)) { return; }
-        foreach (var refused in lanes.Urgent.Concat(lanes.Queueable).Where(m => journal.Refuses(session, m.Header)).ToArray())
-        { RemoveItem(session, refused.Header.Id); fences.Remove((session, refused.Header.Id)); }
+        foreach (var id in lanes.Urgent.Concat(lanes.Queueable).Where(m => only is null ? journal.Refuses(session, m.Header) : m.Header.Id == only).Select(m => m.Header.Id).ToArray())
+        { RemoveItem(session, id); fences.Remove((session, id)); if (Guid.TryParse(id, out var uuid)) { recoverable.Remove(uuid); damageRefused.Add(uuid); } }
     }
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
@@ -276,10 +278,7 @@ internal sealed partial class DeliveryLaneScheduler
                 { throw new TargetRateHeldException(); }
                 // Probe first so a refusal leaves no member reserved; the refused item leaves the lane, never latching it.
                 if (batch.Any(member => journal.Refuses(session, member.Header)))
-                {
-                    DropRefused(session);
-                    throw new MailboxDamagedException();
-                }
+                { DropRefused(session); throw new MailboxDamagedException(); }
                 try
                 {
                     foreach (var member in batch)

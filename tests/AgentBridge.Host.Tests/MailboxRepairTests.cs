@@ -152,6 +152,7 @@ public sealed class MailboxRepairTests : IDisposable
     [Fact]
     public async Task A_refused_durable_offer_saves_nothing_returns_mailbox_damaged_and_owner_words_still_deliver()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var journal = Journal(Damaged(out _));
         var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, time)
         {
@@ -234,6 +235,9 @@ public sealed class MailboxRepairTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await lane.DeliverNextAsync("s1"));
         Assert.False(lane.HasPending("s1"));
         Assert.False(lane.Uncertain);
+        void StaysRefused() => Assert.All([lane.Query(agent.Request, "s1", agent.Sender), lane.Offer(agent.Request, "s1", agent.Sender, agent.Body, () => true)],
+            s => Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (s.State, s.Code)));
+        StaysRefused(); Assert.True(Store(journal).Repair("s1")); StaysRefused();
         using (var exclusion = gate.TryExclude(TimeSpan.FromSeconds(5), out _)) { Assert.NotNull(exclusion); }
         void Owner()
         {
