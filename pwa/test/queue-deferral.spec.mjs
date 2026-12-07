@@ -1,6 +1,85 @@
 import { test, expect } from '@playwright/test';
 import { row, view } from './nav.mjs';
 
+const laneFixtures = [
+  { name: 'queued', status: 'idle', queueDeferral: { reason: 'busy', pendingCount: 3, oldestAgeSeconds: 120 }, queue: '3 queued, oldest 2m' },
+  { name: 'errored', status: 'errored', queueDeferral: { reason: 'other', pendingCount: 1, oldestAgeSeconds: 45 }, queue: '1 queued, oldest 45s', badge: 'Errored' },
+  { name: 'lane-parked', status: 'errored', attention: { kind: 'notResponding', code: 'lane-parked', reason: 'foreign-draft' },
+    queueDeferral: { reason: 'foreign-draft', laneError: 'foreign-draft', pendingCount: 4, oldestAgeSeconds: 3660 }, queue: '4 queued, oldest 1h 1m', badge: 'Lane parked' },
+  { name: 'asking while parked', status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] },
+    queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 }, queue: '2 queued', badge: 'Lane parked' },
+];
+
+for (const fixture of laneFixtures) {
+  test(`the session list shows ${fixture.name} lane state from registry fields and clears it after drain`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('?demo=1&static=1');
+    await page.waitForSelector('html[data-demo-ready]');
+    const id = 'demo-lane-state';
+    await page.evaluate(async ({ fixture, id }) => {
+      const { readSession } = await import('./js/protocol.js');
+      const now = new Date().toISOString();
+      window.agentBridgeDemo.upsert(readSession({
+        id, title: 'Lane state', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now, ...fixture,
+      }));
+    }, { fixture, id });
+    const listed = row(page, id);
+    await expect(listed.locator('.row-queue')).toHaveText(fixture.queue);
+    await expect(listed.locator('.row-queue')).toBeVisible();
+    expect(await listed.locator('.row-queue').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect(listed.locator('.row-main')).toHaveAccessibleName(new RegExp(fixture.queue));
+    expect((await listed.locator('.row-main').getAttribute('aria-label')).match(/\bqueued\b/g)).toHaveLength(1);
+    if (fixture.badge) { await expect(listed.locator('.badge')).toHaveText(fixture.badge); }
+    if (fixture.question) { await expect(listed.locator('.row-facts')).toContainText('Driven by an agent'); }
+    await listed.locator('.row-main').click();
+    await expect(view(page, id).locator('.status-text')).toContainText(fixture.queue);
+    if (fixture.question) { await expect(view(page, id).getByText('Continue?', { exact: true })).toBeVisible(); }
+    await page.evaluate((id) => {
+      const now = new Date().toISOString();
+      window.agentBridgeDemo.upsert({ id, title: 'Lane state', agent: 'copilot', status: 'idle', activity: {}, updatedAt: now, statusSince: now });
+    }, id);
+    await expect(listed.locator('.row-queue')).toBeHidden();
+    await expect(listed.locator('.badge')).toHaveCount(0);
+    await expect(view(page, id).locator('.status-text')).not.toContainText('queued');
+  });
+}
+
+test('queue-only changes redraw the list and stale rows do not claim live lane state', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'demo-lane-update';
+  await page.evaluate((id) => {
+    const now = new Date().toISOString();
+    window.agentBridgeDemo.upsert({ id, title: 'Lane update', agent: 'copilot', status: 'idle', activity: {}, updatedAt: now,
+      queueDeferral: { pendingCount: 1, oldestAgeSeconds: 0 } });
+  }, id);
+  const listed = row(page, id);
+  await expect(listed.locator('.row-queue')).toHaveText('1 queued, oldest 0s');
+  await page.evaluate((id) => {
+    const demo = window.agentBridgeDemo;
+    demo.upsert({ ...demo.host.get(id), queueDeferral: { pendingCount: 2, oldestAgeSeconds: 180 } });
+  }, id);
+  await expect(listed.locator('.row-queue')).toHaveText('2 queued, oldest 3m');
+  await page.evaluate((id) => {
+    const demo = window.agentBridgeDemo;
+    demo.upsert({ ...demo.host.get(id), queueDeferral: { pendingCount: 2, oldestAgeSeconds: 240 } });
+  }, id);
+  await expect(listed.locator('.row-queue')).toHaveText('2 queued, oldest 4m');
+  await page.evaluate((id) => {
+    const demo = window.agentBridgeDemo;
+    demo.upsert({ ...demo.host.get(id), status: 'errored', queueDeferral: { pendingCount: 2, laneError: 'foreign-draft', oldestAgeSeconds: 240 } });
+  }, id);
+  await expect(listed.locator('.badge')).toHaveText('Lane parked');
+  await page.evaluate((id) => {
+    const list = window.agentBridgeDemo.view;
+    const since = new Date().toISOString();
+    list.stale = () => ({ reason: 'offline', since });
+    list.refreshStale();
+  }, id);
+  await expect(listed.locator('.row-queue')).toBeHidden();
+  await expect(listed.locator('.badge')).toHaveCount(0);
+});
+
 test('a session card shows and clears draft blocking without replacing the question', async ({ page }) => {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');

@@ -3,11 +3,12 @@
 Part of #3574 (https://github.com/danswett/agent-bridge/issues/3574).
 Part of #5062 (https://github.com/danswett/agent-bridge/issues/5062).
 
-**Status, Dec 5, 2026 PT:** Engineering authorized D0 documentation only.
+**Status, Dec 5, 2026 PT:** D0 was documentation only; Chief now authorized
+the separately scoped, inert C1 readiness selector described below.
 Q1 accepts queue-by-default and the safe-point/inbox/capped-exception rule.
 The 120-second, 15-minute and three-batch figures remain OPEN proposals.
 Q5 receipt/confirmation and proof-specific latch release remain **OPEN**.
-Nothing here enables a host setting, qualifies native queueing or authorizes runtime work.
+Nothing here enables a host setting, qualifies native queueing or wires runtime intake.
 The [current delivery contract](../message-delivery.md) remains the implementation reference;
 normative changes must accompany a separately authorized activating PR.
 
@@ -58,7 +59,31 @@ are an integration dependency, not assumed released by this document.
 Legacy Claude can refuse followers with `queueHeld`/`statusFull`; the desired
 queue-by-default coverage is a gap L1b must close, not current shared-lane behavior.
 
-## Proposed intake contract: no producer or activation yet
+## Intake contract: provider ruling, inactive C1 readiness
+
+The [Chief's Dec 5 ruling](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7447256250)
+identifies Copilot CLI 1.0.121's mid-turn Enter inbox, not tool completion or
+background counts, as the provider intake. It permits a C1-only split before
+activation. Other providers remain outside that exception.
+
+`WorkingIntakeSelector` is internal, unwired and default-disabled. It classifies
+fresh, stable, process-bound Working observations using the existing safe main-box
+reader; background agents/shells do not veto readiness. Unknown protection,
+parked/typing state, provider version, identity, stale/future reads and unsafe
+composers yield closed reasons with no screen/message text. A candidate retains
+only the target session, process incarnation and exact provider version.
+It is **not** an intake intent, authority grant, reservation, submit plan or receipt.
+No production caller uses it, including when `laneDelivery` is enabled.
+
+Activation must supply the trusted observation source, current account/settings/kill
+and sender fences, the host-created non-wire intent, and fresh revalidation before
+reservation, paste and Enter. It must enforce one steering submit/session/60 seconds
+and same-sender batches under 4096 characters without truncation. C1 does not spend
+that budget or claim bounded queue wait. All nonempty composers, including an own
+partial, still wait here: the independently verified own-prefix producer belongs
+to the excluded recovery transaction, not a caller-supplied ownership flag.
+Consumption must be proved by the provider transcript/events; composer clearing
+and timeline echo alone remain accepted-unconfirmed, never Delivered or replay permission.
 
 Separate eligibility, safe intake, provider consumption and confirmed delivery.
 Keep existing idle/background paths and normal/fyi priority unchanged.
@@ -188,7 +213,7 @@ This base includes 5016; the earlier open-head snapshot is not current custody p
 LiteReplyGate remains read-only. D0 owns only this new document; later writer windows
 must release overlapping guard/dispatch/reply/composer/attribution files explicitly.
 
-Proposed later cuts, all OPEN for binding: C1 inert selector (370 WHOLE),
+Remaining cuts, OPEN for their own binding after the inert C1 selector:
 C2 receipt/late settlement (380), W1a host wait projection (300), W1b wire/vectors/clients
 (340), F1 journal fairness (370), L1a Claude readiness (230), L1b shared intake (350),
 A1 default-off activation plus normative docs (300), P1 qualification reconciliation (130).
@@ -216,6 +241,6 @@ settings owner. Normative policy changes land in the SAME activating PR.
 7. Claude acceptance versus consumption, composer-sized batches and fixture-secret
    log exclusion. No live session, installed host, stress/soak, trace or dump.
 
-D0 runs documentation checks only. No behavior RED/GREEN, mutation, native qualification
-or runtime safety result is claimed. Later sensitive guards require focused GREEN
+D0 ran documentation checks only. C1 adds fake-only readiness tests, not native
+qualification or runtime delivery proof. Later sensitive guards require focused GREEN
 and individual mutations on approved disposable hosts before activation.
