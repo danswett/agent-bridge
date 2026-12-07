@@ -70,7 +70,20 @@ The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),
-then calls `agent.send` once using the returned node and device ID. Unknown,
+then, just before delivery, repeats the same lookup with `fresh: true`
+(roster cut 12b). Only if that read still names the same account scope, device,
+node, published session ID and published process start (`startedAt`) does it
+call `agent.send` once using the returned node and device ID; a move, end,
+replacement, resume as a new process or new ambiguity in between refuses with
+code `targetChanged` (exit 1) and sends nothing. A fresh read that is
+`offline`, `incomplete` or `unverified` refuses with that code instead. A
+display-label rename alone is not a change. `startedAt` has whole-second
+precision, so a replacement process that started in the same second as the
+original, or a host that publishes no `startedAt`, cannot be told apart this
+way; the roster's
+`activationId` is not produced yet and is not compared. The re-check narrows
+the race but does not close it: a change after the fresh read and before the
+delivering host acts is not detected here. Unknown,
 ambiguous, incomplete, unverified or malformed matches never send.
 Every invocation writes exactly one JSON line, including failures, using the
 closed host outcomes above with `code` and `request` fields. Failures before send
@@ -85,7 +98,8 @@ apart, each carrying `sentAt` = the first attempt's Unix seconds, and writes one
 stderr line per wait. A fourth `busy` ends as `refused` code `busyExhausted` with
 the last request ID, exit 8. Every other outcome or code, including `rate` and
 `senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
-(exit 2) and is not retried.
+(exit 2) and is not retried. An `--expects-reply` send never retries: there a receiver refusal,
+`busy` included, reads `unconfirmed` (exit 2), since it can follow typed keys (#5910).
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
@@ -413,7 +427,7 @@ never a resend or HA fallback; fleet-tool receipt lookup remains deferred indepe
 | `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sender B contract above specifies bounded receipt lookup, but fleet-tool slice 3 is deferred: today's `reply-session` still reports uncertainty. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
-| `refused` with `senderRate` | the sending host's own 6-a-minute pair cap (#5412); nothing left the host. Final, as `rate` |
+| `refused` with `senderRate` | the sending host's own 6-a-minute pair cap (#5412); nothing left the host, so it carries `nothingSent` and an `--expects-reply` send reports it `refused`. Final, as `rate` |
 | `refused` with `queueHeld` or `statusFull` | final failure shown to the sender; never retried and never sent over Home Assistant (a `busy` code here would bypass the depth cap) |
 | `refused` with `laneStopped` | final failure shown to the sender; never retried or sent over Home Assistant, which would bypass the stopped lane |
 | any other `refused` (other account, replay, size, and so on) | final failure shown to the sender |

@@ -37,6 +37,8 @@ public sealed class LiteSendLimitsTests : IDisposable
         var refused = await limited.SendAsync(caller, To("agent_bridge_0123456789abcdef"), default);
         Assert.Equal(LiteKind.Refused, refused.Kind);
         Assert.Equal("senderRate", refused.Code);
+        // Refused here, before anything left: an expects-reply send must read it as refused, not unconfirmed.
+        Assert.True(refused.NothingSent);
         Assert.True(Guid.TryParseExact(refused.Request, "D", out var id) && id != Guid.Empty);
         Assert.Equal(6, inner.Calls.Count);
 
