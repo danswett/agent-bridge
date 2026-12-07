@@ -18,6 +18,7 @@ public sealed partial class FleetNamesTests
 
     [Theory]
     [InlineData("away", true, false, "SG Quality Lead", "present")]
+    [InlineData("away", true, false, " SG Quality Lead ", "present")]
     [InlineData("host", true, false, "SG Quality Lead", "absent")]
     [InlineData("away", false, false, "SG Quality Lead", "absent")]
     [InlineData("away", true, false, "sg quality lead", "absent")]
@@ -34,7 +35,7 @@ public sealed partial class FleetNamesTests
         var result = await CallAsync(new { id = Id, name = " SG Quality Lead ", machine = "away" });
         Assert.Equal(expected, result.GetProperty("duplicateStatus").GetString());
         Assert.Equal(1, roster.Reads);
-        Assert.Equal([true], roster.Fresh); // a name-uniqueness check never reads the shared registry read (#1396)
+        Assert.Equal([true], roster.Fresh); // request local-publication freshness, not a new relay read
         Assert.Equal(["duplicateStatus", "id", "name"], result.EnumerateObject().Select(p => p.Name).Order().ToArray());
     }
 
@@ -93,6 +94,8 @@ public sealed partial class FleetNamesTests
         Assert.True(failure is IOException or UnauthorizedAccessException);
         Assert.Equal(2, roster.Reads);
         Assert.Equal("Original", await PublishedNameAsync());
+        Assert.Equal([Id], service.FleetNames!.Find(new IndexedSource(source), "Original"));
+        Assert.Empty(service.FleetNames.Find(new IndexedSource(source), "Replacement"));
     }
 
     [Fact]
