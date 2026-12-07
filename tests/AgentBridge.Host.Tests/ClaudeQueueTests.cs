@@ -41,7 +41,7 @@ public sealed class ClaudeQueueTests : IDisposable
             Line(new { type = "user", message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "t1", content = Frame(Req) } } } }),
             Line(new { type = "user", isSidechain = true, promptSource = "queued", message = new { role = "user", content = Frame(Req) } }),
             Line(new { type = "user", isMeta = true, message = new { role = "user", content = Frame(Req) } }),
-            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) } } } }),
+            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) }, new { type = "tool_use", input = new { type = "user" } } } } }),
             Line(new { type = "user", message = new { role = "user", content = "please inspect request " + Req + " now" } }));
         Assert.False(ClaudeQueue.Taken(path, 0, Req));
     }

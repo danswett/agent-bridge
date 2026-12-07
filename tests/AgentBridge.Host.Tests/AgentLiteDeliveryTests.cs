@@ -2190,8 +2190,9 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal((BusyQueueStore.Delivered, false), (done.State, done.Held));
             Assert.False(taken.Store.SlotHeld(Target));
 
-            var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path + ".none";
+            var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(silent.Build())).Outcome);
+            File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Assert.Single(silent.Typed).Text! }, new { type = "tool_use", input = new { type = "user" } } } } }) + "\n");   // Claude quoting the frame has not taken it
             await Tick(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
             var ended = silent.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Unconfirmed, "watchEnded", true), (ended.State, ended.Reason, ended.Held));
