@@ -20,12 +20,8 @@ public sealed class ReplyClaimLedger
     const int MaxBytes = 8 * 1024 * 1024;
     static readonly string Genesis = new('0', 64);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-    {
-        PropertyNameCaseInsensitive = false,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
-        RespectRequiredConstructorParameters = true,
-        MaxDepth = 8
-    };
+    { PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        RespectRequiredConstructorParameters = true, MaxDepth = 8 };
     sealed record Control(int V, string Profile, string Phase, long Sequence, string Hash);
     sealed record Row(int V, long Sequence, string Previous, string Session, string Request, string Text,
         string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State);
@@ -52,7 +48,7 @@ public sealed class ReplyClaimLedger
         migrationPath = Path.Combine(profile, MigrationName);
         binding = Hash(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? profile.ToUpperInvariant() : profile));
         this.key = key; this.log = log; this.time = time ?? TimeProvider.System; this.maxClaims = maxClaims;
-        this.write = write ?? ((file, bytes) => DeviceMacFile.Write(file, bytes, log));
+        this.write = write ?? ((file, bytes) => DeviceMacFile.Write(file, bytes, log, writeThrough: true));
         this.sync = sync ?? SyncDirectory;
     }
 
@@ -146,25 +142,17 @@ public sealed class ReplyClaimLedger
         lock (gate)
         {
             if (failed) { return unavailable; }
-            try
-            {
-                PrivateFolder.Ensure(profile);
-                using var held = AgentAuditLog.Lock(markerPath);
-                return operation();
-            }
+            try { PrivateFolder.Ensure(profile); using var held = AgentAuditLog.Lock(markerPath); return operation(); }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException
                 or JsonException or System.Security.SecurityException)
-            {
-                failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold");
-                return unavailable;
-            }
+            { failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold"); return unavailable; }
         }
     }
 
     Replay Load(Control marker)
     {
         CheckPrivate(path); CheckPrivate(folder);
-        using var stream = File.OpenRead(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
         if (stream.Length > MaxBytes) { throw new InvalidDataException("journal bound"); }
         var tip = marker with { Sequence = 0, Hash = Genesis };
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
@@ -193,7 +181,7 @@ public sealed class ReplyClaimLedger
         if (tip.Sequence != marker.Sequence)
         {
             if (marker.Phase != "active") { throw new InvalidDataException("nonempty genesis"); }
-            Save(markerPath, tip);
+            stream.Flush(true); Save(markerPath, tip); // an appender that died before its disk flush can leave the tail cached only
         }
         return new(rows, tip);
     }
@@ -239,7 +227,8 @@ public sealed class ReplyClaimLedger
     // Replay adopts frames past the marker, so an unkeyed checksum would let a journal-only writer forge them.
     byte[] FrameTag(byte[] bytes) =>
         HMACSHA256.HashData(frameKey ??= DeviceMacFile.Mac(Encoding.UTF8.GetBytes(binding), key, "reply-claims-frame"u8), bytes);
-    // Unix makes a create or rename durable only once its directory is fsynced; Windows has no safe managed directory flush.
+    // Unix makes a create or rename durable only once its directory is fsynced. Windows has no managed directory flush:
+    // controls instead replace write-through, which also hardens the earlier creates logged ahead of it (NTFS orders metadata).
     static void SyncDirectory(string directory)
     {
         if (OperatingSystem.IsWindows()) { return; }

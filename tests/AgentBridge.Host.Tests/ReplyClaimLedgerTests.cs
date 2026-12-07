@@ -11,6 +11,8 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     readonly List<string> logs = [];
     static readonly string Text = new('a', 64), Attachments = new('b', 64);
     ReplyClaimLedger Open(Action<string, byte[]>? write = null) => new(folder, key, logs.Add, time, write);
+    Action<string, byte[]> FailAt(int n) { var writes = 0;
+        return (path, bytes) => { if (++writes == n) { throw new IOException("fixture interrupted"); } DeviceMacFile.Write(path, bytes, logs.Add); }; }
     public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
 
     [Theory]
@@ -47,12 +49,7 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     [InlineData(1), InlineData(2), InlineData(3), InlineData(4)]
     public void Interrupted_initialization_resumes_only_its_empty_genesis(int failAt)
     {
-        var writes = 0;
-        Assert.False(Open((path, bytes) =>
-        {
-            if (++writes == failAt) { throw new IOException("fixture interrupted"); }
-            DeviceMacFile.Write(path, bytes, logs.Add);
-        }).Initialize());
+        Assert.False(Open(FailAt(failAt)).Initialize());
         Assert.True(Open().Initialize());
         Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r", Text, Attachments).State);
     }
@@ -118,6 +115,16 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     }
 
     [Fact]
+    public void Windows_marker_replacement_that_cannot_write_through_never_acquires()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.True(Open().Initialize());
+        using (new FileStream(Path.Combine(folder, ReplyClaimLedger.MarkerName), FileMode.Open, FileAccess.Read, FileShare.Read))
+        { Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r", Text, Attachments).State); }
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r", Text, Attachments).State);
+    }
+
+    [Fact]
     public void Capacity_is_per_target_and_never_evicts_live_claims()
     {
         var ledger = new ReplyClaimLedger(folder, key, logs.Add, time, null, maxClaims: 1);
@@ -177,12 +184,7 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     [Fact]
     public void Interrupted_genesis_with_nonempty_journal_holds_without_completing_migration()
     {
-        var writes = 0;
-        Assert.False(Open((path, bytes) =>
-        {
-            if (++writes == 3) { throw new IOException("fixture interrupted"); }
-            DeviceMacFile.Write(path, bytes, logs.Add);
-        }).Initialize());
+        Assert.False(Open(FailAt(3)).Initialize());
         File.WriteAllBytes(Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName), [1]);
         Assert.False(Open().Initialize());
     }
