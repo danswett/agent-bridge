@@ -987,6 +987,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
      Only a complete, error-free full drain marks the generation successful, without reposting success.
+     Checkpoint histories count all posters and context casing variants against GitHub's 1,000-status limit per SHA/context.
+     At 999, generation and sweep checkpoints reserve the final slot for pending and stop recording
+     success. An authorized pending checkpoint is retained permanently; retired generations cannot
+     suppress full drains, which keep their fresh probes without consuming further checkpoint slots.
+     Already-exhausted invalidation fails visibly and withholds head successes, never revocations.
+     Each writer pass reads one paginated SHA snapshot and extends it only after confirmed posts;
+     failed reads/posts are not treated as durable invalidation. A new SHA has a fresh budget.
      Legacy marker-producing full drains also checkpoint completion. Probe reads count in `API`.
      Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
      duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
