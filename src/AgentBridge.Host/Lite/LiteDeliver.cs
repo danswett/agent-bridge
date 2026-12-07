@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.HomeAssistant;
@@ -51,6 +52,8 @@ public sealed class LiteDeliver(
     internal LaneNoticeSink? Notices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
+    // Cut 3 (#5724): the reply-claim ledger the legacy path claims each request in; unset, nothing is claimed.
+    internal ReplyClaimLedger? Claims { get; init; }
 
     public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
     {
@@ -58,10 +61,13 @@ public sealed class LiteDeliver(
         var target = body.Target.Session ?? "";
         var sender = body.Principal.Kind == "script" ? Clean(body.Principal.SenderId) : $"{Clean(body.Principal.Machine)}/{Clean(body.Principal.Session)}";
         LiteDelivery outcome;
+        var claim = new ClaimHold();
         // Every delivery writes its row, also when deciding it fails (a journal write at Offer): the exception still goes to the caller.
-        try { outcome = await DecideAsync(envelope, text, target, ct); }
-        catch (Exception e) when (e is not OperationCanceledException)
+        try { outcome = await DecideAsync(envelope, text, target, ct, claim: claim); }
+        catch (OperationCanceledException) { claim.Drop(); throw; }
+        catch (Exception e)
         {
+            claim.Drop();
             log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: failed ({e.GetType().Name})");
             throw;
         }
@@ -72,7 +78,7 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, envelope.Body.Target.Session ?? "", ct, query: true);
 
-    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false)
+    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false, ClaimHold? claim = null)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
@@ -150,6 +156,19 @@ public sealed class LiteDeliver(
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
+        // Cut 3 (#5724): the legacy path claims the id and its text before any gate. A live claim answers from the ledger and never types again.
+        if (lane is null && !query && claim is not null && Claims is { } claims)
+        {
+            var held = claims.Acquire(id, body.Request, Hash(text), Hash(""));
+            switch (held.State)
+            {
+                case ReplyClaimState.Acquired: claim.Hold(claims, id, body.Request, held.Generation); break;
+                case ReplyClaimState.Delivered: return new LiteDelivery(true, null);
+                case ReplyClaimState.Claimed or ReplyClaimState.Unconfirmed: return Unconfirmed();
+                case ReplyClaimState.RequestReused: return Refused(LiteCodes.RequestReused);
+                default: return Refused(LiteCodes.ClaimUnavailable);
+            }
+        }
         var stillAllowed = targetFence?.Invoke(id);
         var allowed = await AllowedAsync(envelope, id);
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
@@ -224,13 +243,14 @@ public sealed class LiteDeliver(
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
-            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
+            AllowBackgroundWait = session.Agent == AgentKind.Copilot, ClaimGeneration = claim?.Generation,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
             {
                 // After arming: a failure above leaves keysWent false, so an exception that follows frees the slot instead of wedging it.
                 keysWent = true;
+                claim?.KeysOut = true;
                 store?.KeysWent(body.Request, peer);
             } };
         // The status record follows what the replier says: queued and unconfirmed stay held (Claude may still take the prompt); a delivered
@@ -257,6 +277,18 @@ public sealed class LiteDeliver(
                     state, reason, held: true, principal: peer);
         }
         var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record);
+        // The claim follows the replier's word: delivered is final; queued, unconfirmed or any result that may have typed is unconfirmed and
+        // never typed again; only NoKeysSent releases it (the refusal below drops it), so the sender may resend.
+        if (claim?.Generation is not null)
+        {
+            if (result.Outcome == AnswerOutcome.Delivered) { claim.Settle(!(busyQueue && result.Stage == ReplyStage.Queued)); }
+            else if (result.Outcome == AnswerOutcome.Unconfirmed || result.KeyDisposition != ReplyKeyDisposition.NoKeysSent)
+            {
+                claim.Settle(false);
+                if (result.Outcome != AnswerOutcome.Unconfirmed) { return Unconfirmed(); }
+            }
+            else { claim.KeysOut = false; }
+        }
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -272,9 +304,26 @@ public sealed class LiteDeliver(
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {
+            claim?.Drop();
             LiteRefusals.Log(log, target, body.Request, cause ?? LiteRefusals.Cause(code));
             return new(false, code);
         }
+        static LiteDelivery Unconfirmed() => new(false, LiteCodes.DeliveryUnconfirmed) { Outcome = LiteKind.Unconfirmed };
+    }
+
+    static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    // One acquired reply claim (#5724), settled once: Settle records delivered or unconfirmed; Drop, on a refusal or an exception,
+    // releases it unless keys may have gone, which leaves it unconfirmed.
+    internal sealed class ClaimHold
+    {
+        ReplyClaimLedger? ledger; string session = "", request = ""; bool settled;
+        public Guid? Generation { get; private set; }
+        public bool KeysOut { get; set; }
+        public void Hold(ReplyClaimLedger claims, string id, string requestId, Guid generation) => (ledger, session, request, Generation) = (claims, id, requestId, generation);
+        public void Settle(bool delivered) { if (Take() is { } g) { ledger!.Complete(session, request, g, delivered); } }
+        public void Drop() { if (Take() is { } g) { _ = KeysOut ? ledger!.Complete(session, request, g, false) : ledger!.Release(session, request, g, noKeysSent: true); } }
+        Guid? Take() { if (settled || Generation is null) { return null; } settled = true; return Generation; }
     }
 
     // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is

@@ -75,6 +75,7 @@ public sealed class AgentLiteDeliveryTests
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
+        public ReplyClaimLedger? Claims;
         public bool Watch, KeepArm;
         public string? Transcript;
         public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
@@ -98,7 +99,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, Claims = Claims, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -2008,6 +2009,50 @@ public sealed class AgentLiteDeliveryTests
         Assert.Single(unconfirmed.Typed);
         var delivered = new Fixture { Agent = agent, Rows = rows }; delivered.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(true, null), await Send(delivered));
+    }
+    // Cut 3 (#5724): the legacy path claims the request id and its text in the reply-claim ledger before any gate. Delivered and unconfirmed are
+    // distinct and final: a resend never types again. Only a result that sent no key releases the claim; one that may have typed is unconfirmed.
+    sealed class Claimed : IDisposable
+    {
+        readonly string folder = Directory.CreateTempSubdirectory("ab-lite-claims-").FullName;
+        readonly AgentBridge.Transport.P256KeyPair key = AgentBridge.Transport.P256KeyPair.Generate();
+        public ReplyClaimLedger Open(bool ready = true) { var ledger = new ReplyClaimLedger(folder, key, _ => { }); if (ready) { Assert.True(ledger.Initialize()); } return ledger; }
+        public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
+    }
+    static readonly LiteDelivery ClaimUnconfirmed = new(false, LiteCodes.DeliveryUnconfirmed) { Outcome = LiteKind.Unconfirmed };
+    [Theory]
+    [InlineData(AnswerOutcome.Delivered, true)]
+    [InlineData(AnswerOutcome.Unconfirmed, true)]
+    [InlineData(AnswerOutcome.Refused, true)]
+    [InlineData(AnswerOutcome.Refused, false)]
+    public async Task A_claimed_request_types_once_and_a_resend_reports_what_the_first_became(AnswerOutcome outcome, bool keysGo)
+    {
+        using var claims = new Claimed();
+        var f = new Fixture { Outcome = outcome, KeysGo = keysGo, Claims = claims.Open() }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(outcome switch
+        {
+            AnswerOutcome.Delivered => new LiteDelivery(true, null),
+            AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
+            _ => keysGo ? ClaimUnconfirmed : new LiteDelivery(false, LiteCodes.NotReplyTarget),
+        }, await Send(f));
+        f.Outcome = AnswerOutcome.Delivered; f.KeysGo = true;
+        Assert.Equal(outcome == AnswerOutcome.Delivered || !keysGo ? new LiteDelivery(true, null) : ClaimUnconfirmed, await Send(f));
+        Assert.Equal(keysGo ? 1 : 2, f.Typed.Count);
+    }
+    [Fact]
+    public async Task A_reused_request_id_with_other_text_or_an_unready_ledger_is_refused_before_any_gate()
+    {
+        using var claims = new Claimed(); using var unready = new Claimed();
+        var ledger = claims.Open();
+        var f = new Fixture { Claims = ledger }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(true, null), await Send(f));
+        // Never launched here, so any gate would refuse notReplyTarget.
+        var other = new Fixture { Claims = ledger };
+        Assert.Equal(new LiteDelivery(false, LiteCodes.RequestReused), await Send(other, "other"));
+        Assert.Equal(new LiteDelivery(true, null), await Send(other));
+        var off = new Fixture { Claims = unready.Open(ready: false) }; off.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.ClaimUnavailable), await Send(off));
+        Assert.Single(f.Typed); Assert.Empty(other.Typed); Assert.Empty(off.Typed);
     }
     // D2b: with the flag on, a reply that only reached Claude's queue is reported queued, not delivered; flag off is unchanged.
     [Theory]

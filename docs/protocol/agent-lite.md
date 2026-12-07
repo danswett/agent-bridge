@@ -316,6 +316,16 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
 journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
 
+### Durable request claim (cut 3, #5724)
+
+A direct (non-lane) Lite delivery claims its peer-scoped request id in the host's durable reply claim ledger before any
+delivery gate, so the claim outlives the 150 s replay memory and a restart. A claimed id types at most once. A resend of
+an id that was `delivered` answers `delivered` and types nothing; one still in flight or ended uncertain answers
+`unconfirmed` (code `deliveryUnconfirmed`) and types nothing. The same id with other text is refused `requestReused`; an
+unready ledger refuses `claimUnavailable`, both before any gate. A refusal that sent no keys (`NoKeysSent`) releases the
+claim so a corrected resend can deliver; a refusal or failure that may have sent keys settles the claim `unconfirmed`
+and is acknowledged `unconfirmed`, never `refused`. Lane deliveries and Home Assistant do not claim yet (cut 4).
+
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
