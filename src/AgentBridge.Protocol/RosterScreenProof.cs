@@ -8,7 +8,8 @@ namespace AgentBridge.Protocol;
 // session idle and one complete, empty main input box, and when the host's read began. Either reading may be
 // unknown (absent), but a row never carries a reading without its read time. It grants nothing: a deliverer
 // still reads the screen itself before typing.
-public sealed record RosterScreenProof(bool? ScreenIdle, bool? MainInputReady, DateTimeOffset ObservedAt)
+public sealed record RosterScreenProof(bool? ScreenIdle, bool? MainInputReady,
+    [property: JsonPropertyName("screenObservedAt")] DateTimeOffset ObservedAt)
 {
     public const string RelayCapability = "rosterScreenProofV1";
     // Matches the lane's own screen snapshot age, so a row never outlives what the host would act on.
