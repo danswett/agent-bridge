@@ -353,6 +353,75 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_planned_stop_targets_only_the_host_pipe_recorded_launcher_and_profile_task(bool endLauncher)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var stopping = 0;
+        var probes = 0;
+        DateTimeOffset? launcherWait = null;
+        DateTimeOffset? killedAt = null;
+        var otherTask = LogonTaskXml.TaskName("other", "S-1-5-21-1-2-3-1001");
+        var m = new HostManager(manager.Layout, tasks, processes, async ct =>
+        {
+            if (endLauncher)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                throw new IOException("launcher between host runs");
+            }
+            var channel = await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            // Keep the fake host alive through normal post-stop liveness probes, without a sleep.
+            if (Volatile.Read(ref stopping) != 0 && ++probes == 3) { await host.StopAsync(); }
+            return channel;
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(endLauncher ? 1 : 5),
+            Poll = TimeSpan.FromMilliseconds(10), Time = endLauncher ? clock : TimeProvider.System,
+            PackageHosts = () => [700],
+        };
+        Hermetic(m);
+        processes.Alive.Add(700);
+        tasks.Register(otherTask, LogonTaskXml.Build(@"PC\dana", m.Layout.LauncherExe,
+            ["serve", "--profile", "other"], "Other profile"));
+        tasks.StillRunningLooks = int.MaxValue;
+        Assert.True(processes.IsRunning(700));
+        Assert.True(tasks.IsRunning(otherTask));
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        if (endLauncher)
+        {
+            m.SetStartAtSignIn(true);
+            tasks.StillRunningWhile = () => { launcherWait ??= clock.GetUtcNow(); return true; };
+            processes.OnKill = pid => { if (pid == 77) { killedAt = clock.GetUtcNow(); } };
+            Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+            processes.Alive.Add(77);
+            processes.Others.Add((77, Make.T0.UtcTicks));
+        }
+        else
+        {
+            host.On(HostOps.Stop, _ => { Interlocked.Exchange(ref stopping, 1); return new { stopping = true }; });
+            host.Start();
+        }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await m.StopAsync(deadline.Token);
+
+        Assert.Equal(endLauncher ? [77] : Array.Empty<int>(), processes.Killed);
+        Assert.Equal(endLauncher ? [LogonTaskXml.TaskName("test", "S-1-5-21-1-2-3-1001")] : Array.Empty<string>(), tasks.Ended);
+        Assert.True(processes.IsRunning(700));
+        Assert.True(tasks.IsRunning(otherTask));
+        if (endLauncher)
+        {
+            Assert.NotNull(launcherWait);
+            Assert.NotNull(killedAt);
+            Assert.True(killedAt - launcherWait >= m.StartTimeout);
+        }
+        else { Assert.Equal(3, probes); }
+        Assert.All(host.Received, r => Assert.Contains(r.Op, new[] { Ops.Hello, HostOps.Status, HostOps.ProbeHold, HostOps.Stop }));
+        Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended()

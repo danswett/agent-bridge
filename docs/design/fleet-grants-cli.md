@@ -114,6 +114,12 @@ Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2)
 contacting the host or staging a request. The existing request-size and host
 safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
 
+`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is only
+stored on the host's request record; nothing ends a session yet (S13 in
+[native-launcher.md section 7](native-launcher.md#7-slice-plan)). With display role
+`lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
+also exits 2.
+
 ```json
 {
   "version": 1,
