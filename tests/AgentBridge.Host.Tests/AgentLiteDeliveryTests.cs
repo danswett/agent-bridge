@@ -467,6 +467,35 @@ public sealed class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // OPUS-MESSAGING-RELIABILITY item 6: queued is admission, not a stall; past 30 s the code names the lane's deferral, and a host stop outranks it.
+    [Fact]
+    public async Task A_queued_ack_reads_accepted_then_names_its_deferral_past_30_seconds_and_a_host_stop_outranks_the_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-deferral-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            var first = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point"), (first.Outcome, first.Code));
+            f.Clock.Advance(TimeSpan.FromSeconds(31));
+            var busySince = f.Clock.GetUtcNow();
+            await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            ILiteReplayQuery replay = f.Build(composition: lane);
+            var busy = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, $"accepted; typing at next safe point; deferred: busy since {Utc(busySince)}"), (busy.Outcome, busy.Code));
+            var stoppedAt = busySince.AddSeconds(-5);
+            lane.ObservePump(() => true, () => ("worker", stoppedAt));
+            var stopped = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal($"accepted; typing at next safe point; deferred: lane-stopped since {Utc(stoppedAt)}", stopped.Code);
+            Assert.Empty(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+        static string Utc(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

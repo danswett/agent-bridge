@@ -6,7 +6,13 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused }
-internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null, DateTimeOffset? At = null);
+internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null, DateTimeOffset? At = null)
+{
+    // Audit item 6: a typed item still waiting more than 30 s after its offer; Deferral is the lane's reason, if one is known.
+    public bool Overdue { get; init; }
+    public DeliveryDeferral? Deferral { get; init; }
+}
+internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 
 internal sealed partial class DeliveryLaneScheduler
 {
@@ -189,13 +195,24 @@ internal sealed partial class DeliveryLaneScheduler
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
-                state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
+                state == DeliveryOfferState.Queued ? QueuedText :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
+            var overdue = state is DeliveryOfferState.Queued or DeliveryOfferState.Pending && time.GetUtcNow() - record.Header.At > OverdueAfter;
             return new(state, text.Length > 0 ? text : null,
                 terminal?.Code ?? (terminal?.Outcome == "targetEnded" ||
-                    state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null), terminal?.At);
+                    state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null), terminal?.At)
+            { Overdue = overdue, Deferral = overdue ? LaneDeferral(target) : null };
         }
     }
+
+    internal const string QueuedText = "accepted; typing at next safe point";
+    static readonly TimeSpan OverdueAfter = TimeSpan.FromSeconds(30);
+
+    // Called under sync. A parked lane names its park; otherwise only a readiness verdict observed within its lifetime counts.
+    DeliveryDeferral? LaneDeferral(string session) =>
+        parked.TryGetValue(session, out var entry) ? new("lane-parked", entry.Deferral.Since) :
+        deferrals.GetValueOrDefault(session) is { Reason: { } why } seen && time.GetElapsedTime(seen.Observed) <= ObservationLifetime
+            ? new(why == "other" ? "screenUnreadable" : why, seen.Since) : null;
 
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.
     bool GrantLapsed(string session, Item item, DeliverySender sender)

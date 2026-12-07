@@ -307,6 +307,19 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task Filed_mail_keeps_its_mailbox_receipt_with_no_typed_deferral_however_long_it_waits()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        box = (false, true);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(5));
+        var status = rig.Lane.Query(id, S, new("peer"));
+        Assert.Equal((DeliveryOfferState.Queued, "Mailbox: queued.", false, null), (status.State, status.Reason, status.Overdue, status.Deferral));
+    }
+
+    [Fact]
     public void A_retry_of_filed_mail_is_answered_from_the_mailbox_after_the_proof_closes_and_a_changed_body_is_refused()
     {
         var rig = Open();

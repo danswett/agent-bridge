@@ -453,6 +453,9 @@ pump exception) stops the whole pump. A second pump on one ISessionSource throws
 While stopped, the host publishes `laneDelivery` health and `fleet list --json` shows the machine attention
 `lane delivery stopped: <journal|worker|pump-exception> since <t>` (a failed journal write that throws is `journal`);
 receipts from that host carry the same `attention`. It clears when delivery resumes ([roster.md](protocol/roster.md#session-registry-each-machines-sessions)).
+A queued item's acknowledgement says `accepted; typing at next safe point`; past 30 s a same-ID reoffer's also names the lane's
+deferral and since when, with `lane-stopped` outranking `busy`, `composerNotEmpty`, `screenUnreadable`
+and `lane-parked` (audit item 6, [agent-lite.md](protocol/agent-lite.md)).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
