@@ -28,7 +28,7 @@ The [Windows bundle](feedback-bundle.md), [sealed envelope](protocol/feedback-en
 [custody requirements](feedback-custody.md) own their respective formats and gates.
 [Operation correlation](design/feedback-correlation.md) is a separate proposal,
 not authority to add IDs, relay lookups or collection to those contracts.
-The [beta guide's factual privacy notice](beta-guide.md#beta-privacy-notice)
+The [beta guide's factual privacy notice](beta-guide.md#what-we-collect)
 distinguishes reviewed deployment facts from unresolved controls. This note does
 not replace that evidence or assert that all intended privacy properties ship.
 
@@ -77,7 +77,17 @@ textual surface and decoded nested representation, including notes and selected
 turns. Refuse rather than send after a scan error. Never log the rejected bytes.
 Do not treat matching known credential patterns as an exhaustive privacy test.
 Images are not made safe by a text redactor: the person must inspect/remove the
-selected image. A report, note or attachment is not anonymous merely because
+selected image. Before preview, a bounded local decoder must flatten transparency
+onto the displayed background and re-encode only visible pixels as PNG, stripping
+metadata, ancillary chunks and trailing bytes. Seal that normalized image, not
+the original. Specify reviewed dimension/pixel and decoding-resource limits
+before admitting images; encoded byte size alone is insufficient. The worker
+must also parse images with strict resource bounds in its isolated boundary.
+Render non-printing, bidi and control characters visibly in textual previews,
+without changing the confirmed underlying text. No hidden attachment bytes may
+be added after review. These controls do not detect steganography or make a
+person-selected image non-sensitive.
+A report, note or attachment is not anonymous merely because
 known tokens were removed. A detected credential blocks Send, not a bypassable
 warning; the person must remove it and preview again.
 
@@ -155,6 +165,14 @@ the superseded default-on proposal:
   person sees it in that report's preview and only if a diagnostic was recorded.
   Never add the install ID to manual feedback or claim the data is unjoinable.
 
+The authorized private feedback tool may retrieve only that selected attempt's
+allowlisted event, within an explicitly authorized report scope. It must not
+return the install ID, related attempts or an installation history to support,
+the report or its supervising agent. Possession of an attempt ID is not lookup
+authority or proof of origin; forged, colliding or unbound events stay unverified
+and cannot expand disclosure. Audit access with minimum restricted metadata
+under its approved finite retention; no general cross-event search grant.
+
 This tier uses a separate Application Insights health-event pipeline, not the
 feedback key/store. It is pseudonymous personal data, not anonymous telemetry.
 The relay remains blind to session/report content; that is not a claim that the
@@ -167,6 +185,12 @@ No host or helper may collect under another component's assumed consent. The
 implementation must demonstrate every participating producer and in-flight sender
 honors withdrawal. Purely local bounded operation records are separate: no
 telemetry install/diagnostic ID or later backfill from the off period.
+An approved receiving boundary must enforce the same closed schema, types and
+bounds before persistence, including suppression of SDK/provider auto-enrichment.
+Client validation or a client-embedded ingestion credential is not authorization
+or trustworthy provenance. Reject disallowed fields/content without retaining
+raw rejected payloads in logs, traces or failure queues; emit fixed counts only.
+Validate stored events again before a private join; they remain untrusted input.
 Anonymous aggregate health and relay operational monitoring remain separately
 governed by section 5.10, not silently turned into pseudonymous events.
 
@@ -179,7 +203,7 @@ These are distinct clocks and requirements, not a promise of all-copy erasure:
 | Prepared manual report | Client memory only; clear on close/cancel; no saved content/reference archive |
 | Upload quota | Existing defaults: 8 MiB padded envelope; 3 ticket requests/minute, 10/day and 40 MiB/day per account; client 2-MiB plaintext bound is separate |
 | Quota state | Relay process memory, forgotten on restart; not a durable abuse ceiling or proof of anonymity |
-| Encrypted manual upload | 30-day immutable minimum from upload and lifecycle deletion at day 31; not a 30-day maximum or immediate request-based deletion |
+| Encrypted manual upload | Required after verified retention lock: 30-day immutable minimum from upload and lifecycle deletion at day 31; an unlocked policy is removable, not an immutable guarantee or a 30-day maximum |
 | Active manual plaintext and joins | Adopted maximum 30 days from trusted original server-recorded upload time, earlier actionable requests; filing, retry, restore and export do not restart it |
 | Optional diagnostic events and derived copies | Proposed maximum 30 days from original collection, not send/retry/join time; upload held until actual per-table and total enforcement is proved |
 | Receipts, suppression, failures, audits, integrations and provider residuals | Separate finite schedules and deletion/copy inventory required by custody; no indefinite content/identifier archive or implied 30-day guarantee |
@@ -195,6 +219,12 @@ report ID alone is not authority to disclose content or search other reports.
 SRE must prove actual lock/lifecycle behavior, access scopes, IP/geolocation
 suppression at diagnostics ingestion, per-table retention (including possible
 31-day provider behavior), exports/backups and deletion on the real pipeline.
+The upload protocol deploys the policy unlocked; the beta notice separately
+reports a reviewed locked production setting. Neither description substitutes
+for the admission evidence. The no-delete promise below applies only after the
+lock is proved. Compliance must resolve the handling of actionable erasure
+requests and unlawful content during an irreversible hold before real reports;
+do not promise that engineering can bypass a storage lock.
 Settings alone do not prove erasure. The factual notice must describe immutable
 upload limits and provider residuals; unresolved legal duties go to Compliance,
 not an engineering assurance or a waived right.
@@ -228,8 +258,9 @@ reviewed with Compliance and reconciled with that factual notice before use:
 > Check the note and every selected attachment; redaction can miss sensitive
 > information. The report is encrypted on your device for the feedback tool,
 > which can decrypt it for authorized private processing. It is not public or
-> anonymous. Encrypted uploads cannot be deleted during their 30-day minimum
-> hold and are scheduled for deletion at day 31. Active readable copies must be
+> anonymous. Real reports cannot open until the storage lock is verified. Once
+> locked, encrypted uploads cannot be deleted during their 30-day minimum hold
+> and are scheduled for deletion at day 31. Active readable copies must be
 > removed within 30 days of original upload, earlier for actionable requests;
 > processing, deletion and provider-copy controls are not yet cleared for real
 > reports. Upload success does not promise filing or a reply. See the privacy
