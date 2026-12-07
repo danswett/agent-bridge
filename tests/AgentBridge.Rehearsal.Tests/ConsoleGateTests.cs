@@ -11,12 +11,14 @@ public class ConsoleGateTests
 {
     const string Name = "gate-vm-01";
     const string Id = "6f1c0d2e-0000-4000-8000-000000000001";
+    const string Resource = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/gate/providers/Microsoft.Compute/virtualMachines/gate-vm-01";
     static readonly Dictionary<AgentKind, string> Commands = new() { [AgentKind.Copilot] = "copilot", [AgentKind.Claude] = "claude", [AgentKind.Codex] = "codex" };
 
-    static string Marker(string kind = "azure-vm", string machine = Name, string id = Id, string? budget = "gate-vm-budget", string? parent = null, bool disposable = true) =>
-        JsonSerializer.Serialize(new { disposable, kind, machine, machineId = id, budget, parent });
+    static string Marker(string kind = "azure-vm", string machine = Name, string id = Id, string? budget = "gate-vm-budget", string? parent = null, bool disposable = true,
+        string? resourceId = Resource, DateTimeOffset? expiresAt = null) =>
+        JsonSerializer.Serialize(new { disposable, kind, machine, machineId = id, budget, parent, resourceId, expiresAt = expiresAt ?? DateTimeOffset.UtcNow.AddHours(1) });
 
-    static MachineFacts Azure(string? marker) => new(marker, Name, Id, Virtual: true, VirtualHost: "azure-node-17", FleetMachine: false);
+    static MachineFacts Azure(string? marker) => new(marker, Name, Id, Virtual: true, VirtualHost: "azure-node-17", FleetMachine: false, AzureResourceId: Resource);
 
     static ConsoleGateHarness Harness(MachineFacts machine, FakeStarter starter, FakeConsole console) =>
         new(machine, starter, console, "work", TimeSpan.FromMilliseconds(1));
@@ -59,6 +61,11 @@ public class ConsoleGateTests
             (Azure(Marker()) with { FleetMachine = true }, "fleet-machine"),
             (Azure(Marker()) with { Virtual = false }, "not-virtual"),
             (Azure(Marker(budget: " ")), "no-cost-control"),
+            (Azure(Marker()) with { AzureResourceId = null }, "azure-unverified"),
+            (Azure(Marker(resourceId: null)), "azure-unverified"),
+            (Azure(Marker(resourceId: Resource + "-other")), "azure-unverified"),
+            (Azure(Marker(expiresAt: DateTimeOffset.UtcNow.AddMinutes(-1))), "marker-expired"),
+            (Azure(Marker().Replace("expiresAt", "missingExpiry", StringComparison.Ordinal)), "marker-expired"),
             (Azure(Marker(kind: "hyperv-guest", parent: "fleet-vm-7")), "not-a-guest"),
             (Azure(Marker(kind: "hyperv-guest", parent: Name)) with { VirtualHost = Name }, "not-a-guest"),
             (Azure(Marker(kind: "hyperv-guest")) with { VirtualHost = null }, "not-a-guest"),
@@ -71,6 +78,16 @@ public class ConsoleGateTests
     {
         Assert.Null(DisposableVmGate.Check(Azure(Marker())));
         Assert.Null(DisposableVmGate.Check(Azure(Marker(kind: "hyperv-guest", budget: null, parent: "fleet-vm-7")) with { VirtualHost = "FLEET-VM-7" }));
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.OK)]
+    [InlineData(System.Net.HttpStatusCode.Forbidden)]
+    [InlineData(System.Net.HttpStatusCode.TemporaryRedirect)]
+    public void Azure_identity_comes_from_metadata_and_failed_reads_do_not_attest_a_vm(System.Net.HttpStatusCode status)
+    {
+        var id = MachineFacts.ReadAzureResourceId(new MetadataHandler(status));
+        Assert.Equal(status == System.Net.HttpStatusCode.OK ? Resource : null, id);
     }
 
     [Fact]
@@ -95,9 +112,9 @@ public class ConsoleGateTests
     }
 
     [Fact]
-    public async Task A_screen_without_the_agents_input_box_fails_both_checks_and_keeps_the_rows_it_read()
+    public async Task A_screen_without_the_agents_input_box_fails_both_checks_without_disclosing_screen_text()
     {
-        var console = new FakeConsole { Render = (_, _) => ["Do you want to proceed?", " > 1. Yes", "Esc to cancel"] };
+        var console = new FakeConsole { Render = (_, _) => ["private-screen-content", " > 1. Yes", "Esc to cancel"] };
         var claude = new GateSession(AgentKind.Claude, 42, console);
 
         var empty = await claude.InputBoxEmptyAsync();
@@ -106,7 +123,60 @@ public class ConsoleGateTests
         Assert.False(empty.Pass);
         Assert.False(submitted.Pass);
         Assert.Contains("Claude's input box is not on screen", empty.Detail);
-        Assert.Equal("Esc to cancel", empty.Rows![^1]);
+        Assert.DoesNotContain("private-screen-content", JsonSerializer.Serialize(new[] { empty, submitted }));
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Submission_requires_the_complete_expected_text_even_when_it_wraps(AgentKind agent)
+    {
+        const string expected = "0123456789ab console gate self-test, reply only OK";
+        string[] Screen(string text) => agent switch
+        {
+            AgentKind.Copilot => Copilot(text, ""),
+            AgentKind.Claude => Claude(text),
+            _ => Codex(text),
+        };
+        var console = new FakeConsole { Render = (_, _) => Screen(expected[..^1]) };
+        var session = new GateSession(agent, 42, console);
+        Assert.False((await session.SubmittedAsync(expected)).Pass);
+        console.Render = (_, _) => Screen(expected[..27]);
+        Assert.False((await session.SubmittedAsync(expected)).Pass);
+        console.Render = (_, _) => [expected[..27], .. Screen(expected[27..])];
+        Assert.True((await session.SubmittedAsync(expected)).Pass);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \t\r\n\u00a0")]
+    public async Task An_empty_expectation_cannot_be_submitted(string text)
+    {
+        var console = new FakeConsole { Render = (_, _) => Copilot("unchanged", "") };
+        Assert.False((await new GateSession(AgentKind.Copilot, 42, console).SubmittedAsync(text)).Pass);
+    }
+
+    [Fact]
+    public async Task Submission_requires_an_empty_box_even_when_the_complete_text_is_above_it()
+    {
+        var console = new FakeConsole { Render = (_, _) => Claude("> hello gate", "another draft") };
+        var session = new GateSession(AgentKind.Claude, 42, console);
+        var result = await session.SubmittedAsync("hello gate");
+        Assert.False(result.Pass);
+        var empty = await session.InputBoxEmptyAsync();
+        Assert.DoesNotContain("another draft", JsonSerializer.Serialize(new[] { result, empty }));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("\u00a0")]
+    public async Task Codex_is_not_empty_without_its_readers_empty_footer(string draft)
+    {
+        var console = new FakeConsole { Render = (_, _) => ["› hello gate", "", "› " + draft, "", "  GPT-6.1-Sol default · ~\\gate"] };
+        var session = new GateSession(AgentKind.Codex, 42, console);
+        Assert.False((await session.InputBoxEmptyAsync()).Pass);
+        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
     }
 
     [Fact]
@@ -150,7 +220,42 @@ public class ConsoleGateTests
 
         Assert.Equal(Verdict.Fail, outcome.Verdict);
         Assert.Equal("1 of 3 agents failed: Claude", outcome.Detail);
+        Assert.DoesNotContain("console gate self-test", JsonSerializer.Serialize(outcome));
         Assert.Equal([1, 2, 3], starter.Stopped);
+    }
+
+    [Theory]
+    [InlineData("screen")]
+    [InlineData("send")]
+    [InlineData("exception")]
+    public async Task Provider_failure_details_are_not_disclosed_in_the_report(string failure)
+    {
+        const string privateText = "private-provider-content";
+        var console = new FakeConsole
+        {
+            Render = (pid, _) => failure == "exception" ? throw new IOException(privateText) : pid switch
+            {
+                1 => Copilot("", ""),
+                2 => Claude(""),
+                _ => Codex(""),
+            },
+            ScreenProblem = failure == "screen" ? privateText : null,
+            Result = new InjectionResult(InjectionStatus.NothingTyped, privateText),
+        };
+        var outcome = await Harness(Azure(Marker()), new FakeStarter(), console).SelfTestAsync(Commands, TimeSpan.Zero, CancellationToken.None);
+        Assert.Equal(Verdict.Fail, outcome.Verdict);
+        Assert.DoesNotContain(privateText, JsonSerializer.Serialize(outcome));
+    }
+
+    sealed class MetadataHandler(System.Net.HttpStatusCode status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("169.254.169.254", request.RequestUri!.Host);
+            Assert.Contains("/metadata/instance/compute/resourceId", request.RequestUri.AbsolutePath);
+            Assert.Equal("true", Assert.Single(request.Headers.GetValues("Metadata")));
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(Resource) });
+        }
     }
 
     sealed class FakeStarter : IConsoleStarter
@@ -166,15 +271,17 @@ public class ConsoleGateTests
         readonly Dictionary<int, string> sent = [];
         public Func<int, string?, string[]> Render { get; set; } = (_, _) => [];
         public List<(int Pid, KeyPlan Plan)> Sent { get; } = [];
+        public string? ScreenProblem { get; set; }
+        public InjectionResult Result { get; set; } = new(InjectionStatus.Typed, "typed");
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             Sent.Add((processId, plan));
             sent[processId] = plan.Sends[0].Text;
-            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"));
+            return Task.FromResult(Result);
         }
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new ConsoleScreen(Render(processId, sent.GetValueOrDefault(processId)), null));
+            Task.FromResult(ScreenProblem is { } problem ? new ConsoleScreen(null, problem) : new ConsoleScreen(Render(processId, sent.GetValueOrDefault(processId)), null));
     }
 }

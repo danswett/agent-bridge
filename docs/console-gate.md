@@ -7,27 +7,44 @@ input-box readers. It never assumes what a console did.
 
 ## Where it may run
 
-Only on a disposable test VM: an Azure VM under the owner's Azure account with a cost control, or
+Only on a disposable test VM: an Azure VM under the owner's Azure account with auto-shutdown,
+TTL cleanup and a budget, or
 a Hyper-V guest on a fleet VM. Never on an owner machine or a fleet VM itself. SRE makes the VM
 and writes its marker, `%ProgramData%\AgentBridge\console-gate\disposable-vm.json`:
 
 ```json
-{ "disposable": true, "kind": "azure-vm", "machine": "<computer name>", "machineId": "<MachineGuid>", "budget": "<Azure budget name>" }
+{ "disposable": true, "kind": "azure-vm", "machine": "<computer name>", "machineId": "<MachineGuid>", "budget": "<Azure budget name>", "resourceId": "<Azure VM resource ID>", "expiresAt": "<ISO-8601 expiry with offset>" }
 ```
 
-A Hyper-V guest has `"kind": "hyperv-guest"` and `"parent": "<fleet VM name>"` instead of `budget`.
+A Hyper-V guest has `"kind": "hyperv-guest"` and `"parent": "<fleet VM name>"` instead of `budget`
+and `resourceId`; it also needs `expiresAt`.
 `machineId` is `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`. Before any console starts, the
 harness refuses with a named cause: `no-marker`; `marker-unreadable` (not JSON, not disposable, or
 another kind); `marker-other-machine` (another computer name or MachineGuid: copied, or cloned);
 `fleet-machine` (`FLEET_TOOLS` is set); `not-virtual` (the firmware is not a VM's);
-`no-cost-control` (an Azure marker with no budget); `not-a-guest` (a guest's `parent` is not the
+`marker-expired` (missing or elapsed expiry); `no-cost-control` (an Azure marker with no budget);
+`azure-unverified` (the marker's resource ID does not match Azure instance metadata, or metadata
+is unavailable); `not-a-guest` (a guest's `parent` is not the
 Hyper-V host it reports, or is itself).
+
+The Azure check reads only the local IMDS resource ID, without credentials or a proxy, with a
+two-second timeout and no redirects. SRE must verify that resource's subscription is the owner's,
+the named budget exists, auto-shutdown and TTL deletion are configured, and the marker expires
+no later than the cleanup deadline. The gate verifies identity and attestation expiry; it does
+**not** query Azure billing or shutdown policy, create a budget, or delete the VM. A budget is
+an alert, not a spending cap. The SRE marker is an attestation, not proof of those Azure policies.
+Do not renew it without rechecking the real policies. Hyper-V parent fleet membership is also
+SRE-attested; the guest independently checks its reported host name.
 
 ## What scenarios get
 
 `ConsoleGateHarness.StartAsync` gives a `GateSession` once the agent's input box is on screen and
-empty. It offers `SendAsync` (Enter by default), `SubmittedAsync` (the words left the input box
-and the agent drew them above it) and `InputBoxEmptyAsync`; each check returns the rows it judged.
+empty. It offers `SendAsync` (Enter by default), `SubmittedAsync` (the entire nonempty expected
+text is visible above an explicitly empty box) and `InputBoxEmptyAsync`. Submission compares all
+non-whitespace characters, joining wrapped screen rows; a dropped ending fails. A collapsed or
+off-screen payload cannot prove submission and fails closed. Emptiness follows each host reader's
+own verdict, including Codex's footer, not trimmed content. Each check returns only a fixed
+diagnostic and row count, never screen rows, box text, or provider error messages.
 `Stop` ends only the console the harness started.
 
 ## Self-test

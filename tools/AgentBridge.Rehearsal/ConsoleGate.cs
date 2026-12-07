@@ -14,7 +14,7 @@ namespace AgentBridge.Rehearsal;
 
 // What the refusal gate reads of this machine: SRE's marker, the machine's name and id, whether its
 // firmware is a VM's, the Hyper-V host it reports (Data Exchange's HostName), and the fleet's tools.
-internal sealed record MachineFacts(string? MarkerJson, string MachineName, string? MachineId, bool Virtual, string? VirtualHost, bool FleetMachine)
+internal sealed record MachineFacts(string? MarkerJson, string MachineName, string? MachineId, bool Virtual, string? VirtualHost, bool FleetMachine, string? AzureResourceId = null)
 {
     public static string MarkerPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "AgentBridge", "console-gate", "disposable-vm.json");
 
@@ -24,16 +24,35 @@ internal sealed record MachineFacts(string? MarkerJson, string MachineName, stri
         if (!OperatingSystem.IsWindows()) { return new(marker, Environment.MachineName, null, false, null, true); }
         static string? Value(string key, string name) => Registry.GetValue(@"HKEY_LOCAL_MACHINE\" + key, name, null) as string;
         var bios = @"HARDWARE\DESCRIPTION\System\BIOS";
+        var virtualMachine = Value(bios, "SystemManufacturer") == "Microsoft Corporation" && Value(bios, "SystemProductName") == "Virtual Machine";
+        var fleet = new[] { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine }.Any(t => Environment.GetEnvironmentVariable("FLEET_TOOLS", t) is not null);
         return new(marker, Environment.MachineName, Value(@"SOFTWARE\Microsoft\Cryptography", "MachineGuid"),
-            Value(bios, "SystemManufacturer") == "Microsoft Corporation" && Value(bios, "SystemProductName") == "Virtual Machine",
+            virtualMachine,
             Value(@"SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters", "HostName"),
-            new[] { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine }.Any(t => Environment.GetEnvironmentVariable("FLEET_TOOLS", t) is not null));
+            fleet, marker is not null && virtualMachine && !fleet ? ReadAzureResourceId() : null);
+    }
+
+    internal static string? ReadAzureResourceId(HttpMessageHandler? handler = null)
+    {
+        using var client = new HttpClient(handler ?? new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(2), MaxResponseContentBufferSize = 4096 };
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://169.254.169.254/metadata/instance/compute/resourceId?api-version=2021-02-01&format=text");
+        request.Headers.Add("Metadata", "true");
+        try
+        {
+            using var response = client.SendAsync(request).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            return response.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+        }
+        // Missing metadata is an explicit azure-unverified refusal, never marker-only admission.
+        catch (HttpRequestException) { return null; }
+        catch (TaskCanceledException) { return null; }
     }
 }
 
 internal sealed record GateRefusal(string Cause, string Detail);
 
-internal sealed record VmMarker(bool Disposable, string? Kind, string? Machine, string? MachineId, string? Budget, string? Parent);
+internal sealed record VmMarker(bool Disposable, string? Kind, string? Machine, string? MachineId, string? Budget, string? Parent, string? ResourceId, DateTimeOffset? ExpiresAt);
 
 internal static class DisposableVmGate
 {
@@ -53,24 +72,23 @@ internal static class DisposableVmGate
             : !Same(m.Machine, machine.MachineName) || !Same(m.MachineId, machine.MachineId) ? new("marker-other-machine", $"the marker names another machine than {machine.MachineName}: copied, or the VM was cloned after marking")
             : machine.FleetMachine ? new("fleet-machine", "FLEET_TOOLS is set: this is a fleet or owner machine, never a test VM")
             : !machine.Virtual ? new("not-virtual", "this machine's firmware is not a virtual machine's")
-            : m.Kind == "azure-vm" && string.IsNullOrWhiteSpace(m.Budget) ? new("no-cost-control", "an Azure test VM's marker must name the budget that caps its cost")
+            : m.ExpiresAt is null || m.ExpiresAt <= DateTimeOffset.UtcNow ? new("marker-expired", "SRE's disposable VM attestation needs a future expiresAt")
+            : m.Kind == "azure-vm" && string.IsNullOrWhiteSpace(m.Budget) ? new("no-cost-control", "an Azure test VM's marker must name its SRE-verified budget")
+            : m.Kind == "azure-vm" && !Same(m.ResourceId, machine.AzureResourceId) ? new("azure-unverified", "Azure instance metadata must match the marker's resourceId")
             : m.Kind == "hyperv-guest" && (!Same(m.Parent, machine.VirtualHost) || Same(m.Parent, machine.MachineName))
-                ? new("not-a-guest", $"the marker's parent ({m.Parent}) is not the Hyper-V host this guest reports ({machine.VirtualHost})")
+                ? new("not-a-guest", "the marker's parent must match this guest's Hyper-V host and must not be itself")
             : null;
     }
 
     static bool Same(string? a, string? b) => !string.IsNullOrWhiteSpace(a) && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 }
 
-// What a check read back from the console: pass or not, why, and the rows it judged.
-internal sealed record ConsoleCheck(bool Pass, string Detail, IReadOnlyList<string>? Rows = null);
+// Screen contents and provider error text can contain account details or pasted secrets.
+internal sealed record ConsoleCheck(bool Pass, string Detail, int? RowCount = null);
 
 // One started agent console: what scenarios send through and check against.
 internal sealed class GateSession(AgentKind agent, int processId, IConsoleInjector console)
 {
-    // Enough of the words to find them where the agent echoes them, short enough to sit on one row.
-    const int Echoed = 24;
-
     public AgentKind Agent => agent;
     public int ProcessId => processId;
 
@@ -80,35 +98,35 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
     public async Task<ConsoleCheck> InputBoxEmptyAsync(CancellationToken ct = default)
     {
         var (box, rows, problem) = await BoxAsync(ct);
-        if (box is null) { return new(false, problem, rows); }
-        // The readers' own emptiness: a draft of only non-breaking spaces is still a draft.
-        return box.Value.Content.Length == 0 ? new(true, $"{agent}'s input box is empty", rows) : new(false, $"{agent}'s input box holds \"{box.Value.Content}\"", rows);
+        if (box is null) { return new(false, problem, rows?.Count); }
+        return new(box.Value.Empty, $"{agent}'s input box is {(box.Value.Empty ? "empty" : "not empty")}", rows?.Count);
     }
 
     // Submitted: the words have left the input box and the agent drew them above it. An empty box
     // alone is not enough: words dropped on the floor leave it empty too.
     public async Task<ConsoleCheck> SubmittedAsync(string text, CancellationToken ct = default)
     {
+        var expected = Dense(text);
+        if (expected.Length == 0) { return new(false, "expected text must not be empty or whitespace"); }
         var (box, rows, problem) = await BoxAsync(ct);
-        if (box is null) { return new(false, problem, rows); }
-        var head = Dense(text)[..Math.Min(Echoed, Dense(text).Length)];
-        if (head.Length > 0 && Dense(box.Value.Content).Contains(head, StringComparison.Ordinal)) { return new(false, $"the words are still in {agent}'s input box", rows); }
-        return Dense(string.Concat(rows!.Take(box.Value.Top))).Contains(head, StringComparison.Ordinal)
-            ? new(true, $"{agent} drew the words above its input box", rows)
-            : new(false, $"{agent} did not draw the words above its input box", rows);
+        if (box is null || rows is null) { return new(false, problem, rows?.Count); }
+        if (!box.Value.Empty) { return new(false, $"{agent}'s input box is not empty", rows?.Count); }
+        return Dense(string.Concat(rows.Take(box.Value.Top))).Contains(expected, StringComparison.Ordinal)
+            ? new(true, $"{agent} drew the complete expected text above its empty input box", rows.Count)
+            : new(false, $"{agent} did not draw the complete expected text above its empty input box", rows.Count);
     }
 
-    async Task<((int Top, string Content)? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct)
+    async Task<((int Top, bool Empty)? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct)
     {
         var screen = await console.ReadScreenAsync(processId, ct);
-        if (screen.Rows is not { } rows) { return (null, null, $"{agent}'s screen could not be read: {screen.Problem}"); }
+        if (screen.Rows is not { } rows) { return (null, null, $"{agent}'s screen could not be read"); }
         // The host's own readers, so the gate sees the box as delivery does; Copilot's state is read
         // whatever the box holds, while its refusals depend on it.
-        (int, string)? box = agent switch
+        (int, bool)? box = agent switch
         {
-            AgentKind.Copilot => CopilotInputBoxReader.Read(rows).State is { Main: true, Complete: true } s ? (s.Rows[0].Row, s.Content) : null,
-            AgentKind.Claude => ClaudeComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty ? "" : c.Content) : null,
-            AgentKind.Codex => CodexComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty ? "" : c.Content) : null,
+            AgentKind.Copilot => CopilotInputBoxReader.Read(rows).State is { Main: true, Complete: true } s ? (s.Rows[0].Row, s.Content.Length == 0) : null,
+            AgentKind.Claude => ClaudeComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty) : null,
+            AgentKind.Codex => CodexComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty) : null,
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");
@@ -175,7 +193,7 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
         if (DisposableVmGate.Check(machine) is { } no) { return Outcome.Fail($"refused ({no.Cause}): {no.Detail}", new { cause = no.Cause }); }
         var results = new List<(AgentKind Agent, ConsoleCheck Check)>();
         foreach (var agent in Agents) { results.Add((agent, await OneAsync(agent, commands[agent], timeout, ct))); }
-        var data = results.Select(r => new { agent = r.Agent.ToString(), pass = r.Check.Pass, detail = r.Check.Detail, rows = r.Check.Pass ? null : r.Check.Rows }).ToList();
+        var data = results.Select(r => new { agent = r.Agent.ToString(), pass = r.Check.Pass, detail = r.Check.Detail, rowCount = r.Check.RowCount }).ToList();
         var failed = results.Where(r => !r.Check.Pass).Select(r => r.Agent.ToString()).ToList();
         return failed.Count == 0
             ? Outcome.Pass($"{Agents.Length} agents submitted and left an empty input box", data)
@@ -189,14 +207,14 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
         {
             (session, var ready) = await StartAsync(agent, command, timeout, ct);
             if (session is null) { return ready; }
-            // The id first, so the part the submitted check looks for is this run's own.
+            // Bind the complete expected echo to this run, not an earlier transcript.
             var text = $"{Guid.NewGuid():N}"[..12] + " console gate self-test, reply only OK";
             var typed = await session.SendAsync(text, ct: ct);
-            if (typed.Status != InjectionStatus.Typed) { return new(false, $"send {typed.Status}: {typed.Detail}"); }
+            if (typed.Status != InjectionStatus.Typed) { return new(false, $"send {typed.Status}"); }
             var submitted = await UntilAsync(() => session.SubmittedAsync(text, ct), timeout, ct);
             return submitted.Pass ? await session.InputBoxEmptyAsync(ct) : submitted;
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return new(false, $"harness error: {e.Message}"); }
+        catch (Exception e) when (e is not OperationCanceledException) { return new(false, $"harness error: {e.GetType().Name}"); }
         finally { if (session is not null) { Stop(session); } }
     }
 
