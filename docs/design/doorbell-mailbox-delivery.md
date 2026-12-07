@@ -350,10 +350,13 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
-  overdue message is held only by a replay of the page already serving it, never by a new page,
+  overdue message is held only by a replay of the page already serving it, or by a page splitting
+  one an unacked page already serves whole, never fresh by a new page,
   even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
   and its durable `parts` record, written only by a page holding it, lets later pages hold it,
-  also after a restart. Ring, read and the sweep all skip the reader's in-flight ids, and a
+  also after a restart. Its sender's revoked authority still drops it between parts (#5966) with
+  the rest of that batch; a later commit of its part is refused `revoked` and the doorbell still
+  rings for the mail left. Ring, read and the sweep all skip the reader's in-flight ids, and a
   binding's pages survive a roster omission shorter than a 30-second grace (one back only after the
   grace still loses them); reads, refused ones too,
   and expiry advance it, so an ended session's page ages out and its messages can expire. A journal left uncertain by a
@@ -426,12 +429,23 @@ mail already overdue in the mailbox expires first, and the move waits a millisec
   (section 1), naming its `doorbell-parked` reason.
 
 All four are person-only: refused inside an agent session (the existing `Refused` check, design
-section 6.3 invariant 13), and never reachable through MCP, the relay or a message. A PWA action
-is later work.
+section 6.3 invariant 13), and never reachable through MCP or a message.
 
 The host owns the journal, so the CLI reaches it over the local pipe op `inbox.person`, behind the
 same person gate as `priority.issue` (host CLI, uncredentialed, person-invoked), refused until #5865
 activates the mailbox. `ring` skips only section 1's backoff; expiry runs first (else `expiry-deferred`).
+
+**Relay route (#5970).** The PWA's inbox view in Details sends the same `inbox.person` request over
+the relay channel to the machine. The host serves it only to a device with a current person pin at
+this machine (`RemoteAuthorization.IsPinnedPerson`), the gate of `session.window.show`: a
+service, another host, an unpinned or revoked device, or any device while pins are off is refused,
+whatever its intro or request claims. Hello offers the `inbox.person` capability only to such a
+device, and only once #5865 activates the mailbox (until then every call is refused
+`not-active`). Each call that reaches the host's handler, served or refused, writes one host-log
+row: the channel's device id, the verb, a valid session id (else `invalid`) and `ok` or a fixed
+refusal reason; never a body, sender, filter or text. A device the relay channel's pin or
+`security.roster` checks refuse never reaches any handler, the inbox included. `purge` also
+writes its own audit line, as on the pipe.
 
 ## 7. Threat model
 
@@ -449,6 +463,9 @@ activates the mailbox. `ring` skips only section 1's backoff; expiry runs first 
 | Replay | UUID history dedupes re-offers; page replay commits nothing; an old doorbell finds nothing unread. |
 | Torn or tampered state | Journal batches apply only when committed; DPAPI blobs and journal HMACs; the index is a rebuildable cache; damaged entries are held and logged, never shown. |
 | Leaks in logs | Ids, counts, seq ranges and closed reasons only; never bodies or tokens. Session ids in doorbells are already on the roster. |
+| Relay inbox replay | Each relay channel is a Noise session with fresh keys; a captured frame cannot be replayed into it or another. A person's own repeated call is harmless: `show` changes nothing, `purge` of purged messages finds none, `spill` is bounded by its quotas, `ring` is refused while one is pending. |
+| Relay inbox on the wrong machine | The channel is bound to this machine's static key, and the pin must be current at this machine for the relay account the host is signed in to; a pin on another machine, or another account's, grants nothing here. |
+| Agent posing as person over the relay | Only a person pin, made by the person at this machine, reaches the inbox; never a service or host pin, a device's claimed kind or a field in the request. Agents on the pipe are not relay devices. |
 
 ## 8. Slice plan
 

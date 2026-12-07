@@ -84,6 +84,15 @@ public sealed class RegistryContractTests
     public void A_fleet_grammar_claim_key_is_accepted(string claim) => Assert.Null(CheckClaim(claim));
 
     [Fact]
+    public void A_claimed_row_can_await_an_answer()
+    {
+        var record = Record();
+        record["sessions"]![0]!["state"] = "awaitingAnswer";
+        record["sessions"]![0]!["claim"] = "agent-bridge#5073|builder";
+        Assert.Null(Check(record));
+    }
+
+    [Fact]
     public void A_row_without_a_claim_or_with_the_longest_claim_is_accepted()
     {
         Assert.Null(CheckClaim(null, present: false));
