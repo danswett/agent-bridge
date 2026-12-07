@@ -13,9 +13,10 @@ using Xunit;
 // starts, the started process gets no Home Assistant variable, and the audit log's launch row names the launching agent as the actor, never
 // the owner or a person. Same collection as the Home Assistant launch-environment tests because it changes process environment variables.
 [Collection("Launch HA environment")]
+[Trait("Category", "Process")]
 public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
 {
-    // No relay and no socket: the pipe handler is called in process, so the CI filter that leaves out Network tests runs this one.
+    // The pipe handler is in process with no relay or socket; repository setup and worktree isolation still run Git.
     private protected override bool UsesRelay => false;
 
     const string Principal = "agent:machine/parent";
