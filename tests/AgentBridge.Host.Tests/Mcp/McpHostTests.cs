@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -113,6 +115,63 @@ public sealed class McpHostTests : IDisposable
         Assert.Equal("agent:m/s", host.Principal);
         Assert.Equal("secret-token", sent);
         Assert.Equal(["hello", "agent.hello"], seen);
+    }
+
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/s", true, true)]
+    [InlineData(AgentProtocol.ScopeNone, "agent:m/s", false, false)]
+    [InlineData("read+future", "agent:m/s", false, false)]
+    [InlineData(null, "agent:m/s", false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, null, false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "script:m/s", false, false)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/", false, false)]
+    public async Task Authenticated_scope_lists_agent_tools_even_when_plain_hello_is_read_only(
+        string? scope, string? principal, bool inbox, bool launch)
+    {
+        var seen = new List<string>();
+        await using var server = Serve((op, _) => op == AgentProtocol.Hello
+            ? new { principal, scope }
+            : HelloAnswer("sessions.read", "usage"), seen);
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""" + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(host)).RunAsync(input, output);
+        var names = JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["tools"]!
+            .AsArray().Select(tool => (string)tool!["name"]!).ToArray();
+
+        Assert.Equal(inbox, names.Contains("read_inbox"));
+        Assert.Equal(inbox, names.Contains("get_launch_options"));
+        foreach (var name in new[] { "launch_agent_session", "end_agent_session", "read_launch_result" })
+        { Assert.Equal(launch, names.Contains(name)); }
+        Assert.DoesNotContain("reply_to_agent_session", names);
+        Assert.Equal(["hello", AgentProtocol.Hello], seen);
+        Assert.Equal(["sessions.read", "usage"], host.Hello.Capabilities);
+    }
+
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch)]
+    public async Task Discovering_launch_from_the_credential_still_surfaces_the_hosts_refusal(string scope)
+    {
+        var seen = new List<string>();
+        await using var server = Serve((op, _) => op switch
+        {
+            "hello" => HelloAnswer("sessions.read"),
+            AgentProtocol.Hello => new { principal = "agent:m/s", scope },
+            _ => throw new InvalidOperationException("refused: launch disabled"),
+        }, seen);
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_launch_options","arguments":{}}}""" + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(host)).RunAsync(input, output);
+        var result = JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!;
+
+        Assert.True((bool?)result["isError"]);
+        Assert.Contains("launch disabled", (string?)result["content"]![0]!["text"]);
+        Assert.Equal(["hello", AgentProtocol.Hello, "launch.options"], seen);
     }
 
     [Fact]

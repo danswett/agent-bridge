@@ -106,6 +106,13 @@ receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or c
 (exit 2) and is not retried. With `--expects-reply`, any receiver refusal the host does not vouch
 `nothingSent` for reads `unconfirmed` (exit 2) the same way.
 
+The authenticated local `agent.send` pipe data also accepts optional `request`,
+a nonempty lowercase UUID in D format. The sender preserves it verbatim in the signed
+envelope and returned outcome, including an `off` outcome when messaging is off or
+unwired and a local `senderRate` refusal; omission still generates a fresh UUID. A present
+null, wrong type or malformed UUID refuses as `badRequest` before auditing or
+sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
+
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified
@@ -164,7 +171,9 @@ the UTF-8 burst budget limits a submission, never admission to the durable backl
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
 Claude and unqualified Codex normal handoffs require positive idle and strictly
-empty composers, regardless of `claudeBusyQueue`. Their host-held path reserves
+empty composers, regardless of `claudeBusyQueue`; a stale Idle status whose screen
+still shows an interrupt/stop footer is busy, and one under a dialog has unknown
+readiness and keeps waiting. Their host-held path reserves
 the journal before keys and never retries Enter. Codex's prepared native key is
 Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles

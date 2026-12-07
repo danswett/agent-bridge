@@ -92,10 +92,13 @@ static partial class MergeRuleCommand
     {
         try
         {
+            var history = ReadCheckpointHistory(session, head, SweepContext);
+            if (RetainPendingCheckpoint(history, state, SweepContext, output)) return true;
             session.GitHub.PostStatus(session.Slug, head, state, SweepContext, $"main={main} heads={heads}", targetUrl);
+            RecordCheckpoint(session, head, SweepContext, state, $"main={main} heads={heads}");
             return true;
         }
-        catch (InvalidOperationException e)
+        catch (Exception e) when (IsReadFailure(e))
         {
             output.WriteLine($"::warning::merge-rule: sweep marker not posted ({e.Message}); the next run judges conservatively.");
             return false;
