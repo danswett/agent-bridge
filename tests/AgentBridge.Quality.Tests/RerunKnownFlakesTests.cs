@@ -71,6 +71,19 @@ public sealed class RerunKnownFlakesTests
     }
 
     [Theory]
+    [InlineData("  Failed TypedDeliveryContractTests.Delivers(lane: 1) [1 s]\n\x1b[?25l", "unreadable log")]
+    [InlineData("\x1b[38:5:196mFailed TypedDeliveryContractTests.Delivers\x1b[0m", "unreadable log")]
+    [InlineData("\x1b[?25lstill running", "unreadable log")]
+    [InlineData("[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]", "unparsed typed-delivery contract failure")]
+    [InlineData("  Failed TypedDeliveryContractTests.Delivers(lane: 1) [1 s]", "is a never-retried contract test")]
+    [InlineData("  Failed A.B.C.Method [1 s]", null)] [InlineData("", null)]
+    public void A_timed_out_log_that_cannot_rule_out_a_contract_failure_stays_red(string log, string? reason)
+    {
+        var hold = RerunKnownFlakesCommand.ContractHold(log, "w");
+        if (reason is null) Assert.Null(hold); else Assert.Contains(reason, hold, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("known", "owner/repo", true)] [InlineData("known", ".github/workflows/ci.yml", true)]
     [InlineData("known", "push", true)] [InlineData("known", "main", true)]
     [InlineData("known", "failure", true)] [InlineData("timeout-run", "timed_out", true)]
@@ -106,6 +119,7 @@ public sealed class RerunKnownFlakesTests
     [InlineData("timeout-run", true)] [InlineData("timeout-attempt", false)] [InlineData("timeout-dry", true)]
     [InlineData("mixed", true)] [InlineData("mixed-unknown", false)] [InlineData("mixed-build", false)]
     [InlineData("mixed-winui", false)] [InlineData("cancelled-job", false)] [InlineData("contract-timeout", false)]
+    [InlineData("contract-timeout-escape", false)] [InlineData("timeout-escape", false)]
     [InlineData("wrong-workflow", false)] [InlineData("wrong-event", false)] [InlineData("wrong-branch", false)]
     [InlineData("wrong-repository", false)] [InlineData("green-run", false)] [InlineData("no-jobs", false)]
     public void Offline_scenarios_preserve_rerun_comments_and_evidence(string scenario, bool eligible)
@@ -195,6 +209,8 @@ public sealed class RerunKnownFlakesTests
                 case "linux-timeout": case "linux-flake": job["labels"] = new JsonArray("ubuntu-latest"); break;
                 case "no-jobs": jobs.Clear(); break;
                 case "contract-timeout": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]"; break;
+                case "contract-timeout-escape": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]\n\x1b[?25l"; break;
+                case "timeout-escape": logs["7"] = "\x1b[?25lstill running"; break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
             if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));

@@ -1159,9 +1159,11 @@ An empty ring/shard intersection is accepted only with complete zero-result TRX;
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
-even when a flake issue names it. The `typed-delivery-contract` catalog suite
+even when a flake issue names it. A timed-out Windows job whose log is unreadable, or holds a contract failure line
+the parser cannot read, also stays red. The `typed-delivery-contract` catalog suite
 names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
-in a workflow or `quality/` file holds a negated filter, a skip or a quarantine.
+in a workflow or `quality/` file holds a negated filter, a skip or a quarantine. Every negated test-name filter must
+resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner

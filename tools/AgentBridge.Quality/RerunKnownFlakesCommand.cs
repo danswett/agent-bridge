@@ -41,6 +41,17 @@ static class RerunKnownFlakesCommand
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
+    // Why a timed-out job's log keeps the run red, or null. A never-retried contract failure must be
+    // ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
+    internal static string? ContractHold(string log, string job)
+    {
+        var plain = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
+        if (plain.Contains('\x1b')) return $"job '{job}' timed out with an unreadable log; a never-retried contract failure cannot be ruled out";
+        if (FailedTests(plain).FirstOrDefault(NeverRerun.IsMatch) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
+        return Regex.IsMatch(plain, @"(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$")
+            ? $"job '{job}' timed out with an unparsed typed-delivery contract failure line" : null;
+    }
+
     internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
     {
         var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
@@ -116,9 +127,8 @@ static class RerunKnownFlakesCommand
                 foreach (var job in jobs.Where(j => Same(Text(j, "conclusion"), "failure") && !gates.Contains(Text(j, "name"))))
                     failed[Text(job, "name")] = FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]));
                 foreach (var job in timeouts)
-                    if (FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]))
-                        .FirstOrDefault(NeverRerun.IsMatch) is { } held)
-                        return Leave($"'{held}' (job '{Text(job, "name")}') is a never-retried contract test");
+                    if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
+                        Text(job, "name")) is { } held) return Leave(held);
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
                     "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
                 var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);

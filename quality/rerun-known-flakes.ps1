@@ -49,6 +49,17 @@ function Get-FailedTests([string]$Log) {
     , [string[]]@($names)
 }
 
+# Why a timed-out job's log keeps the run red, or $null. A never-retried contract failure must be
+# ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
+function Get-ContractHold([string]$Log, [string]$Job) {
+    $plain = $Log -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+    if ($plain.Contains([char]27)) { return "job '$Job' timed out with an unreadable log; a never-retried contract failure cannot be ruled out" }
+    $held = @(Get-FailedTests $plain | Where-Object { $_ -match $script:NeverRerun }) | Select-Object -First 1
+    if ($held) { return "'$held' (job '$Job') is a never-retried contract test" }
+    if ($plain -match '(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$') { return "job '$Job' timed out with an unparsed typed-delivery contract failure line" }
+    $null
+}
+
 # The open flake issue that names the test, or $null. The name must stand alone in the issue's
 # title or body: Class.Method.Other and file:430 are not Class.Method and file:43.
 function Find-FlakyIssue([string]$Test, $Issues) {
@@ -119,8 +130,8 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     }
     foreach ($job in $timeouts) {
         $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
-        $held = @(Get-FailedTests $log | Where-Object { $_ -match $script:NeverRerun }) | Select-Object -First 1
-        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = "'$held' (job '$($job.name)') is a never-retried contract test"; Matched = @() } }
+        $held = Get-ContractHold $log $job.name
+        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = $held; Matched = @() } }
     }
     $issues = Invoke-Gh issue list --repo $Repository --label flaky --state open --limit 200 --json 'number,title,body,author' | ConvertFrom-Json
     $decision = if ($timeouts.Count -gt 0 -and $failedByJob.Count -eq 0) {
