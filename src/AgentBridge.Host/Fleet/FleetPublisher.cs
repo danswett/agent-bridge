@@ -9,7 +9,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Fleet;
 
 // Keep one instance for the host's lifetime, including across relay reconnects.
-public sealed class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
+public sealed partial class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
     Func<DateTimeOffset, MachineHealth>? health = null)
@@ -28,7 +28,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false, bool relaySupportsLaneDelivery = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -53,23 +53,25 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             }
             else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var captured = CaptureFields(ordered.Select(e => e.Session), relaySupportsSessionRole, relaySupportsDisplayRole);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
                 {
                     var (s, node) = entry;
                     var id = node["agent_bridge_".Length..];
-                    var displayName = name?.Invoke(s.Id)?.Trim();
+                    var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
                     return (id, new
                     {
-                        id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
+                        id, node, name = fields.Name,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
-                        sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
-                        displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
+                        sessionRole = fields.SessionRole,
+                        displayRole = fields.DisplayRole,
+                        fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
                         state = s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status, since = s.StatusSince,
                         error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
-                        startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
+                        startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
@@ -77,7 +79,10 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                 }
             var sessions = ordered.Select(e => Project(e, null).Item).ToList();
             var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
-            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value };
+            // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
+            if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
+            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
+                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null };
             var truncated = usable.Length > 64;
             int? total = truncated ? usable.Length : null;
             var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);

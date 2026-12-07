@@ -16,16 +16,17 @@ public sealed partial class FleetPublisherTests
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task Lane_errors_are_closed_and_negotiated_not_idle(bool admitted)
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true), InlineData(true, true)]
+    public async Task Lane_errors_are_closed_and_negotiated_not_idle(bool admitted, bool fieldObservedAt)
     {
         source.Sessions = [NewSession(1) with { Status = SessionStatus.Errored,
             QueueDeferral = new("composerNotEmpty", time.GetUtcNow(), time.GetUtcNow(), 0, false) { LaneError = "foreign-draft" } }];
         var publication = new FleetPublication(source, "machine", share: true, time: time);
-        await publication.PollAsync(Put, relaySupportsLaneErrors: admitted);
+        await publication.PollAsync(Put, relaySupportsLaneErrors: admitted, relaySupportsFieldObservedAt: fieldObservedAt);
         var item = Published(sent[^1])[0];
         Assert.Equal(admitted ? "errored" : "waiting", item.GetProperty("state").GetString());
         Assert.Equal(admitted, item.TryGetProperty("error", out var error));
+        Assert.Equal(fieldObservedAt, RosterFieldObservedAt.Read(item) is not null);
         if (admitted) { Assert.True(LaneErrors.Valid(error)); Assert.NotNull(SessionEvidence.Read(item)); }
         Assert.False(LaneErrors.Valid(JsonSerializer.SerializeToElement(new { kind = "not-responding", code = "lane-parked", reason = "prompt text" })));
     }
