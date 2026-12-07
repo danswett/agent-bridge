@@ -223,8 +223,10 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
                     TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
-                return mail.Ring(doorbell, () => Live() && screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
-                    mail.Owed(session, rung: true) == doorbell, () => Live() && mail.Owed(session, rung: true) == doorbell) == "rung"
+                // #5979: each call opens its own settings fence, as the typed path's Current() does; RingReady's has ended.
+                bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
+                return mail.Ring(doorbell, () => Fenced(() => screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
+                    mail.Owed(session, rung: true) == doorbell), () => Fenced(() => mail.Owed(session, rung: true) == doorbell)) == "rung"
                     ? LaneResult.HandedOff : LaneResult.Waiting;
             }
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }

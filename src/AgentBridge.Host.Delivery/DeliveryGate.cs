@@ -55,6 +55,7 @@ public sealed class DeliveryGate
     bool IsUncertain => WorkerUncertain() || uncertain;
 
     public bool HasUncertainWorker { get { lock (state) { return WorkerUncertain(); } } }
+    public bool Uncertain { get { lock (state) { return IsUncertain; } } } // any lane's journal doubt, or a worker that may still type
 
     // Null once every injector worker that failed is proven gone; otherwise completes when they
     // are, or faults if one never can be. Unknown proof must never let a stop kill or say ended.

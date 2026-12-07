@@ -98,6 +98,8 @@ timer wakes it. Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
+The ringer itself refuses paste and Enter on any gate or journal doubt, each lane check takes its own
+settings fence, and a ring whose journal flush failed latches the gate before releasing it.
 
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an

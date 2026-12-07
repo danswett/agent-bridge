@@ -22,6 +22,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
     long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
+    int fenced, unfenced; // settings fences open now, and composer reads made outside one
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -66,6 +67,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate);
+    sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
     {
@@ -80,9 +82,10 @@ public sealed class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, _ => recoverable ? (() => current, () => revoked) : null, _ => new HashSet<Guid>()) : null;
-        var lane = new DeliveryLaneScheduler(journal, gate, _ => composer.Holding ? (true, false) : box,
+        var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
+            BeginFence = () => { fenced++; return new Fence(() => fenced--); },
             Adapter = _ => agent,
             TargetFailure = _ => failure,
             Mailbox = mail,
@@ -154,6 +157,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(composer.Typed);
         Assert.All(rig.Lines, l => Assert.DoesNotContain("private words", System.Text.Encoding.UTF8.GetString(l)));
+        Assert.Equal(0, unfenced); // #5979: the fences at paste and Enter each read under their own settings fence
     }
 
     public static TheoryData<string> Fallbacks => new() { "unproven", "claude", "fleet-only", "other-incarnation" };
@@ -455,6 +459,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     [InlineData("cancelled")]
     [InlineData("worker")]
     [InlineData("target")]
+    [InlineData("journal")]
     public async Task A_fence_that_fails_after_the_doorbells_own_paste_refuses_enter_and_parks_the_ring(string cause)
     {
         var rig = Open();
@@ -464,6 +469,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         {
             if (cause == "cancelled") { cancel.Cancel(); }
             else if (cause == "worker") { rig.Gate.MarkWorkerUncertain(new TaskCompletionSource().Task); }
+            else if (cause == "journal") { rig.Gate.MarkJournalUncertain(); } // another lane's journal (the priority journal) failed
             else { failure = "target-ended"; }
         };
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S, cancel.Token));
@@ -472,5 +478,23 @@ public sealed class MailboxDeliveryTests : IDisposable
         failure = null;
         Parked(rig);
         Assert.Contains(S, rig.Lane.PendingTargets());
+    }
+
+    // #5979 P1: a person's ring has no scheduler fence, so the ringer itself refuses Enter on shared journal doubt after its paste,
+    // and a ring flush that fails latches the shared gate before the ringer lets go of it.
+    [Fact]
+    public void A_manual_ring_refuses_enter_on_shared_journal_doubt_and_a_failed_ring_flush_latches_the_gate()
+    {
+        var rig = Open();
+        Offer(rig);
+        composer.OnPaste = rig.Gate.MarkJournalUncertain;
+        Assert.Equal("doorbell-parked", rig.Ringer.Ring(target, ++position, manual: () => new HashSet<Guid>()));
+        (composer.OnPaste, composer.Holding) = (null, false);
+        rig = Open(sub: "b");
+        Offer(rig);
+        failAppend = true;
+        Assert.Throws<IOException>(() => rig.Ringer.Ring(target, ++position, manual: () => new HashSet<Guid>()));
+        Assert.Null(rig.Gate.TryExclude(TimeSpan.FromSeconds(30), out var why));
+        Assert.Equal(DeliveryGate.Blocker.JournalUncertain, why);
     }
 }

@@ -72,8 +72,11 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         var claim = Guid.NewGuid();
         if (!gate.TryClaim(target.Session, claim)) { return "composer-busy"; }
         if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "composer-busy"; }
-        try { return RingHeld(target, position, manual, still, served, enter ?? (() => true)); }
-        finally { gate.DoneTyping(); gate.Release(target.Session, claim); }
+        // #5979: doubt that arises after TryTypeNow (this journal, or the shared gate's latch) fences paste and Enter for every
+        // caller, and a failed expiry or ring flush here latches the shared gate before it is released.
+        bool Sound() => !journal.Uncertain && !gate.Uncertain;
+        try { return RingHeld(target, position, manual, () => Sound() && still?.Invoke() != false, served, () => Sound() && enter?.Invoke() != false); }
+        finally { if (journal.Uncertain) { gate.MarkJournalUncertain(); } gate.DoneTyping(); gate.Release(target.Session, claim); }
     }
 
     string RingHeld(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual, Func<bool>? still, Func<IReadOnlySet<Guid>>? served, Func<bool> enter)
