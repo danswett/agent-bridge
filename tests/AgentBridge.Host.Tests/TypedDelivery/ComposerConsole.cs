@@ -4,12 +4,16 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, ForeignParagraph, UnreadableScreen }
+// DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
+// suggestions follow the person's own settings.
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
 // the moment it does live; Settle() is the next safe point, when transient screens (a turn, a picker, a lost console) clear.
-sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault fault) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
+// environment is what the agent was started with: null for a session the host did not start.
+sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault fault, IReadOnlyDictionary<string, string?>? environment = null)
+    : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
 {
     public const string Foreign = "a paragraph the person typed";
     const int Width = 100;
@@ -25,15 +29,21 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     public void Settle() => working = picker = unreadable = false;
 
+    // Claude Code draws its suggestion unless its documented switch, which wins over promptSuggestionEnabled, is false in
+    // its environment (code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off).
+    bool Suggests => fault is ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+        && !(environment is not null && environment.TryGetValue("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", out var on)
+            && string.Equals(on, "false", StringComparison.OrdinalIgnoreCase));
+
     // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them. Claude's dim
     // suggestion is drawn as plain text because ConsoleScreen carries no cell attributes, so the worker cannot tell it from
-    // typed words today; DimSuggestion can only move to Meets once the worker returns attributes and this draws it dim.
+    // typed words: the console's legacy attributes have no faint bit to return.
     string[] Rows()
     {
         var lines = Box.Split('\n');
         if (agent == AgentKind.Claude)
         {
-            var first = Box.Length > 0 ? "> " + lines[0] : fault == ComposerFault.DimSuggestion ? "> Try \"fix lint errors\"" : ">";
+            var first = Box.Length > 0 ? "> " + lines[0] : Suggests ? "> Try \"fix lint errors\"" : ">";
             return ["> plan it", "", "● Planned.", "", Rule, first, .. lines.Skip(1), Rule,
                 working ? "  ✻ Thinking… (esc to interrupt)" : "  ⏵⏵ auto mode on (shift+tab to cycle)"];
         }

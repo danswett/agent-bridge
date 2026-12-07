@@ -46,18 +46,29 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
     {
         lock (gate)
         {
             var id = item.Request.ToString("D");
-            if (held.Contains(id)) { return false; }
+            if (!evenHeld && held.Contains(id)) { return false; }
             if (!mailbox.TryGetValue(id, out var e))
             { return senderClass != "owner" && Damaged(item.Target) || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
                 f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
+        }
+    }
+
+    // A retry's body against its authentic mailbox record, held or not (#5979 F3); an unknown UUID never matches.
+    internal bool MailboxBody(Guid request, string body)
+    {
+        lock (gate)
+        {
+            return mailbox.TryGetValue(request.ToString("D"), out var e) &&
+                Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, DeliveryEnvelope.NormalizeBody(body)).Body);
         }
     }
 
@@ -154,7 +165,7 @@ public sealed partial class DeliveryJournal
     internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) || Find(id) is not null; } }
 
     // True when an agent or system offer to this session must be refused for damaged history.
-    internal bool MailboxDamaged(string session) { lock (gate) { return Damaged(session); } }
+    internal bool MailboxDamagedFor(string session) { lock (gate) { return Damaged(session); } }
 
     // An admission refusal, not a journal failure: the lane drops the item without latching uncertainty.
     internal bool Refuses(string session, DeliveryHeader header)
@@ -162,8 +173,8 @@ public sealed partial class DeliveryJournal
         lock (gate) { return Refused(header.Id, session, header.From.StartsWith("owner:", StringComparison.Ordinal)); }
     }
 
-    // Host-wide, whatever a session's repair: migration and the restart drop need every record to be readable.
-    internal bool HistoryDamaged { get { lock (gate) { return mailboxDamaged; } } }
+    // Host-wide, whatever a session's repair: migration, the restart drop and the mailbox route need every record to be readable.
+    internal bool MailboxDamaged { get { lock (gate) { return mailboxDamaged; } } }
 
     // A held UUID is quarantined for every sender; an unrepaired session refuses all but owner words.
     internal bool Quarantined(DeliveryQueueItem item, string senderClass)
@@ -221,7 +232,7 @@ public sealed partial class DeliveryJournal
         // and a message mid-parts is never dropped. A changed binding drops with account-changed or target-ended.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" or "account-changed" or "target-ended" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)

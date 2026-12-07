@@ -61,7 +61,7 @@ public sealed class MailboxRepairTests : IDisposable
         using var restarted = Journal([.. history, .. lines.Skip(2)]);
         Assert.Equal(["mailboxed"], States(restarted, "s1"));
         Assert.Equal(["held"], States(restarted, "s2"));
-        Assert.True(restarted.MailboxDamaged("s1"));
+        Assert.True(restarted.MailboxDamagedFor("s1"));
         Assert.Equal(MailboxAdmission.Damaged, Store(restarted).Accept(Item(), "agent", "normal"));
     }
 
@@ -87,19 +87,19 @@ public sealed class MailboxRepairTests : IDisposable
         using (var restarted = Journal([.. history, .. repaired]))
         {
             Assert.Equal(["held", "mailboxed"], States(restarted, "s2"));
-            Assert.False(restarted.MailboxDamaged("s2"));
-            Assert.True(restarted.MailboxDamaged("s1"));
+            Assert.False(restarted.MailboxDamagedFor("s2"));
+            Assert.True(restarted.MailboxDamagedFor("s1"));
             Assert.Equal(MailboxAdmission.Queued, Store(restarted).Accept(Item("s2"), "agent", "normal"));
         }
         // Damage the repair never saw voids it: the entry it let in is held and the session refuses again.
         using var redamaged = Journal([.. history, .. repaired, Forge(history[1])]);
         Assert.Equal(["held", "held"], States(redamaged, "s2"));
-        Assert.True(redamaged.MailboxDamaged("s2"));
+        Assert.True(redamaged.MailboxDamagedFor("s2"));
         // A repair replayed after damage it never saw is void as well.
-        using (var reordered = Journal([.. history, Forge(history[1]), .. repaired])) { Assert.True(reordered.MailboxDamaged("s2")); }
+        using (var reordered = Journal([.. history, Forge(history[1]), .. repaired])) { Assert.True(reordered.MailboxDamagedFor("s2")); }
         // Restoring the repaired line and damaging another keeps the count, never the repair.
         using var swapped = Journal([lines[0], Forge(history[1]), .. repaired]);
-        Assert.True(swapped.MailboxDamaged("s2"));
+        Assert.True(swapped.MailboxDamagedFor("s2"));
         Assert.Equal(["held"], States(swapped, "s2"));
     }
 
@@ -115,7 +115,7 @@ public sealed class MailboxRepairTests : IDisposable
         Assert.Throws<IOException>(() => store.Repair("s1"));
         Assert.True(failing.Uncertain);
         Assert.Throws<InvalidOperationException>(() => store.Repair("s1"));
-        Assert.True(failing.MailboxDamaged("s1"));
+        Assert.True(failing.MailboxDamagedFor("s1"));
     }
 
     // Repairs `session` under `damaged` and accepts one message there; `moved` rearranges that history and the repair lines.
@@ -130,9 +130,9 @@ public sealed class MailboxRepairTests : IDisposable
             Assert.Equal(MailboxAdmission.Queued, store.Accept(after, "agent", "normal"));
         }
         var repaired = lines.Skip(start).ToArray();
-        using (var intact = Journal([.. damaged, .. repaired])) { Assert.False(intact.MailboxDamaged(session)); }
+        using (var intact = Journal([.. damaged, .. repaired])) { Assert.False(intact.MailboxDamagedFor(session)); }
         using var changed = Journal(moved(repaired));
-        Assert.True(changed.MailboxDamaged(session));
+        Assert.True(changed.MailboxDamagedFor(session));
         Assert.Equal("held", changed.Mailbox(session).Single(e => e.Id == after.Request).State);
         Assert.DoesNotContain("mailboxed", States(changed, session));
     }
@@ -224,13 +224,17 @@ public sealed class MailboxRepairTests : IDisposable
         var history = Damaged(out _);
         var agent = Item();
         using (var clean = Journal()) { Typed(clean, agent); }
+        var (typedLine, start) = (lines[^1], lines.Count);
+        // #5930 P2: a payload saved before the damage refusal must not come back after the repair and a restart (DPAPI is Windows-only).
+        var queue = OperatingSystem.IsWindows() ? new DeliveryQueueStore(folder) : null;
+        Assert.True(queue?.Save(agent) ?? true);
         var fail = false;
-        using var journal = Journal([lines[^1], .. history], l => { if (fail) { throw new IOException("torn"); } lines.Add(l); });
+        using var journal = Journal([typedLine, .. history], l => { if (fail) { throw new IOException("torn"); } lines.Add(l); });
         var gate = new DeliveryGate(time);
         var typed = new List<string>();
         var lane = new DeliveryLaneScheduler(journal, gate, _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time)
-        { Dispatch = dispatch ? (r, _) => { typed.Add(r.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } : null };
-        lane.Restore([agent], _ => (() => true, () => revoked));
+        { Dispatch = dispatch ? (r, _) => { typed.Add(r.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } : null, QueueStore = queue };
+        lane.Restore(queue?.ReadAll(Assert.Fail) ?? [agent], _ => (() => true, () => revoked));
         Assert.True(lane.HasPending("s1"));
         Assert.Equal(LaneResult.Waiting, await lane.DeliverNextAsync("s1"));
         Assert.False(lane.HasPending("s1"));
@@ -238,6 +242,16 @@ public sealed class MailboxRepairTests : IDisposable
         void StaysRefused() => Assert.All([lane.Query(agent.Request, "s1", agent.Sender), lane.Offer(agent.Request, "s1", agent.Sender, agent.Body, () => true)],
             s => Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (s.State, s.Code)));
         StaysRefused(); Assert.True(Store(journal).Repair("s1")); StaysRefused();
+        if (queue is not null)
+        {
+            Assert.Empty(queue.ReadAll(Assert.Fail));
+            using var reopened = Journal([typedLine, .. history, .. lines.Skip(start)]);
+            var again = new DeliveryLaneScheduler(reopened, new DeliveryGate(time), _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time)
+            { QueueStore = queue };
+            again.Restore(queue.ReadAll(Assert.Fail), _ => (() => true, () => revoked));
+            Assert.False(again.HasPending("s1"));
+            Assert.Empty(typed);
+        }
         using (var exclusion = gate.TryExclude(TimeSpan.FromSeconds(5), out _)) { Assert.NotNull(exclusion); }
         void Owner()
         {

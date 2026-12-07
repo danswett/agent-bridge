@@ -13,7 +13,7 @@ internal sealed partial class MailboxStore
         lock (store)
         {
             if (journal.Uncertain) { throw new InvalidOperationException("Delivery journal is uncertain; no mailbox migration."); }
-            if (journal.HistoryDamaged) { log("mailbox migration refused: reason=damaged history"); return []; }
+            if (journal.MailboxDamaged) { log("mailbox migration refused: reason=damaged history"); return []; }
             if (freeDisk() < caps.DiskFloor) { log("mailbox migration refused: reason=lowDisk"); return []; }
             // Its overdue items expire in the batch itself, and one TTL batch per journal millisecond keeps summaries
             // exact: mail already due expires first, and the move waits for the next millisecond.
