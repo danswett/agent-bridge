@@ -5,15 +5,15 @@ namespace AgentBridge.Host.Fleet;
 
 public sealed partial class FleetPublisher
 {
-    sealed record CapturedFields(SessionStatus State, bool Form, DateTimeOffset Since, string? Name, string? SessionRole,
+    sealed record CapturedFields(string State, bool Form, DateTimeOffset Since, string? Name, string? SessionRole,
         string? DisplayRole, SessionProcess? Process, RosterFieldObservedAt ObservedAt);
     readonly Dictionary<string, CapturedFields> observations = new(StringComparer.Ordinal);
 
-    Dictionary<string, CapturedFields> CaptureFields(IEnumerable<(Session Session, bool Form, DateTimeOffset Since)> sessions, bool withSessionRole, bool withDisplayRole)
+    Dictionary<string, CapturedFields> CaptureFields(IEnumerable<(Session Session, string State, bool Form, DateTimeOffset Since)> sessions, bool withSessionRole, bool withDisplayRole)
     {
         var at = clock.GetUtcNow();
         var captured = new Dictionary<string, CapturedFields>(StringComparer.Ordinal);
-        foreach (var (s, form, since) in sessions)
+        foreach (var (s, state, form, since) in sessions)
         {
             var process = source.ProcessOf(s.Id);
             var displayName = name?.Invoke(s.Id)?.Trim();
@@ -22,11 +22,11 @@ public sealed partial class FleetPublisher
             var display = withDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, process)) : null;
             var old = observations.TryGetValue(s.Id, out var previous) && previous.Process == process ? previous : null;
             var observed = new RosterFieldObservedAt(
-                old is not null && old.State == s.Status && old.Form == form && old.Since == since ? old.ObservedAt.State : at,
+                old is not null && old.State == state && old.Form == form && old.Since == since ? old.ObservedAt.State : at,
                 displayName is null ? null : old?.Name == displayName ? old.ObservedAt.Name : at,
                 role is null ? null : old?.SessionRole == role ? old.ObservedAt.SessionRole : at,
                 display is null ? null : old?.DisplayRole == display ? old.ObservedAt.DisplayRole : at);
-            captured.Add(s.Id, new(s.Status, form, since, displayName, role, display, process, observed));
+            captured.Add(s.Id, new(state, form, since, displayName, role, display, process, observed));
         }
         // Retain at most the bounded publication; absent rows and changed executions cannot inherit observations.
         observations.Clear();

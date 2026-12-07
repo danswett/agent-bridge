@@ -35,6 +35,41 @@ public sealed partial class FleetPublisherTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unchanged_form_keeps_its_state_observation_when_coarse_status_changes(bool supportsAwaitingAnswer)
+    {
+        source.Sessions = [NewSession(1) with { Status = SessionStatus.Working, Question = Ask(QuestionKind.Form) }];
+        var publisher = new FleetPublisher(source, "machine", time: time);
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsFieldObservedAt: true, relaySupportsAwaitingAnswer: supportsAwaitingAnswer));
+        var first = Assert.Single(Published(sent[^1]));
+        time.Advance(TimeSpan.FromSeconds(1));
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Waiting, StatusSince = time.GetUtcNow() };
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsFieldObservedAt: true, relaySupportsAwaitingAnswer: supportsAwaitingAnswer));
+        var next = Assert.Single(Published(sent[^1]));
+        Assert.Equal(first.GetProperty("state").GetString(), next.GetProperty("state").GetString());
+        Assert.Equal(first.GetProperty("since").GetDateTimeOffset(), next.GetProperty("since").GetDateTimeOffset());
+        Assert.Equal(first.GetProperty("fieldObservedAt").GetProperty("state").GetString(), next.GetProperty("fieldObservedAt").GetProperty("state").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reconnect_that_changes_the_published_form_state_restamps_its_observation(bool supportsAwaitingAnswer)
+    {
+        source.Sessions = [NewSession(1) with { Status = SessionStatus.Working, Question = Ask(QuestionKind.Form) }];
+        var publication = new FleetPublication(source, "machine", share: true, time: time);
+        Assert.True(await publication.PollAsync(Put, relaySupportsFieldObservedAt: true, relaySupportsAwaitingAnswer: supportsAwaitingAnswer));
+        Assert.Equal(supportsAwaitingAnswer ? "awaitingAnswer" : "waiting", Assert.Single(Published(sent[^1])).GetProperty("state").GetString());
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await publication.PollAsync(Put, force: true, relaySupportsFieldObservedAt: true, relaySupportsAwaitingAnswer: !supportsAwaitingAnswer));
+        var next = Assert.Single(Published(sent[^1]));
+        Assert.Equal(supportsAwaitingAnswer ? "waiting" : "awaitingAnswer", next.GetProperty("state").GetString());
+        Assert.Equal(source.Sessions[0].Question!.AskedAt, next.GetProperty("since").GetDateTimeOffset());
+        Assert.Equal(time.GetUtcNow().ToUnixTimeMilliseconds(), next.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset().ToUnixTimeMilliseconds());
+    }
+
+    [Theory]
     [InlineData(SessionStatus.Working)]
     [InlineData(SessionStatus.Waiting)]
     [InlineData(SessionStatus.Idle)]

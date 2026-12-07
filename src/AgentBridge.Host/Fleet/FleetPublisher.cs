@@ -43,7 +43,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var usable = snapshot.Select(s =>
             {
                 var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
-                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, Since: form?.AskedAt ?? s.StatusSince);
+                var state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                    : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString());
+                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
             }).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
@@ -58,11 +60,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             }
             else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
-            var captured = CaptureFields(ordered.Select(e => (e.Session, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
+            var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node, Question? Form, DateTimeOffset Since) entry, string? observedAt)
+            (string Id, object Item) Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt)
                 {
-                    var (s, node, form, since) = entry;
+                    var (s, node, _, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
@@ -73,8 +75,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         sessionRole = fields.SessionRole,
                         displayRole = fields.DisplayRole,
                         fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
-                        state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
-                            : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString()),
+                        state,
                         since,
                         error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
