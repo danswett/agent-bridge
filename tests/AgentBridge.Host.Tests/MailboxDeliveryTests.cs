@@ -105,13 +105,13 @@ public sealed class MailboxDeliveryTests : IDisposable
         return new(journal, lane, lines, blobs, ringer, gate, store);
     }
 
-    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, int? budget = null, bool keep = true)
+    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, Func<string, bool>? budget = null, bool keep = true)
     {
         var request = id ?? Guid.NewGuid();
         var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerBudget: budget);
+        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget);
     }
 
     [Fact]
@@ -410,9 +410,9 @@ public sealed class MailboxDeliveryTests : IDisposable
         var rig = Open();
         var reads = 0;
         onMode = () => { if (++reads == 2) { doors.Close(target); } };
-        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, budget: 8).State);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, budget: t => t.Length <= 8).State);
         Assert.Empty(rig.Journal.PendingRecords(S));
-        Assert.Equal("tooLargeToVerify", Offer(rig, budget: 8).Code);
+        Assert.Equal("tooLargeToVerify", Offer(rig, budget: t => t.Length <= 8).Code);
     }
 
     [Fact]
