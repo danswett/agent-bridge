@@ -2106,32 +2106,55 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(persisted.AllApns);
     }
 
-    [Fact]
-    public void Reviewer_probe_account_switch_does_not_rehome_a_native_registration()
+    [Theory]
+    [InlineData(ApnsPushRequest.Subscribe, false)]
+    [InlineData(ApnsPushRequest.Subscribe, true)]
+    [InlineData(ApnsPushRequest.Unsubscribe, true)]
+    [InlineData(ApnsPushRequest.List, true)]
+    public void In_flight_native_requests_cannot_cross_account_or_person_grant_generations(string op, bool reapprove)
     {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        var pins = reapprove ? Enforce(host, person).Store : null;
         Start();
+        var peer = reapprove ? PinnedPeer(person) : Peer(Phone);
+        SubscribeApns(peer.Device, "prod", "aabb", peer);
+        var registration = Assert.Single(store.AllApns);
         var gate = typeof(PushNotifier).GetField("gate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(notifier)!;
-        using var started = new ManualResetEventSlim();
         Exception? error = null;
         var worker = new Thread(() =>
         {
-            started.Set();
-            try { SubscribeApns(Phone, "prod", "0102"); }
+            try { _ = op == ApnsPushRequest.Subscribe ? SubscribeApns(peer.Device, "prod", "0102", peer)
+                : notifier.Handle(peer, op, JsonSerializer.SerializeToElement(op == ApnsPushRequest.List ? new { } : (object)new { target = "prod" })); }
             catch (Exception e) { error = e; }
         }) { IsBackground = true };
         lock (gate)
         {
             worker.Start();
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
             Assert.False(worker.Join(250));
             Assert.True((worker.ThreadState & ThreadState.WaitSleepJoin) != 0);
-            notifier.Attach(new FakeSender("2"));
+            if (pins is null) { notifier.Attach(new FakeSender("2")); }
+            else
+            {
+                pins.Revoke(person.Public);
+                pins.Put(person.Public, TrustedPeerStore.Person, time.GetUtcNow().AddHours(1));
+                store.PutApns(registration = registration with { Grant = trust!.Lease(person.Public, Account) });
+            }
         }
         Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
-        Assert.Equal("2", store.Account);
+        Assert.Equal(reapprove ? Account : "2", store.Account);
         Assert.IsType<InvalidOperationException>(error);
-        Assert.Empty(store.AllApns);
-        Assert.Empty(PushStore.Load(StorePath, "2").AllApns);
+        Assert.Equal(reapprove ? [registration] : [], store.AllApns);
+        Assert.Equal(store.AllApns, PushStore.Load(StorePath, store.Account).AllApns);
+    }
+
+    [Fact]
+    public void Native_enrollment_returns_its_count_even_if_the_account_changes_while_logging()
+    {
+        store = PushStore.Load(StorePath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, log: _ => store.Bind("2"));
+        Assert.Equal(new PushSubscribeResult(true, 1), SubscribeApns(Phone, "prod", "0102"));
+        Assert.Equal("2", store.Account);
     }
 
     [Theory]

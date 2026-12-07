@@ -35,6 +35,7 @@ subscriptions, and are cleared on account change or loss of the person grant.
 Enrollment, list snapshots and removal stay bound to their starting account
 generation under the account-switch lock: switching accounts discards an in-flight
 request, even if the host switches back before it completes.
+That lock also guards grant revalidation and the enrollment's result/log count.
 Native storage is independently bounded to 16 registrations, evicting the oldest
 other registration. Unsubscribe affects only the caller's device/target.
 List entries reuse `PushDevice`, with

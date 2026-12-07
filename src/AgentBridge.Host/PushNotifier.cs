@@ -532,13 +532,16 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                         throw new InvalidOperationException("validated native push request was incomplete");
                     }
                     var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
+                    int count;
                     lock (gate)
                     {
                         RequireRegistrationAccount(generation, peer.AccountId);
+                        if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
                         store.PutApns(new ApnsRegistration(peer.Device, name, target, token, keyId, keys.P256dh, keys.Auth, time.GetUtcNow(), grant));
+                        count = store.ApnsCount;
                     }
-                    log($"APNs registration from {name} ({peer.Device[..Math.Min(8, peer.Device.Length)]}) for {target}; {store.ApnsCount} in all");
-                    return new PushSubscribeResult(true, store.ApnsCount);
+                    log($"APNs registration from {name} ({peer.Device[..Math.Min(8, peer.Device.Length)]}) for {target}; {count} in all");
+                    return new PushSubscribeResult(true, count);
                 }
             case ApnsPushRequest.Unsubscribe:
                 {
@@ -548,6 +551,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     lock (gate)
                     {
                         RequireRegistrationAccount(generation, peer.AccountId);
+                        if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
                         removed = store.RemoveApns(peer.Device, target);
                     }
                     if (removed) { log($"APNs registration removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]} for {target}; {store.ApnsCount} left"); }
@@ -558,6 +562,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 lock (gate)
                 {
                     RequireRegistrationAccount(generation, peer.AccountId);
+                    if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
                     return new PushListResult([.. store.AllApns.Select(s => new PushDevice(s.Device, s.Name, $"apns:{s.Target}", s.Since, s.Device == peer.Device))]);
                 }
             default:
