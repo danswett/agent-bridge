@@ -8,7 +8,8 @@ static class CiSpeedCommand
 {
     const string Usage = """
           ci-speed --runs-file FILE --jobs-file FILE [--runs N] [--gate-pattern REGEX]
-              Offline JSON CI timing report; missing jobs remain unread. No GitHub reads or writes.
+                   [--format json|summary] [--csv FILE] [--days-csv FILE]
+              Offline CI timing report (JSON by default); optional legacy summary and CSV files.
         """;
 
     [QualityCommand("ci-speed", Usage)]
@@ -18,7 +19,8 @@ static class CiSpeedCommand
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i];
-            if (name is not ("--runs-file" or "--jobs-file" or "--runs" or "--gate-pattern")
+            if (name is not ("--runs-file" or "--jobs-file" or "--runs" or "--gate-pattern"
+                or "--format" or "--csv" or "--days-csv")
                 || ++i == args.Count || args[i].StartsWith("--", StringComparison.Ordinal)
                 || string.IsNullOrWhiteSpace(args[i]) || !options.TryAdd(name, args[i]))
                 throw new ArgumentException("Expected unique ci-speed options with values.");
@@ -27,6 +29,16 @@ static class CiSpeedCommand
             ?? throw new ArgumentException("--runs-file and --jobs-file are required.");
         var runsFile = Need("--runs-file");
         var jobsFile = Need("--jobs-file");
+        var format = options.GetValueOrDefault("--format") ?? "json";
+        if (format is not ("json" or "summary"))
+            throw new ArgumentException("--format must be json or summary.");
+        var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        {
+            Path.GetFullPath(runsFile), Path.GetFullPath(jobsFile)
+        };
+        foreach (var name in new[] { "--csv", "--days-csv" })
+            if (options.TryGetValue(name, out var path) && !paths.Add(Path.GetFullPath(path)))
+                throw new ArgumentException("CSV paths must differ from snapshots and each other.");
         if (!int.TryParse(options.GetValueOrDefault("--runs") ?? "100", NumberStyles.None,
                 CultureInfo.InvariantCulture, out var count) || count <= 0)
             throw new ArgumentException("--runs must be a positive integer.");
@@ -53,14 +65,32 @@ static class CiSpeedCommand
                 if (value.ValueKind != JsonValueKind.Array) throw new FormatException("Each known jobs entry must be an array.");
                 jobs[id] = value.EnumerateArray().Select(ReadJob).ToArray();
             }
-            var result = CiSpeed.Evaluate(runs, jobs, count,
-                options.GetValueOrDefault("--gate-pattern") ?? @"^(product|quality-gate)( \(|$)");
+            var pattern = options.GetValueOrDefault("--gate-pattern") ?? @"^(product|quality-gate)( \(|$)";
+            var result = CiSpeed.Evaluate(runs, jobs, count, pattern);
+            CiSpeedOutput.WriteCsv(result, options.GetValueOrDefault("--csv"), options.GetValueOrDefault("--days-csv"));
+            if (format == "summary")
+            {
+                output.WriteLine(CiSpeedOutput.Summary(result, pattern));
+                return 0;
+            }
             output.WriteLine(JsonSerializer.Serialize(new
             {
-                result.SampledRuns, result.Cancelled, result.Running, result.Unread,
-                result.Success, result.Red, result.Other, result.Reruns, result.RedPercent,
-                result.Rows, result.Days, result.GateNames, result.GateFromCreated,
-                result.GateFromStarted, result.Full, result.Queue
+                result.SampledRuns,
+                result.Cancelled,
+                result.Running,
+                result.Unread,
+                result.Success,
+                result.Red,
+                result.Other,
+                result.Reruns,
+                result.RedPercent,
+                result.Rows,
+                result.Days,
+                result.GateNames,
+                result.GateFromCreated,
+                result.GateFromStarted,
+                result.Full,
+                result.Queue
             }, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
             return 0;
         }
