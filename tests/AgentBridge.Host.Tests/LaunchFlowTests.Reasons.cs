@@ -4,7 +4,7 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // What a person is told when a launch fails: fixed words, never an exception's own text (#802, #1021).
-// The log keeps exception details except when launch credentials could be exposed.
+// The log keeps exception details except for process startup, whose cause is a fixed code.
 public sealed partial class LaunchFlowTests
 {
     const string Recognisable = "SECRET-C:\\Users\\someone\\denied.dll";
@@ -50,6 +50,29 @@ public sealed partial class LaunchFlowTests
 
     string LoggedAbout(string what) => Assert.Single(logged, line => line.Contains(what));
 
+    [Theory]
+    [InlineData(null, nameof(FileNotFoundException))]
+    [InlineData("{", "JsonReaderException")]
+    [InlineData("{}", nameof(KeyNotFoundException))]
+    [InlineData("""{"runtimeTarget":1}""", nameof(InvalidOperationException))]
+    [InlineData(null, nameof(FileNotFoundException), true)]
+    public async Task An_unavailable_console_runtime_reports_installation_repair_not_a_shorter_prompt(string? manifest, string error, bool preparing = false)
+    {
+        var package = Directory.CreateDirectory(Path.Combine(f.Root, "package")).FullName;
+        if (manifest is not null) { File.WriteAllText(Path.Combine(package, "agent-bridge-host.deps.json"), manifest); }
+        if (preparing) { starter.Throws = new SessionConsoleUnavailableException(new FileNotFoundException(Recognisable)); }
+        else { starter.ConsoleRuntime = () => SessionConsoleImage.Describe(package, Path.Combine(f.Root, "cache")).Executable; }
+        var credentials = new RecordedCredentials();
+        var result = await Launcher(Config(), credentials: credentials).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+        Assert.Equal((LaunchOutcome.Refused, "the session console runtime is unavailable; repair the host installation before retrying"), (result.Outcome, result.Reason));
+        Assert.Contains(error, LoggedAbout(": session console runtime is unavailable"));
+        Assert.DoesNotContain(package, string.Join('\n', logged));
+        Assert.DoesNotContain(Recognisable, string.Join('\n', logged));
+        Assert.Empty(starter.Specs);
+        if (preparing) { Assert.Equal(2, credentials.Calls.Count); Assert.Equal("abandon " + credentials.Calls[0].Split(' ')[2], credentials.Calls[1]); }
+        else { Assert.Empty(credentials.Calls); }
+    }
+
     [Fact]
     public async Task A_launch_that_fails_in_a_way_nobody_expected_says_the_machine_could_not_start_it_and_logs_the_exception()
     {
@@ -87,7 +110,7 @@ public sealed partial class LaunchFlowTests
     }
 
     [Fact]
-    public async Task An_agent_that_cannot_be_started_says_so_in_fixed_words_and_logs_only_the_exception_type()
+    public async Task An_agent_that_cannot_be_started_says_so_in_fixed_words_and_logs_only_a_fixed_code()
     {
         starter.Throws = new IOException(Recognisable);
         var launcher = Launcher(Config());
@@ -95,7 +118,7 @@ public sealed partial class LaunchFlowTests
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
 
         Assert.Equal((LaunchOutcome.Failed, "Copilot couldn't be started"), (result.Outcome, result.Reason));
-        Assert.Contains(nameof(IOException), LoggedAbout("could not be started"));
+        Assert.EndsWith("code=processStartFailed", LoggedAbout("could not be started"));
         Assert.DoesNotContain(Recognisable, string.Join('\n', logged));
     }
 
