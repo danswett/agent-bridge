@@ -24,8 +24,8 @@ public static class SubmitGuard
         var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
         if (box is null) { return (null, null); }
         var empty = ComposerReady(session.Agent, box, strictClaude: true);
-        // #5922: a stale Idle status is not readiness while the screen still shows a turn or a dialog; the
-        // handoff repeats these checks before it reserves anything.
+        // #5922: a stale Idle status is not readiness while the screen still shows a turn's interrupt/stop footer
+        // (a dialog already makes Find return null); the handoff repeats these checks before it reserves anything.
         return (session.Question is null && session.Status == SessionStatus.Idle &&
             (!empty || box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows))), empty);
     }

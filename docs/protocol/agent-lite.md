@@ -151,7 +151,8 @@ Native Ctrl+Q qualification/submission remains unwired and its capabilities Unkn
 host `pending` does not mean the CLI's own queue accepted anything.
 Claude and unqualified Codex normal handoffs require positive idle and strictly
 empty composers, regardless of `claudeBusyQueue`; a stale Idle status whose screen
-still shows an interrupt/stop footer or dialog is busy. Their host-held path reserves
+still shows an interrupt/stop footer is busy, and one under a dialog has unknown
+readiness and keeps waiting. Their host-held path reserves
 the journal before keys and never retries Enter. Codex's prepared native key is
 Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles

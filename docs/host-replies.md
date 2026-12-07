@@ -347,7 +347,8 @@ before every write and final submit. Authority, account, process incarnation and
 fences remain, and an uncertain handoff never retries Enter or replays text.
 Lane readiness runs the same dialog and interrupt/stop checks on an empty composer, so a
 stale Idle status whose screen still shows a turn defers as `busy` before the journal reserves
-anything; the handoff repeats them on a fresh screen before reservation.
+anything (a dialog already hides the composer, so readiness reads unknown); the handoff repeats
+them on a fresh screen before reservation.
 
 Otherwise the reply is `refused` ("input box is not on its screen", for Codex "already
 typed in Codex's input box", or a box holding a command), and nothing is typed.

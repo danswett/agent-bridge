@@ -78,7 +78,8 @@ public sealed class LaneScreensTests
         Assert.Equal((null, null), LaneScreens.Map(session, ["Enter to confirm"]));
     }
 
-    // #5922: a stale Idle snapshot is not readiness while the screen still shows a turn's footer.
+    // #5922: a stale Idle snapshot is not readiness while the screen still shows a turn's footer; under a dialog the box is
+    // not found at all, so readiness stays unknown rather than busy.
     [Theory]
     [InlineData(AgentKind.Claude, " · esc to interrupt")]
     [InlineData(AgentKind.Claude, " · ctrl+c to interrupt")]
@@ -92,6 +93,7 @@ public sealed class LaneScreensTests
             : ["\u203A ", "", "? for shortcuts" + footer];
         Assert.Equal((true, true), LaneScreens.Map(session, [.. rows.SkipLast(1), rows[^1][..^footer.Length]]));
         Assert.Equal((false, true), LaneScreens.Map(session, rows));
+        Assert.Equal((null, null), LaneScreens.Map(session, [.. rows, agent == AgentKind.Claude ? "Esc to cancel" : "Press enter to confirm"]));
     }
 
     [Fact]
