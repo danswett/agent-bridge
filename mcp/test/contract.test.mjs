@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,7 @@ const ids = (v) => (v === '$long' ? 'x'.repeat(17000) : typeof v === 'string' ? 
 export function matches(actual, want, where = 'value') {
   if (want === '$any') return assert.notEqual(actual, undefined, `${where} must be present`);
   if (want === '$absent') return assert.equal(actual, undefined, `${where} must be absent`);
-  if (want === '$uuid') return assert.match(String(actual), UUID, `${where} must be a UUID`);
+  if (want === '$uuid') return assert.match(actual, UUID, `${where} must be a UUID`);
   if (typeof want === 'string' && want.startsWith('re:')) return assert.match(String(actual), new RegExp(want.slice(3), 'i'), where);
   if (Array.isArray(want)) {
     assert.ok(Array.isArray(actual) && actual.length === want.length, `${where}: expected ${want.length} items, got ${JSON.stringify(actual)}`);
@@ -42,6 +43,13 @@ export function matches(actual, want, where = 'value') {
 test('the any-value wildcard rejects missing fields but accepts present values', () => {
   assert.throws(() => matches({}, { request: '$any' }), /request must be present/);
   for (const value of [null, false, 0, '']) matches({ request: value }, { request: '$any' });
+});
+
+test('the UUID wildcard accepts strings but rejects other JSON types', () => {
+  matches(contract.ids.s, '$uuid');
+  for (const value of [[contract.ids.s], null, 123, {}]) {
+    assert.throws(() => matches(value, '$uuid'));
+  }
 });
 
 async function callTool(client, params) {
@@ -64,6 +72,31 @@ test('contract calls accept server-side MCP refusals without masking transport f
 });
 
 const frame = (value) => { const body = Buffer.from(JSON.stringify(value)); const head = Buffer.alloc(4); head.writeUInt32LE(body.length); return Buffer.concat([head, body]); };
+
+async function readFrame(socket) {
+  let bytes = Buffer.alloc(0);
+  for await (const chunk of socket.iterator({ destroyOnReturn: false })) {
+    bytes = Buffer.concat([bytes, chunk]);
+    if (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32LE(0)) {
+      return JSON.parse(bytes.subarray(4, 4 + bytes.readUInt32LE(0)).toString('utf8'));
+    }
+  }
+  throw new Error('incomplete pipe response frame');
+}
+
+test('pipe reply assertions wait for a complete header and body', async () => {
+  const reply = { re: 'toString', ok: false, error: 'unknown op' };
+  const bytes = frame(reply);
+  for (const split of [2, 9]) {
+    const stream = Readable.from([bytes.subarray(0, split), bytes.subarray(split)]);
+    assert.deepEqual(await readFrame(stream), reply);
+  }
+});
+
+test('pipe reply assertions reject a truncated frame', async () => {
+  const bytes = frame({ re: 'toString', ok: false, error: 'unknown op' });
+  await assert.rejects(readFrame(Readable.from([bytes.subarray(0, -1)])), /incomplete pipe response frame/);
+});
 
 /** A fake host on the local pipe; `seen` holds every op after the hello pair. */
 async function fakeHost(spec) {
@@ -128,12 +161,7 @@ test('the fake host sends a complete protocol-v1 hello and preserves capabilitie
   try {
     await once(socket, 'connect');
     socket.write(frame({ id: 'hello', op: 'hello', data: { protocol: 1 } }));
-    let bytes = Buffer.alloc(0);
-    for await (const chunk of socket) {
-      bytes = Buffer.concat([bytes, chunk]);
-      if (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32LE(0)) break;
-    }
-    assert.deepEqual(JSON.parse(bytes.subarray(4).toString('utf8')), {
+    assert.deepEqual(await readFrame(socket), {
       re: 'hello', ok: true, result: {
         protocol: 1,
         machine: { id: '00000000000000000000000000000001', name: 'test', os: process.platform, hostVersion: '0.0.0' },
@@ -180,10 +208,9 @@ test('the fake host refuses inherited operation names without invoking them', as
   try {
     await once(socket, 'connect');
     for (const op of ['toString', 'constructor', '__proto__']) {
-      const response = once(socket, 'data');
+      const response = readFrame(socket);
       socket.write(frame({ id: op, op, data: {} }));
-      const [bytes] = await response;
-      assert.deepEqual(JSON.parse(bytes.subarray(4).toString('utf8')), { re: op, ok: false, error: 'unknown op' });
+      assert.deepEqual(await response, { re: op, ok: false, error: 'unknown op' });
     }
   } finally {
     socket.destroy();
