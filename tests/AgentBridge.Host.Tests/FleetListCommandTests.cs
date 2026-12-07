@@ -30,7 +30,7 @@ public sealed class FleetListCommandTests
             var page = body.GetProperty("page");
             if (pages++ == 0) { Assert.False(page.TryGetProperty("cursor", out _)); }
             else { Assert.Equal("next", page.GetProperty("cursor").GetString()); }
-            return Task.FromResult(Page(pages == 1 ? [Session(A, name: null)] : [], [Machine(A), Machine(B)], pages - 1, 2, 1));
+            return Task.FromResult(Page([Session(A, name: null)], [Machine(A), Machine(B)], pages - 1, 2, 2));
         });
         Assert.Equal(0, code); Assert.Empty(error.ToString());
         Assert.Equal(new[] { "hello", "agent.hello", "fleet.list", "fleet.list" }, calls);
@@ -40,7 +40,7 @@ public sealed class FleetListCommandTests
             var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
             Assert.Equal(2, lines.Length);
             using var first = JsonDocument.Parse(lines[0]); using var second = JsonDocument.Parse(lines[1]);
-            Assert.Single(first.RootElement.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(2, first.RootElement.GetProperty("sessions").GetArrayLength());
             Assert.Empty(second.RootElement.GetProperty("sessions").EnumerateArray());
         }
     }
@@ -87,7 +87,7 @@ public sealed class FleetListCommandTests
         {
             Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
             return Task.FromResult(op == "fleet.list"
-                ? Page(pages++ == 0 ? [Session(A), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
+                ? Page(pages++ == 0 ? [Session(A, state: "errored"), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
                     [Machine(A), Machine(B)], pages - 1, 2, 6) : Json(new { }));
         });
         Assert.Equal(expected, code);

@@ -1057,13 +1057,18 @@ On the PWA desktop and in the Windows app, "title row" is the list pane's header
 The owner may change the 3 s grace; the 1 s cue and the 600 ms point stand with it unless the
 owner changes them too.
 
-**Row anatomy (two lines):**
+**Row anatomy (two lines, plus queued work when reported):**
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, plus a PWA lane badge when needed, for example "3 delegates · DEV-VM1", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
+- **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
+  its status words; a parked lane alongside a question adds the badge without replacing
+  the existing status. A separate line shows the reported queued count and oldest
+  diagnostic age, so they remain readable at phone width. Missing ages stay absent;
+  stale rows show connection state instead of lane figures. No new action is offered.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
