@@ -23,6 +23,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     (bool? Idle, bool? Empty) box = (true, true);
     long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
+    readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -75,7 +76,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             new { kind = "not-responding", code = "lane-parked", reason = deferral!.LaneError })));
     }
 
-    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate);
+    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate, MailboxStore Store);
     sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
@@ -90,7 +91,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, _ => recoverable ? (() => current, () => revoked) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -101,7 +102,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
         };
-        return new(journal, lane, lines, blobs, ringer, gate);
+        return new(journal, lane, lines, blobs, ringer, gate, store);
     }
 
     DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, int? budget = null, bool keep = true)
@@ -380,6 +381,26 @@ public sealed class MailboxDeliveryTests : IDisposable
         revoked = true; // revoked mail is dropped as the typed route drops it, never announced
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal("revoked", rig.Journal.Mailbox(S)[1].Reason);
+        Assert.Single(composer.Typed);
+    }
+
+    // #5966: a message whose sender is revoked between its parts is dropped with the rest of the batch, and the doorbell
+    // still rings this round for the mail left.
+    [Fact]
+    public async Task Revoked_mail_mid_parts_drops_with_the_batch_and_the_rest_still_rings()
+    {
+        var before = Open();
+        var (big, other) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _, _) = (Offer(before, id: big), Offer(before, id: other), Offer(before, owner: true));
+        Assert.Single(before.Store.Hold(S, "p1", [big]));
+        before.Store.Commit(S, [new(big, "parts", Ends: [5, 13])]);
+        before.Store.Release(S, "p1");
+        before.Store.Commit(S, [new(big, "read-part", Part: 1, End: 5)]);
+        var rig = Open(from: before);
+        gone.UnionWith([big, other]);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(["revoked", "revoked", null], rig.Journal.Mailbox(S).Select(e => e.Reason));
+        Assert.Equal("mailboxed", rig.Journal.Mailbox(S)[2].State);
         Assert.Single(composer.Typed);
     }
 
