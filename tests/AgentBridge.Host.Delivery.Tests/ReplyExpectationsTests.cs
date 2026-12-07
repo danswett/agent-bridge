@@ -117,11 +117,33 @@ public sealed class ReplyExpectationsTests
         Assert.Equal(retained, Assert.Single(reopened.All()));
     }
 
+    // S12b (#5658): a send proven not to have left withdraws its own marker; delivery evidence never does.
+    [Fact]
+    public void Not_sent_withdraws_only_its_own_marker_and_never_one_with_delivery_evidence()
+    {
+        using var f = new Fixture();
+        ReplyMarker kept, delivered;
+        using (var store = new ReplyExpectations(f.Root, f.Time))
+        {
+            var withdrawn = Expect(store);
+            kept = Expect(store);
+            delivered = Expect(store);
+            Assert.True(store.Delivered(delivered.Correlation, Reply));
+            Assert.False(store.NotSent(Guid.NewGuid()));
+            Assert.False(store.NotSent(delivered.Correlation));
+            Assert.True(store.NotSent(withdrawn.Correlation));
+            Assert.False(store.NotSent(withdrawn.Correlation));
+        }
+        using var reopened = new ReplyExpectations(f.Root, f.Time);
+        Assert.Equal(new[] { kept, delivered }, reopened.All().OrderBy(m => m.Correlation == delivered.Correlation));
+    }
+
     [Theory]
     [InlineData("expect")]
     [InlineData("delivery")]
     [InlineData("consumption")]
     [InlineData("person")]
+    [InlineData("not-sent")]
     public void Failed_persistence_never_changes_the_live_or_restarted_marker(string operation)
     {
         using var f = new Fixture();
@@ -140,6 +162,7 @@ public sealed class ReplyExpectationsTests
                     if (operation == "expect") { Expect(store); }
                     else if (operation == "delivery") { store.Delivered(marker.Correlation, Reply); }
                     else if (operation == "consumption") { store.Observe(marker.Correlation, Reply, SessionStatus.Working); }
+                    else if (operation == "not-sent") { store.NotSent(marker.Correlation); }
                     else { store.PersonStopped(Account, Sender, Process); }
                 });
                 Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
