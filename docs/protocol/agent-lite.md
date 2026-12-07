@@ -36,10 +36,11 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
 [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
-It never issues credentials or retries. Its JSON preserves the host's outcome:
+It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
 an unconfirmed send or the reserved discarded result below (never automatically
-resend), and 1 is not sent/refused/off/undeliverable.
+resend), 8 is `busyExhausted` (still busy after the bounded retries below), and
+1 is not sent/refused/off/undeliverable.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
 
@@ -90,7 +91,27 @@ are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
 in the session-ID form exit 1; the older explicit-machine form retains exit 2.
 Exit 3 is reserved for the fleet script's sender-side outbox, which this command
 does not implement; receiver `queued`/`pending` always exits 6, never 3.
-There is no HA path, fallback, retry or automatic replay on any outcome.
+There is no HA path, fallback or automatic replay on any outcome. The only retry
+(#5412) is a `refused` reply with code exactly `busy` that the host vouches
+`nothingSent` for: the command resends the same text at most three more times,
+30, 90 and 180 seconds apart, each carrying `sentAt` = the first attempt's Unix
+seconds, and writes one stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
+(above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth vouched `busy` ends as `refused` code `busyExhausted`,
+exit 8. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
+receiver also reports `busy` after keys that may have been typed (#5910), and each `agent.send` gets a fresh
+request ID the receiver cannot deduplicate, so a resend could type the text twice. Today no receiver
+`busy` carries `nothingSent` (that needs `KeyDisposition.NoKeysSent`, reply-deduplication.md cut 3), so a
+receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or code, including `rate` and
+`senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
+(exit 2) and is not retried. With `--expects-reply`, any receiver refusal the host does not vouch
+`nothingSent` for reads `unconfirmed` (exit 2) the same way.
+
+The authenticated local `agent.send` pipe data also accepts optional `request`,
+a nonempty lowercase UUID in D format. The sender preserves it verbatim in the signed
+envelope and returned outcome, including an `off` outcome when messaging is off or
+unwired and a local `senderRate` refusal; omission still generates a fresh UUID. A present
+null, wrong type or malformed UUID refuses as `badRequest` before auditing or
+sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
@@ -150,7 +171,9 @@ the UTF-8 burst budget limits a submission, never admission to the durable backl
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
 Claude and unqualified Codex normal handoffs require positive idle and strictly
-empty composers, regardless of `claudeBusyQueue`. Their host-held path reserves
+empty composers, regardless of `claudeBusyQueue`; a stale Idle status whose screen
+still shows an interrupt/stop footer is busy, and one under a dialog has unknown
+readiness and keeps waiting. Their host-held path reserves
 the journal before keys and never retries Enter. Codex's prepared native key is
 Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles
@@ -203,7 +226,7 @@ shared cross-node storage; no live probe is added.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
 - Which sessions receive: a live launch must have verified forced-ask isolation, or be in allow-all mode with the grants above. The current launch log records permission text, not isolation: its `ask` entries are refused as `notReplyTarget`, with fixed gate reason `forcedAskUnproven`, including at dispatch and recovery after restart. No production forced-ask isolation provider exists yet, and no allow-all grant is enabled as a fallback. On `SessionStarted`, the host atomically saves session id, permission mode, pid and exact process start time to device-key-authenticated, same-user-only `lite-launches.bin` beside `config.json`. After discovery at host startup, only entries still matching the live session's pid and process start time count; dead or changed entries are pruned, also during serving. An unreadable, corrupt, tampered or oversized file loads empty (safe); a failed save grants no recorded target. Sessions started by hand never qualify, even if listed. A host restart preserves eligible allow-all entries, subject to current grants and every existing delivery guard.
 - Rate: the receiver allows at most 6 messages a minute and 60 an hour from one sending session to one
-  receiving session. The sender side allows 6 a minute per sender-receiver pair, in the messenger script (fleet #56), covering both the relay and Home Assistant routes. Beyond that is refused as `rate`, which is final. **The receiver's budget counts deliveries that may have typed.** A refusal that typed nothing (`busy`, `notReplyTarget`, `composerNotEmpty` and the other plain refusals that carry a code) gives back exactly the hit its own request took, so a sender that retries a `busy` target cannot lock its pair out with `rate` (#1117); `delivered`, `queued`, `pending`, `unconfirmed`, a failed delivery (keys may have gone) and a result with no code stay spent, and a replay query never counts and never refunds. Because a refused send now costs no budget, the rate cap no longer bounds refused work: only the replay table (4,096 request ids, 150 seconds) does. **In place** (slipgates-fleet #1182, merged): the sender side keeps busy retries under the same 6 a minute per pair, with retries spaced at least 10 seconds apart and `reply-session.ps1` sending nothing, before its first attempt, to a pair that already has 6 Slipgates attempts in the last minute in its send log; a `rate` refusal from the receiver already stops the call.
+  receiving session. The sender side allows 6 a minute per sender-receiver pair, in the messenger script (fleet #56), covering both the relay and Home Assistant routes. The native sending host also enforces 6 `agent.send` attempts a minute per authenticated caller and target device/session (#5412), counting every attempt whatever its outcome, `busy` included; the seventh is refused locally as `senderRate` (final, nothing sent, audited like any refusal). Its windows are in memory, so a host restart resets them, and past 1,024 live pairs a new pair is refused (fails closed). Beyond the receiver's cap is refused as `rate`, which is final. **The receiver's budget counts deliveries that may have typed.** A refusal that typed nothing (`busy`, `notReplyTarget`, `composerNotEmpty` and the other plain refusals that carry a code) gives back exactly the hit its own request took, so a sender that retries a `busy` target cannot lock its pair out with `rate` (#1117); `delivered`, `queued`, `pending`, `unconfirmed`, a failed delivery (keys may have gone) and a result with no code stay spent, and a replay query never counts and never refunds. Because a refused send now costs no budget, the rate cap no longer bounds refused work: only the replay table (4,096 request ids, 150 seconds) does. **In place** (slipgates-fleet #1182, merged): the sender side keeps busy retries under the same 6 a minute per pair, with retries spaced at least 10 seconds apart and `reply-session.ps1` sending nothing, before its first attempt, to a pair that already has 6 Slipgates attempts in the last minute in its send log; a `rate` refusal from the receiver already stops the call.
 - The duplicate memory covers the relay route only. The relay and Home Assistant keep separate in-memory stores, so a resend over the other route could deliver the same message twice. That is why there is no Home Assistant fallback after an `unconfirmed` relay send (it is terminal and never resent); the separate stores matter only for the fallbacks that remain (offline, `undeliverable`, and one send after a clean `busy` or `notReplyTarget` refusal). A shared store comes after the cut-over.
   Outside the journal-backed lane, the duplicate memory is in memory only, so a host restart inside the 2 minute window can also deliver one message twice.
 - A remote-host device ID absent from presence fails at once as `refused: noSuchMachine`, naming the ID. Nothing is signed or queued, and identity refusals hold without HA fallback.
@@ -418,6 +441,7 @@ never a resend or HA fallback; fleet-tool receipt lookup remains deferred indepe
 | `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sender B contract above specifies bounded receipt lookup, but fleet-tool slice 3 is deferred: today's `reply-session` still reports uncertainty. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
+| `refused` with `senderRate` | the sending host's own 6-a-minute pair cap (#5412); nothing left the host, so it carries `nothingSent` and an `--expects-reply` send reports it `refused`. Final, as `rate` |
 | `refused` with `queueHeld` or `statusFull` | final failure shown to the sender; never retried and never sent over Home Assistant (a `busy` code here would bypass the depth cap) |
 | `refused` with `laneStopped` | final failure shown to the sender; never retried or sent over Home Assistant, which would bypass the stopped lane |
 | any other `refused` (other account, replay, size, and so on) | final failure shown to the sender |
