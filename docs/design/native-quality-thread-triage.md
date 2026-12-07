@@ -6,7 +6,7 @@ not a host policy, watcher, publisher identity or merge grant.
 
 Quality's existing approved publisher supplies `--repo`, `--pr`, the full
 lowercase `--head`, GraphQL `--thread` ID, `--role quality`, the **current**
-`--holder-session-id` (canonical session UUID), `--action` and `--body-file`.
+`--holder-session-id` (nonempty lowercase canonical session UUID), `--action` and `--body-file`.
 Without `--apply` it reads evidence and previews only. `addressed` and
 `not-defect` post a reasoned reply, then resolve; `fix` posts a head-pinned
 FIX request, leaves the thread unresolved and uses generic

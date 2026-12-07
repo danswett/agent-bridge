@@ -56,7 +56,7 @@ static class ThreadTriageCommand
             if (repo.Length > 200 || !Matches(repo, @"\A[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\z") ||
                 !int.TryParse(Need("--pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr <= 0 ||
                 !Matches(head, @"\A[0-9a-f]{40}\z") || !Matches(thread, @"\A[A-Za-z0-9_=-]{1,200}\z") ||
-                !Guid.TryParseExact(holder, "D", out var id) || id == Guid.Empty ||
+                !Guid.TryParseExact(holder, "D", out var id) || id == Guid.Empty || id.ToString("D") != holder ||
                 action is not ("addressed" or "not-defect" or "fix"))
                 throw new Refusal("invalid repository, PR, head, thread, holder session or action");
             var body = readBody(Need("--body-file"));
