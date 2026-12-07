@@ -220,6 +220,43 @@ public sealed class ReplyClearTests
         Assert.DoesNotContain("allowBackgroundWait", JsonSerializer.Serialize(BackgroundRequest(h), ProtocolJson.Options));
     }
 
+    // Copilot draws its stop-agents control only while the box is empty: once the words are in it, the control reads
+    // "clear input", with the enqueue hint while the CLI is still processing (CLI 1.0.114-1.0.121). The pasted handoff
+    // must still get its Enter, never sit unsubmitted in the composer (#4791).
+    [Theory]
+    [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input \u00B7 ctrl+q enqueue")]
+    [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input")]
+    [InlineData(true, "Interactive \u00B7 ctrl+c stop agents", "Interactive \u00B7 ctrl+c clear input \u00B7 ctrl+q enqueue")]
+    [InlineData(true, "Interactive \u00B7 ctrl+c stop agents", "Interactive \u00B7 ctrl+c clear input")]
+    public async Task A_background_handoff_gets_its_Enter_after_the_stop_control_reads_clear_input(bool idle, string empty, string holding)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true);
+        if (idle) await h.EndTurn();
+        h.Footer = empty; h.HoldingFooter = holding;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System),
+            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
+        await lane.Screens.RefreshAsync(Id);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        Assert.Equal(1, h.Replies); Assert.Equal("", h.Draft);
+    }
+
+    [Fact]
+    public async Task A_held_background_footer_that_shows_a_turn_still_stops_the_Enter()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true);
+        h.Footer = "Waiting for background agents ctrl+c stop agents";
+        h.HoldingFooter = "Waiting for background agents  ctrl+c clear input ctrl+c interrupt \u00B7 ctrl+q enqueue";
+        var result = await h.Replier.ReplyAsync(BackgroundRequest(h));
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(0, h.Replies);
+        Assert.Equal("one background-wait handoff", Assert.Single(h.EmittedText));
+    }
+
     [Theory]
     [InlineData("generating")]
     [InlineData("mixed-hints")]
@@ -605,6 +642,39 @@ public sealed class ReplyClearTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_revoked_clear_confirmation_never_discloses_the_draft_to_the_original_call_or_a_replay(bool inFlight, bool intentRevoked)
+    {
+        await using var h = await Harness.Create();
+        var approved = true;
+        var request = h.Request() with
+        {
+            IntentSource = () => approved || !intentRevoked ? ReplyIntent.Steer : ReplyIntent.Unknown,
+            ClearConfirmation = _ => approved || intentRevoked ? null : "confirmation revoked",
+        };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (inFlight) h.AfterClear = async () => { entered.SetResult(); await release.Task; };
+        var first = h.Replier.ReplyAsync(request);
+        if (inFlight) await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        else Assert.NotNull((await first).Cleared);
+        approved = false;
+        var replay = h.Replier.ReplyAsync(request);
+        release.TrySetResult();
+        var result = await replay;
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Null(result.Cleared);
+        Assert.Null(result.Input);
+        Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        if (inFlight) Assert.Null((await first).Cleared);
+        Assert.Equal(1, h.Clears);
+        Assert.Equal(inFlight ? 0 : 1, h.Replies);
+    }
+
+    [Theory]
     [InlineData("  ", "", false)]
     [InlineData("", "  ", false)]
     [InlineData("  ", "", true)]
@@ -761,7 +831,7 @@ public sealed class ReplyClearTests
         public string Draft = "unfinished draft";
         public bool Shell, Stuck, Unresponsive, Unreadable, HelperPrompt;
         public bool RecordPrompt = true;
-        public string? Footer, Output;
+        public string? Footer, Output, HoldingFooter;
         public int Width = 96;
         public int Clears, Replies, EmptyReads, DelayedEmpty, Attempts;
         public Action? BeforeKeys, BeforeEnter;
@@ -861,7 +931,7 @@ public sealed class ReplyClearTests
             [Output ?? "\u25CF Done.", "", "\u257B" + new string('\u2584', Width - 1),
              .. Draft.Split('\n').Select(line => "\u2503 " + line),
              "\u2579" + new string('\u2580', Width - 1),
-             Footer ?? (Shell ? " Shell \u00B7 Allow All" : Draft.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
+             (Draft.Length > 0 ? HoldingFooter : null) ?? Footer ?? (Shell ? " Shell \u00B7 Allow All" : Draft.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken ct = default)
         {
             if (Unreadable) return Task.FromResult(new ConsoleScreen(null, "unavailable"));

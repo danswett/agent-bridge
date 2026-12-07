@@ -119,7 +119,7 @@ public sealed class SessionService
         // A refusal for a cap names the cap and the limits in force, on a row of its own (the launch intent row only says "reserved"); best effort, the refusal stands.
         if (result is { Outcome: LaunchOutcome.Refused, Reason: { } why } && why.StartsWith("fleet launch limit:", StringComparison.Ordinal))
         { audit.Append(new AgentAuditEntry("local", request.Request ?? "", principal, [], "fleet.launch.cap", request.Request ?? "", "refused", why) { Grant = "fleet" }); }
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // An agent's own session.launch (#3237 S3), after AgentPipeLaunch's checks: the card's launch
@@ -146,7 +146,7 @@ public sealed class SessionService
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
             refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
