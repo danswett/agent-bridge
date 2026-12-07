@@ -34,8 +34,9 @@ static class CiSpeedCommand
         var online = options.TryGetValue("--repo", out var repo);
         if (online && (options.ContainsKey("--runs-file") || options.ContainsKey("--jobs-file")))
             throw new ArgumentException("--repo cannot be combined with snapshots.");
-        if (online && !Regex.IsMatch(repo!, @"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z",
-                RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
+        if (online && (!Regex.IsMatch(repo!, @"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+\z",
+                RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1))
+            || repo!.Split('/').Any(part => part is "." or "..")))
             throw new ArgumentException("--repo must be OWNER/REPO.");
         var runsFile = online ? null : Need("--runs-file");
         var jobsFile = online ? null : Need("--jobs-file");

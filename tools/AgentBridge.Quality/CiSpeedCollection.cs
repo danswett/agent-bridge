@@ -37,6 +37,7 @@ static class CiSpeedCollection
         JsonElement[] Pages(string path, string field, int take)
         {
             var all = new List<JsonElement>();
+            int? expectedTotal = null;
             for (var page = 1; page <= 10; page++)
             {
                 var root = Get($"{path}{(path.Contains('?') ? '&' : '?')}per_page=100&page={page.ToString(CultureInfo.InvariantCulture)}");
@@ -47,10 +48,12 @@ static class CiSpeedCollection
                     throw new FormatException($"CI-speed requires {field} and total_count.");
                 var batch = array.EnumerateArray().ToArray();
                 all.AddRange(batch);
-                if (batch.Length > 100 || all.Count > total)
+                expectedTotal ??= total;
+                if (total != expectedTotal || batch.Length > 100 || all.Count > total)
                     throw new FormatException($"CI-speed received inconsistent {field} pagination.");
+                if (batch.Length < 100 && all.Count < total)
+                    throw new FormatException($"CI-speed received incomplete {field}.");
                 if (all.Count >= Math.Min(total, take)) return all.ToArray();
-                if (batch.Length < 100) throw new FormatException($"CI-speed received incomplete {field}.");
             }
             throw new FormatException($"CI-speed {field} exceeds the ten-page collection limit.");
         }

@@ -18,6 +18,8 @@ every response; missing/invalid headers or a budget at the 10% floor stop furthe
 reads. HTTP errors, malformed evidence and incomplete/over-limit pagination fail
 without printing a partial report or writing CSV files. There is no cache,
 polling, automatic retry, runner change, host start or GitHub write.
+Page totals must stay consistent; short non-final pages fail even when they
+contain enough runs for the requested reporting window.
 This is an additive measurement slice of
 [the CI epic](https://github.com/danswett/agent-bridge/issues/4104), not proof of
 runner performance or a replacement for `quality/ci-speed.ps1` callers.

@@ -125,6 +125,36 @@ public sealed class CiSpeedCollectionTests
     }
 
     [Theory]
+    [InlineData("jobs")]
+    [InlineData("workflow_runs")]
+    public void Changed_page_totals_are_refused_without_a_partial_report(string field)
+    {
+        var api = new Api();
+        var path = field == "jobs" ? JobPath : RunPath;
+        var queued = Run.Replace("\"status\":\"completed\"", "\"status\":\"queued\"");
+        var entries = field == "jobs" ? Enumerable.Repeat(Job, 100).ToArray()
+            : Enumerable.Range(1, 100).Select(id => queued.Replace("\"id\":1,", $"\"id\":{id},")).ToArray();
+        api.Responses[path] = Response(Page(field, entries).Replace("\"total_count\":100", "\"total_count\":101"));
+        api.Responses[path.Replace("&page=1", "&page=2")] = Response(Page(field).Replace("\"total_count\":0", "\"total_count\":100"));
+        using var output = new StringWriter();
+        Assert.Throws<FormatException>(() => CiSpeedCommand.Run(["--repo", "example/project", "--runs", "200"], output, api.Read));
+        Assert.Equal("", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("owner/.github")]
+    [InlineData("owner/_repo")]
+    [InlineData("owner/-repo")]
+    public void Repository_names_with_leading_punctuation_can_be_collected(string repo)
+    {
+        var api = new Api();
+        using var output = new StringWriter();
+        Assert.Equal(0, CiSpeedCommand.Run(["--repo", repo], output,
+            path => api.Read(path.Replace(repo, "example/project", StringComparison.Ordinal))));
+        Assert.Equal(1, JsonNode.Parse(output.ToString())!["sampledRuns"]!.GetValue<int>());
+    }
+
+    [Theory]
     [InlineData("budget")]
     [InlineData("budget-drop")]
     [InlineData("headers")]
@@ -132,6 +162,7 @@ public sealed class CiSpeedCollectionTests
     [InlineData("http")]
     [InlineData("json")]
     [InlineData("partial")]
+    [InlineData("runs-partial")]
     [InlineData("attempt")]
     [InlineData("duplicate")]
     [InlineData("job")]
@@ -147,6 +178,12 @@ public sealed class CiSpeedCollectionTests
             case "http": api.Responses[JobPath] = Response(Page("jobs", Job), status: 403); break;
             case "json": api.Responses[RunPath] = Response("{"); break;
             case "partial": api.Responses[JobPath] = Response(Page("jobs", Job).Replace("\"total_count\":1", "\"total_count\":2")); break;
+            case "runs-partial":
+                api.Responses[RunPath] = Response(Page("workflow_runs", Enumerable.Range(1, 50)
+                    .Select(id => Run.Replace("\"id\":1,", $"\"id\":{id},")
+                        .Replace("\"status\":\"completed\"", "\"status\":\"queued\"")).ToArray())
+                    .Replace("\"total_count\":50", "\"total_count\":200"));
+                break;
             case "attempt":
                 api.Responses[RunPath] = Response(Page("workflow_runs", Run.Replace("\"run_attempt\":2,", "")));
                 api.Responses[JobPath.Replace("/attempts/2/", "/attempts/1/")] = Response(Page("jobs", Job));
@@ -155,16 +192,19 @@ public sealed class CiSpeedCollectionTests
             case "job": api.Responses[JobPath] = Response(Page("jobs", """{"name":42}""")); break;
         }
         using var output = new StringWriter();
-        var error = Record.Exception(() => CiSpeedCommand.Run(["--repo", "example/project"], output, api.Read));
+        var error = Record.Exception(() => CiSpeedCommand.Run(["--repo", "example/project", "--runs", "10"], output, api.Read));
         Assert.True(error is FormatException or InvalidOperationException, error?.ToString() ?? "No error");
         Assert.Equal("", output.ToString());
         if (failure == "budget") Assert.Equal(new[] { "rate_limit" }, api.Calls);
         if (failure == "budget-drop") Assert.Equal(new[] { "rate_limit", RunPath }, api.Calls);
         if (failure is "partial" or "http" or "job") Assert.Equal(3, api.Calls.Count);
+        if (failure == "runs-partial") Assert.Equal(new[] { "rate_limit", RunPath }, api.Calls);
     }
 
     [Theory]
     [InlineData("--repo", "../project")]
+    [InlineData("--repo", "owner/.")]
+    [InlineData("--repo", "owner/..")]
     [InlineData("--repo", "owner/repo?x=y")]
     [InlineData("--repo", "example/project", "--runs-file", "runs.json", "--jobs-file", "jobs.json")]
     [InlineData("--repo", "example/project", "--runs", "1001")]
