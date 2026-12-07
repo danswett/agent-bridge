@@ -45,6 +45,10 @@ non-whitespace characters, joining wrapped screen rows; a dropped ending fails. 
 off-screen payload cannot prove submission and fails closed. Emptiness follows each host reader's
 own verdict, including Codex's footer, not trimmed content. Each check returns only a fixed
 diagnostic and row count, never screen rows, box text, or provider error messages.
+`SendAsync` rereads the certified empty composer before pasting, then rereads the complete pasted
+text before a separate submit. Each worker write pins the composer and footer rows; changed drafts,
+dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
+An incomplete or differently wrapped paste fails closed without submitting or clearing it.
 `Stop` ends only the console the harness started.
 
 ## Self-test
@@ -57,3 +61,4 @@ dotnet run --project tools/AgentBridge.Rehearsal -c Release -- console-gate self
 
 It sends each agent one short line (one model turn each) and passes only when every agent
 submitted it and left an empty input box. Exit codes: 0 pass, 1 fail (a refusal too), 2 not checked.
+Ctrl+C stops the current self-test, cleans up its console and returns 2 without starting another CLI.

@@ -30,6 +30,134 @@ public class ConsoleGateTests
 
     static string[] Codex(string above) => [above, "", "› Ask Codex to do anything", "", "  GPT-6.1-Sol default · ~\\gate", "  ? for shortcuts"];
 
+    static string[] Screen(AgentKind agent, string draft = "", bool dialog = false) => dialog ? ["private question", " > 1. Yes", "Esc to cancel"] : agent switch
+    {
+        AgentKind.Copilot => Copilot("", draft),
+        AgentKind.Claude => Claude("", draft),
+        _ => draft.Length == 0 ? Codex("") : ["", "› " + draft, "", "  GPT-6.1-Sol default · ~\\gate"],
+    };
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, false)]
+    [InlineData(AgentKind.Copilot, true)]
+    [InlineData(AgentKind.Claude, false)]
+    [InlineData(AgentKind.Claude, true)]
+    [InlineData(AgentKind.Codex, false)]
+    [InlineData(AgentKind.Codex, true)]
+    public async Task A_draft_or_question_after_readiness_is_never_typed_into(AgentKind agent, bool dialog)
+    {
+        var console = new FakeConsole { Render = (_, _) => Screen(agent) };
+        var harness = Harness(Azure(Marker()), new FakeStarter(), console);
+        var (session, ready) = await harness.StartAsync(agent, "agent", TimeSpan.Zero, CancellationToken.None);
+        Assert.True(ready.Pass);
+        console.Render = (_, _) => Screen(agent, "private draft", dialog);
+        Assert.Equal(InjectionStatus.NothingTyped, (await session!.SendAsync("hello gate")).Status);
+        Assert.Empty(console.Sent);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, 1)]
+    [InlineData(AgentKind.Copilot, 2)]
+    [InlineData(AgentKind.Claude, 1)]
+    [InlineData(AgentKind.Claude, 2)]
+    [InlineData(AgentKind.Codex, 1)]
+    [InlineData(AgentKind.Codex, 2)]
+    public async Task Each_worker_write_holds_the_fresh_composer_and_never_submits_a_changed_draft_or_dialog(AgentKind agent, int changedWrite)
+    {
+        foreach (var dialog in new[] { false, true })
+        {
+            var console = new FakeConsole { Render = (_, text) => Screen(agent, text ?? "") };
+            var writes = 0;
+            console.BeforeInject = () => { if (++writes == changedWrite) { console.Render = (_, _) => Screen(agent, "private draft", dialog); } };
+            var result = await new GateSession(agent, 42, console).SendAsync("hello gate");
+            Assert.Equal(changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
+            Assert.Equal(changedWrite - 1, console.Sent.Count);
+            Assert.All(console.Sent, s => Assert.Equal(SubmitKey.None, Assert.Single(s.Plan.Sends).Submit));
+            Assert.Empty(console.Submitted);
+        }
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, 1)]
+    [InlineData(AgentKind.Copilot, 2)]
+    [InlineData(AgentKind.Claude, 1)]
+    [InlineData(AgentKind.Claude, 2)]
+    [InlineData(AgentKind.Codex, 1)]
+    [InlineData(AgentKind.Codex, 2)]
+    public async Task A_dialog_below_the_unchanged_composer_also_blocks_the_worker(AgentKind agent, int changedWrite)
+    {
+        var console = new FakeConsole { Render = (_, text) => Screen(agent, text ?? "") };
+        var writes = 0;
+        console.BeforeInject = () =>
+        {
+            if (++writes == changedWrite) { console.Render = (_, text) => [.. Screen(agent, text ?? ""), "Esc to cancel"]; }
+        };
+        var result = await new GateSession(agent, 42, console).SendAsync("hello gate");
+        Assert.Equal(changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
+        Assert.Empty(console.Submitted);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_paste_that_is_truncated_or_edited_before_readback_is_never_submitted(AgentKind agent)
+    {
+        foreach (var draft in new[] { "hello gat", "hello gate private draft" })
+        {
+            var console = new FakeConsole();
+            console.Render = (_, text) => Screen(agent, text is null ? "" : draft);
+            Assert.Equal(InjectionStatus.Interrupted, (await new GateSession(agent, 42, console).SendAsync("hello gate")).Status);
+            Assert.Single(console.Sent);
+            Assert.Empty(console.Submitted);
+        }
+    }
+
+    [Theory]
+    [InlineData(" Interactive · Allow All · @ files · # issues")]
+    [InlineData(" -- NORMAL -- · Interactive · / commands")]
+    [InlineData(" Shell · Allow All · / commands")]
+    [InlineData(" ● Working · esc interrupt")]
+    public async Task Copilot_requires_its_readers_empty_box_certificate_not_empty_observed_content(string footer)
+    {
+        var rows = Copilot("hello gate", "   ");
+        rows[^1] = footer;
+        var session = new GateSession(AgentKind.Copilot, 42, new FakeConsole { Render = (_, _) => rows });
+        Assert.False((await session.InputBoxEmptyAsync()).Pass);
+        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
+    }
+
+    [Fact]
+    public async Task Cancellation_before_start_never_launches_a_console()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        var starter = new FakeStarter();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Harness(Azure(Marker()), starter, new FakeConsole())
+            .StartAsync(AgentKind.Copilot, "copilot", TimeSpan.Zero, stop.Token));
+        Assert.Empty(starter.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancellation_during_injection_stops_the_current_console_without_starting_the_next(bool workerException)
+    {
+        using var stop = new CancellationTokenSource();
+        var starter = new FakeStarter();
+        var console = new FakeConsole { Render = (_, _) => Copilot("", "") };
+        console.BeforeInject = () =>
+        {
+            stop.Cancel();
+            if (workerException) { throw new InjectorWorkerException(new OperationCanceledException(stop.Token), Task.CompletedTask); }
+        };
+        console.Result = new(InjectionStatus.Interrupted, "interrupted");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Harness(Azure(Marker()), starter, console)
+            .SelfTestAsync(Commands, TimeSpan.Zero, stop.Token));
+        Assert.Equal(["copilot"], starter.Started);
+        Assert.Equal([1], starter.Stopped);
+    }
+
     [Fact]
     public async Task An_unmarked_machine_is_refused_by_name_before_any_console_starts()
     {
@@ -183,22 +311,22 @@ public class ConsoleGateTests
     public async Task The_self_test_sends_once_to_each_agent_and_passes_when_each_is_submitted_with_an_empty_box()
     {
         var starter = new FakeStarter();
-        var console = new FakeConsole
-        {
-            Render = (pid, sent) => pid switch
+        var console = new FakeConsole();
+        console.Render = (pid, sent) => sent is not null && !console.Submitted.Contains(pid)
+            ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
             {
                 1 => Copilot(sent is null ? "● Ready." : "❯ " + sent, ""),
                 2 => Claude(sent is null ? "● Ready." : "> " + sent),
                 _ => Codex(sent is null ? "● Ready." : "› " + sent),
-            },
-        };
+            };
 
         var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromSeconds(5), CancellationToken.None);
 
         Assert.Equal(Verdict.Pass, outcome.Verdict);
         Assert.Equal(["copilot", "claude", "codex"], starter.Started);
-        Assert.Equal([1, 2, 3], console.Sent.Select(s => s.Pid));
-        Assert.All(console.Sent, s => Assert.Equal(SubmitKey.Enter, Assert.Single(s.Plan.Sends).Submit));
+        Assert.Equal([1, 2, 3], console.Sent.Where(s => s.Plan.Sends[0].Text.Length > 0).Select(s => s.Pid));
+        Assert.Equal([1, 2, 3], console.Submitted.Order());
+        Assert.All(console.Sent, s => Assert.False(s.Plan.Sends[0].Text.Length > 0 && s.Plan.Sends[0].Submit != SubmitKey.None));
         Assert.Equal([1, 2, 3], starter.Stopped);
     }
 
@@ -206,15 +334,14 @@ public class ConsoleGateTests
     public async Task The_self_test_fails_naming_the_agent_whose_words_stayed_in_its_box_and_still_stops_every_console()
     {
         var starter = new FakeStarter();
-        var console = new FakeConsole
-        {
-            Render = (pid, sent) => pid switch
+        var console = new FakeConsole();
+        console.Render = (pid, sent) => sent is not null && !console.Submitted.Contains(pid)
+            ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
             {
                 1 => Copilot(sent is null ? "● Ready." : "❯ " + sent, ""),
                 2 => Claude("● Ready.", sent ?? ""),
                 _ => Codex(sent is null ? "● Ready." : "› " + sent),
-            },
-        };
+            };
 
         var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromMilliseconds(50), CancellationToken.None);
 
@@ -271,17 +398,32 @@ public class ConsoleGateTests
         readonly Dictionary<int, string> sent = [];
         public Func<int, string?, string[]> Render { get; set; } = (_, _) => [];
         public List<(int Pid, KeyPlan Plan)> Sent { get; } = [];
+        public HashSet<int> Submitted { get; } = [];
+        public Action? BeforeInject { get; set; }
         public string? ScreenProblem { get; set; }
         public InjectionResult Result { get; set; } = new(InjectionStatus.Typed, "typed");
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
+            BeforeInject?.Invoke();
+            var rows = Render(processId, sent.GetValueOrDefault(processId));
+            if (plan.Proceed?.Invoke() is not null || plan.Final?.Invoke() is not null ||
+                plan.Sends.Any(s => s.Expect?.Any(e => e.Row >= rows.Length || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true ||
+                    s.Checks?.Any(c => !c.Passes(rows)) == true))
+            { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "screen changed")); }
             Sent.Add((processId, plan));
-            sent[processId] = plan.Sends[0].Text;
+            foreach (var send in plan.Sends)
+            {
+                if (send.Text.Length > 0) { sent[processId] = send.Text; }
+                if (send.Submit != SubmitKey.None) { Submitted.Add(processId); }
+            }
             return Task.FromResult(Result);
         }
 
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            Task.FromResult(ScreenProblem is { } problem ? new ConsoleScreen(null, problem) : new ConsoleScreen(Render(processId, sent.GetValueOrDefault(processId)), null));
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(ScreenProblem is { } problem ? new ConsoleScreen(null, problem) : new ConsoleScreen(Render(processId, sent.GetValueOrDefault(processId)), null));
+        }
     }
 }

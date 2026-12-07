@@ -277,6 +277,7 @@ internal static class Program
                     ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
                     Console.CancelKeyPress += onCancel;
                     try { return await harness.SelfTestAsync(commands, p.Timeout(120), stop.Token); }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return Outcome.Error("console gate cancelled"); }
                     finally { Console.CancelKeyPress -= onCancel; }
                 }
             default: throw new UsageException($"unknown command {p.Name}");

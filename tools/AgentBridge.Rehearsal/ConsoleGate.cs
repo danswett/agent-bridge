@@ -92,14 +92,38 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
     public AgentKind Agent => agent;
     public int ProcessId => processId;
 
-    public Task<InjectionResult> SendAsync(string text, SubmitKey submit = SubmitKey.Enter, CancellationToken ct = default) =>
-        console.InjectAsync(processId, new KeyPlan([new KeySend(text, submit, EnterDelayMs: 400, PauseAfterMs: 200)]), ct);
+    public async Task<InjectionResult> SendAsync(string text, SubmitKey submit = SubmitKey.Enter, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var words = InjectableText.Collapse(text);
+        if (string.IsNullOrWhiteSpace(words)) { return new(InjectionStatus.NothingTyped, "expected text must not be empty or whitespace"); }
+        var (box, rows, _) = await BoxAsync(ct);
+        if (box is not { Empty: true } || rows is null) { return new(InjectionStatus.NothingTyped, "no reader-certified empty input box; nothing typed"); }
+        // Paste and submit are separate worker writes. Each holds the whole composer and footer,
+        // not just its borders, so a draft, dialog or mode change cannot inherit the Enter.
+        var pasted = await InjectAsync(new(words, SubmitKey.None, 0, 400, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
+        ct.ThrowIfCancellationRequested();
+        if (pasted.Status != InjectionStatus.Typed || submit == SubmitKey.None) { return pasted; }
+        (box, rows, _) = await BoxAsync(ct, occupied: true);
+        if (box is null || rows is null || box.Empty || box.Content != words)
+        { return pasted with { Status = InjectionStatus.Interrupted, Detail = "the complete pasted text is not in a safe input box; no submit attempted" }; }
+        var sent = await InjectAsync(new("", submit, 0, 200, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
+        ct.ThrowIfCancellationRequested();
+        return sent.Status == InjectionStatus.Typed ? sent : sent with
+        { Status = InjectionStatus.Interrupted, Detail = "the submit was stopped or is uncertain after pasting; no further keys will be sent" };
+
+        Task<InjectionResult> InjectAsync(KeySend send) => console.InjectAsync(processId,
+            new KeyPlan([send]) { Proceed = Fence, Final = Fence }, ct);
+        string? Fence() => ct.IsCancellationRequested ? "console gate cancelled" : null;
+        static ScreenRow[] Snapshot(Composer box, IReadOnlyList<string> rows) =>
+            [.. rows.Select((text, row) => new ScreenRow(row, text.TrimEnd(' '))).Skip(box.Rows[0].Row)];
+    }
 
     public async Task<ConsoleCheck> InputBoxEmptyAsync(CancellationToken ct = default)
     {
         var (box, rows, problem) = await BoxAsync(ct);
         if (box is null) { return new(false, problem, rows?.Count); }
-        return new(box.Value.Empty, $"{agent}'s input box is {(box.Value.Empty ? "empty" : "not empty")}", rows?.Count);
+        return new(box.Empty, $"{agent}'s input box is {(box.Empty ? "empty" : "not empty")}", rows?.Count);
     }
 
     // Submitted: the words have left the input box and the agent drew them above it. An empty box
@@ -110,26 +134,33 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         if (expected.Length == 0) { return new(false, "expected text must not be empty or whitespace"); }
         var (box, rows, problem) = await BoxAsync(ct);
         if (box is null || rows is null) { return new(false, problem, rows?.Count); }
-        if (!box.Value.Empty) { return new(false, $"{agent}'s input box is not empty", rows?.Count); }
-        return Dense(string.Concat(rows.Take(box.Value.Top))).Contains(expected, StringComparison.Ordinal)
+        if (!box.Empty) { return new(false, $"{agent}'s input box is not empty", rows?.Count); }
+        return Dense(string.Concat(rows.Take(box.Rows[0].Row))).Contains(expected, StringComparison.Ordinal)
             ? new(true, $"{agent} drew the complete expected text above its empty input box", rows.Count)
             : new(false, $"{agent} did not draw the complete expected text above its empty input box", rows.Count);
     }
 
-    async Task<((int Top, bool Empty)? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct)
+    async Task<(Composer? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct, bool occupied = false)
     {
         var screen = await console.ReadScreenAsync(processId, ct);
         if (screen.Rows is not { } rows) { return (null, null, $"{agent}'s screen could not be read"); }
-        // The host's own readers, so the gate sees the box as delivery does; Copilot's state is read
-        // whatever the box holds, while its refusals depend on it.
-        (int, bool)? box = agent switch
+        Composer? box = agent switch
         {
-            AgentKind.Copilot => CopilotInputBoxReader.Read(rows).State is { Main: true, Complete: true } s ? (s.Rows[0].Row, s.Content.Length == 0) : null,
-            AgentKind.Claude => ClaudeComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty) : null,
-            AgentKind.Codex => CodexComposer.Find(rows) is { } c ? (c.Rows[0].Row, c.Empty) : null,
+            AgentKind.Copilot => CopilotBox(),
+            AgentKind.Claude => ClaudeComposer.Find(rows),
+            AgentKind.Codex => CodexComposer.Find(rows),
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");
+
+        Composer? CopilotBox()
+        {
+            var read = CopilotInputBoxReader.Read(rows);
+            if (read.Box is { } certified) { return new(certified.Rows, certified.Content, true); }
+            // Observation can verify our occupied paste, but never certify an empty box.
+            return occupied && read.State is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } s
+                && !(s.Working && CopilotInputBoxReader.Narrow(new(s.Rows, s.Content))) ? new(s.Rows, s.Content, false) : null;
+        }
     }
 
     static string Dense(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
@@ -175,6 +206,7 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
     public async Task<(GateSession? Session, ConsoleCheck Ready)> StartAsync(AgentKind agent, string command, TimeSpan timeout, CancellationToken ct)
     {
         if (DisposableVmGate.Check(machine) is { } no) { return (null, new(false, $"refused ({no.Cause}): {no.Detail}")); }
+        ct.ThrowIfCancellationRequested();
         var session = new GateSession(agent, starter.Start(command, workDir), console);
         ConsoleCheck ready;
         try { ready = await UntilAsync(() => session.InputBoxEmptyAsync(ct), timeout, ct); }
@@ -192,7 +224,12 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
     {
         if (DisposableVmGate.Check(machine) is { } no) { return Outcome.Fail($"refused ({no.Cause}): {no.Detail}", new { cause = no.Cause }); }
         var results = new List<(AgentKind Agent, ConsoleCheck Check)>();
-        foreach (var agent in Agents) { results.Add((agent, await OneAsync(agent, commands[agent], timeout, ct))); }
+        foreach (var agent in Agents)
+        {
+            ct.ThrowIfCancellationRequested();
+            results.Add((agent, await OneAsync(agent, commands[agent], timeout, ct)));
+        }
+        ct.ThrowIfCancellationRequested();
         var data = results.Select(r => new { agent = r.Agent.ToString(), pass = r.Check.Pass, detail = r.Check.Detail, rowCount = r.Check.RowCount }).ToList();
         var failed = results.Where(r => !r.Check.Pass).Select(r => r.Agent.ToString()).ToList();
         return failed.Count == 0
@@ -214,7 +251,8 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
             var submitted = await UntilAsync(() => session.SubmittedAsync(text, ct), timeout, ct);
             return submitted.Pass ? await session.InputBoxEmptyAsync(ct) : submitted;
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return new(false, $"harness error: {e.GetType().Name}"); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        { ct.ThrowIfCancellationRequested(); return new(false, $"harness error: {e.GetType().Name}"); }
         finally { if (session is not null) { Stop(session); } }
     }
 
