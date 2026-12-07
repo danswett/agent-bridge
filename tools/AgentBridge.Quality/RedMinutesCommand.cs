@@ -9,7 +9,7 @@ static class RedMinutesCommand
           red-minutes --runs-file FILE --now ISO8601 --hours N
               Offline JSON report of main's red spells and hourly 10/3/30 targets.
               Requires a local run array (or single run), explicit UTC/offset clock and positive window.
-              No GitHub reads, cache updates or Pacific-time text formatter.
+              No GitHub reads, cache updates or Pacific-time text formatter; existing callers unchanged.
         """;
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     internal sealed record Spell(DateTimeOffset From, DateTimeOffset To, string? Sha, string? Url);
