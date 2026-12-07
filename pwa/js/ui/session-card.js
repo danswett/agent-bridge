@@ -745,6 +745,7 @@ export class SessionCard {
     }
     e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
     e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
+    e.scroll.addEventListener('scroll', () => this.#placeJump(), { passive: true });
     e.jumpRow.addEventListener('wheel', (ev) => {
       if (ev.ctrlKey || Math.abs(ev.deltaY) < Math.abs(ev.deltaX)) { return; }
       ev.preventDefault();
@@ -835,9 +836,11 @@ export class SessionCard {
             e.reply.style.removeProperty(property);
           }
         }
+        this.#placeJump();
       });
       this.#columnSize.observe(e.scroll);
       this.#columnSize.observe(e.inspector);
+      this.#columnSize.observe(e.reply);
     }
     this.#follow = new ScrollFollow(e.scroll, {
       input: this.view,
@@ -871,6 +874,7 @@ export class SessionCard {
   }
 
   #movedUnder() {
+    this.#placeJump();
     if (this.#guarded?.isConnected && this.#selected && this.viewing() && this.els.scroll.getClientRects().length) { this.#guard(); }
   }
 
@@ -2031,7 +2035,21 @@ export class SessionCard {
     if (e.jump.hidden === state.away) {
       if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else { leave(e.jump, 'listItem'); e.jump.hidden = true; }
     }
+    this.#placeJump();
     this.#syncWaiting();
+  }
+
+  #placeJump() {
+    const e = this.els, jump = e.jump;
+    if (jump.hidden) { return; }
+    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
+    let bottom = base;
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    jump.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    jump.style.visibility = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0) ? 'hidden' : '';
   }
 
   // The pill takes the question's place over the reply box while it shows: one pill, not two.

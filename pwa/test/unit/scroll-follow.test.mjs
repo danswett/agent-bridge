@@ -207,6 +207,31 @@ test('turns arriving while away are counted; the live turn, and turns at the end
   assert.equal(follow.newCount, 0);
   assert.deepEqual(seen.at(-1), { away: false, count: 0 });
 });
+test('resizing only the pane refreshes the screen-height threshold', (t) => {
+  const pane = new JumpPane(), observed = new Set(), seen = [];
+  let resize;
+  pane.ownerDocument.defaultView.ResizeObserver = class {
+    constructor(callback) { resize = callback; }
+    observe(el) { observed.add(el); } unobserve(el) { observed.delete(el); } disconnect() {}
+  };
+  const follow = new ScrollFollow(pane, { onPosition: (state) => seen.push(state.away) });
+  t.after(() => follow.dispose());
+  at(pane, 300);
+  pane.clientHeight = 400;
+  if (observed.has(pane)) { resize([{ target: pane, contentRect: { height: 400 } }]); }
+  assert.deepEqual(seen, [true, false]);
+});
+test('a newer question reveal cancels a smooth jump before its scrollend or timeout', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { pane, follow } = jumping(t, { canFollow: (revealed) => !revealed });
+  at(pane, 300);
+  follow.jump('smooth');
+  follow.appScroll(() => { pane.scrollTop = 500; })();
+  pane.dispatchEvent(new Event('scrollend'));
+  t.mock.timers.tick(1500);
+  assert.equal(pane.scrollTop, 500);
+  assert.equal(follow.canPin, false, 'the newer reveal retains its protection');
+});
 test('jump goes to the end and draws what waits there; a smooth one scrolls once, and a wheel takes it over', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const input = new EventTarget();
@@ -237,19 +262,22 @@ test('jump goes to the end and draws what waits there; a smooth one scrolls once
 });
 test('a smooth jump rejoins a growing end, even with a question hold, unless interrupted', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  for (const [completion, grew, held] of [['landing', false, false], ['scrollend', false, false], ['scrollend', true, false], ['timeout', true, false], ['scrollend', true, true], ['timeout', true, true], ['wheel', true, true]]) {
+  for (const [completion, grew, held] of [['landing', false, false], ['scrollend', false, false], ['scrollend', true, false], ['timeout', true, false], ['scrollend', true, true], ['timeout', true, true], ['resume', true, false], ['wheel', true, true]]) {
     const { pane, follow } = jumping(t, { canFollow: () => !held });
+    follow.display(turn('first'));
     at(pane, 300);
     const moved = [];
     follow.jump('smooth', () => moved.push(pane.scrollTop));
     at(pane, 600);
     assert.deepEqual(moved, [300, 600], `${completion}: guard starts before moving and follows each step`);
+    if (completion === 'resume') { follow.resume(); at(pane, 650); follow.display(turn('late')); }
     if (grew) { pane.scrollHeight += 300; }
     at(pane, 900);
     if (['wheel', 'scrollend'].includes(completion)) { pane.dispatchEvent(new Event(completion)); }
     t.mock.timers.tick(1500);
     assert.equal(pane.scrollTop, completion === 'wheel' ? 900 : pane.scrollHeight - pane.clientHeight, completion);
     assert.deepEqual([follow.following, follow.away], [completion !== 'wheel', completion === 'wheel'], completion);
+    if (completion === 'resume') { assert.deepEqual([follow.shown.activity.turn, follow.newCount], ['late', 0]); }
     if (completion === 'wheel') { continue; }
     assert.equal(moved.at(-1), pane.scrollTop, `${completion}: guard restarts at the actual landing`);
     if (!held) {

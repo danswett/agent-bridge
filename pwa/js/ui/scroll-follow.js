@@ -35,6 +35,7 @@ export class ScrollFollow {
   #client = 0;
   #told = { away: false, count: 0 };
   #app = null;
+  #jump = null;
   #listeners = new AbortController();
   #observer;
   #observed = new Set();
@@ -56,6 +57,7 @@ export class ScrollFollow {
     const win = element.ownerDocument.defaultView;
     if (typeof win.ResizeObserver === 'function') {
       this.#observer = new win.ResizeObserver((entries) => this.changed(entries));
+      this.#observer.observe(element);
       this.#observe();
     }
     this.remember();
@@ -126,7 +128,7 @@ export class ScrollFollow {
     this.resume();
     const ended = new AbortController();
     let release = () => {};
-    const done = () => { ended.abort(); release(); };
+    const done = () => { ended.abort(); release(); if (this.#jump === done) { this.#jump = null; } };
     this.#listeners.signal.addEventListener('abort', done, { signal: ended.signal, once: true });
     onMove();
     this.scroll(() => {
@@ -135,7 +137,12 @@ export class ScrollFollow {
         el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior });
       }, false);
     });
+    this.#jump = done;
     const finish = () => {
+      if (ended.signal.aborted || this.#jump !== done) { return; }
+      this.following = true;
+      if (this.#pending.size) { this.#rejoin(); }
+      if (ended.signal.aborted) { return; }
       done();
       this.scroll(() => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); });
       this.after(false);
@@ -250,6 +257,7 @@ export class ScrollFollow {
 
   // A deliberate reveal (for example a question) is not the person's scroll input.
   appScroll(change, protect = true) {
+    this.#jump?.();
     const hold = this.#app = { active: true };
     change();
     this.remember();

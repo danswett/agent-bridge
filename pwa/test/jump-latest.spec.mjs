@@ -41,10 +41,10 @@ const arrive = (page, n) => page.evaluate(({ ID, t }) => {
   demo.upsert({ ...s, updatedAt: new Date(Date.now() + 1000).toISOString(), activity: { ...s.activity, turn: t.id, responseTurn: t.id, turnCount: turns.length, userMessage: t.prompt.text, response: t.parts[0].text } });
 }, { ID, t: turn(n) });
 const choices = { id: 'q-jump', kind: 'form', message: 'Which?', askedAt: later(60_000), fields: [{ name: 'answer', type: 'choice', required: true, options: [{ value: 'a', label: 'First' }] }] };
-const ask = (page) => page.evaluate(({ ID, q, until }) => {
+const ask = (page, q = choices) => page.evaluate(({ ID, q, until }) => {
   const d = window.agentBridgeDemo;
   d.upsert({ ...d.host.get(ID), status: 'waiting', statusSince: until, updatedAt: until, question: q });
-}, { ID, q: choices, until: later() });
+}, { ID, q, until: later() });
 const pane = (v) => v.locator('.stream-scroll');
 const pill = (v) => v.locator('.jump-latest');
 const top = (v) => pane(v).evaluate((el) => el.scrollTop);
@@ -153,6 +153,27 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         expect(await client(v), 'swapping the indicators takes no transcript space').toBe(questionScreen);
         expect((await top(v)) - before).toBe(dy);
       }
+    });
+
+    test('a tall question keeps its visible answer buttons clear of the pill', async ({ page }) => {
+      const v = await session(page);
+      const fields = [{ ...choices.fields[0], options: Array.from({ length: 60 }, (_, i) => ({ value: `${i}`, label: `Answer ${i}` })) }];
+      await ask(page, { ...choices, fields });
+      await wheel(page, v, 100000);
+      const answer = v.locator('.question-slot .choice').nth(10);
+      await answer.evaluate((el) => {
+        const c = el.closest('.conversation'), sc = c.querySelector('.stream-scroll');
+        const r = el.getBoundingClientRect();
+        sc.scrollTop += r.top + r.height / 2 - (c.querySelector('.reply-slot').getBoundingClientRect().top - 30);
+      });
+      await settle(v);
+      await expect.poll(() => answer.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      })).toBe(true);
+      await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+      await answer.click();
+      await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(1);
     });
 
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {

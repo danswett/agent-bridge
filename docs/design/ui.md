@@ -1874,6 +1874,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     - **Built in the PWA (#1720).** Exactly a conversation-height above the end is not "more".
       The 44 px pill shares a zero-height row with "Question waiting"; swapping them never resizes the conversation.
       Both pass wheel/touch scrolling through and ride above `--foot-h` on phones and installed iOS at any width.
+      The pill moves above overlapping question controls, or hides while no clear position fits in the pane.
   - **H3a A question while reading back:** a question or approval that arrives while the person
     reads history is added at the end like any message, and the pill reads "Question · Jump to
     latest" in Needs you's text colour. Nothing scrolls on its own (Scroll to a question never
