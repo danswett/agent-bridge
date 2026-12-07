@@ -408,10 +408,10 @@ public sealed class LiteDeliver(
     }
 
     // Claude restarted since a held send: its in-memory queue is gone (assumed, UNPROVEN until a real transcript proves it), so the old record is
-    // unconfirmed with that reason and the slot frees.
+    // unconfirmed with that reason and the slot frees. Only a strictly newer start counts: a snapshot cached before another admission tracked a newer process must not free that send.
     internal static bool Restarted(BusyQueueStore store, BusyQueueStore.Holding? held, DateTimeOffset? process)
     {
-        if (held is null || held.ProcessStart is not { } was || process is not { } now || was == now) { return false; }
+        if (held is null || held.ProcessStart is not { } was || process is not { } now || now <= was) { return false; }
         store.SettleIf(held.Request, r => r.State != BusyQueueStore.Delivered && (r.Held || r.State == BusyQueueStore.InFlight),
             BusyQueueStore.Unconfirmed, "claudeRestart", held: false, principal: held.Principal);
         return true;

@@ -65,7 +65,7 @@ public static class ClaudeQueue
             if ((!queue && bytes.IndexOf("\"type\":\"user\""u8) < 0) || bytes.IndexOf(" request "u8) < 0) { return; }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(bytes.ToArray()); }
-            catch (JsonException) { return; }
+            catch (JsonException) { if (queue) { enqueued.Add(""); } return; }   // an unreadable queue row's request is unknown: held, never proven free ("" no prompt key removes)
             using (doc)
             {
                 var e = doc.RootElement;
