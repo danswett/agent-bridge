@@ -20,11 +20,14 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<IDisposable>? BeginFence { private get; init; }
     public Func<string, string?>? TargetFailure { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
+    internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
+    // #5865: null, or messageDelivery.mailbox off, leaves every offer on the typed route exactly as before.
+    internal MailboxDelivery? Mailbox { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
-        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null)
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, int? composerBudget = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -36,10 +39,21 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
-                if (journal.Terminal(request, target, sender) is null && journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
+                if (!journal.MailboxDamaged && !journal.MailboxOwns(request) && journal.Terminal(request, target, sender) is null &&
+                    journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
                 return Query(request, target, sender);
             }
+            // #5865: a retry of mail filed with no typed record is answered from the mailbox, never typed.
+            if (journal.MailboxOwns(request))
+            {
+                return journal.MailboxBody(request, body) && (durable is null || durable.Request == request &&
+                    journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
+                    : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.");
+            }
+            // #5979 F5: damaged history blocks every journal write, so a new offer is refused here, before any typed admission or refusal record.
+            if (journal.MailboxDamaged)
+            { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses new offers.", "mailboxUnavailable"); }
             var first = Invisible.First(DeliveryEnvelope.NormalizeBody(body));
             if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
             if (first is '/' or '!')
@@ -62,6 +76,17 @@ internal sealed partial class DeliveryLaneScheduler
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
             { return Refuse("invalid durable binding", "invalidDurableBinding"); }
+            // composerBudget is the caller's fresh read of the composer for this offer, sized as the handoff sizes it; zero is unreadable and never refuses.
+            // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
+            // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
+            // The one route decision: sizing and filing never see different proof.
+            var choice = durable is not null ? Mailbox?.Choose(durable) : null;
+            var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
+            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
+            if (!filed && composerBudget is { } budget && budget > 0 && (verifiedPrincipal is null
+                ? FrameBytes(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
+                : Lite.LiteDeliver.FramedBytes(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))) > budget)
+            { return Refuse("the message is too large to verify in the target's visible composer", "tooLargeToVerify"); }
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
             if (!sender.Owner && priority is not null && priority.Priority != "normal")
@@ -83,13 +108,23 @@ internal sealed partial class DeliveryLaneScheduler
             }
             LatchJournalUncertainty();
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
+            // #5865: decided once, before the typed route saves anything. A granted urgent agent item stays typed (as in migration).
+            if (Mailbox is { } mail && choice is { } chosen && granted is null)
+            {
+                var sent = MailboxSenderClass.Of(sender);
+                MessageRoute route;
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code);
+                    if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!); } }
+                finally { LatchJournalUncertainty(); }
+                if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
+            }
             if (QueueStore is not null && durable is not null)
             {
                 if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview);
             return Query(request, target, sender);
         }
     }
@@ -98,7 +133,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return journal.Find(request) is { } record && SameSender(record, record.Session, sender) ? record.Session : null;
+            return (journal.Find(request) ?? journal.Mailbox().FirstOrDefault(e => e.Id == request)?.Accepted) is { } r && SameSender(r, r.Session, sender) ? r.Session : null;
         }
     }
 
@@ -106,8 +141,28 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            if (journal.Find(request) is not { } record || !SameSender(record, target, sender))
+            DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
+            {
+                var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
+                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated.
+                var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
+                return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
+            }
+            var found = journal.Find(request);
+            // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.
+            // #5979 F3: an authentic acceptance whose outcome is held or unproven waits, never refuses.
+            if (found is null && journal.MailboxOwns(request))
+            {
+                if (journal.MailboxOutcome(request, target, sender) is { } direct) { return Mailed(direct); }
+                if (journal.MailboxAccepted(request, target, sender)) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
+            }
+            if (found is not { } record || !SameSender(record, target, sender))
             { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
+            // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
+            if (journal.MailboxOwns(request))
+            {
+                return journal.MailboxOutcome(request, target, sender) is { } mail ? Mailed(mail) : new(DeliveryOfferState.Pending, "Mailbox outcome unavailable.");
+            }
             var terminal = journal.Terminal(request, target, sender);
             var state = terminal?.Outcome switch
             {
@@ -159,20 +214,40 @@ internal sealed partial class DeliveryLaneScheduler
         var lanes = sessions[session];
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
+        if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
+        if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
+        {
+            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it). Neither fence
+            // takes the scheduler lock. `paste` runs under the mailbox lock before the ring record and again right before paste; #5968:
+            // before Enter the composer itself proves a fresh read holds exactly its own text, so `enter` never screens Empty or authority.
+            // A parked result stays visible through RingParked.
+            try
+            {
+                bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
+                    TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
+                // #5979: each call opens its own settings fence, as the typed path's Current() does; RingReady's has ended.
+                bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
+                return mail.Ring(doorbell, () => Fenced(() => screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
+                    mail.Owed(session, rung: true) == doorbell), () => Fenced(() => mail.Owed(session, rung: true) == doorbell)) == "rung"
+                    ? LaneResult.HandedOff : LaneResult.Waiting;
+            }
+            finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
+        }
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; Authority authority;
+        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
         List<LaneNotice> notices = [];
         try
         {
             lock (sync)
             {
                 using var snapshot = BeginFence?.Invoke();
-                if (admission is null || uncertain || dispatching.Contains(session) || Head(session) is not { } head ||
+                if (admission is null || uncertain || dispatching.Contains(session) || Mailbox?.Ringing(session) == true || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
                 if (authority.Revoked())
@@ -209,7 +284,8 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 var box = screen(session);
-                var selected = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                agent = Adapter(session);
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -220,6 +296,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
+        var tooLarge = false;
         bool Current()
         {
             lock (sync)
@@ -227,11 +304,13 @@ internal sealed partial class DeliveryLaneScheduler
                 using var snapshot = BeginFence?.Invoke();
                 LatchJournalUncertainty();
                 var box = screen(session);
-                return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
+                return !uncertain && !gate.HasUncertainWorker && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
                     (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
-                    (handedOff.Count > 0 || QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
+                    Adapter(session) == agent &&
+                    (handedOff.Count > 0 ||
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
         string Handoff()
@@ -262,24 +341,35 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 StillCurrent = Current, HandoffText = Handoff,
                 LimitHandoff = columns => { lock (sync) { batch = BatchFor(session, item, batch, columns, checkAuthority: false);
-                    return (authority.Principal is null ? FrameBytes(item) :
-                        Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns; } } }, cancellation);
-            if (handedOff.Count == 0) { return LaneResult.Waiting; }
+                    var fits = (authority.Principal is null ? FrameBytes(item) :
+                        Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns;
+                    // A zero budget is unreadable geometry, not proof the text is too large: keep waiting.
+                    tooLarge = !fits && columns > 0;
+                    return fits; } } }, cancellation);
+            if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
             lock (sync)
             {
                 foreach (var member in handedOff)
                 {
-                    var state = result.Outcome == AnswerOutcome.Delivered && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
+                    var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
                     if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            if (result.ResumeHandoff is { } resume && !journal.Uncertain)
+                lock (sync)
+                {
+                    var since = time.GetUtcNow();
+                    parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
+                        new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
@@ -302,12 +392,28 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 dispatching.Remove(session);
-                foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+                if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
             }
         }
 
         // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
         void Unconfirmed(DeliveryHeader header) =>
             notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
+    }
+
+    // #5875: a head that alone exceeds the visible composer was retried every 2 s and held the lane forever.
+    // Nothing was typed, so it is refused once, terminally, with a named code; later items drain.
+    void RefuseTooLarge(string session, Item item)
+    {
+        lock (sync)
+        {
+            if (Head(session)?.Header.Id != item.Header.Id || !fences.TryGetValue((session, item.Header.Id), out var authority)) { return; }
+            // A revocation since sizing keeps its own code: the next round drops it as revokedAuthority.
+            if (authority.Revoked()) { return; }
+            var head = Head(session)!;
+            Record(session, head.Header, head.Body, DeliveryState.Refused, "tooLargeToVerify");
+            RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));
+        }
+        notice(new(session, item.Header, $"Target {session}: refused id={item.Header.Id} reason=tooLargeToVerify.", DeliveryNoticeCause.TooLargeToVerify));
     }
 }

@@ -60,7 +60,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     // Starts the echo program in a console of its own (CREATE_NEW_CONSOLE), hidden, and waits
     // for it to say it is reading. With exitOn, it exits once that line is typed and entered.
-    Echo StartEcho(string? exitOn = null, IReadOnlyList<string>? show = null, Func<string, nint, string?>? readiness = null)
+    Echo StartEcho(string? exitOn = null, IReadOnlyList<string>? show = null, Func<string, nint, string?>? readiness = null, string? lineDone = null)
     {
         readiness ??= (log, handle) => EchoReady(log, handle);
         var failures = new List<string>();
@@ -76,6 +76,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
                 File.WriteAllText(screen, string.Join("\n", show), new UTF8Encoding(false));
                 command.Append($" --show \"{screen}\"");
             }
+            if (lineDone is not null) { command.Append($" --line-done \"{lineDone}\""); }
             Assert.True(CreateProcessW(null, command, 0, 0, false, 0x10 /* CREATE_NEW_CONSOLE */, 0, null, ref info, out var process), $"CreateProcess {Marshal.GetLastWin32Error()}");
             CloseHandle(process.Thread);
             started.Add(process.Process);
@@ -193,6 +194,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     static List<string> Keys(string[] lines) => [.. lines.Where(l => l.StartsWith("key ", StringComparison.Ordinal))];
 
+    static string Ended(Task<AgentBridge.Protocol.ReplyResult> reply) =>
+        reply.IsCompletedSuccessfully ? $"{reply.Result.Outcome}: {reply.Result.Reason}" : reply.Status.ToString();
+
     // A reply reads the screen first and refuses, typing nothing, when the worker's 10 s read
     // came back empty on a loaded runner, so the test then waited out its echo log for keys that
     // were never sent (#1492). A read types nothing, so it is safe to ask again until it answers.
@@ -251,6 +255,28 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             Assert.False(IsWindowVisible(window));
         }
         finally { if (owned) { TerminateProcess(handle, 1); WaitForSingleObject(handle, 5000); } }
+    }
+
+    [WindowsFact]
+    public async Task The_echo_finishes_a_line_only_after_consuming_Enter_and_logging_its_key_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var name = $"Local\\abinj-line-{Guid.NewGuid():N}";
+        using var lineDone = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+        var echo = StartEcho(lineDone: name);
+        var injector = new WorkerInjector(Worker);
+
+        var text = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0)]));
+        Assert.Equal(InjectionStatus.Typed, text.Status);
+        Assert.Equal(["key 1 0 120", "key 0 0 120"],
+            WaitFor(echo.Log, lines => Keys(lines) is { Count: >= 2 } keys ? keys : null));
+        Assert.False(lineDone.WaitOne(0));
+
+        var enter = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("", true, 0, 0)]));
+        Assert.Equal(InjectionStatus.Typed, enter.Status);
+        Assert.True(lineDone.WaitOne(TimeSpan.FromSeconds(60)), "the echo never completed its Enter");
+        Assert.Equal(["key 1 0 120", "key 0 0 120", "key 1 13 13", "key 0 13 13"],
+            Keys(WaitFor(echo.Log, lines => lines)));
     }
 
     [WindowsFact]
@@ -508,10 +534,13 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     [InlineData(null, null)]
     public async Task A_reply_is_typed_into_the_console_as_one_line_then_Enter_and_is_delivered_once_recorded(string? text, string? typed)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         // The longest reply allowed: 16 KiB of UTF-8, every byte a key down and up.
         text ??= string.Concat(Enumerable.Repeat("abcdefgh", AgentBridge.Protocol.Limits.ReplyText / 8));
         typed ??= text;
-        var echo = StartEcho(show: CopilotIdle);
+        var lineDoneName = $"Local\\abinj-line-{Guid.NewGuid():N}";
+        using var lineDone = new EventWaitHandle(false, EventResetMode.ManualReset, lineDoneName);
+        var echo = StartEcho(show: CopilotIdle, lineDone: lineDoneName);
         using var f = new Fixture();
         const string Id = "33333333-3333-4333-8333-333333333333";
         // The lock is newer than the process, as a live CLI's is; an older one is a dead CLI's.
@@ -521,20 +550,27 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
         await source.RefreshAsync();
         // Patient screens (#1552, as #1492): an empty screen read on a loaded runner refused the reply
-        // with nothing typed. The echo's wait outlasts the 90 s a read may be retried.
+        // with nothing typed.
         var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new PatientScreens(new WorkerInjector(Worker)),
             new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, ConfirmTimeout = TimeSpan.FromSeconds(60), PollInterval = TimeSpan.FromMilliseconds(50) });
-        var keyDowns = text.Length + 1;
+        const string Enter = "key 1 13 13";
+        string[] line = [.. typed.SelectMany(c => new[] { $"key 1 0 {(int)c}", $"key 0 0 {(int)c}" }), Enter, "key 0 13 13"];
+
+        var reply = replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        // The echo signals only after flushing Enter's key-up. The reply's own completion
+        // bounds a failed injection; no separate clock races a successful line (#5959).
         var cli = Task.Run(() =>
         {
-            var downs = WaitFor(echo.Log, lines => Keys(lines).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).ToList() is { } d && d.Count >= keyDowns ? d : null, seconds: 150);
-            Assert.Equal("key 1 13 13", downs[^1]);
-            var words = new string([.. downs.SkipLast(1).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
+            var completed = WaitHandle.WaitAny([lineDone, ((IAsyncResult)reply).AsyncWaitHandle]);
+            Assert.True(completed == 0, $"the reply ended ({Ended(reply)}) before the echo finished its line");
+            var keys = Keys(WaitFor(echo.Log, lines => lines));
+            Assert.Equal(line, keys);
+            var words = new string([.. keys.SkipLast(2).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
             Fixture.Append(events, Copilot.Event("user.message", new { content = words, delivery = "idle" }, 5));
             return words;
         });
 
-        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        var result = await reply;
 
         Assert.Equal(typed, await cli);
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Delivered, (string?)null), (result.Outcome, result.Reason));

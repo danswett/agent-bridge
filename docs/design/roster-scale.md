@@ -50,6 +50,12 @@ ledger owns roster state. New snapshots replace, rather than union, old rows:
 ended/dead rows disappear on the next publication, bypassing ordinary coalescing.
 Idle rows remain visible across pages, never evicted to make space.
 
+The current v1 publication loop bypasses its ordinary 75 ms coalescing window on
+`session.remove`, including during an existing window or an in-flight put. The
+next successful snapshot replaces the old rows, so readers drop the removed row
+while retained idle rows remain listed. Discovery holds and failed-put backoff
+still apply; an `ending` state alone is not proof that a session has gone.
+
 ## Lookup index and first slice
 
 Index immutable per-machine session rows by exact node and node-bound canonical
@@ -71,12 +77,15 @@ V1 publication truncation remains until the page producer/consumer slices land.
 
 Current `fleet.find` deliberately rejects names. Its separate
 [display-role discovery branch](../protocol/agent-operations.md#display-role-discovery-never-routing)
-filters the existing roster projection linearly by exact normalized `displayRole`
-and optional state. It returns stable candidate rows, never a holder or send
+indexes immutable per-machine rows by exact normalized `displayRole` and optional
+state, including `errored` and `parked`. Like the ID index it is weakly cached by
+collection identity and rebuilt for mutable custom rosters. Current online/stale
+checks and completeness projection remain outside the index.
+It returns stable candidate rows, never a holder or send
 target; incomplete machines remain marked without suppressing other candidates.
 Names retain the content gate. The native Fleet CLI adapter calls this branch,
-without indexing or selecting a holder. A discovery index and legacy Fleet adapter are follow-ups,
-not duplicates of the exact-ID index or end-to-end SLO harness. Successor-stable
+without selecting a holder. The legacy Fleet adapter remains a follow-up,
+not a duplicate of the exact-ID index or end-to-end SLO harness. Successor-stable
 role-ID routing still needs its own binding/holder contract.
 
 ## Follow-on slices and verification
@@ -89,7 +98,7 @@ role-ID routing still needs its own binding/holder contract.
    that currently require whole-machine pages; never return an oversized page.
 4. Consumer field inventory in `roster-contract.md`, per-field freshness, health
    producers/relay allow-list, then migrate side-read consumers.
-5. Discovery/role indexes and end-to-end offline p95 measurements at 1,500 and
+5. Successor-stable role indexes and end-to-end offline p95 measurements at 1,500 and
    5,000 sessions. Target list/find <300 ms per the expanded epic.
 
 The first slice's bounded in-process test covers roster-core list/find and JSON
@@ -126,3 +135,8 @@ PASS/FAIL, freshness p99 and operation p95. Each miss has its own numbered line:
 A read is one complete list or exact lookup, not one row; incomplete/incorrect
 answers consume budget. At 100,000 reads one miss exhausts the budget.
 Small directed samples are regression evidence, not a five-nines production claim.
+
+Discovery-index regressions compare all four roles and every supported state with
+a linear oracle over 1,500 sessions on ten machines, including incomplete/offline
+neighbors and both name gates. Twenty bounded authenticated/audited discovery
+samples assert p95 <300 ms; they exclude transport and live hosts.

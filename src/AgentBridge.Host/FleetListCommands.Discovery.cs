@@ -24,7 +24,7 @@ public static partial class FleetListCommands
             else { return null; }
         }
         return role is not null && DisplayRoles.Known(role) is null
-            || state is not null && (role is null || !FleetList.DiscoveryState(state)) ? null : new(role, state, json);
+            || state is not null && (role is null || !FleetDiscoveryIndex.IsState(state)) ? null : new(role, state, json);
     }
 
     static void WriteDiscovery(JsonElement reply, Options options, TextWriter output)
@@ -38,7 +38,7 @@ public static partial class FleetListCommands
             var node = SessionsFindCommands.Text(row, "node");
             var state = SessionsFindCommands.Text(row, "state");
             var role = SessionsFindCommands.Text(row, "displayRole");
-            if (node.Length != 29 || !FleetSessionMatch.IsId(node) || !FleetList.DiscoveryState(state)
+            if (node.Length != 29 || !FleetSessionMatch.IsId(node) || !FleetDiscoveryIndex.IsState(state)
                 || role != options.DisplayRole || options.State is not null && state != options.State
                 || row.TryGetProperty("name", out var name) && name.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
             { throw new InvalidDataException("invalid display-role discovery candidate"); }

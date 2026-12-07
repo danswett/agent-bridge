@@ -19,6 +19,10 @@ public sealed class FleetDiscoveryCommandTests
     [InlineData("reviewer", "waiting")]
     [InlineData("lead", "working")]
     [InlineData("helper", "ending")]
+    [InlineData("builder", "agents")]
+    [InlineData("helper", "shell")]
+    [InlineData("builder", "errored")]
+    [InlineData("lead", "parked")]
     public async Task Discovery_uses_the_host_operation_and_emits_only_descriptive_candidates(string role, string? state)
     {
         using var output = new StringWriter(); using var error = new StringWriter();
@@ -67,11 +71,12 @@ public sealed class FleetDiscoveryCommandTests
         Assert.DoesNotContain("notFound", output.ToString());
     }
 
-    [Theory, InlineData(0), InlineData(2)]
-    public async Task Discovery_keeps_empty_or_multiple_candidates_and_omits_withheld_names(int count)
+    [Theory, InlineData(0, "idle"), InlineData(2, "idle")]
+    [InlineData(2, "agents"), InlineData(2, "shell"), InlineData(2, "errored"), InlineData(2, "parked")]
+    public async Task Discovery_keeps_empty_or_multiple_candidates_and_omits_withheld_names(int count, string state)
     {
         using var output = new StringWriter(); using var error = new StringWriter();
-        var candidates = Enumerable.Range(0, count).Select(_ => (object)new { node = Node, state = "idle", displayRole = "builder" }).ToArray();
+        var candidates = Enumerable.Range(0, count).Select(_ => (object)new { node = Node, state, displayRole = "builder" }).ToArray();
         Assert.Equal(0, await FleetListCommands.ExecuteAsync(["fleet", "list", "--display-role", "builder", "--json"],
             output, error, "fixture-token", (op, _) => Task.FromResult(Json(op == "fleet.find" ? Response(candidates) : new { }))));
         var reply = JsonSerializer.Deserialize<JsonElement>(output.ToString());

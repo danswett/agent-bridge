@@ -54,13 +54,13 @@ One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refu
 
 Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "index", "count", "rows", "next" }`.
 
-- `page: {}` takes one roster read and cuts it into pages of whole machines, in the unpaged order. A page is at most 60,000 bytes as a response; a machine too big for that gets a page to itself.
+- `page: {}` takes one roster read and cuts it into pages in the unpaged order. A page is at most 60,000 bytes as a response; fitting machines stay whole, while oversized machines split across pages. An individually oversized session or machine-summary list is refused explicitly.
 - `index` runs from 0 to `count - 1`. `rows` is the session total across all pages. `next` is the cursor for the following page, `null` on the last. An empty fleet is one page.
 - The host holds that snapshot for the connection for 15 seconds from the first page, so later pages retain the first page's rows and `include` projection. Each cursor request uses its own `fresh` flag (omitted means false), not the first page's: `fresh: true` refuses if the held view no longer matches the latest local registry/presence snapshots; it never fetches a new page snapshot. A page may be asked for again while the snapshot is held.
 - A cursor that is unknown, malformed, expired, from another connection or credential, or replaced by a newer `page: {}` is refused with `refused: fleet.list page ...`. So is a `page` that is not an object. A later page also fails the first read's account and messaging-mode checks, which discards the snapshot.
 - Each page call is authorized, audited and counted as a call.
 - A host that predates paging ignores `page` and answers unpaged: a reply with no `page` member is the whole list.
-- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn, no machine on two pages and `rows` sessions in all. Anything else is a failed read, not a shorter fleet.
+- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn and `rows` sessions in all. A machine may span pages; concatenate its session rows. Anything else is a failed read, not a shorter fleet.
 
 ## `fleet.find`
 
@@ -85,10 +85,10 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
 - Truncation does not suppress observed matches: `unverified` and `ambiguous` still refuse routing, while one trusted exact-ID match returns `found`. This establishes positive membership, not uniqueness against omitted rows; the send still checks the target machine/channel. V1 publication remains bounded; [roster scale](../design/roster-scale.md) specifies the follow-on page scheme.
 - Sessions, `found.session` and candidates may carry `sessionRole` (`one-shot` or `lead`) with `sessionRoleTrust` (`verified` or `untrusted`; none is verified until #1776, so today it reads `untrusted`), both only from a live row whose host published a known word ([roster.md](roster.md)). Absent means unknown, never a default, and a reader must refuse unknown. A reader must use the role only to refuse: it grants nothing, and own-account trust still never authorizes a stop.
-- Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. Reconnect during the read refuses rather than mixing scopes.
+- Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. A reconnect during the read is read once more wholly from the new connection, or refused, never mixing scopes.
 - ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
 - `found.session.sessionId`, when present, is the full lowercase hyphenated UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`). The publisher carries the source session ID, only to a relay whose `ready` advertises the `rosterSessionId` capability ([roster.md](roster.md)), and the finding host verifies `node == "agent_bridge_" + sessionId.Replace("-", "")[..16]` before exposing it. Missing, noncanonical or mismatched values are omitted; consumers must refuse an unverified ID, never truncate or prefix-match a caller UUID. Existing 16-hex `id` and `node` are unchanged; no role ID or name-derived value is used.
-- Until #1776's signing and trusted reader integration lands no record is roster-verified. The temporary own-account exception returns `session.trust: "own-account"` (also `trust` on fresh `fleet.list` session rows) for messaging only; it never grants launches, stop or remote manage. Registry account and presence come from one connection snapshot and must still agree with the host's current identity account when the read completes; a switch refuses `notSameAccount`. Actual sends still check the same account and channel key matching the device id. Other unsigned matches remain `unverified`, without a routable node.
+- Until #1776's signing and trusted reader integration lands no record is roster-verified. The temporary own-account exception returns `session.trust: "own-account"` (also `trust` on fresh `fleet.list` session rows) for messaging only; it never grants launches, stop or remote manage. Registry account and presence come from one connection snapshot and must still agree with the host's current identity account when the read completes; a switch refuses `notSameAccount`, naming both redacted accounts and the sign-in fix. A same-account reconnect is read once more from the new connection; no connection, or a second reconnect, refuses `notConnected`, except a second reconnect for another account, which refuses `notSameAccount`. Actual sends still check the same account and channel key matching the device id. Other unsigned matches remain `unverified`, without a routable node.
 - IDs are exact and untrimmed. A rename or successor reusing a name cannot retarget a lookup; names remain display text. Invalid selectors refuse before auditing or reading the roster. The historical role-ID pause is superseded for display-role metadata, canonical successor-stable role-ID/presentation binding and role-addressed routing by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026). Binding and routing remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 - Same account, scope and refusal rules as `fleet.list`. Each accepted call invokes the same `AuditFleetList` hook.
 
@@ -100,8 +100,9 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
-`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
-`name` or `machineName` refuses before the roster read. `include: "content"` exposes
+`waiting`, `idle`, `ending`, `agents`, `shell`, `errored` or `parked`.
+Combining this selector with `sessionId`, `machine`, `name` or `machineName`
+refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
 
 The reply is `{ result: "candidates", fleetScope, candidates, machines }`.
@@ -113,15 +114,17 @@ one without a registry record, or a truncated machine has `complete: false` and
 never suppresses another machine's candidates. An empty list does not prove absence
 on incomplete machines. Scope, fresh-read, audit and completion fences still apply.
 
-This is a linear filter over the roster projection, not a holder, class, seat or
-assignment resolver. Even one candidate is never `found`, verified or routing
+Exact role and optional state lookups use a weak index of immutable per-machine
+session rows; mutable custom rosters rebuild it on each read. Current online/stale
+checks and completeness projection remain outside the index. This is not a holder,
+class, seat or assignment resolver. Even one candidate is never `found`, verified or routing
 authority. A send still requires an explicit node ID and its normal checks.
 The native `agent-bridge-host fleet list --display-role <role> [--state <state>]`
 adapter uses this operation, requesting `include: "content"` like ordinary CLI
 listing. With `--json` it emits the descriptive reply envelope; plain output
 labels candidates and retains each machine's completeness. Empty discovery exits
 successfully, never `notFound`; even one candidate is not a routing result.
-The legacy Fleet `Get-FleetList` adapter and discovery index remain separate follow-ups.
+The legacy Fleet `Get-FleetList` adapter remains a separate follow-up.
 
 ### Historical name enrollment and replacement proposal (#2360)
 
