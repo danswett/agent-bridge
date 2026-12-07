@@ -375,15 +375,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    that pulled it in. The PR summary shows that table, so a reviewer can see what didn't
    run and why.
 7. **GitHub mechanics:** ci.yml's `plan` job checks the catalog, then runs the selector through
-   `quality/plan.ps1`: ring 1 on a pull request and on `main`, and on a draft the fast ring
-   (`-FastRing`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
+   `agent-bridge-quality plan`: ring 1 on a pull request and on `main`, and on a draft the fast ring
+   (`--fast-ring`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
-   Native port (caller cutover deferred): `agent-bridge-quality plan --base REF --head REF
+   Native caller: `agent-bridge-quality plan --base REF --head REF
    --jobs product,ha-integration,app,app-installer,light` preserves the wrapper's outputs and
    summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
-   `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. The script and CI callers remain unchanged.
+   `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
+   command with the same job outputs, narrowing, platform exclusions and failure propagation.
+   `quality/plan.ps1` remains only as the legacy parity oracle; it is no longer called by CI.
 
    **Main: finish the running push, replace only the pending push.** First attempts share
    `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
@@ -442,7 +444,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
-   `-Narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
+   `--narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
    packages or installers. App source and dependencies, packaging inputs, shared build roots,
    ci.yml's packaging/SBOM steps and `install-trivy` still select both jobs. Selection covers
    the entire range since the CI/released common ancestor when that base is known, so earlier
@@ -1279,7 +1281,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
   The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
-  the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
+  native byte-oracle tests still need `plan.ps1`. CI's four planner callers are native;
+  script retirement remains deferred.
   Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
   edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
