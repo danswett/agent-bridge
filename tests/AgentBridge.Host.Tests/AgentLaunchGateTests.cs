@@ -218,12 +218,12 @@ public sealed class AgentLaunchGateTests : IDisposable
 
     [Theory]
     [InlineData("launchesPerOriginPerHour", "0")]
-    [InlineData("launchesPerOriginPerHour", "4")]
+    [InlineData("launchesPerOriginPerHour", "61")]
     [InlineData("launchesPerMachinePerHour", "-1")]
-    [InlineData("launchesPerMachinePerHour", "11")]
-    [InlineData("liveAgentLaunched", "7")]
+    [InlineData("launchesPerMachinePerHour", "61")]
+    [InlineData("liveAgentLaunched", "61")]
     [InlineData("liveAgentLaunched", "\"6\"")]
-    [InlineData("agentLaunchedIdleHours", "3")]
+    [InlineData("agentLaunchedIdleHours", "25")]
     [InlineData("agentLaunchedIdleHours", "1.5")]
     [InlineData("agentLaunchedIdleHours", "null")]
     [InlineData("agentLaunchedIdleHours", "true")]
@@ -233,7 +233,8 @@ public sealed class AgentLaunchGateTests : IDisposable
     [InlineData("agentLaunchedIdleHours", null)]
     [InlineData("launchAttemptsPerOriginPerHour", "0")]
     [InlineData("launchAttemptsPerOriginPerHour", "-1")]
-    [InlineData("launchAttemptsPerOriginPerHour", "21")]
+    [InlineData("launchAttemptsPerOriginPerHour", "121")]
+    [InlineData("launchesPerOriginPerHour", "2147483648")]
     [InlineData("launchAttemptsPerOriginPerHour", "1.5")]
     [InlineData("launchAttemptsPerOriginPerHour", "\"20\"")]
     [InlineData("launchAttemptsPerOriginPerHour", "null")]
@@ -253,6 +254,48 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.Contains($"agents.limits.{key}", result.Reason);
         Assert.Null(result.Limits);
         Assert.False(new AgentLaunchGate(folder).CheckLaunch("a", "r", "hash").Allowed);
+    }
+
+    [Fact]
+    public void Explicit_fleet_scale_ceilings_are_accepted_without_changing_defaults()
+    {
+        Write(Config("""{"launchesPerOriginPerHour":60,"launchesPerMachinePerHour":60,"liveAgentLaunched":60,"agentLaunchedIdleHours":24,"launchAttemptsPerOriginPerHour":120}"""));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.True(result.Allowed, result.Reason);
+        Assert.Equal((60, 60, 60, 24, 120), (result.Limits!.LaunchesPerOriginPerHour,
+            result.Limits.LaunchesPerMachinePerHour, result.Limits.LiveAgentLaunched,
+            result.Limits.AgentLaunchedIdleHours, result.Limits.LaunchAttemptsPerOriginPerHour));
+    }
+
+    [Theory]
+    [InlineData(4, 60, 60, "rate-limited")]
+    [InlineData(60, 11, 60, "rate-limited")]
+    [InlineData(60, 60, 7, "live-limit")]
+    public void Raised_caps_admit_above_old_defaults_and_enforce_the_configured_boundary(int origin, int machine, int live, string reason)
+    {
+        Write(Config($$"""{"launchesPerOriginPerHour":{{origin}},"launchesPerMachinePerHour":{{machine}},"liveAgentLaunched":{{live}},"agentLaunchedIdleHours":2}"""));
+        var gate = new AgentLaunchGate(folder);
+        var count = Math.Min(origin, Math.Min(machine, live));
+        for (var i = 0; i < count; i++) { Assert.True(gate.CheckLaunch("a", $"r{i}", "hash").Allowed); }
+        Assert.StartsWith(reason, gate.CheckLaunch("a", "over", "hash").Reason);
+        Write(Config(DefaultLimits));
+        Assert.False(gate.CheckLaunch("a", "lowered", "hash").Allowed);
+        Write(Config("""{"launchesPerOriginPerHour":60,"launchesPerMachinePerHour":60,"liveAgentLaunched":60,"agentLaunchedIdleHours":2}"""));
+        Assert.True(gate.CheckLaunch("a", "raised-again", "hash").Allowed);
+        var rows = File.ReadAllText(Assert.Single(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")));
+        Assert.Contains(reason, rows);
+    }
+
+    [Fact]
+    public void A_person_can_raise_the_attempt_budget_above_twenty_without_resetting_its_history()
+    {
+        var gate = new AgentLaunchGate(folder);
+        Write(Config(DefaultLimits.Replace("}", ""","launchAttemptsPerOriginPerHour":21}""")));
+        Assert.True(gate.CheckLaunch("a", "r", "hash").Allowed);
+        for (var i = 0; i < 20; i++) { Assert.Equal("requestReused", gate.CheckLaunch("a", "r", "changed").Reason); }
+        Assert.Equal("rate-limited", gate.CheckLaunch("a", "r", "changed").Reason);
+        Write(Config(DefaultLimits));
+        Assert.Equal("rate-limited", gate.CheckLaunch("a", "r", "changed").Reason);
     }
 
     [Theory]

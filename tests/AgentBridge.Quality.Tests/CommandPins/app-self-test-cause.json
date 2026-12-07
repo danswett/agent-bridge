@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":2,"Text":"app-self-test-cause --evidence FILE","Usage":[
+  "  app-self-test-cause --evidence FILE",
+  "      Judges installed app self-test evidence offline, without rerunning the app.",
+  "      Exits 0 for a pass or captured cause, 1 for an evidence gap, 2 for invalid input."
+]}

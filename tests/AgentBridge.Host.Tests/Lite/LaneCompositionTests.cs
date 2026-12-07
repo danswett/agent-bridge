@@ -2,8 +2,11 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
+using AgentBridge.Host.Fleet.Grants;
+using System.Text.Json;
 
 namespace AgentBridge.Host.Tests;
 
@@ -30,12 +33,93 @@ public sealed class LaneCompositionTests : IDisposable
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create() => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false, DeliveryGate? gate = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open);
+        () => kill, gate ?? new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
+        recovery: recover ? _ => (() => true, () => false) : null);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
+
+    [Theory, InlineData(false, 1, 60), InlineData(true, 4, 60), InlineData(true, 1, 1441)]
+    public void Priority_issuance_refuses_nonperson_or_excessive_caps_without_an_issue_record(bool person, int hourly, int minutes)
+    {
+        var records = new List<byte[]>();
+        open = () => new(new byte[32], records.Add, log.Add);
+        using var lane = Create();
+        Assert.ThrowsAny<Exception>(() => lane.ChangePriority("priority.issue",
+            JsonSerializer.SerializeToElement(new { principal = "agent", hourly, minutes }), () => "person",
+            new(new string('a', 32), "profile"), () => person));
+        Assert.Empty(records);
+    }
+
+    // Audit item 5: with no pump the lane's own doubt names the stop, keeps its first time, and clears when the worker is proven gone.
+    [Fact]
+    public void Without_a_pump_a_worker_doubt_reports_delivery_stopped_since_it_began_until_the_worker_exits()
+    {
+        open = Memory;
+        var gate = new DeliveryGate(clock);
+        using var lane = Create(gate: gate);
+        Assert.Null(lane.DeliveryStopped);
+        var worker = new TaskCompletionSource();
+        gate.MarkWorkerUncertain(worker.Task);
+        var since = clock.GetUtcNow();
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
+        flag = false;
+        Assert.Null(lane.DeliveryStopped);
+        flag = true;
+        worker.SetResult();
+        Assert.Null(lane.DeliveryStopped);
+        gate.MarkWorkerUncertain(null);
+        Assert.Equal(("worker", clock.GetUtcNow()), lane.DeliveryStopped);
+    }
+
+    // The stop is stamped by the admission that met the doubt, not by a later health read.
+    [Fact]
+    public void An_offer_that_meets_lane_doubt_stamps_the_stop_time_before_any_health_read()
+    {
+        open = Memory;
+        var gate = new DeliveryGate(clock);
+        using var lane = Create(gate: gate);
+        gate.MarkWorkerUncertain(null);
+        var since = clock.GetUtcNow();
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
+    }
+
+    [Fact]
+    public void Restart_preserves_body_history_without_quarantining_a_fresh_person_issue()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var receiver = new GrantAudience(new string('a', 32), "profile");
+        var issue = JsonSerializer.SerializeToElement(new { principal = "agent", hourly = 1, minutes = 60 });
+        using (var first = Create())
+        {
+            first.Offer(Guid.NewGuid(), "t", new("agent"), "body", () => true);
+            first.ChangePriority("priority.issue", issue, () => "person", receiver, () => true);
+        }
+        using var restarted = Create();
+        Assert.Contains("no-capability", restarted.Offer(Guid.NewGuid(), "t", new("agent"), "new body", () => true,
+            priority: new("urgent", "stop stale work"), receiver: receiver).Reason);
+        Assert.IsType<PriorityCapability>(restarted.ChangePriority("priority.issue", issue, () => "person", receiver, () => true));
+    }
+
+    [Fact]
+    public void A_person_can_revoke_an_existing_capability_while_lane_delivery_is_off()
+    {
+        var records = new List<byte[]>();
+        open = () => new(new byte[32], records.Add, log.Add);
+        using var lane = Create();
+        var receiver = new GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue",
+            JsonSerializer.SerializeToElement(new { principal = "agent", hourly = 1, minutes = 60 }), () => "person", receiver, () => true));
+        flag = false;
+        lane.ChangePriority("priority.revoke", JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "person", receiver, () => true);
+        Assert.Equal("revoked", JsonSerializer.Deserialize<DeliveryJournalRecord>(records[^1], ProtocolJson.Options)!.Reason);
+    }
 
     [Theory]
     [InlineData(false, true)]
@@ -52,6 +136,56 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void Queue_reads_never_build_a_lane_and_hide_it_when_disabled()
+    {
+        var opens = 0;
+        open = () => { opens++; return Memory(); };
+        using var lane = Create(openPriority: Memory);
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(0, opens);
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        Assert.Equal(1, opens);
+        Assert.Single(lane.ReadQueue("t").Messages);
+        flag = false;
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(1, opens);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Queue_reads_survive_real_journal_restart_without_opening_or_changing_delivery_state(bool missingPayload)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "first line second line",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, preview: "first line", durable: saved).State);
+            Assert.True(original.ReadQueue("t").Durable);
+            Assert.Equal("first line", Assert.Single(original.ReadQueue("t").Messages).Preview);
+        }
+        if (missingPayload) { File.Delete(Path.Combine(root, "delivery-queue", saved.Request.ToString("N") + ".bin")); }
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var before = File.ReadAllBytes(journal);
+        using var restarted = Create(recover: true);
+        Assert.False(restarted.ReadQueue("t").Available);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        var queue = restarted.ReadQueue("t");
+        Assert.Equal(!missingPayload, queue.Durable);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        if (missingPayload) { Assert.Empty(queue.Messages); return; }
+        Assert.Equal((saved.Request.ToString("D"), saved.Body),
+            (Assert.Single(queue.Messages).Request, queue.Messages[0].Preview));
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(saved.Request, "t", saved.Sender)!.State);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        flag = false;
+        Assert.False(restarted.ReadQueue("t").Available);
+    }
+
+    [Fact]
     public void The_real_journal_opens_once_with_its_private_key_and_observers_never_build_it()
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -61,7 +195,49 @@ public sealed class LaneCompositionTests : IDisposable
         var first = lane.Resolve();
         Assert.Equal(LaneStatus.Ready, first.Status);
         Assert.Same(first.Scheduler, lane.Resolve().Scheduler);
-        Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.TopDirectoryOnly));
+    }
+
+    [WindowsFact("restart recovery uses Windows journal custody")]
+    public async Task Restart_restores_a_queued_body_but_waits_for_fresh_authority_before_handoff()
+    {
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "survive restart",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+        }
+        var current = false;
+        var sent = new List<string>();
+        using var restarted = new LaneComposition(
+            () => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(clock),
+            new CapturingReplier(sent), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock,
+            recovery: _ => (() => current, () => false));
+        var scheduler = Assert.IsType<DeliveryLaneScheduler>(restarted.Resolve().Scheduler);
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        await restarted.Screens.RefreshAsync("t");
+        await scheduler.DeliverNextAsync("t");
+        Assert.Empty(sent);
+        Assert.True(restarted.HasPending("t"));
+
+        current = true;
+        await restarted.Screens.RefreshAsync("t");
+        await scheduler.DeliverNextAsync("t");
+
+        Assert.Contains(saved.Body, Assert.Single(sent), StringComparison.Ordinal);
+        Assert.False(restarted.HasPending("t"));
+    }
+
+    sealed class CapturingReplier(List<string> sent) : ISessionReplier
+    {
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+        {
+            if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
+            sent.Add(request.HandoffText!());
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        }
     }
 
     [Fact]
@@ -91,14 +267,18 @@ public sealed class LaneCompositionTests : IDisposable
         lane.Notices += _ => throw new InvalidOperationException("boom");
         lane.Notices += e => { Assert.True(release.Wait(TimeSpan.FromSeconds(10))); lock (received) { received.Add(e); } done.TrySetResult(); };
         var scheduler = lane.Resolve().Scheduler!;
-        for (var i = 0; i < 10; i++) { Assert.True(scheduler.Enqueue("t", Header(Guid.NewGuid().ToString("D")), "b", DeliveryClass.Owner)); }
-        Assert.False(scheduler.Enqueue("t", Header(Guid.NewGuid().ToString("D")), "b", DeliveryClass.Owner));
+        var revoked = false;
+        var id = Guid.NewGuid();
+        lane.Offer(id, "t", new("user"), "b", () => true, () => revoked);
+        revoked = true;
+        await scheduler.DeliverNextAsync("t");
         lock (received) { Assert.Empty(received); }
         release.Set();
         await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var notice = Assert.Single(received);
         Assert.Equal("t", notice.Notice.Target);
-        Assert.Null(notice.State);
+        Assert.Equal(DeliveryState.Dropped, notice.State);
+        Assert.Equal(DeliveryNoticeCause.RevokedAuthority, notice.Notice.Cause);
         Assert.False(notice.JournalUncertain);
         Assert.Contains(log, l => l.Contains("subscriber failed (InvalidOperationException)") && !l.Contains("boom"));
     }
