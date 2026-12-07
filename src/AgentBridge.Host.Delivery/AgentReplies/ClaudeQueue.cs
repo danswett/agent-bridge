@@ -62,7 +62,8 @@ public static class ClaudeQueue
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
             var queue = bytes.IndexOf("\"type\":\"queue-operation\""u8) >= 0;
-            if ((!queue && bytes.IndexOf("\"type\":\"user\""u8) < 0) || bytes.IndexOf(" request "u8) < 0) { return; }
+            // Every queue row is parsed: one cut before its request is still unknown, so held.
+            if (!queue && (bytes.IndexOf("\"type\":\"user\""u8) < 0 || bytes.IndexOf(" request "u8) < 0)) { return; }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(bytes.ToArray()); }
             catch (JsonException) { if (queue) { enqueued.Add(""); } return; }   // an unreadable queue row's request is unknown: held, never proven free ("" no prompt key removes)
@@ -70,13 +71,14 @@ public static class ClaudeQueue
             {
                 var e = doc.RootElement;
                 if (e.ValueKind != JsonValueKind.Object || Flag(e, "isSidechain") || Flag(e, "isMeta")) { return; }
-                if (queue)
+                var type = ClaudePrompts.Str(e, "type");   // the root type: a nested {"type":"user"} (tool input) is not a prompt
+                if (type == "queue-operation")
                 {
                     // A row with no time stays: a relay prompt that cannot be placed before the process is held, the safe side.
                     if (ClaudePrompts.Str(e, "operation") == "enqueue" && ClaudePrompts.Str(e, "content") is { } content
                         && RelayPrompt(content) is { } prompt && (Jsonl.Timestamp(e) is not { } at || at >= since)) { enqueued.Add(prompt.Key); }
                 }
-                else if (ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt) { enqueued.Remove(prompt.Key); }
+                else if (type == "user" && ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt) { enqueued.Remove(prompt.Key); }
             }
         }
     }
