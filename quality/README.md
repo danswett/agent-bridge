@@ -1456,14 +1456,28 @@ app or scanner. The self-test/desktop/crash-diagnostics port remains a separate 
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the
 A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
 version counter before checkout; its artifacts have separate `full-` names.
-It snapshots the published bytes before running the app and grants no signing
-or release writes. Its caller must grant `actions: read` and `contents: read`.
-Both preparatory jobs are cataloged alongside the existing FAST app entries;
-FAST, `full-gate`, release and Pages contracts are unchanged.
-Installer/signing/provenance (A3b), publication and
+It snapshots the published bytes before running the app. Its caller must grant
+`actions: read`, `contents: read` and `id-token: write`, because a reusable workflow
+cannot elevate its caller's permissions, even for an opt-in job.
+Only the separate signing job requests OIDC; the app job grants no signing or release writes.
+The preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged. Publication and
 attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
 the existing three-stage self-test/join activation is not implemented by A3a.
 `pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
+**A3b: additive x64 installer/signing preparation.** The same uncalled workflow
+now binds installer hashes/notices to the verified SHA, FAST version and producing
+FULL run before installation. Channel, architecture, installed distribution and
+strict startup checks are preserved; the shared sanitizer rebuilds only failure/exit
+status, failed-check count and result-presence evidence for hosted diagnostic uploads.
+Only the separate opt-in `APP_SIGNING` job enters the signing environment and gets
+OIDC authority; it repacks the same-run published folder without building/running
+the app, requires timestamped publisher signatures and uploads a separate artifact.
+It cannot publish a release or attest one. Arm64/both-architecture integration
+remains pending before activation; existing FAST checks and waivers are untouched.
+`pwsh build/test-app-full-release.ps1` checks these boundaries without executing
+an installer or signer; `build/test-app-installer-input.ps1` tests altered identities
+and bytes offline. This preparation is not a completed release gate.
 
 ### Independent review depth
 
