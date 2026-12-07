@@ -237,9 +237,12 @@ function WorkflowGate(
     $snapshotPath = Join-Path $dir 'rollback history.json'
     function New-TemporaryFile { New-Item -ItemType File -Path $snapshotPath }
     if ($RollbackToolError -or $GateToolError) {
+        # Linux can resolve dotnet through both /usr/bin and /bin; exercise that on every host.
+        $nativeDotnet = Get-Command dotnet -CommandType Application | Select-Object -First 1
+        function Get-Command { @($nativeDotnet, $nativeDotnet) }
         function dotnet {
             if ($RollbackToolError -or $args[1] -eq 'pages-gate') { $global:LASTEXITCODE = 3 }
-            else { & (Get-Command dotnet -CommandType Application).Source @args; $global:LASTEXITCODE = $LASTEXITCODE }
+            else { & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args; $global:LASTEXITCODE = $LASTEXITCODE }
         }
     }
     Push-Location $root
