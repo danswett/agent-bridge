@@ -19,7 +19,7 @@ export function fitOrder(merge, { nowDay, ended = {} }) {
       if (name !== 'groups' && !key.includes('\n')) { throw new OrderRecordError('bad-key'); }
       if (name === 'rows' && r.tombstone !== true && !object(r.value)) { throw new OrderRecordError('bad-shape'); }
       if (r.tombstone !== true) { return true; }
-      const written = r.day ?? nowDay;
+      const written = r.day;
       if (!day(written)) { throw new OrderRecordError('range'); }
       return nowDay - written <= LIMITS.tombstoneDays;
     }));

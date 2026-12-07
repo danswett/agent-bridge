@@ -138,6 +138,24 @@ test('merge and local persistence retain tombstone days before writer aging', ()
   assert.deepEqual(state, before);
 });
 
+test('writer refuses undated tombstones on successive days without changing local state', () => {
+  for (const name of ['rows', 'membership', 'groups']) {
+    for (const written of [undefined, null]) {
+      const { state } = writerInput({ rows: 1 });
+      const key = name === 'groups' ? sid(0, 9) : 'old\nt0';
+      state[name][key] = {
+        counter: 2, deviceTag: '1'.repeat(32), tombstone: true,
+        ...(written === undefined ? {} : { day: written }),
+      };
+      const before = structuredClone(state);
+      for (const nowDay of [100, 101]) {
+        assert.throws(() => fitOrder(state, { nowDay }), (e) => e instanceof OrderRecordError && e.code === 'range');
+        assert.deepEqual(state, before);
+      }
+    }
+  }
+});
+
 test('writer rejects invalid group keys before conversion or tombstone aging', () => {
   for (const key of ['__proto__', 'constructor', 'not-a-uuid', '00000000-0000-4000-8000-ABCDEF000010']) {
     for (const tombstone of [false, true]) {

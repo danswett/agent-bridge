@@ -118,6 +118,9 @@ replayed by `pwa/test/unit/marker-record.test.mjs`.
 | Group name | 40 characters |
 | Tombstone age | 30 days: a writer leaves a tombstone out once `today - day > 30` |
 
+A writer refuses undated local tombstones until a one-time migration has persisted a stable
+deletion day; fitting never invents or changes that day.
+
 If a record would exceed 65,536 bytes: tombstones older than 30 days go first, then rows of ended
 sessions, oldest first (with their membership registers). If it still does not fit, the writer keeps
 the change on this device, shows "Not fully synced", and drops nothing else. Rows past 500 (the last in
