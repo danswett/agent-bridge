@@ -33,7 +33,10 @@ public class RedMinutesCommandTests
     [Fact]
     public void Pinned_spell_fixture_matches_the_legacy_script_report()
     {
-        var folder = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "tests", "fixtures", "red-minutes");
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+            root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
+        var folder = Path.Combine(root, "tests", "fixtures", "red-minutes");
         var (exit, text) = Invoke(File.ReadAllText(Path.Combine(folder, "runs.json")), "--hours", "24", "--now", Now);
         Assert.Equal(0, exit);
         var expected = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(folder, "expected.json")));
