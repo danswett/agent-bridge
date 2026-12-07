@@ -56,7 +56,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
         Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6)) : new ConsoleScreen([.. Rows().Select(Worker.Read)], null));
 
-    // As the worker: Proceed, then each send's Expect and Checks against the screen as it is at that send. A send held to
+    // As the worker: Proceed, then for each send the attached worker's Final ("ready", "go"; #5993) and its Expect and
+    // Checks against the screen as it is at that send. A send held to
     // the screen reads the window first, so one that no longer reads fails there (Injector Send/Window, "fail output"):
     // nothing typed if it is the first to write, else the keys before it stay and nothing after goes.
     public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
@@ -67,6 +68,11 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         for (var i = 0; i < plan.Sends.Count; i++)
         {
             var send = plan.Sends[i];
+            if (plan.Final?.Invoke() is { } why)
+            {
+                return Task.FromResult(!wrote ? new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")
+                    : evidence.Apply(new(InjectionStatus.Interrupted, $"stopped part way: {why}")));
+            }
             var rows = Rows();
             if (unreadable && ((send.Expect ?? []).Count > 0 || (send.Checks ?? []).Count > 0))
             {

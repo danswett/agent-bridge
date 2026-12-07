@@ -954,6 +954,13 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     [InlineData(CodexId, "empty")]
     [InlineData(ClaudeId, "advanced")]
     [InlineData(CodexId, "advanced")]
+    // #5993: what changes while the worker starts and attaches, after Proceed and before the Enter, stops it too.
+    [InlineData(ClaudeId, "late-revoked")]
+    [InlineData(CodexId, "late-revoked")]
+    [InlineData(ClaudeId, "late-recorded")]
+    [InlineData(CodexId, "late-recorded")]
+    [InlineData(ClaudeId, "late-uncertain")]
+    [InlineData(CodexId, "late-uncertain")]
     public async Task An_unrecorded_lane_handoff_presses_one_fenced_Enter_only_on_its_own_exact_words(string id, string mode)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
@@ -961,6 +968,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
         var words = "short reserved words";
         var current = true;
+        var gate = new DeliveryGate();
         List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
         console.OnInject = plan =>
         {
@@ -970,7 +978,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         };
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = words,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => words };
-        var service = Replier();
+        var service = Replier(gate);
         var result = await service.ReplyAsync(request, Peer);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         int Enters() => console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None);
@@ -989,6 +997,9 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
                 break;
             case "dialog": console.Rows = id == ClaudeId ? ClaudePermission() : CodexApproval(); break;
             case "empty": console.Rows = Shows(id == ClaudeId ? "" : null!); break;
+            case "late-revoked": console.Attached = () => current = false; break;
+            case "late-recorded": console.Attached = () => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
+            case "late-uncertain": console.Attached = () => gate.MarkWorkerUncertain(null); break;
         }
         var reason = await result.ResumeHandoff!();
         var own = mode is "own" or "nbsp";
@@ -1277,6 +1288,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         public readonly List<KeyPlan> Typed = [];
         public Action<KeyPlan>? OnInject;
         public Action? BeforeInject;
+        // Runs once Proceed has passed, while the worker starts and attaches; Final is asked after it (#5993).
+        public Action? Attached;
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -1284,6 +1297,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             BeforeInject = null;
             // As the real injector: a fence that fails stops the keys before any are typed.
             if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
+            Attached?.Invoke();
+            if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
                 plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)

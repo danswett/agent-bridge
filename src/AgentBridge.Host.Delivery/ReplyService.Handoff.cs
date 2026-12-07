@@ -104,6 +104,8 @@ public sealed partial class ReplyService
                     if (unrecorded is not null && !Exact(box, owned)) { owned = null; return reason; }
                     if (unrecorded?.Invoke() == false) { owned = null; return reason; }
                     if (box.Working || !Current(true)) { return reason; }
+                    // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
+                    string? Fence() => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
                     var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
@@ -112,7 +114,7 @@ public sealed partial class ReplyService
                         new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns),
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
-                    ])]) { Proceed = () => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null };
+                    ])]) { Proceed = Fence, Final = Fence };
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request.Request}"); }
                     return reason;
@@ -163,8 +165,8 @@ public sealed partial class ReplyService
                     if (!AgentExact(agent, box, owned) || !unrecorded()) { owned = null; return reason; }
                     var pinned = box.ForHandoff(agent, rows, requireIdle: true);
                     if (pinned.Checks!.Any(c => !c.Passes(rows)) || !Current(true)) { return reason; }
-                    var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)])
-                    { Proceed = () => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null };
+                    string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
+                    var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {requestId}"); }
                     return reason;
