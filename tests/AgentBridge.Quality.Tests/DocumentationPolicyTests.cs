@@ -12,6 +12,8 @@ public class DocumentationPolicyTests
         Assert.Contains("https://github.com/danswett/agent-bridge/pull/5429", guide, StringComparison.Ordinal);
         Assert.Contains("not shipped here", guide, StringComparison.Ordinal);
         Assert.Contains("no queue-clear control yet", guide, StringComparison.Ordinal);
+        Assert.Contains("MCP `read_inbox` is not exposed yet", guide, StringComparison.Ordinal);
+        Assert.DoesNotContain("it currently refuses `unavailable`", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("copilot mcp add", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("claude mcp add", guide, StringComparison.Ordinal);
     }

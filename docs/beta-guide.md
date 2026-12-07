@@ -235,8 +235,10 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **See or clear messages:** inspect received text in the target CLI and its app/phone
    conversation. Windows session rows can show a queued-count badge, but there is
    no queue-clear control yet ([queue work](https://github.com/danswett/agent-bridge/issues/4891)).
-   MCP `read_inbox` will mark messages read after [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865);
-   it currently refuses `unavailable`. Marking read is not deletion; do not delete queue files.
+   MCP `read_inbox` is not exposed yet; a direct call reports
+   `read_inbox is not available on this connection.` before reaching the mailbox.
+   After [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865), reading will mark messages read.
+   Marking read is not deletion; do not delete queue files.
 
    To stop own-agent messaging immediately, at your PC run `& $bridge agents lite kill`.
    It turns off this host and tells present same-account hosts to turn off. To re-enable,
