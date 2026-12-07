@@ -101,11 +101,14 @@ public class RelayMessageIngressTests
         store.Release.SetResult();
         await closed.DisposeAsync();
         Assert.Empty(await Queue(store).PendingAsync("7", host));
-        await using (var retry = await Socket.Open(app))
+        await using (var lost = await Socket.Open(app))
         {
-            Assert.Equal("queued", (await retry.Ask(put)).GetProperty("state").GetString());
-            retry.Abort(); // Committed, but the sender treats the reply as lost and retries on a new socket.
+            lost.LoseReply = true;
+            lost.Send(put);
+            // The relay commits, then its message-result send fails as the socket drops: the sender never sees it.
+            Assert.Equal("queued", (await lost.Lost.Task.WaitAsync(TimeSpan.FromSeconds(5))).GetProperty("state").GetString());
         }
+        Assert.Equal(first, Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
         var second = Put(Guid.NewGuid());
         await using (var reopened = await Socket.Open(app))
         {
@@ -244,9 +247,12 @@ public class RelayMessageIngressTests
             await socket.ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
             return socket;
         }
+        public bool LoseReply;
+        public readonly TaskCompletionSource<JsonElement> Lost = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Send(JsonElement control) => incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(control));
         public async Task<JsonElement> Ask(JsonElement control)
         {
-            incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(control));
+            Send(control);
             return await replies.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         }
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken ct)
@@ -262,6 +268,9 @@ public class RelayMessageIngressTests
                 case "ready":
                     Assert.DoesNotContain("agentStoreForwardV1", m.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
                     ready.TrySetResult(); break;
+                case "message-result" when LoseReply:
+                    Abort(); Lost.TrySetResult(m);
+                    throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);
                 case "message-result": replies.Writer.TryWrite(m); break;
             }
             return Task.CompletedTask;
