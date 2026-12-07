@@ -84,6 +84,16 @@ static class HaContractCommands
                 string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(source)), Path.Combine(destination, target),
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))))
                 throw new ArgumentException("Comparison outputs must not overwrite input directories.");
+            if (exported != 0)
+            {
+                var log = new FileInfo(Path.GetFullPath(Need(options, "--export-log")));
+                if (log.LinkTarget is not null) log = (FileInfo)log.ResolveLinkTarget(true)!;
+                var logPath = Path.Combine(FinalDirectory(log.Directory!), log.Name);
+                if (new[] { "upstream.txt", "summary.md", "contract.diff" }.Any(target =>
+                    string.Equals(logPath, Path.Combine(destination, target),
+                        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                    throw new ArgumentException("export-log must not alias comparison outputs.");
+            }
             foreach (var source in new[] { fixtures, recorded }) CheckOutputs(destination, source);
             foreach (var directory in new[] { "pinned", "upstream" })
             {
