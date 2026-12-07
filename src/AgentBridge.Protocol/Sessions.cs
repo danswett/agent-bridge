@@ -883,6 +883,9 @@ public sealed record ReplyRequest
 {
     public required string Id { get; init; }
     public required string Request { get; init; }
+    // The receiving host's claim incarnation, never caller-supplied authority.
+    [JsonIgnore]
+    public Guid? ClaimGeneration { get; init; }
     public string? Text { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // Absent means Steer, preserving older clients' behaviour.
@@ -970,8 +973,11 @@ public sealed record ComposerInput(string Text, IReadOnlyList<IReadOnlyList<int>
 // The same outcomes as an answer, read the same way.
 public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
 {
+    // A resume returns null when its lane may unpark, ResumeDelivered when the agent recorded its own recovery Enter (the
+    // parked sends are delivered), or the reason the lane stays parked.
     [JsonIgnore]
     public Func<Task<string?>>? ResumeHandoff { get; init; }
+    public const string ResumeDelivered = "delivered";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

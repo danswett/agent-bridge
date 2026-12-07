@@ -5,8 +5,9 @@ using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 
 // DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
-// suggestions follow the person's own settings.
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen }
+// suggestions follow the person's own settings. StaleIdleTurn is a transcript that already reads idle while the screen
+// still shows the turn's interrupt footer (#5922).
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
@@ -24,10 +25,10 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public List<string> Recorded { get; } = [];
 
     bool armed = fault != ComposerFault.None;
-    bool working, picker, unreadable;
+    bool working, picker, unreadable, turn = fault == ComposerFault.StaleIdleTurn;
     int second = 20;
 
-    public void Settle() => working = picker = unreadable = false;
+    public void Settle() => working = picker = unreadable = turn = false;
 
     // Claude Code draws its suggestion unless its documented switch, which wins over promptSuggestionEnabled, is false in
     // its environment (code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off).
@@ -38,7 +39,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them. Claude's dim
     // suggestion is drawn as plain text because ConsoleScreen carries no cell attributes, so the worker cannot tell it from
     // typed words: the console's legacy attributes have no faint bit to return.
-    string[] Rows()
+    string[] Rows() => turn && Draw() is var rows ? [.. rows[..^1], rows[^1] + " · esc to interrupt"] : Draw();
+
+    string[] Draw()
     {
         var lines = Box.Split('\n');
         if (agent == AgentKind.Claude)
@@ -66,7 +69,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
         Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6)) : new ConsoleScreen([.. Rows().Select(Worker.Read)], null));
 
-    // As the worker: Proceed, then each send's Expect and Checks against the screen as it is at that send. A send held to
+    // As the worker: Proceed, then for each send the attached worker's Final ("ready", "go"; #5993) and its Expect and
+    // Checks against the screen as it is at that send. A send held to
     // the screen reads the window first, so one that no longer reads fails there (Injector Send/Window, "fail output"):
     // nothing typed if it is the first to write, else the keys before it stay and nothing after goes.
     public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
@@ -77,6 +81,11 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         for (var i = 0; i < plan.Sends.Count; i++)
         {
             var send = plan.Sends[i];
+            if (plan.Final?.Invoke() is { } why)
+            {
+                return Task.FromResult(!wrote ? new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")
+                    : evidence.Apply(new(InjectionStatus.Interrupted, $"stopped part way: {why}")));
+            }
             var rows = Rows();
             if (unreadable && ((send.Expect ?? []).Count > 0 || (send.Checks ?? []).Count > 0))
             {
@@ -134,7 +143,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             return;
         }
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
-        if (Box.Length == 0) { return; }
+        // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
+        if (Box.Length == 0 || turn) { return; }
         Recorded.Add(Box);
         Fixture.Append(transcript, agent switch
         {

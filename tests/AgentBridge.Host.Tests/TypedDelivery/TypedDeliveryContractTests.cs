@@ -1,9 +1,15 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // OPUS-MESSAGING-RELIABILITY item 1: within one safe point a typed delivery ends recorded (delivered), proven not typed
@@ -14,25 +20,22 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (no resume for Claude/Codex handoffs, a dim suggestion read as a draft in a Claude session the
-    // host did not start, and Copilot sends the
-    // agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only the
-    // floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a (#5977).
+    // Cases main fails today (a dim suggestion read as a draft in a Claude session the host did not start, and Copilot sends
+    // the agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only
+    // the floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a
+    // (#5977); Claude/Codex handoffs with no resume of their own park typed-unconfirmed since item 3.
     static readonly (AgentKind, ComposerFault)[] Red =
     [
         (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
         (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
-        (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.ScreenChangePartway),
-        (AgentKind.Claude, ComposerFault.ForeignParagraph), (AgentKind.Claude, ComposerFault.UnreadableScreen),
         (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
-        (AgentKind.Codex, ComposerFault.EnterSwallowed), (AgentKind.Codex, ComposerFault.ScreenChangePartway),
-        (AgentKind.Codex, ComposerFault.ForeignParagraph), (AgentKind.Codex, ComposerFault.UnreadableScreen),
     ];
 
     static IEnumerable<(AgentKind Agent, ComposerFault Fault)> Cases() =>
         new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(a => Shared.Select(f => (a, f)))
             .Append((AgentKind.Copilot, ComposerFault.PickerOpen)).Append((AgentKind.Claude, ComposerFault.DimSuggestion))
-            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion));
+            .Append((AgentKind.Claude, ComposerFault.AdoptedDimSuggestion))
+            .Append((AgentKind.Claude, ComposerFault.StaleIdleTurn)).Append((AgentKind.Codex, ComposerFault.StaleIdleTurn));
 
     public static TheoryData<AgentKind, ComposerFault> Meets() => Data(c => !Red.Contains(c));
     public static TheoryData<AgentKind, ComposerFault> RedOnMain() => Data(Red.Contains);
@@ -65,10 +68,114 @@ public sealed class TypedDeliveryContractTests
         Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
     }
 
+    // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
+    // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Damaged_mailbox_history_refuses_a_typed_agent_message_by_name_and_owner_words_still_deliver(AgentKind agent)
+    {
+        var refused = await DeliverAsync(agent, ComposerFault.None, DamagedHistory());
+        Assert.Equal((DeliveryOfferState.Refused, "mailbox-damaged"), (refused.Offered.State, refused.Offered.Code));
+        Assert.True(refused is { Recorded: false, Saved: false, Typed: false, Pending: false, Uncertain: false }, refused.ToString());
+        var owner = await DeliverAsync(agent, ComposerFault.None, DamagedHistory(), new DeliverySender("person", Owner: true));
+        owner.AssertFloor();
+        Assert.True(owner.MeetsContract && !owner.Uncertain, owner.ToString());
+    }
+
+    // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
+    static DeliveryJournalRecord[] DamagedHistory()
+    {
+        var lines = new List<byte[]>();
+        var at = DateTimeOffset.UtcNow;
+        using (var clean = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        { clean.Mailboxed(new(Guid.NewGuid(), "elsewhere", "elsewhere", new("peer"), "words", "account", new(42, at.AddHours(-1)), at), "agent", "normal", 5); }
+        return [.. lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(
+            Encoding.UTF8.GetString(l).Replace("\"agent\"", "\"owner\""), ProtocolJson.Options)!)];
+    }
+
+    // #3973 (busy sends to Claude, #3856): a relay send held in Claude's own queue is recorded delivered only by a root-typed user entry
+    // carrying its own framed words, and only once. An assistant quoting the frame (its tool input even holding {"type":"user"}) or the
+    // person's own words naming the request id are not delivery: either one freed the slot for a second send while the first was queued.
+    [Fact]
+    public async Task A_held_Claude_relay_send_is_recorded_delivered_exactly_once_by_its_own_root_typed_user_entry_and_never_by_a_quotation()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "typed-busy-claude-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        try
+        {
+            var request = Guid.NewGuid().ToString("D");
+            var frame = LiteDeliver.Frame(new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), request, Body);
+            void Append(params object[] rows) => File.AppendAllText(path, string.Concat(rows.Select(r => JsonSerializer.Serialize(r) + "\n")));
+            var taken = new { type = "user", promptSource = "queued", message = new { role = "user", content = frame } };
+            Append(new { type = "user", message = new { role = "user", content = "plan it" } });
+            var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-23T10:00:00Z"));
+            var since = clock.GetUtcNow();
+            var store = new BusyQueueStore(clock);
+            Assert.Equal(BusyQueueStore.Begin.Started, store.TryBegin(request, "agent:SENDER/sess-9", "claude-1"));
+            store.Track(request, path, new FileInfo(path).Length);
+            store.KeysWent(request);
+            store.Settle(request, BusyQueueStore.Queued, null, held: true);
+            Append(new { type = "queue-operation", operation = "enqueue", timestamp = "2026-11-23T10:00:01.000Z", content = frame },
+                new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = frame }, new { type = "tool_use", input = new { type = "user" } } } } },
+                new { type = "user", message = new { role = "user", content = $"what was request {request} about?" } });
+
+            // The watcher's first read is synchronous: only the quotation and the person's words are there, so nothing is recorded.
+            var watch = new BusyQueueWatcher(store, clock).WatchAsync(request);
+            Assert.False(watch.IsCompleted);
+            Assert.Equal((BusyQueueStore.Queued, true), (store.Get(request)!.State, store.Get(request)!.Held));
+            Assert.True(store.SlotHeld("claude-1"));
+            Assert.True(ClaudeQueue.Unconsumed(path, since));   // a restarted host derives the same held slot
+
+            Append(taken);
+            clock.Advance(BusyQueueWatcher.Poll);
+            await watch.WaitAsync(TimeSpan.FromSeconds(30));
+            var delivered = Assert.Single(store.Records());
+            Assert.Equal((BusyQueueStore.Delivered, false), (delivered.State, delivered.Held));
+            Assert.False(store.SlotHeld("claude-1"));
+            Assert.False(ClaudeQueue.Unconsumed(path, since));
+
+            // Exactly once: the same frame taken again changes nothing, and the freed slot admits the next send.
+            Append(taken);
+            await new BusyQueueWatcher(store, clock).WatchAsync(request);
+            Assert.Equal(delivered, Assert.Single(store.Records()));
+            Assert.Equal(BusyQueueStore.Begin.Started, store.TryBegin(Guid.NewGuid().ToString("D"), "agent:SENDER/sess-9", "claude-1"));
+        }
+        finally { File.Delete(path); }
+    }
+
+    // #5839: the verified sender owns a remembered outcome. LiteDeliver handed the replier no sender, so another host reusing
+    // the request ID at the same idle target was told the first sender's Delivered and its own words were never typed.
+    [Fact]
+    public async Task Another_verified_sender_reusing_a_request_id_is_never_told_the_first_senders_delivery()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console,         new ReplyOptions { CopilotHome = fixture.CopilotHome,
+                    PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+        var launches = new LiteLaunchLog(source.ProcessOf);
+        launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.AllowAll });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
+            fixture.Time, _ => () => true, () => "acct");
+        var request = Guid.NewGuid().ToString("D");
+        Task<LiteDelivery> From(string machine, string text) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal(machine, "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+        Assert.True((await From("SENDER", Body)).Typed);
+        Assert.False((await From("OTHER", "other words")).Typed);
+        Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -84,12 +191,15 @@ public sealed class TypedDeliveryContractTests
         // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
-        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
-        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
+        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
+        // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
+        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
+            : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
             ? Delivered : NothingTyped || Parked;
     }
 
-    static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault)
+    static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -108,14 +218,16 @@ public sealed class TypedDeliveryContractTests
             SubmitAfter = TimeSpan.FromMilliseconds(200), ImageWait = TimeSpan.FromMilliseconds(500), Time = clock,
         });
         var screens = LaneScreens.Create(source, console, fixture.Time);
-        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var appended = 0;
+        using var journal = new DeliveryJournal(new byte[32], _ => appended++, _ => { }, history);
+        var replayed = appended;
         var notices = new List<LaneNotice>();
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             notices.Add, fixture.Time)
         { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true, Adapter = _ => agent };
         // As Program wires it (through LaneComposition): the public session shows the lane's deferral and parked error.
         source.QueueDeferral = scheduler.ReadDeferral;
-        var sender = new DeliverySender("agent", Owner: false);
+        var sender = from ?? new DeliverySender("agent", Owner: false);
         var request = Guid.NewGuid();
         var results = new List<string>();
         // No modelled fault throws; a dispatch or resume exception leaves the request Unconfirmed with a notice, which
@@ -127,10 +239,15 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, () => true).State);
-        await Pass();
-        console.Settle();
-        if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        var offered = scheduler.Offer(request, id, sender, Body, () => true);
+        // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
+        if (history is null || offered.State != DeliveryOfferState.Refused)
+        {
+            Assert.Equal(DeliveryOfferState.Pending, offered.State);
+            await Pass();
+            console.Settle();
+            if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        }
         await source.RefreshAsync();
         var shown = source.Get(id);
         var state = scheduler.Query(request, id, sender).State;
@@ -140,7 +257,8 @@ public sealed class TypedDeliveryContractTests
             Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
-            console.Box.Replace("\n", "\\n"), string.Join(",", results));
+            console.Box.Replace("\n", "\\n"), string.Join(",", results),
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain);
     }
 
     static (string Id, string Transcript) Session(Fixture fixture, AgentKind agent)

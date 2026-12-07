@@ -44,13 +44,19 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
+    internal static bool ValidRequest(string? request) =>
+        Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
+
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        // Off still echoes a valid caller ID, so the caller can correlate the failure with its request.
+        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ValidRequest(input.Request) ? input.Request! : ""); }
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
-        var request = Guid.NewGuid().ToString("D");
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
+        var request = input.Request ?? Guid.NewGuid().ToString("D");
+        // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
+        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
 
+        if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
@@ -70,7 +76,7 @@ public sealed class AgentLiteSender(
         var peerId = ids[0];
         var signed = signer();
         // Making the key can wait up to 30 s on its file lock; messaging turned off or a caller that lapsed meanwhile signs nothing.
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        if (!mode.On) { return Out(LiteKind.Off, "off"); }
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
@@ -107,17 +113,19 @@ public sealed class AgentLiteSender(
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Out(LiteKind.Refused, LiteReceiver.Off); }
+            // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
-            return ack.Status switch
+            return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null),
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
-                "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
+                // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
+                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
