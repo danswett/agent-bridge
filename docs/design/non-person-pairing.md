@@ -6,7 +6,8 @@ owner link exists): the direction of Part B is approved **for script credentials
 after Part A exists**: the in-app press and device approval (section 4). Approving the direction is not approving code, a
 credential, a policy change or a rollout: the grant's fields, lifetimes and defaults below remain a proposal, and each
 build slice is designed, reviewed and gated on its own. Part A records the rules already decided, each with its build
-status (several are decided but not built). Written November 22, 2026 (Pacific Time) for the Home Assistant retirement
+status (several are decided but not built). **Part B also waits for the unresolved replay/recovery design in sections 5
+and 9; local backup detection does not establish single-use authority.** Written November 22, 2026 (Pacific Time) for the Home Assistant retirement
 (epic #1396), parity row 20 (agent credential
 distribution) and row 11 (pairing).
 
@@ -91,7 +92,7 @@ signed envelope the receiver checks. Its fields (proposed):
 
 | Field | Meaning |
 |---|---|
-| grant id | Unique; recorded when consumed, so it is single use |
+| grant id | Unique; durably recorded before minting to prevent reuse while replay state is intact; recovery remains gated below |
 | machine | The target host's device id: a grant for one machine is refused on another |
 | principal | A `script` and its name (`script:<machine>/<name>`) only |
 | scope | At most `read+reply`. Never `launch`: fleet launch stays its own person-set flag per credential (script-credentials.md 2) |
@@ -110,10 +111,11 @@ a host or a connector, and cannot carry `launch`: an agent session's credential 
 (`AgentCredentials.Prepare` and `PrepareFleet`), and nothing in Part B changes that. (An earlier draft considered
 fleet children; they are removed, since a grant adds nothing for a credential the host already mints itself.)
 
-**Default: off.** A host accepts provisioning grants only if a person turned that on for that host. Approving this
-design changes nothing on any machine by itself; rolling it out is a separate decision.
+**Default: off.** A host accepts provisioning grants only if a person turned that on in that host's app. Approving this
+design changes nothing on any machine by itself; rolling it out is a separate decision. Turning it on again is not
+recovery of missing replay evidence and cannot bypass the recovery/build gate below.
 
-**Why a stolen or intercepted grant is useless (proposed).** A grant carries no secret and the credential is never
+**What a stolen or intercepted grant can do (proposed; intact replay state).** A grant carries no secret and the credential is never
 sent anywhere: the host mints it on its own disk, in an owner-only file, protected for the user the script runs as
 (script-credentials.md 7), which a holder of the grant cannot read. What a holder could try, and why each fails:
 
@@ -121,13 +123,13 @@ sent anywhere: the host mints it on its own disk, in an owner-only file, protect
 |---|---|
 | Use it on another machine | Bound to one target machine's device id; any other host refuses it |
 | Change the name, scope, expiry or machine | The signature covers them; the host verifies it against the roster |
-| Use it twice | Single use: the id is recorded as consumed before the credential is minted |
-| Use it later | Expires (at most 24 hours); the host checks the clock at consumption |
+| Use it twice | With intact replay state, the id is recorded as consumed before minting; whole-state rollback is unresolved below |
+| Use it later | With trustworthy host time, expires within 24 hours; clock-rollback recovery remains gated below |
 | Present it from outside the account | The host takes provisioning only from a device of its own account, as it does `push.*`; fleet grants are designed to (G9, not built); the relay delivers nothing else |
 | Use it after the person was removed | The signer is re-checked in the verified roster at consumption |
 | Read the minted credential | The token never leaves the host and the file is owner-only and user-bound |
 
-The worst case left is that the holder gets there first and the host mints, once, the very credential the person
+With intact replay state, the worst case left is that the holder gets there first and the host mints, once, the very credential the person
 meant for that named script on that machine; the person can then revoke that credential with the existing person
 revoke (script-credentials.md 5). A grant for one name cannot mint a different name's.
 
@@ -142,8 +144,8 @@ revoke (script-credentials.md 5). A grant for one name cannot mint a different n
 * **How fast.** Effective the moment the target host has it: a grant is only ever consumed by that host, so a
   revoke that reaches it first stops it. A host that is offline cannot consume either, and on reconnect it **takes
   its pending revokes before accepting any grant**. The relay can delay a message but cannot forge one, so delivery
-  is best effort and **expiry is the bound**: whatever the relay withholds, a grant is dead at its expiry (at most 24
-  hours; the owner may choose a shorter one, question 2).
+  is best effort and **expiry is the bound while receiver time is trustworthy**: a grant is dead at its expiry
+  (at most 24 hours; the owner may choose a shorter one, question 2). Clock-rollback recovery remains gated below.
 * **What a person sees.** On the issuing device and any other person device, each grant is listed as **issued**,
   **consumed** (the host confirmed), **revoked**, or **expired**. Revoking shows "revoking" until the host's signed
   acknowledgement arrives (it proves the host key, not consent), then "revoked"; if none arrives it says "not yet
@@ -156,26 +158,41 @@ revoke (script-credentials.md 5). A grant for one name cannot mint a different n
   on the relay), in its own file (proposed name `provisioning-grants.json`). It follows the fleet grant store
   (fleet-grants.md, `GrantStore`): bounded, with each consumption or revoke written, with its audit record, **before** the
   credential is minted or the answer sent.
-* **How long.** Each id is kept at least until its expiry plus a day for clock skew, never pruned earlier. After
-  that the grant is refused by expiry anyway, so dropping it is safe. At its size bound the store refuses new grants
-  rather than evicting an id (fails closed).
-* **Lost, unreadable, or restored from a backup.** The store carries a `notBefore` time and a generation. A new,
-  missing or unreadable store is created with `notBefore` = now, and **any grant whose signed `issuedAt` is before
-  `notBefore` is refused, and so is any grant whose expiry is not later than `notBefore` plus the longest lifetime**
-  (24 hours): such a grant could have been signed before the loss, whatever its `issuedAt` says (a signer's clock may
-  be wrong). The second rule applies itself only for the first 24 hours after `notBefore`: after that every unexpired
-  grant expires later than `notBefore` plus 24 hours. A refused grant is simply signed again by the person. So a lost
-  store can never make a used grant usable again. A restored-from-backup store is treated the same when it is older than the evidence the host has of later activity (the latest audit line or minted credential
-  record): the host then replaces it with a new one (`notBefore` = now) and **turns provisioning off** until a person
-  turns it on again on that host. The credential store records the grant id each credential came from, so a store
-  rolled back alone is also caught by the other. If both were restored together from the same backup, the one-day
-  margin plus the 24 hour lifetime bound the window, and the person sees the host turned provisioning off.
+* **How long.** A consumed id is kept at least until its expiry plus a day for clock skew, never pruned earlier.
+  Pruning also needs the reviewed clock high-water/rollback rule below; a wall-clock reading alone is insufficient.
+  At its size bound the store refuses new grants rather than evicting an id (fails closed). A revoke for an unseen
+  id has no known expiry; its bounded retention and full-store handling must be designed before the build.
+* **Lost, unreadable, incomplete, or detectably stale.** Refuse provisioning and turn it off; never automatically
+  replace the store and accept grants against a new timestamp. The credential store would record each credential's
+  grant id, so newer credential or audit evidence could expose a replay store restored alone. This is only a
+  consistency check: an empty or internally consistent store is not proof that no grant was used or revoked.
+  First enablement and recovery both need the reviewed protocol below, not just another enable press.
+* **Whole-state rollback: OPEN.** Restoring an enabled profile/VM snapshot can restore the replay store,
+  credential records, audit, local generation and enable flag together. A still-valid grant consumed or revoked
+  after that snapshot can then appear unused. There is no newer local evidence with which to detect the restore,
+  so this note cannot promise that provisioning turns off or that the grant stays single use. Expiry plus a day of
+  retention does not protect records that were rolled back away. As in [roster-v2-transition.md](roster-v2-transition.md),
+  local copies and owner-only files are not an independently protected anti-rollback anchor.
+* **Clock-skew reset: OPEN.** A reset-time floor (`notBefore` = the reset time) plus a lifetime cutoff is not a
+  recovery fence either. For example,
+  with 60 seconds of permitted future skew, a grant issued at 10:00:30 PT and expiring 24 hours later can be used at
+  10:00:01 PT. A lost-store reset at 10:00:02 PT leaves both `issuedAt >= notBefore` and
+  `expiry > notBefore + 24 hours` true: the already-used grant passes both cutoffs. Any positive future skew admits
+  such a case. Simply re-signing a grant or waiting the skew interval does not repair whole-state rollback.
+* **Recovery/build gate.** Part B stays unbuilt until a reviewed design fences old grants across loss and
+  whole-state restore, for example with independently protected replay/epoch evidence, or an explicit fresh-person
+  recovery protocol bound to a new epoch that old local snapshots cannot reinstate. It must quantify permitted
+  future skew, define host-time high-water/clock-rollback behavior and bounded revoke retention, and pass the
+  recovery cases in section 7. These mechanisms are unresolved design work, not capabilities supplied by this note.
 
 **Flow (proposed):** the person signs the grant on their device; it reaches the host over the existing
-account-scoped channel; the host checks the signer against the **verified roster**, the machine, the principal, the
-scope, the expiry and that the id is unused; it mints the credential on its own disk (owner-only file, the platform's
-user-bound protection, script-credentials.md 7), records the consumption and an audit line (the id, never the token);
-the script reads its own file. The relay sees the signed grant at most, never a credential.
+account-scoped channel. With provisioning enabled and the recovery gate satisfied, the host serializes current
+account/roster/signer/presence, machine, principal, scope, `issuedAt`/expiry, revoke/replay and store-capacity checks
+with consumption, so an effective revoke cannot race past them. It durably records consumption and its audit line
+**before minting** the credential on its own disk (owner-only file, the platform's user-bound protection,
+script-credentials.md 7). Failed or uncertain persistence refuses minting; a crash or lost response after consumption
+never permits another mint with that id. The script's local account binding and file-path discovery must follow the
+separately reviewed script-credentials.md design. The relay sees the signed grant at most, never a credential.
 
 **Why propose it at all:** Part A needs a person at each machine. For machines nobody sits at, that makes
 "provision a fresh VM" a manual step per script. Part B removes that step; it does not remove the person.
@@ -197,9 +214,9 @@ Both parts refuse, with a stated reason, and never fall back to HA, a bearer tok
 | A host's `hostSign`, an agent credential, a script credential or a relay-listed kind offered as the person | refused (a non-person never authorizes) |
 | Grant expired | expired |
 | Grant id already consumed (a replay), or revoked before use | already used or revoked |
-| Grant whose signed `issuedAt` is before the store's `notBefore` (a lost or restored store) | refused, fails closed |
-| Grant whose expiry is not later than the store's `notBefore` plus 24 hours (it could predate the loss) | refused, fails closed |
-| Grant with no `issuedAt`, one in the future, or an expiry more than 24 hours after it | refused |
+| Replay evidence lost or detectably restored, even if a replacement store is readable | refused; provisioning off, recovery required |
+| Recovery/anti-rollback design not established, including whole-state restore | Part B build blocked; local cutoffs are not proof of recovery |
+| Grant with no `issuedAt`, one beyond the permitted future skew, or an expiry more than 24 hours after it | refused |
 | Signer no longer an active person device at consumption, or any signed field altered | not authorized |
 | Grant delivered from outside the host's own account | refused |
 | The consumed-id store is missing, unreadable or incomplete | refused, fails closed |
@@ -222,10 +239,18 @@ Evidence is recorded in the epic (#1396) per row, every client the parity rule r
   section 6 that apply to Part A each return their reason.
 * **Part B (approved for script credentials only; checked only once Part A exists).** All of Part A, and: a provisioning grant consumed once mints the credential with no
   person at the machine and no HA present; replaying it, an expired one and one for another machine are each
-  refused; a revoked unconsumed grant (also one revoked before it reached the host) is refused; a grant signed before a lost or restored store's `notBefore` is
-  refused, as is one whose expiry is not later than `notBefore` plus 24 hours, one with no `issuedAt` and one with too long a lifetime
-  (and provisioning turns off after a restore); a grant asking for `launch`, or naming anything but a `script`, is refused;
-  with the verifier off, or the consumed-id store unreadable, the grant is refused, not accepted.
+  refused; a revoked unconsumed grant (also one revoked before it reached the host) is refused. Missing, unreadable,
+  incomplete or detectably restored replay evidence disables provisioning; replacing the store or turning it on
+  again alone must not recover authority. Every applicable section 6 refusal has a test returning its stated reason.
+  Tests must show durable consumption before any mint, no mint after failed/uncertain persistence, no second mint
+  after a crash/lost response, and serialized revoke/consumption behavior.
+* **Part B recovery prerequisite (not met by this note).** Before its build starts, the reviewed recovery mechanism
+  must demonstrate that a whole-state restore (including the enabled flag, audit, credentials, replay/clock state
+  and local generations) cannot revive a consumed or revoked, still-valid grant. Also exercise a lost-store reset
+  straddling a grant's permitted positive future skew, at the exact skew/lifetime boundaries and with a short
+  lifetime. Each old grant stays refused after recovery; a fresh person-authorized grant under the new authority
+  can succeed. Restoring only the replay store and rolling back the host clock are separate cases. Without that
+  evidence Part B remains gated, not a passed acceptance or a claimed automatic disable after undetectable restore.
 * **Row 11, the pairing itself** (a new machine joins only after a matching code is approved) is the device-approval
   build (#55), checked in the clean-VM release-gate harness (#736); this note adds no step to it.
 
@@ -251,4 +276,6 @@ script credentials only, to be built only after Part A (the in-app press and dev
 Two builds, in order. **Part A** (device approval, the in-app press, roster v2) starts only when #1359 (enforcement), #1825
 (roster v2 and enrolment) and the #736 harness are recorded as landed. **Part B**, approved for script credentials only,
 starts only after Part A exists, and then as its own designed and reviewed slices (the grant, the revoke, the consumed-id
-store). No host code is written for either before its gate.
+store). **Before any Part B implementation slice starts, the unresolved anti-rollback/recovery and clock/retention
+design in section 5 must also be completed and reviewed against section 7.** Approving Part B's direction does not
+waive that gate. No host code is written for either before its gate.
