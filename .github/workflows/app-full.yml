@@ -82,6 +82,8 @@ jobs:
           dotnet tool install vpk --version 1.2.161 --tool-path $tools
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tools | Add-Content $env:GITHUB_PATH
+      - name: Build native release notes tool
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Build and pack the verified commit, without publishing a release
         shell: pwsh
         env:
@@ -89,7 +91,8 @@ jobs:
           TESTED: ${{ needs.verify.outputs.tested }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          ./build/release-notes.ps1 -Repository $env:REPOSITORY -Commit $env:TESTED -Out out/app/notes.md
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime win-x64 -Out out/app -Release -DeltaFrom "https://github.com/$env:REPOSITORY" -ReleaseNotes out/app/notes.md
       - name: Published bytes for later signing integration
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -902,15 +902,20 @@ jobs:
           dotnet tool install vpk --version 1.2.161 --tool-path $tools @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tools | Add-Content $env:GITHUB_PATH
+      - name: Build native host identity reader
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Publish and pack
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TESTED: ${{ github.sha }}
         # -DeltaFrom: a delta from the latest release, so an installed copy downloads what changed
         # rather than the whole ~100 MB package. -ReleaseNotes: the commits since that release,
         # which an installed copy shows after it updates.
         run: |
-          ./build/release-notes.ps1 -Repository "${{ github.repository }}" -Commit "${{ github.sha }}" -Out out/app/notes.md
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime ${{ matrix.runtime }} -Out ${{ matrix.out }} -Release:($env:APP_RELEASE -eq 'true') -DeltaFrom "https://github.com/${{ github.repository }}" -ReleaseNotes out/app/notes.md
       - name: The publish folder, for the sign job
         # Uploaded as published, before anything below runs the app from it, so the sign job packs
@@ -923,8 +928,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
-      - name: Build native host identity reader
-        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
@@ -1167,8 +1170,8 @@ jobs:
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
     # holds the signing identity: the app jobs build and run the source, and publish writes to the
-    # repository, and neither can sign. Nor does this job build or run anything from the source:
-    # it packs the publish folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # repository, and neither can sign. This job builds only the repo-side notes tool, before
+    # Azure sign-in, never the app: it packs the publish folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
@@ -1218,16 +1221,21 @@ jobs:
         with:
           name: agent-bridge-windows-arm64-publish-${{ env.APP_VERSION }}
           path: out/app-arm64/publish
+      - name: Build native release notes tool
+        if: env.APP_SIGNING == 'true'
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Artifact Signing metadata, and the release notes
         # Which account and certificate profile sign; no credential: the dlib signs in through the
         # Azure CLI session azure/login opens below, and the key never leaves Azure's HSM. The
         # values are checked, so a missing variable fails here rather than signing nothing. The
-        # notes are the app jobs' (build/release-notes.ps1), made again here rather than taken
+        # notes are the app jobs' (native release-notes), made again here rather than taken
         # from them.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TESTED: ${{ github.sha }}
           SIGNING_ENDPOINT: ${{ vars.APP_SIGNING_ENDPOINT }}
           SIGNING_ACCOUNT: ${{ vars.APP_SIGNING_ACCOUNT }}
           SIGNING_PROFILE: ${{ vars.APP_SIGNING_PROFILE }}
@@ -1236,7 +1244,8 @@ jobs:
           . ./build/app-signing.ps1
           Assert-AppSignerEku $env:SIGNING_EKU
           New-AppSigningMetadata -Path "$env:RUNNER_TEMP/artifact-signing/metadata.json" -Endpoint $env:SIGNING_ENDPOINT -Account $env:SIGNING_ACCOUNT -CertificateProfile $env:SIGNING_PROFILE
-          ./build/release-notes.ps1 -Repository "${{ github.repository }}" -Commit "${{ github.sha }}" -Out out/app/notes.md
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Sign in to Azure (OIDC, no secret)
         if: env.APP_SIGNING == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
