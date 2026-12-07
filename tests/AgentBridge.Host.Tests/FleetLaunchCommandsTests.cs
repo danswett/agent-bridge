@@ -139,6 +139,32 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("builder")]
+    public async Task The_end_when_idle_switch_is_sent_as_true_in_the_launch_input(string? role)
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run([.. Flags, .. role is null ? [] : new[] { "--display-role", role }, "--end-when-idle"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(Input with { DisplayRole = role, EndWhenIdle = true }, sent);
+    }
+
+    [Theory]
+    [InlineData("--display-role lead")]
+    [InlineData("--end-when-idle")]
+    public async Task End_when_idle_for_a_lead_or_given_twice_refuses_without_contacting_the_host(string extra)
+    {
+        var result = await Run([.. Flags, "--end-when-idle", .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
