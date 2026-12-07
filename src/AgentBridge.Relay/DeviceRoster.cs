@@ -276,6 +276,11 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                     results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence);
                     aside.RemoveAll(a => a.Index == ai);
                 }
+                foreach (var (ai, _) in aside.Where(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
+                {
+                    results[ai] = results[index];
+                }
+                aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
                 kept = next.Entries;
                 replay.AddRange(additions);
                 changed = true;
