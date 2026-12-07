@@ -8,14 +8,14 @@ namespace AgentBridge.Quality.Tests;
 [CollectionDefinition("gh process environment", DisableParallelization = true)]
 public sealed class GhCliProcessCollection { }
 
-[Collection("gh process environment"), Trait("Category", "Process")]
+[Collection("gh process environment")]
 public sealed class GhCliProcessTests
 {
     const string ApiPath = "repos/offline/fixture";
     const string Output = "HTTP/2 200\n\nfixture stdout\n";
     const string Error = "fixture stderr\n";
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Rest_headers_times_out_and_terminates_the_blocking_gh_process()
     {
         using var shim = new GhProcessFixture(block: true);
@@ -33,7 +33,7 @@ public sealed class GhCliProcessTests
         Assert.False(File.Exists(shim.Completed), "The blocking shim completed instead of being terminated.");
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Untimed_completion_preserves_exit_code_stdout_and_stderr_and_returns_headers()
     {
         using var shim = new GhProcessFixture(block: false);
