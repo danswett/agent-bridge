@@ -20,11 +20,19 @@ request's workflow can reach the key.
 
 ## What the App may do
 
-- Repository permissions: **Commit statuses: Read and write** (and Metadata: Read-only, which
-  GitHub adds to every App). Nothing else: every read uses the workflow's `GITHUB_TOKEN`.
+- Repository permissions: **Commit statuses: Read and write**, and **Read-only** on **Actions**,
+  **Checks**, **Contents** and **Pull requests** (Metadata: Read-only, which GitHub adds to every
+  App). Nothing else.
 - No webhook, no user authorization, installed on this account's `agent-bridge` only.
-- Reading pull requests, checks, workflow runs and labels stays with the workflow's own
-  read-only `GITHUB_TOKEN`; the App's token is used only to post (`MERGE_RULE_POST_TOKEN`).
+- The evaluator reads pull requests, checks, workflow runs and labels with the App's token too
+  (`GH_TOKEN` and `MERGE_RULE_POST_TOKEN` are the same token): reads on the workflow's
+  `GITHUB_TOKEN` drew on the repository's small Actions bucket and ran it out (run 47743144237,
+  "rate limit exceeded for installation"), and the App's installation has a bucket of its own.
+  The token is minted after the build and asks for exactly those permissions, so the App must
+  hold every one of them: if it doesn't, minting fails and no `merge-rule` is posted. Granting
+  them is the owner's: the App's page → **Permissions & events** → set the four to
+  **Read-only** → **Save changes**, then accept the new permissions on the installation
+  (**Install App** → the gear next to `danswett` → **Review request** → **Accept new permissions**).
   An `--all` writer reuses unchanged authorized `merge-rule-generation` pending/success checkpoints,
   otherwise posts pending on origin/main, even under `--allow-non-main`; legacy scoped runs post none, even widened.
   Unreadable/failed invalidation withholds head successes but permits failure/error revocations. A fresh main
@@ -56,10 +64,10 @@ Create the App:
 4. Leave **Callback URL** empty, and leave **Request user authorization (OAuth) during
    installation** and **Enable Device Flow** unchecked.
 5. **Webhook:** uncheck **Active**.
-6. **Permissions → Repository permissions:** set **Commit statuses** to **Read and write**.
-   Leave everything else at **No access**, Pull requests included (Metadata shows
-   as Read-only; that's mandatory). Leave Organization and Account permissions at No access,
-   and subscribe to no events.
+6. **Permissions → Repository permissions:** set **Commit statuses** to **Read and write**, and
+   **Actions**, **Checks**, **Contents** and **Pull requests** to **Read-only**. Leave everything
+   else at **No access** (Metadata shows as Read-only; that's mandatory). Leave Organization and
+   Account permissions at No access, and subscribe to no events.
 7. **Where can this GitHub App be installed?** **Only on this account**.
 8. **Create GitHub App**. On the page that opens, note the **App ID** (a number) and the
    **Client ID** (starts with `Iv`).

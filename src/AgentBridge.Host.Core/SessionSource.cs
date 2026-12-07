@@ -22,6 +22,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     static readonly TimeSpan ActiveAfterEvent = TimeSpan.FromSeconds(30);
 
     readonly SessionSourceOptions _options;
+    readonly AssistantMessageJournal? _assistantJournal;
     readonly string? _hostId;
     readonly IProcessInspector _processes;
     readonly TimeProvider _time;
@@ -147,6 +148,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Func<Session, bool>? answerAttempted = null, string? hostId = null)
     {
         _options = options;
+        if (options.AssistantMessageJournalFile is { } journal) { _assistantJournal = new(journal, Log); }
         _hostId = hostId;
         _processes = processes ?? new SystemProcessInspector();
         _time = time ?? TimeProvider.System;
@@ -212,7 +214,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     public Session? GetForStop(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        Session? full;
+        lock (_gate) { full = _entries.TryGetValue(id, out var e) ? e.Full : null; }
+        // Read the lane live, outside the source lock; clearing it must fence recovery immediately.
+        return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
     public long? StopSafetyGeneration
@@ -598,7 +603,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     SessionTracker NewTracker(DiscoveredSession discovered)
     {
-        var tracker = new SessionTracker(discovered, _options, _time, _hostId);
+        var tracker = new SessionTracker(discovered, _options, _time, _hostId, assistantJournal: _assistantJournal);
         if (_agedMemory?.GetValueOrDefault(discovered.Id) is { } aged) { tracker.RestoreAgedShells(aged); }
         return tracker;
     }
@@ -1530,6 +1535,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         shown = shown with { QueueDeferral = deferral };
+        if (deferral?.LaneError is { } laneError && shown.Status != SessionStatus.Ending && shown.Attention is null && shown.Question is null)
+            shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
+                Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError, Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
+        tier = NotificationClasses.Of(shown, crashed);
+        shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };
@@ -1724,6 +1734,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         foreach (var s in subscribers) { s.Dispose(); }
         _changes.Writer.TryComplete();
         await _dispatch.ConfigureAwait(false);
+        _assistantJournal?.Dispose();
         _stop.Dispose();
         _pass.Dispose();
     }
