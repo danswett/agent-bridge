@@ -148,6 +148,18 @@ account-scoped policy/version read at dispatch; an offline or stale read refuses
 Policy writes must require person authority, not merely a same-account host key.
 Do not silently enable a fallback when policy storage is unavailable.
 
+### Account policy record and dispatch fence
+
+[5686](https://github.com/danswett/agent-bridge/issues/5686) adds `FleetRoleAccountPolicy`: the account,
+a positive version, the Chief class, the policy and its signer. An active rostered person device signs it under
+its own framing label, with the person-command signer checks (no host, probation, held or host-key-colliding
+signer, presence proof). `FleetRoleAuthorization.ReadAccount` refuses a missing, older than 30 seconds,
+future-confirmed, foreign-account, malformed or unsigned read, and any version below the highest this host run
+has verified. `Dispatch` is the effect fence: it rereads after any queue and refuses a kill, a local or host
+off switch, or any version other than the admitted one, then audits `fleet.role.dispatch` with that version.
+Still separate work: the relay-backed account store and its durable version mark, the app/phone setting,
+and the adapter that wires admission and dispatch. Nothing is activated or exposed to ingress.
+
 Successor requests name the predecessor's exact session and stable seat ID,
 matching its recorded class and seat. Chief-seat successors may be launched by
 any admitted lead. Other seat successors may be launched by an admitted Chief

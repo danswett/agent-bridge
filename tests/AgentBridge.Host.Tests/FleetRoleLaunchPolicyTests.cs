@@ -1,9 +1,109 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Fleet.Grants;
+using AgentBridge.Protocol;
+using AgentBridge.Roster;
 using Xunit;
 
 public sealed class FleetRoleLaunchPolicyTests
 {
+    const string Session = "11111111-1111-4111-8111-111111111111", Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static readonly DateTimeOffset Now = new(2026, 12, 7, 10, 0, 0, TimeSpan.Zero);
+    static readonly FleetRoleLaunchPolicy On = new() { Enabled = true, LivePerMachine = 6,
+        LaunchesPerCallerPerHour = 3, LeadRoles = ["Chief", "Quality"] };
+    static readonly FleetRoleCaller Caller = new(new(RosterFixture.Account, Device, Session, "credential", new(100, Now)),
+        ["parent"], "Quality", "quality-2");
+
+    static FleetRoleAccountPolicy Signed(World w, long version, FleetRoleLaunchPolicy policy, string by = "G")
+    {
+        var record = new FleetRoleAccountPolicy(w.AccountId, version, "Chief", policy, w.Id(by), Now.AddMinutes(-1), []);
+        return record with { Sig = World.Keys(by).Sign.Sign(record.Signed()) };
+    }
+
+    static FleetRoleDecision Dispatch(Func<FleetRoleAccountRead?> read, RosterVerifier? roster, FleetRoleAccountFence fence,
+        FleetRoleLaunchPolicy? local = null, bool hostAllowed = true, List<AgentAuditEntry>? audit = null, bool auditable = true,
+        Func<DateTimeOffset>? clock = null) =>
+        FleetRoleAuthorization.Dispatch(Caller, new(Guid.NewGuid(), LaunchProtocol.Launch, "builder"), admitted: 1,
+            local ?? On, hostAllowed, read, roster, fence, clock ?? (() => Now), e => { audit?.Add(e); return auditable; });
+
+    [Fact]
+    public void A_queued_launch_dispatches_only_while_the_person_signed_version_it_was_admitted_under_is_current()
+    {
+        var w = new World(); w.Genesis();
+        var roster = w.Verifier();
+        var fence = new FleetRoleAccountFence();
+        var current = Signed(w, 1, On);
+        // The store confirms each read a moment after dispatch begins.
+        var t = Now;
+        FleetRoleAccountRead? Read() => new(current, t = t.AddMilliseconds(1));
+        var audit = new List<AgentAuditEntry>();
+        FleetRoleDecision Queued() => Dispatch(Read, roster, fence, audit: audit, clock: () => t);
+        Assert.Equal(new(true, "none"), Queued());
+        var entry = Assert.Single(audit);
+        Assert.Equal(("fleet.role.dispatch", "allowed", 1L), (entry.Action, entry.Outcome, entry.RoleAuthorization!.PolicyVersion));
+        // The person kills launch from the phone while this launch waits behind another start.
+        current = Signed(w, 2, On with { Enabled = false });
+        Assert.Equal(new(false, "kill-switch"), Queued());
+        Assert.Equal(2L, audit[^1].RoleAuthorization!.PolicyVersion);
+        // Re-enabling is a new person decision; neither it nor a replay of the admitted record releases the queued launch.
+        current = Signed(w, 3, On);
+        Assert.Equal(new(false, "policy-version"), Queued());
+        current = Signed(w, 1, On);
+        Assert.Equal(new(false, "policy-version"), Queued());
+        Assert.Equal(3, fence.Highest);
+    }
+
+    [Theory]
+    [InlineData("local-off", "kill-switch")]
+    [InlineData("host-off", "kill-switch")]
+    [InlineData("missing", "authority-unavailable")]
+    [InlineData("no-record", "authority-unavailable")]
+    [InlineData("read-fails", "authority-unavailable")]
+    [InlineData("stale", "authority-unavailable")]
+    [InlineData("clock-rollback", "authority-unavailable")]
+    [InlineData("no-roster", "authority-unavailable")]
+    [InlineData("other-account", "policy")]
+    [InlineData("chief-not-lead", "policy")]
+    [InlineData("null-lead-roles", "policy")]
+    [InlineData("host-key", "person-proof")]
+    [InlineData("probation", "person-proof")]
+    [InlineData("unrostered", "person-proof")]
+    [InlineData("tampered", "person-proof")]
+    [InlineData("bad-signature", "person-proof")]
+    [InlineData("local-role-removed", "caller-role")]
+    [InlineData("audit-unwritable", "audit-unavailable")]
+    public void Unauthenticated_stale_or_unavailable_account_policy_refuses_at_dispatch(string change, string reason)
+    {
+        var w = new World(); w.Genesis(); w.Add("H", "G", "H", "G", kind: "host"); w.Add("P", "G", "P", "G");
+        var record = Signed(w, 1, On, change switch { "host-key" => "H", "probation" => "P", "unrostered" => "X", _ => "G" });
+        FleetRoleAccountRead? fresh = new(record, Now);
+        Func<FleetRoleAccountRead?> read = () => fresh;
+        RosterVerifier? roster = w.Verifier();
+        var local = On; var hostAllowed = true; var auditable = true;
+        switch (change)
+        {
+            case "local-off": local = On with { Enabled = false }; break;
+            case "host-off": hostAllowed = false; break;
+            case "missing": fresh = null; break;
+            case "no-record": fresh = new(null, Now); break;
+            case "read-fails": read = () => throw new IOException("account store offline"); break;
+            case "stale": fresh = new(record, Now - FleetRoleAuthorization.MaxAccountReadAge - TimeSpan.FromSeconds(1)); break;
+            case "clock-rollback": fresh = new(record, Now.AddSeconds(1)); break;
+            case "no-roster": roster = null; break;
+            case "other-account": fresh = new(record with { Account = "other@example" }, Now); break;
+            case "chief-not-lead": fresh = new(record with { ChiefRole = "SRE" }, Now); break;
+            case "null-lead-roles": fresh = new(record with { Policy = On with { LeadRoles = null! } }, Now); break;
+            case "tampered": fresh = new(record with { Policy = On with { LivePerMachine = 60 } }, Now); break;
+            case "bad-signature": fresh = new(record with { Sig = [0x30, 0x00] }, Now); break;
+            case "local-role-removed": local = On with { LeadRoles = ["Chief"] }; break;
+            case "audit-unwritable": auditable = false; break;
+        }
+        var audit = new List<AgentAuditEntry>();
+        Assert.Equal(new(false, reason), Dispatch(read, roster, new(), local, hostAllowed, audit, auditable));
+        Assert.Equal("fleet.role.dispatch", Assert.Single(audit).Action);
+        Assert.Equal(change == "audit-unwritable" ? "allowed" : "refused", audit[0].Outcome);
+    }
+
     static (AgentPolicy Policy, IReadOnlyList<string> Problems) Read(string json)
     {
         using var doc = JsonDocument.Parse(json);

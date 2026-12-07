@@ -1,6 +1,8 @@
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Host;
 
@@ -79,16 +81,73 @@ internal static class FleetRoleAuthorization
     }
 
     internal static FleetRoleDecision Record(FleetRoleCaller caller, FleetRoleRequest request, string? reason,
-        Func<AgentAuditEntry, bool> append)
+        Func<AgentAuditEntry, bool> append, string action = "fleet.role.authorize", long? policyVersion = null)
     {
         var entry = new AgentAuditEntry("local", request.Request.ToString("D"),
             AgentProtocol.Principal(caller.Subject.SourceHost, caller.Subject.Session), caller.Chain,
-            "fleet.role.authorize", request.Request.ToString("D"), reason is null ? "allowed" : "refused",
+            action, request.Request.ToString("D"), reason is null ? "allowed" : "refused",
             reason ?? "none")
         { RoleAuthorization = new(request.Action is LaunchProtocol.Launch or FleetStopCommands.Op ? request.Action : "unknown",
             Word(caller.RecordedCoordinatorRole), Word(caller.Seat), Word(request.Role),
-            Session(request.Session), request.Seat is null ? null : Word(request.Seat), Session(request.Predecessor)) };
+            Session(request.Session), request.Seat is null ? null : Word(request.Seat), Session(request.Predecessor), policyVersion) };
         return append(entry) ? new(reason is null, reason ?? "none") : new(false, "audit-unavailable");
+    }
+
+    internal static readonly TimeSpan MaxAccountReadAge = TimeSpan.FromSeconds(30);
+
+    // Admission and dispatch both take the account policy through here. An offline, stale or unsigned read refuses
+    // (fleet-launch-by-role.md, "Fleet-wide state"); there is no fallback to the receiver-local setting.
+    internal static string? ReadAccount(FleetRoleAccountRead? read, RosterVerifier? roster, FleetRoleAccountFence fence,
+        DateTimeOffset now, out FleetRoleAccountPolicy? verified)
+    {
+        verified = null;
+        if (read?.Policy is not { } p || roster is null || read.ConfirmedAt > now || now - read.ConfirmedAt > MaxAccountReadAge)
+        { return "authority-unavailable"; }
+        // A deserialized record can carry nulls anywhere; each one refuses rather than throwing past the audit.
+        if (p.Account != roster.Account || p.Version <= 0 || p.Policy?.LeadRoles is not { } leads
+            || leads.Any(r => r is null) || p.ChiefRole is null || !Valid(p.Policy)
+            || !p.Policy.LeadRoles.Contains(p.ChiefRole, StringComparer.Ordinal)
+            || p.IssuedAt > read.ConfirmedAt.AddSeconds(PersonCommand.SkewSeconds)) { return "policy"; }
+        // The same signer rules as a person command: a host, a device on probation or held, or one whose sign key
+        // collides with a host key is never person authority.
+        if (p.By is null || p.Sig is null || p.Uv is { AuthenticatorData: null } or { ClientDataJson: null } or { Signature: null }
+            || roster.State.ActiveAdd(p.By) is not { } add
+            || roster.Graph[add].Body.Device is not { IsPerson: true, Sign: { } key } device
+            || roster.OnProbation(add) || roster.Held.Contains(p.By) || roster.SignerKeyCollides(add)
+            || P256.ReadDer(p.Sig) is not { } der || !P256.IsLowS(der.S) || !P256.Verify(key, p.Signed(), p.Sig)
+            || PresenceProof.Check(p.Signed(), device, Presence.RoleCommand, p.Uv) is not null) { return "person-proof"; }
+        if (!fence.Observe(p.Version)) { return "policy-version"; }
+        verified = p;
+        return null;
+    }
+
+    // The effect fence: the adapter calls this after any queue, just before the process starts or the end is signalled,
+    // with the version admission read. A kill or any other person change takes a new version, so a request queued under
+    // the old one refuses rather than outliving the decision it was admitted under.
+    internal static FleetRoleDecision Dispatch(FleetRoleCaller caller, FleetRoleRequest request, long admitted,
+        FleetRoleLaunchPolicy local, bool hostAllowed, Func<FleetRoleAccountRead?> read, RosterVerifier? roster,
+        FleetRoleAccountFence fence, Func<DateTimeOffset> clock, Func<AgentAuditEntry, bool> append)
+    {
+        FleetRoleAccountPolicy? current = null;
+        string? Evaluate()
+        {
+            if (!local.Enabled || !hostAllowed) { return "kill-switch"; }
+            if (!Valid(local)) { return "policy"; }
+            FleetRoleAccountRead? fresh;
+            try { fresh = read(); }
+            catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException
+                or TimeoutException or UnauthorizedAccessException or OperationCanceledException)
+            { return "authority-unavailable"; }
+            // The clock is read after the store answers, so a read confirmed during this call is never "from the future".
+            if (ReadAccount(fresh, roster, fence, clock(), out current) is { } problem) { return problem; }
+            if (!current!.Policy.Enabled) { return "kill-switch"; }
+            if (current.Version != admitted) { return "policy-version"; }
+            if (caller.Subject.Account != current.Account) { return "peer-not-trusted"; }
+            return local.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)
+                && current.Policy.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal) ? null : "caller-role";
+        }
+        var reason = Evaluate();
+        return Record(caller, request, reason, append, "fleet.role.dispatch", current?.Version);
     }
 
     static string? Evaluate(FleetRoleCaller caller, FleetRoleRequest request, FleetRoleLaunchPolicy local,
@@ -154,4 +213,5 @@ internal static class FleetRoleAuthorization
 }
 
 public sealed record FleetRoleAuthorizationAudit(string Action, string CallerRole, string CallerSeat,
-    string TargetRole, string? TargetSession, string? Seat, string? Predecessor);
+    string TargetRole, string? TargetSession, string? Seat, string? Predecessor,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? PolicyVersion = null);

@@ -1,7 +1,49 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Host;
+
+// The account-wide setting the person changes from the app or phone (fleet-launch-by-role.md, "Fleet-wide state").
+// An active rostered person device signs it, so a same-account host key or an agent can never widen or re-enable it.
+// Every change takes a higher Version, so a launch admitted under one version can never dispatch under another.
+public sealed record FleetRoleAccountPolicy(string Account, long Version, string ChiefRole, FleetRoleLaunchPolicy Policy,
+    string By, DateTimeOffset IssuedAt, byte[] Sig, Assertion? Uv = null)
+{
+    public const string Label = "agent-bridge fleet role policy v1";
+
+    // What `By` signs: each field is its own framed part under a label no roster signature uses.
+    public byte[] Signed() => Framing.F(Framing.Label(Label), Framing.Utf8(Account), Text(Version), Framing.Utf8(ChiefRole),
+        [Policy.Enabled ? (byte)1 : (byte)0], Text(Policy.LivePerMachine), Text(Policy.LaunchesPerCallerPerHour),
+        Framing.F([.. Policy.LeadRoles.Select(Framing.Utf8)]), Framing.Utf8(By), Text(IssuedAt.UtcTicks));
+
+    static byte[] Text(long value) => Framing.Utf8(value.ToString(CultureInfo.InvariantCulture));
+}
+
+// One read of the account store: its current record (null when it has none) and this receiver's clock when the store
+// confirmed that record current. The adapter must take ConfirmedAt from the authenticated store reply, never a cache.
+public sealed record FleetRoleAccountRead(FleetRoleAccountPolicy? Policy, DateTimeOffset ConfirmedAt);
+
+// The highest account policy version this receiver has verified. A lower one is a replayed or rolled-back record, never
+// the person's current decision. It lives for the host run; a durable mark belongs to the account store adapter.
+internal sealed class FleetRoleAccountFence
+{
+    readonly Lock gate = new();
+    long highest;
+
+    internal long Highest { get { lock (gate) { return highest; } } }
+
+    internal bool Observe(long version)
+    {
+        lock (gate)
+        {
+            if (version < highest) { return false; }
+            highest = version;
+            return true;
+        }
+    }
+}
 
 // Receiver-local ceiling only. It never substitutes for the account policy or caller authentication.
 public sealed record FleetRoleLaunchPolicy
