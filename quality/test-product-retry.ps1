@@ -434,7 +434,7 @@ try {
     $workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\ci.yml')
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')")) 'both Windows product legs enter the same retry step'
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'")) 'Linux retains the original coverage step'
-    Assert ($workflow.Contains('exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)')) 'the Windows step propagates the final retry exit'
+    Assert ($workflow -match 'product-test-retry --target[^\r\n]+\r?\n\s*exit \$LASTEXITCODE' -and -not $workflow.Contains('. ./quality/product-test-retry.ps1')) 'the native Windows step propagates its retry exit without dot-sourcing the script'
 }
 finally {
     Pop-Location

@@ -6,6 +6,26 @@ using Xunit;
 
 public sealed class SessionsFindCommandTests
 {
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_pending_form_remains_findable_by_id_or_exact_name(bool byName)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var row = Session.Replace("idle", "awaitingAnswer", StringComparison.Ordinal);
+        var snapshot = JsonSerializer.SerializeToElement(new
+        {
+            sessions = new[] { new { node = Node, machine = Device, state = "awaitingAnswer", name = "Builder", machineOnline = true } },
+            machines = new[] { new { machine = Device, state = "online", complete = true } },
+        });
+        var code = await SessionsFindCommands.ExecuteAsync(
+            ["sessions", "find", byName ? "--name" : "--session-id", byName ? "Builder" : Node, "--json"],
+            output, error, "fixture-token", (op, _) => Task.FromResult(op == "fleet.list" ? snapshot
+                : Json(op == "fleet.find" ? "{\"result\":\"found\",\"fleetScope\":\"account\",\"session\":" + row + "}" : "{}")));
+        Assert.Equal(0, code);
+        Assert.Contains("awaitingAnswer", output.ToString());
+        Assert.Equal("", error.ToString());
+    }
+
     static JsonElement Json(string json) => JsonSerializer.Deserialize<JsonElement>(json);
     const string Node = "agent_bridge_1234567890abcdef";
     const string Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

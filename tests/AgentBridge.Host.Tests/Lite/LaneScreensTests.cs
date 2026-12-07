@@ -78,6 +78,24 @@ public sealed class LaneScreensTests
         Assert.Equal((null, null), LaneScreens.Map(session, ["Enter to confirm"]));
     }
 
+    // #5922: a stale Idle snapshot is not readiness while the screen still shows a turn's footer; under a dialog the box is
+    // not found at all, so readiness stays unknown rather than busy.
+    [Theory]
+    [InlineData(AgentKind.Claude, " · esc to interrupt")]
+    [InlineData(AgentKind.Claude, " · ctrl+c to interrupt")]
+    [InlineData(AgentKind.Codex, " · esc to stop")]
+    [InlineData(AgentKind.Codex, " · esc to interrupt")]
+    public void A_stale_idle_claude_or_codex_screen_still_showing_a_turn_is_busy(AgentKind agent, string footer)
+    {
+        var session = new Session { Id = "t", Agent = agent, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() };
+        string[] rows = agent == AgentKind.Claude ? [new('\u2500', 60), "> ", new('\u2500', 60), "  auto mode on" + footer]
+            : ["\u203A ", "", "? for shortcuts" + footer];
+        Assert.Equal((true, true), LaneScreens.Map(session, [.. rows.SkipLast(1), rows[^1][..^footer.Length]]));
+        Assert.Equal((false, true), LaneScreens.Map(session, rows));
+        Assert.Equal((null, null), LaneScreens.Map(session, [.. rows, agent == AgentKind.Claude ? "Esc to cancel" : "Press enter to confirm"]));
+    }
+
     [Fact]
     public void The_screen_is_empty_only_for_the_main_box_without_a_draft_and_idle_only_when_no_turn_runs()
     {
