@@ -1,6 +1,7 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design only.** No code, setting, permission, grant or rollout changes with this note.
+**Status: design with an internal, unwired S2 scheduling foundation.**
+No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
 (owner direction relayed Dec 3, 2026, 18:45 PT) under the umbrella
 [#5292](https://github.com/danswett/agent-bridge/issues/5292). It extends, and does not replace,
@@ -60,6 +61,22 @@ outlive its parent is in the path.
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
 
+**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
+component, not yet connected to any launch route. It grants exclusive disposable
+turns in admission order, reports one-based waiting positions and queue timestamps,
+and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
+Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
+granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
+nothing until its caller clears the hold. It performs no launch, persistence,
+authorization, configuration, restart recovery or receipt publication.
+Production integration remains dependent on C1's protected intent and S3's slot
+revalidation. That adapter must admit and persist before scheduling, aggregate
+trust/discovery/worktree holds from lifecycle events, recheck authority before
+effects, map timeout to `failed queue-timeout`, and release its turn only when the
+existing start operation relinquishes ownership. Existing production busy
+refusals and all route-specific gates remain unchanged by this foundation.
+
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 
 `queued -> starting -> following -> started | waiting-on-person | failed | refused`
@@ -78,6 +95,65 @@ The `LaunchRequestStore` record becomes the queue. One record per principal-scop
 ### 4.2 Native verbs callable from any agent session
 
 All verbs live on `agent-bridge-host`. An agent session calls them with its AP1 credential. Remote machines are reached only through the signed relay path; the CLI never opens a connection to another machine.
+
+**Locating the installed CLI (available today).** The direct executable is
+`agent-bridge-host.exe`; a shell need not have it on `PATH` to call it.
+The [beta guide](../beta-guide.md) and [tester guide](../tester-guide.md) already
+document the standard Windows installation path. The
+[host-hook guidance](../host-hooks.md) likewise uses the executable beside the app
+when it is not on `PATH`. Use those installation instructions, not a second setup
+procedure or a new command wrapper.
+
+For a standard per-user installation, the direct command is:
+
+```text
+%LOCALAPPDATA%\AgentBridgeApp\current\agent-bridge-host.exe
+```
+
+In PowerShell, invoke the full path with the call operator and pass the native
+verb and its arguments directly. For example, replace the session-id placeholder
+with the intended live session id:
+
+```powershell
+& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" sessions find --session-id '<session-id>'
+```
+
+For a custom installation, use its positively identified installation root
+followed by `current\agent-bridge-host.exe`, not the default per-user root.
+For a development or portable build, use the verified published directory that
+contains the direct executable and its dependencies; do not assume it uses
+`AgentBridgeApp\current`. [InstallLayout](../../src/AgentBridge.App.Core/HostManager.cs)
+uses the application's own directory to locate the sibling host executable.
+
+In today's installed layout, the active pathname
+`root\current\agent-bridge-host.exe` stays the same across completed updates.
+This is not the proposed [slot-activation layout](update-coordinator.md).
+Here, `current` is not a version-numbered directory that needs
+another `PATH` entry for each release. The
+[existing update layout](../app-windows.md#updates-velopack-one-version-for-app-and-host)
+owns replacement and recovery. During replacement the executable can be temporarily
+unavailable, and a failed update can leave it unavailable. A stable pathname is
+not a guarantee of availability or proof that an update completed.
+
+Use the known active installation, not an old version, updater staging directory,
+host profile/data folder, recursive search result or another machine's user path.
+If the executable is missing or cannot start, report that failure; do not silently
+switch installations, reinstall, run the updater or modify `PATH` to recover.
+This guidance adds no environment writes, aliases or installer/update hooks, and
+does not change the inherited environment of an already-running shell.
+
+Invoke the direct executable synchronously from the existing agent shell so its
+arguments, stdout/stderr, exit code and caller ancestry are preserved. Do not
+substitute `agent-bridge-hostw.exe`: that is the hidden restart supervisor, not a
+CLI shim with the same stdio and lifecycle contract. Do not detach the command
+through `Start-Process` to work around caller authentication.
+
+Finding the executable does not issue a credential, authorize a management verb
+or bypass a grant, capacity, trust, permission or kill-switch refusal. Preserve
+the native command's result: an accepted/queued or unconfirmed send is not
+permission to resend. This is the documented-stable-path part of
+[the native messaging follow-up](https://github.com/danswett/agent-bridge/issues/5062);
+it does not claim that the proposed verb changes below have shipped.
 
 | Verb | Change |
 |---|---|

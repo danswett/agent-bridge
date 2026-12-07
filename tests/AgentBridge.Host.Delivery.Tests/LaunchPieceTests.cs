@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // The pieces a launch is made of, each against the real thing where it is cheap: the command
@@ -116,6 +117,74 @@ public sealed class LaunchPieceTests : IDisposable
     [WindowsFact]
     [Trait("Category", "Process")]
     public Task A_version_probe_timeout_terminates_an_orphaned_grandchild_holding_its_output() => ProbeDescendant(false, false);
+
+    [Fact]
+    public async Task A_version_probe_whose_parent_exited_still_waits_for_output_until_the_fake_deadline()
+    {
+        var time = new FakeTimeProvider();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(Task.WhenAll(Task.CompletedTask, output.Task, errors.Task), TimeSpan.FromSeconds(10), time);
+        errors.SetResult();
+        time.Advance(TimeSpan.FromSeconds(10) - TimeSpan.FromTicks(1));
+        Assert.False(pending.IsCompleted);
+
+        time.Advance(TimeSpan.FromTicks(1));
+
+        Assert.False(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        output.SetResult();
+    }
+
+    [Fact]
+    public async Task A_version_probe_finishes_once_both_output_pipes_close_without_advancing_the_clock()
+    {
+        var time = new FakeTimeProvider();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(Task.WhenAll(Task.CompletedTask, output.Task, errors.Task), TimeSpan.FromSeconds(10), time);
+        output.SetResult();
+        Assert.False(pending.IsCompleted);
+
+        errors.SetResult();
+
+        Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_version_probe_is_not_reported_as_a_timeout_even_when_its_fake_deadline_also_passes()
+    {
+        var time = new FakeTimeProvider();
+        using var stop = new CancellationTokenSource();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(output.Task, TimeSpan.FromSeconds(10), time, stop.Token);
+
+        stop.Cancel();
+        time.Advance(TimeSpan.FromSeconds(10));
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(stop.Token, failure.CancellationToken);
+        output.SetResult();
+    }
+
+    [WindowsTheory]
+    [InlineData(0), InlineData(1), InlineData(2)]
+    public async Task Directory_aware_probes_use_the_requested_cwd_without_changing_the_host(int mode)
+    {
+        var cwd = Directory.CreateDirectory(Path.Combine(root, "probe cwd")).FullName;
+        var before = Environment.CurrentDirectory;
+        AgentBridge.Host.Core.Usage.ICommandRunner runner = new AgentBridge.Host.Core.Usage.CommandRunner();
+        var program = Echo;
+        if (mode > 0) { runner = new BatchFileRunner(runner); }
+        if (mode == 2)
+        {
+            program = Path.Combine(root, "probe.cmd");
+            File.WriteAllText(program, $"@\"{Echo}\" %*\r\n");
+        }
+        var result = await runner.RunAsync(program, ["--args", "relative.json", "fixture"], cwd, TimeSpan.FromSeconds(30));
+        Assert.Equal((true, false, 0), (result.Ran, result.TimedOut, result.ExitCode));
+        Assert.Equal(["fixture"], Assert.IsType<string[]>(JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(cwd, "relative.json")))));
+        Assert.Equal(before, Environment.CurrentDirectory);
+    }
 
     [WindowsFact]
     [Trait("Category", "Process")]
@@ -240,15 +309,16 @@ public sealed class LaunchPieceTests : IDisposable
         var shim = Out("version.cmd");
         var intermediate = Out("intermediate.cmd");
         var pidFile = Out("probe.pid");
+        var wrapperPid = Out("wrapper.pid");
+        var intermediatePid = Out("intermediate.pid");
         var release = Out("release.txt");
-        File.WriteAllText(intermediate, $"@start \"\" /b \"{Echo}\" --probe-child \"{pidFile}\" {(closeOutput ? "close" : "keep")}\r\n");
-        File.WriteAllText(shim, $"@echo off\r\nstart \"\" /b cmd.exe /d /c \"\"{intermediate}\"\"\r\n:wait\r\nif not exist \"{release}\" goto wait\r\necho fixture 1.2.3\r\n");
-        // In the timeout variant, the probe's own ten-second timeout is what is tested; the bounds
-        // around it only stop a real hang. Fifteen seconds after the descendant started was not enough on loaded Windows
-        // runners (#553): the probe returned more than five seconds after its timeout was due.
-        // The descendant outlives every bound, so it can only have gone if the probe ended it.
+        File.WriteAllText(intermediate, $"@\"{Echo}\" --parent-pid \"{intermediatePid}\"\r\n@start \"\" /b \"{Echo}\" --probe-child \"{pidFile}\" {(closeOutput ? "close" : "keep")}\r\n:wait\r\n@if not exist \"{release}\" goto wait\r\n");
+        File.WriteAllText(shim, $"@echo off\r\n\"{Echo}\" --parent-pid \"{wrapperPid}\"\r\nstart \"\" /b cmd.exe /d /c \"\"{intermediate}\"\"\r\n:wait\r\nif not exist \"{release}\" goto wait\r\necho fixture 1.2.3\r\n");
+        // Arm the probe's deadline on fake time, then expire it only after the descendant starts.
+        // The real bounds only stop a hang; a loaded runner cannot consume the startup budget.
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-        var runner = new VersionCommandRunner();
+        var time = new FakeTimeProvider();
+        var runner = new VersionCommandRunner(time: time);
         // Only the timeout variant is meant to reach the probe's timeout. The others end when
         // released, so a long one keeps a slow start from turning them into timeouts.
         var timedOut = !closeOutput && !cancel;
@@ -256,9 +326,21 @@ public sealed class LaunchPieceTests : IDisposable
         Process? child = null;
         try
         {
-            child = await FixtureChild(pidFile, TimeSpan.FromSeconds(timedOut ? 10 : 30));
+            child = await FixtureChild(pidFile, TimeSpan.FromSeconds(30));
+            _ = child.SafeHandle;
+            using var wrapper = await FixtureChild(wrapperPid, TimeSpan.FromSeconds(30));
+            using var middle = await FixtureChild(intermediatePid, TimeSpan.FromSeconds(30));
+            _ = wrapper.SafeHandle;
+            _ = middle.SafeHandle;
             File.WriteAllText(release, "continue");
-            if (cancel) { stop.CancelAfter(TimeSpan.FromMilliseconds(100)); }
+            await Task.WhenAll(wrapper.WaitForExitAsync(), middle.WaitForExitAsync()).WaitAsync(TimeSpan.FromMinutes(1));
+            if (!closeOutput)
+            {
+                Assert.False(child.HasExited, "The orphan must still hold the output after both wrappers exit.");
+                Assert.False(pending.IsCompleted, "An exited wrapper is not a completed probe while its orphan holds output.");
+            }
+            if (timedOut) { time.Advance(TimeSpan.FromSeconds(10)); }
+            if (cancel) { stop.Cancel(); }
             AgentBridge.Host.Core.Usage.CommandResult? result = null;
             var failure = await Record.ExceptionAsync(async () => result = await pending.WaitAsync(TimeSpan.FromSeconds(60)));
             Assert.True(child.HasExited, "The version probe left its fixture descendant running.");
@@ -376,6 +458,99 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Contains("cmd.exe takes at most 8191", problem);
     }
 
+    [Theory]
+    [InlineData(0, 0, true)]
+    [InlineData(25, 512, true)]
+    [InlineData(101, 512, false)]
+    [InlineData(-1, 0, false)]
+    [InlineData(0, -1, false)]
+    public void Session_caps_are_opt_in_and_invalid_caps_refuse_launching(int cpuPercent, int memoryMiB, bool valid)
+    {
+        var (config, problems) = LaunchConfig.Read(JsonSerializer.SerializeToElement(new { sessionCaps = new { cpuPercent, memoryMiB } }));
+        Assert.Equal(valid, config.Enabled);
+        if (!valid) { Assert.NotEmpty(problems); return; }
+        Assert.Equal(new SessionJobCaps(cpuPercent, memoryMiB), config.SessionCaps);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var limits = SessionJob.LimitsFor(config.SessionCaps);
+        Assert.Equal(0x2000u | (memoryMiB > 0 ? 0x200u : 0u), limits.Basic.Flags);
+        Assert.Equal((nuint)(memoryMiB * 1024L * 1024), limits.JobMemory);
+    }
+
+    [WindowsFact]
+    public void A_handed_off_session_keeps_its_job_until_the_last_descendant_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var counts = new Queue<uint>([2, 1, 1, 0]);
+        var pauses = 0;
+        SessionConsole.WaitForSession(() => counts.Dequeue(), () => pauses++);
+        Assert.Empty(counts);
+        Assert.Equal(3, pauses);
+    }
+
+    [WindowsFact]
+    public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
+    {
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
+            "fixture-pipe", true, out _, new SessionJobCaps())!;
+        Assert.DoesNotContain(AppContext.BaseDirectory, plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void The_console_runtime_is_a_complete_versioned_copy_that_survives_package_replacement()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        var cache = Path.Combine(root, "cache");
+        var manifest = """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"lib/agent.dll":{}},"native":{"runtimes/win-x64/native/hostfxr.dll":{},"createdump.exe":{}}}}}}""";
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll", "hostfxr.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), manifest);
+        var image = SessionConsoleImage.Describe(source, cache);
+        using var held = SessionConsoleImage.Prepare(image);
+        using var again = SessionConsoleImage.Prepare(image);
+        Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
+        File.WriteAllText(Path.Combine(source, "agent.dll"), "updated");
+        var next = SessionConsoleImage.Describe(source, cache);
+        Assert.NotEqual(image.Folder, next.Folder);
+        File.Delete(Path.Combine(source, "hostfxr.dll"));
+        Assert.IsType<FileNotFoundException>(Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(() => SessionConsoleImage.Prepare(next))).InnerException);
+        Assert.False(Directory.Exists(next.Folder));
+        foreach (var file in image.Files) { File.Delete(Path.Combine(source, file)); }
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+        Assert.Equal(manifest, File.ReadAllText(Path.Combine(image.Folder, "agent-bridge-host.deps.json")));
+        Assert.Equal("hostfxr.dll", File.ReadAllText(Path.Combine(image.Folder, "hostfxr.dll")));
+    }
+
+    [WindowsFact]
+    public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
+    {
+        var cache = Directory.CreateDirectory(Path.Combine(root, "pruning")).FullName;
+        var current = new SessionConsoleImage.Snapshot(root, Path.Combine(cache, new string('B', 64)), []);
+        var old = Directory.CreateDirectory(Path.Combine(cache, new string('A', 64))).FullName;
+        var exe = Path.Combine(old, "agent-bridge-host.exe");
+        File.WriteAllText(exe, "fixture");
+        using (var starting = File.Open(old + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete))
+        { SessionConsoleImage.Prune(current); Assert.True(Directory.Exists(old)); }
+        using (var live = File.OpenRead(exe))
+        {
+            SessionConsoleImage.Prune(current);
+            Assert.True(Directory.Exists(old));
+        }
+        File.WriteAllText(Path.Combine(old, "busy.dll"), "fixture");
+        using (var busy = File.OpenRead(Path.Combine(old, "busy.dll")))
+        { SessionConsoleImage.Prune(current); Assert.True(!Directory.Exists(old) || File.Exists(exe)); }
+        var abandoned = Directory.CreateDirectory(old + "." + Guid.NewGuid().ToString("N")).FullName;
+        File.WriteAllText(Path.Combine(abandoned, ".copying"), "");
+        Directory.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));
+        var unrelated = Directory.CreateDirectory(Path.Combine(cache, "unrelated")).FullName;
+        var sameVersion = Directory.CreateDirectory(current.Folder + "." + Guid.NewGuid().ToString("N")).FullName;
+        Directory.SetLastWriteTimeUtc(sameVersion, DateTime.UtcNow.AddHours(-2));
+        using var prepared = SessionConsoleImage.Prepare(current);
+        Assert.False(Directory.Exists(sameVersion));
+        Assert.False(Directory.Exists(old));
+        Assert.False(Directory.Exists(abandoned));
+        Assert.True(Directory.Exists(unrelated));
+    }
+
     [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -383,7 +558,8 @@ public sealed class LaunchPieceTests : IDisposable
     public async Task The_console_bootstrap_authenticates_transfers_and_publishes_before_running_or_fails_closed(bool fail)
     {
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
+        var caps = new SessionJobCaps(25, 512);
+        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _, caps)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);
         var published = false;
         using var creation = new SemaphoreSlim(1, 1);
@@ -394,6 +570,7 @@ public sealed class LaunchPieceTests : IDisposable
             {
                 Assert.False(creation.Wait(0));
                 Assert.Equal((plan.Application, plan.CommandLine, true), (client.Application, client.CommandLine, client.Hidden));
+                Assert.Equal(caps, client.Caps);
                 if (fail) { throw new System.ComponentModel.Win32Exception(2); }
                 return identity;
             }, () => Assert.True(published), connect: (address, options) =>

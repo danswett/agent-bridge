@@ -16,6 +16,19 @@ namespace AgentBridge.Transport.Tests;
 public sealed class RegistryCapTests
 {
     [Theory]
+    [InlineData("{}", 16384)]
+    [InlineData("""{"registry":null}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":"65536","maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536,"maxFrameBytes":16384}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":-1,"maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":2147483648,"maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536,"maxFrameBytes":131072}}""", 65536)]
+    [InlineData("""{"registry":{"maxRecordBytes":2147483647,"maxFrameBytes":2147483647}}""", 98304)]
+    public void Missing_malformed_or_oversize_advertisements_never_expand_local_ceilings(string ready, int budget) =>
+        Assert.Equal(budget, RegistryStreamProtocol.RecordBudget(JsonSerializer.Deserialize<JsonElement>(ready)));
+
+    [Theory]
     [InlineData(true, "registry", 131072, true)]
     [InlineData(true, "registry-changed", 131072, true)]
     [InlineData(false, "registry", 131072, true)]

@@ -84,10 +84,13 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(person, Session);
         store.Bound(person, Session, Process with { Id = 701 });
         Assert.False(Open().WasFleetLaunched(Session));
+        Assert.True(Open().HasFleetLaunchProvenance(Session));
         store.Preparing(Guid.NewGuid(), "");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
         File.WriteAllText(Path, "{ not json");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
     }
 
     [Fact]
@@ -108,6 +111,27 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(bare, second);
         store.Bound(bare, second, Process);
         Assert.Null(Open().RoleOf(second));
+    }
+
+    [Theory]
+    [InlineData("fleet", null, null)]
+    [InlineData(null, "quality-lead", null)]
+    [InlineData(null, null, "one-shot")]
+    [InlineData(null, null, null)]
+    public void Any_retained_fleet_marker_survives_an_ordinary_resume_for_route_refusal(string? grant, string? role, string? sessionRole)
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, grant, role, sessionRole: sessionRole);
+        store.Bound(first, Session, Process);
+        var resumed = Guid.NewGuid();
+        store.Preparing(resumed, Session);
+        store.Bound(resumed, Session, Process with { Id = 701 });
+
+        var reopened = Open();
+        Assert.False(reopened.WasFleetLaunched(Session));
+        Assert.Equal(grant is not null || role is not null || sessionRole is not null, reopened.HasFleetLaunchProvenance(Session));
+        Assert.False(reopened.HasFleetLaunchProvenance(Guid.NewGuid().ToString()));
     }
 
     [Fact]
@@ -205,5 +229,20 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
         store.Preparing(Guid.NewGuid(), Session, depth: 1);
         Assert.False(Open().AgentOriginKept(Session));
+    }
+
+    [Fact]
+    public void Rebinding_preserves_person_launch_scope_and_recovery_hold_for_non_fleet_agent_origin()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
     }
 }

@@ -24,7 +24,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         { SourceRequest = Source.ToUpperInvariant(), Principal = "caller" }));
         var ledger = Open();
         Assert.True(ledger.Publish(new(Source, outcome, outcome == "started" ? Session : null, null, false, At.AddMinutes(1))
-        { Principal = "caller" }));
+        { Principal = "caller", Profile = "fleet-base", McpProfiles = ["fleet-base", "fleet-kusto", "fleet-ado"] }));
 
         var row = Assert.Single(Open().Read());
         Assert.Equal(Request, row.Request);
@@ -32,6 +32,8 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal(outcome, row.Outcome);
         Assert.Equal(outcome == "started" ? Session : null, row.Session);
         Assert.Equal("allowAll", row.Permissions);
+        Assert.Equal("fleet-base", row.Profile);
+        Assert.Equal(["fleet-base", "fleet-kusto", "fleet-ado"], row.McpProfiles);
         Assert.Empty(logs);
     }
 
@@ -39,7 +41,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
     public void Request_casing_does_not_duplicate_or_regress_a_terminal_outcome()
     {
         var ledger = Open();
-        Assert.True(ledger.Publish(new(Request.ToUpperInvariant(), "started", Session, "ask", false, At)));
+        Assert.True(ledger.Publish(new(Request.ToUpperInvariant(), "started", Session, "ask", false, At) { Profile = "fleet-base", McpProfiles = ["fleet-base", "fleet-ado"] }));
         Assert.True(ledger.Publish(new(Request, "unconfirmed", null, null, false, At.AddSeconds(1))));
 
         var row = Assert.Single(Open().Read());
@@ -47,6 +49,8 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal("started", row.Outcome);
         Assert.Equal(Session, row.Session);
         Assert.Equal("ask", row.Permissions);
+        Assert.Equal("fleet-base", row.Profile);
+        Assert.Equal(["fleet-base", "fleet-ado"], row.McpProfiles);
     }
 
     [Fact]
@@ -73,7 +77,7 @@ public sealed class LaunchStatusLedgerTests : IDisposable
     public void Legacy_split_alias_inherits_terminal_source_in_either_order(string outcome, bool aliasFirst)
     {
         var source = new LaunchStatus(Source, outcome, outcome == "started" ? Session : null, "ask", false, At.AddMinutes(1))
-        { Principal = "caller" };
+        { Principal = "caller", Profile = "fleet-base" };
         var alias = new LaunchStatus(Request, "unconfirmed", null, "ask", false, At)
         { SourceRequest = Source.ToUpperInvariant(), Principal = "caller" };
         Directory.CreateDirectory(folder);

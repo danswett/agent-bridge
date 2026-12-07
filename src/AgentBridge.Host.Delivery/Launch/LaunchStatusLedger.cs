@@ -9,6 +9,8 @@ public sealed record LaunchStatus(string Request, string Outcome,
 {
     public string? SourceRequest { get; init; }
     public string? Principal { get; init; }
+    public string? Profile { get; init; }
+    public IReadOnlyList<string>? McpProfiles { get; init; }
 }
 public sealed class LaunchStatusLedger
 {
@@ -42,7 +44,7 @@ public sealed class LaunchStatusLedger
                 return r with
                 {
                     Outcome = terminal.Outcome, Session = terminal.Session,
-                    Permissions = terminal.Permissions ?? r.Permissions, Time = terminal.Time
+                    Permissions = terminal.Permissions ?? r.Permissions, Profile = terminal.Profile ?? r.Profile, McpProfiles = terminal.McpProfiles ?? r.McpProfiles, Time = terminal.Time
                 };
             }).ToList();
         }
@@ -55,6 +57,8 @@ public sealed class LaunchStatusLedger
         && r.Permissions is (null or LaunchProtocol.Ask or LaunchProtocol.AllowAll) && r.Time != default
         && (r.SourceRequest is null || Guid.TryParseExact(r.SourceRequest, "D", out _))
         && (r.Principal is null || r.Principal is { Length: > 0 and <= 256 })
+        && (r.Profile is null || System.Text.Encoding.UTF8.GetByteCount(r.Profile) <= LaunchProtocol.MaxName && !r.Profile.Any(char.IsControl))
+        && (r.McpProfiles is null || r.McpProfiles.Count > 0 && r.McpProfiles[0] == "fleet-base" && LaunchProtocol.CheckMcpProfiles(r.McpProfiles.Skip(1).ToArray()) is null)
         && (r.Session is null || (wire ? r.Session.Length == 16 && r.Session.All(char.IsAsciiHexDigitLower) : Guid.TryParseExact(r.Session, "D", out _)))
         && (!r.Registered || r.Session is not null)
         && (r.Outcome != "started" || r.Session is not null);
@@ -78,9 +82,9 @@ public sealed class LaunchStatusLedger
             var prior = retained.FirstOrDefault(r => r.Principal == status.Principal
                 && (r.Request == status.Request || r.SourceRequest == status.Request || r.Request == status.SourceRequest));
             if (status.SourceRequest is null && prior?.SourceRequest is not null) { status = status with { Request = prior.Request, SourceRequest = prior.SourceRequest }; }
-            status = status with { Session = status.Session ?? prior?.Session, Permissions = status.Permissions ?? prior?.Permissions };
+            status = status with { Session = status.Session ?? prior?.Session, Permissions = status.Permissions ?? prior?.Permissions, Profile = status.Profile ?? prior?.Profile, McpProfiles = status.McpProfiles ?? prior?.McpProfiles };
             if (prior?.Outcome is ("started" or "failed") && status.Outcome is ("starting" or "unconfirmed"))
-            { status = status with { Outcome = prior.Outcome, Session = prior.Session, Permissions = prior.Permissions }; }
+            { status = status with { Outcome = prior.Outcome, Session = prior.Session, Permissions = prior.Permissions, Profile = prior.Profile, McpProfiles = prior.McpProfiles }; }
             var next = retained.Where(r => r.Principal != status.Principal || r.Request != status.Request && r.Request != status.SourceRequest)
                 .Append(status with { Registered = false }).OrderByDescending(r => r.Time).ToList();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(next, ProtocolJson.Options);
