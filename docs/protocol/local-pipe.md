@@ -7,6 +7,25 @@ connection reaches. Implemented by `AgentBridge.Local` (server and client) and
 `AgentBridge.Host` (`LocalApi`, `HostControl`). Why it looks like this:
 [app-windows.md](../app-windows.md#local-api-a-named-pipe-owned-by-the-host).
 
+## Command-line doors
+
+`agent-bridge-host sessions [--cursor <next>]`, `get <id>`, `watch [--json]`,
+`usage`, `history <id> [--before <cursor>] [--limit <1..50>]` and
+`reply <id> <request-uuid> "<text>"` take `--profile <name>` (default `default`).
+They say `hello`, then use `sessions.list`, `session.get`, `sessions.subscribe`,
+`usage.get`, `session.history` and `session.reply` on that profile's pipe.
+Reads print the host's JSON (`--compact` for one line); list/history return one page.
+Watch keeps its event-per-line output and exits nonzero on disconnect or an event gap.
+Reply returns 0 only for `delivered`, 4 for refused/stale/busy, and 3 for unconfirmed;
+retain the request UUID when checking an uncertain reply, never retry with a new UUID.
+The host still enforces caller permissions; agent sessions cannot reply or read history.
+
+Only when no host is listening do sessions/get/watch/usage retain their offline readers.
+Agent-home overrides apply only there; a running host owns its roots and usage refresh.
+Explicit `--read-root` remains an isolated offline sessions/get read; other verbs refuse
+it. History, reply, and cursor continuation require the host. A refusal or a
+connection lost after connecting never falls back to local transcript reads.
+
 ## Endpoint
 
 One per host profile.
