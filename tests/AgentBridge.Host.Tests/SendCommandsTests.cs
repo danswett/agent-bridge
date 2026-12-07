@@ -132,11 +132,56 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain("do not resend", error.ToString());
     }
 
+    // #5658 regression (SRE Q3 on 0.1.10816): the fleet addresses sessions by the short ids fleet.find accepts, so
+    // --expects-reply with one must resolve the addressee's full id from the found row, not refuse as invalidArgument.
     [Theory]
-    [InlineData(1, "send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "hi")]
+    [InlineData("0123456789abcdef")]
+    [InlineData("agent_bridge_0123456789abcdef")]
+    [InlineData(FullId)]
+    public async Task Expects_reply_with_any_fleet_session_id_sends_the_found_full_session_id(string id)
+    {
+        var correlation = Guid.NewGuid();
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(["send", "--session-id", id, "--expects-reply", "--text", "x"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(id, json.GetProperty("sessionId").GetString());
+                return Task.FromResult(Found(sessionId: FullId));
+            }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.True(json.GetProperty("expectsReply").GetBoolean());
+                Assert.Equal(FullId, json.GetProperty("sessionId").GetString());
+                Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options));
+        }));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", "fleet.find", LiteAgentSend.Op }, calls);
+        Assert.Equal(("delivered", correlation.ToString("D")), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("correlation").GetString()));
+    }
+
+    [Fact]
+    public async Task Expects_reply_with_a_short_id_refuses_before_sending_when_the_row_publishes_no_full_session_id()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(["send", "--session-id", "0123456789abcdef", "--expects-reply", "--text", "x"], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return Task.FromResult(Found());
+        }));
+        Assert.Equal(("refused", "badSessionId"), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("code").GetString()));
+    }
+
+    [Theory]
     [InlineData(1, "send", "--session-id", FullId, "--expects-reply", "--expects-reply", "--text", "hi")]
     [InlineData(2, "send", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--expects-reply", "--text", "hi")]
-    public async Task Expects_reply_without_one_full_session_id_refuses_before_sending(int exit, params string[] args)
+    public async Task Expects_reply_without_one_session_id_refuses_before_sending(int exit, params string[] args)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
