@@ -103,7 +103,7 @@ static class TrxSanitizeCommand
             // A denied compound such as Cinder.Check passes each part alone, so check the joined name too.
             var testName = Private(className + "." + methodName);
             ids.Add(old, (id, testName));
-            var definition = Add(definitions, "UnitTest", ("name", testName), ("storage", library.ToLowerInvariant()), ("id", id));
+            var definition = Add(definitions, "UnitTest", ("name", testName), ("storage", Private(library.ToLowerInvariant())), ("id", id));
             Add(definition, "TestMethod", ("codeBase", library), ("className", className), ("name", methodName));
         }
         foreach (XmlElement result in run.SelectNodes("t:Results/t:UnitTestResult", names)!)
@@ -156,7 +156,9 @@ static class TrxSanitizeCommand
     }
     static string Time(XmlElement node, string attribute)
     {
-        Require(DateTimeOffset.TryParse(node.GetAttribute(attribute), CultureInfo.InvariantCulture, DateTimeStyles.None, out var time), "time");
+        var value = node.GetAttribute(attribute);
+        Require(Regex.IsMatch(value, @"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z"), "time");
+        Require(DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var time), "time");
         return time.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
     }
 }

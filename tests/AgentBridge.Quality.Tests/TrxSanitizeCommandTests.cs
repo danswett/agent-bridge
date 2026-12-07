@@ -117,6 +117,11 @@ public sealed class TrxSanitizeCommandTests : IDisposable
     [InlineData("duration=\"00:00:01.25\"", "duration=\"secret\"", "duration")]
     [InlineData("duration=\"00:00:01.25\"", "duration=\"-00:00:01\"", "duration")]
     [InlineData("2026-01-02T03:04:05+01:00", "secret", "time")]
+    [InlineData("2026-01-02T03:04:05+01:00", "2026-01-02T03:04:05", "time")]
+    [InlineData("2026-01-02T03:04:05+01:00", "03:04:05", "time")]
+    [InlineData("2026-01-02T03:04:05+01:00", "03:04:05Z", "time")]
+    [InlineData("2026-01-02T03:04:05+01:00", "2026-01-02", "time")]
+    [InlineData("2026-01-02T03:04:05+01:00", "2026-01-02Z", "time")]
     [InlineData("total=\"1\"", "total=\"-1\"", "counter")]
     [InlineData("total=\"1\"", "total=\"2147483648\"", "counter")]
     [InlineData("total=\"1\"", "total=\"secret\"", "counter")]
@@ -157,17 +162,20 @@ public sealed class TrxSanitizeCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("Cinder")]
-    [InlineData("C\u0131nder")]
-    public void Private_names_match_case_insensitively_under_a_turkish_culture(string name)
+    [InlineData("Cinder", false)]
+    [InlineData("C\u0131nder", false)]
+    [InlineData("cinder", true)]
+    public void Private_names_match_case_insensitively_under_a_turkish_culture(string name, bool assembly)
     {
         var culture = CultureInfo.CurrentCulture;
         CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
         try
         {
-            var fixture = Fixture.Replace("Tests.Outer+Inner`1", name.ToUpper(CultureInfo.CurrentCulture), StringComparison.Ordinal).Replace("\"Check\"", "\"CHECK\"", StringComparison.Ordinal);
+            var fixture = assembly
+                ? Fixture.Replace("Tests.dll", "CINDER.dll", StringComparison.Ordinal)
+                : Fixture.Replace("Tests.Outer+Inner`1", name.ToUpper(CultureInfo.CurrentCulture), StringComparison.Ordinal).Replace("\"Check\"", "\"CHECK\"", StringComparison.Ordinal);
             Assert.Equal((1, $"trx-sanitize: file 1 code=private{Environment.NewLine}"),
-                Run("--input", Input(fixture), "--out", Out, "--private-name", name + ".Check"));
+                Run("--input", Input(fixture), "--out", Out, "--private-name", assembly ? name : name + ".Check"));
             Assert.False(File.Exists(Out));
         }
         finally { CultureInfo.CurrentCulture = culture; }
