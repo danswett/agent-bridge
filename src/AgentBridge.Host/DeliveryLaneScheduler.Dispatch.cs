@@ -179,7 +179,10 @@ internal sealed partial class DeliveryLaneScheduler
             };
             var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
-            var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
+            // Audit item 3: a typed-unconfirmed send says since when, beside the transport's own reason.
+            var latest = demoted.Length > 0 && record.State == "demoted" ? null :
+                state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
+                    ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
@@ -352,23 +355,27 @@ internal sealed partial class DeliveryLaneScheduler
                     return fits; } } }, cancellation);
             if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
+            // Audit item 3: keys may have gone and the agent did not take the send, so the host's own text may sit in the box.
+            var typedUnconfirmed = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
             lock (sync)
             {
                 foreach (var member in handedOff)
                 {
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                    if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
+                    if (journal.Write(session, member.Header, member.Item.Body, state,
+                            reason: !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
-            if (result.ResumeHandoff is { } resume && !journal.Uncertain)
+            if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp()) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
                     var since = time.GetUtcNow();
+                    // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
                     parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
-                        new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
                 }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;

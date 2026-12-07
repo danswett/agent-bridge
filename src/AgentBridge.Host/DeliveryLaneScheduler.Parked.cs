@@ -5,6 +5,18 @@ internal sealed partial class DeliveryLaneScheduler
     sealed record Parked(Func<Task<string?>> Resume, string[] Headers, QueueDeferral Deferral);
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
+    const string TypedUnconfirmed = "typed-unconfirmed";
+    // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
+    // park. Get answers only snapshots at most MaxAge old, so once more than MaxAge has passed since the park any answer was
+    // read after it (Program wires the scheduler and LaneScreens to the same clock). It never types.
+    Func<Task<string?>> Settled(string session, long at) => () =>
+    {
+        lock (sync)
+        {
+            return Task.FromResult<string?>(time.GetElapsedTime(at) > Lite.LaneScreens.MaxAge && screen(session) is { Empty: true }
+                ? null : TypedUnconfirmed);
+        }
+    };
     async Task<LaneResult> ResumeParkedAsync(string session)
     {
         using var admission = gate.TryEnterDelivery();
@@ -19,7 +31,13 @@ internal sealed partial class DeliveryLaneScheduler
             var reason = TargetFailure?.Invoke(session) is not null ? null : await entry.Resume();
             lock (sync)
             {
-                if (reason is not null) { parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = reason } }; return LaneResult.Waiting; }
+                // The fleet wire admits only LaneErrors' closed reasons; any other keeps the park's own.
+                if (reason is not null)
+                {
+                    var wire = reason is "composer-unverified" or "foreign-draft" ? reason : entry.Deferral.LaneError;
+                    parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = wire } };
+                    return LaneResult.Waiting;
+                }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral) }; }
                 foreach (var id in entry.Headers) { fences.Remove((session, id)); }
                 parked.Remove(session); return LaneResult.HandedOff;
