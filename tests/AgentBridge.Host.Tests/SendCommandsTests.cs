@@ -703,4 +703,75 @@ public sealed class SendCommandsTests
         Assert.Equal(stage == LiteAgentSend.Op ? 1 : 0, calls.Count(op => op == LiteAgentSend.Op));
         Assert.Equal(stage == LiteAgentSend.Op ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
+
+    // #5412: a busy refusal typed nothing, so send retries it at most three times, 30, 90 and 180 s apart, keeping the first send time.
+    static async Task<(int Exit, List<JsonElement> Sends, List<TimeSpan> Delays, JsonElement Reply, string Error)> Busy(
+        params (string Outcome, string? Code)[] replies)
+    {
+        var sends = new List<JsonElement>();
+        var delays = new List<TimeSpan>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op != LiteAgentSend.Op) { return Task.FromResult(Found()); }
+            sends.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+            var (outcome, code) = replies[sends.Count - 1];
+            if (outcome == "lost") { throw new IOException("private transport detail"); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, code, $"00000000-0000-0000-0000-00000000000{sends.Count}"), ProtocolJson.Options));
+        }, busyRetryDelay: delay => { delays.Add(delay); return Task.CompletedTask; });
+        return (exit, sends, delays, SingleReply(output), error.ToString());
+    }
+
+    [Theory]
+    [InlineData(1, "delivered", null, 0)]
+    [InlineData(2, "queued", null, 6)]
+    [InlineData(3, "refused", "rate", 1)]
+    [InlineData(2, "lost", null, 2)]
+    public async Task Busy_refusals_retry_with_the_first_send_time_until_another_outcome(int busy, string outcome, string? code, int exit)
+    {
+        var replies = Enumerable.Repeat(("refused", (string?)"busy"), busy).Append((outcome, code)).ToArray();
+        var before = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var run = await Busy(replies);
+        Assert.Equal(exit, run.Exit);
+        Assert.Equal(busy + 1, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90, 180 }.Take(busy).Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.False(run.Sends[0].TryGetProperty("sentAt", out _));
+        var first = run.Sends[1].GetProperty("sentAt").GetInt64();
+        Assert.InRange(first, before, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Assert.All(run.Sends.Skip(1), s => Assert.Equal(first, s.GetProperty("sentAt").GetInt64()));
+        Assert.All(run.Sends, s => Assert.Equal("hello", s.GetProperty("text").GetString()));
+        Assert.Equal(outcome == "lost" ? "unconfirmed" : outcome, run.Reply.GetProperty("outcome").GetString());
+        Assert.DoesNotContain("private transport detail", run.Error);
+    }
+
+    [Fact]
+    public async Task Four_busy_refusals_end_as_busyExhausted_exit_8()
+    {
+        var run = await Busy(Enumerable.Repeat(("refused", (string?)"busy"), 4).ToArray());
+        Assert.Equal(8, run.Exit);
+        Assert.Equal(4, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
+        Assert.Equal("00000000-0000-0000-0000-000000000004", run.Reply.GetProperty("request").GetString());
+        Assert.Contains("busyExhausted", run.Error);
+    }
+
+    [Theory]
+    [InlineData("refused", "senderRate", 1)]
+    [InlineData("refused", "rate", 1)]
+    [InlineData("refused", "Busy", 1)]
+    [InlineData("refused", "notReplyTarget", 1)]
+    [InlineData("undeliverable", "busy", 1)]
+    [InlineData("pending", "busy", 6)]
+    [InlineData("queued", null, 6)]
+    [InlineData("unconfirmed", "busy", 2)]
+    public async Task Other_outcomes_are_never_retried(string outcome, string? code, int exit)
+    {
+        var run = await Busy((outcome, code));
+        Assert.Equal(exit, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
+    }
 }

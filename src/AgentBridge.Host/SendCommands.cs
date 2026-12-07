@@ -14,14 +14,17 @@ public static class SendCommands
 {
     public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
 
+    static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
+
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
-        Func<TimeSpan, Task>? lookupRetryDelay = null)
+        Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null)
     {
         var sent = false;
+        var busyExhausted = false;
         var byId = args.Contains("--session-id");
         try
         {
@@ -74,7 +77,7 @@ public static class SendCommands
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
             var reply = await SendAsync();
-            var exit = reply.Outcome switch
+            var exit = busyExhausted ? 8 : reply.Outcome switch
             {
                 "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
@@ -105,11 +108,27 @@ public static class SendCommands
                     session = match.Node;
                 }
                 sent = true;
-                var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
-                    ?? throw new JsonException();
-                if ((response.Outcome != "off" || response.Request != "") &&
-                    (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
-                return response;
+                // #5412: a busy refusal reached a receiver that took nothing, so retry it, and only it, at most
+                // three times; retries carry the first send time. Any other outcome or code is final.
+                var firstSent = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                for (var attempt = 0; ; attempt++)
+                {
+                    var sentAt = attempt == 0 ? (long?)null : firstSent;
+                    var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason, sentAt })).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                        ?? throw new JsonException();
+                    if ((response.Outcome != "off" || response.Request != "") &&
+                        (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy }) { return response; }
+                    if (attempt == BusyRetryDelays.Length)
+                    {
+                        error.WriteLine($"send: refused; busyExhausted: the receiver was busy {attempt + 1} times");
+                        busyExhausted = true;
+                        return response with { Code = "busyExhausted" };
+                    }
+                    var delay = BusyRetryDelays[attempt];
+                    error.WriteLine($"send: receiver busy; retrying in {delay.TotalSeconds:0} s");
+                    await (busyRetryDelay is null ? Task.Delay(delay) : busyRetryDelay(delay));
+                }
 
                 async Task<JsonElement> FindAsync()
                 {
