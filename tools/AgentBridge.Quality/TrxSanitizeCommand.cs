@@ -70,7 +70,7 @@ static class TrxSanitizeCommand
             .Append(@"(?<![\p{L}\p{Nd}])vm[0-9]+(?![\p{L}\p{Nd}])").ToArray();
         string Private(string value)
         {
-            Require(!privatePatterns.Any(p => Regex.IsMatch(value, p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)), "private");
+            Require(!privatePatterns.Any(p => Regex.IsMatch(value, p, RegexOptions.IgnoreCase)), "private");
             return value;
         }
         string Name(string value, string pattern)

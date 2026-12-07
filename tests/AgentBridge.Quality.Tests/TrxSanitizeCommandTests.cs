@@ -156,15 +156,19 @@ public sealed class TrxSanitizeCommandTests : IDisposable
         Assert.False(File.Exists(Out));
     }
 
-    [Fact]
-    public void Private_names_match_case_insensitively_under_a_turkish_culture()
+    [Theory]
+    [InlineData("Cinder")]
+    [InlineData("C\u0131nder")]
+    public void Private_names_match_case_insensitively_under_a_turkish_culture(string name)
     {
         var culture = CultureInfo.CurrentCulture;
         CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
         try
         {
-            var fixture = Fixture.Replace("Tests.Outer+Inner`1", "CINDER", StringComparison.Ordinal).Replace("\"Check\"", "\"CHECK\"", StringComparison.Ordinal);
-            Assert.Equal(1, Run("--input", Input(fixture), "--out", Out, "--private-name", "Cinder.Check").Code);
+            var fixture = Fixture.Replace("Tests.Outer+Inner`1", name.ToUpper(CultureInfo.CurrentCulture), StringComparison.Ordinal).Replace("\"Check\"", "\"CHECK\"", StringComparison.Ordinal);
+            Assert.Equal((1, $"trx-sanitize: file 1 code=private{Environment.NewLine}"),
+                Run("--input", Input(fixture), "--out", Out, "--private-name", name + ".Check"));
+            Assert.False(File.Exists(Out));
         }
         finally { CultureInfo.CurrentCulture = culture; }
     }
