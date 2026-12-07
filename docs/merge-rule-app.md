@@ -44,6 +44,15 @@ Admission retains the active plus newest waiting run per key, never cancelling p
 State lives on GitHub, not a runner. Sub-minute recovery is a target, not a hosted latency guarantee.
 `FLEET_MERGERULE=off` keeps the legacy full-sweep path; verdict gates and fresh pre-success probes remain.
 
+Generation and sweep checkpoints count every status in their context, including other posters,
+across the paginated SHA history. At 999 statuses they reserve the last of GitHub's 1,000 slots
+for pending invalidation and stop recording completion. An authorized pending checkpoint is
+then permanent: changed generations still drain and probe, without consuming more slots or
+coalescing on a retired generation. This trades the optimization for bounded storage without
+new permissions. A SHA already exhausted with no authorized pending checkpoint fails visibly;
+generation invalidation failure withholds new successes, including `fixes-main`, but not revocations.
+A new main SHA starts a fresh budget. No runner-local state or permission expansion is required.
+
 ## Owner's steps (about 10 minutes, all in the browser)
 
 Create the App:
