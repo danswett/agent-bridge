@@ -1017,10 +1017,12 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             case "late-revoked": console.Attached = () => current = false; break;
             case "late-recorded": console.Attached = () => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
             case "late-uncertain": console.Attached = () => gate.MarkWorkerUncertain(null); break;
+            case "own": console.OnInject = _ => Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(words) : CodexPrompt(words)); break;
         }
         var reason = await result.ResumeHandoff!();
         var own = mode is "own" or "nbsp";
-        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : "composer-unverified", reason);
+        // #4791 item 4: an own Enter the agent records ("own") delivers; one it does not ("nbsp") keeps the lane parked.
+        Assert.Equal(mode == "empty" ? null : mode == "foreign" ? "foreign-draft" : mode == "own" ? ReplyResult.ResumeDelivered : "composer-unverified", reason);
         Assert.Equal(own ? 2 : 1, Enters());
         Assert.Equal(own ? 1 : 0, logged.Count(line => line.Contains("lane recovered", StringComparison.Ordinal)));
         if (own) { Assert.Equal(0, console.Plans[^1].Plan.Sends.Single().EnterDelayMs); }
