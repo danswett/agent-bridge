@@ -160,7 +160,7 @@ public sealed partial class MainViewModel
     {
         if (!needsYouFilter) { return true; }
         var key = KeyOf(c);
-        if (c.Session.Question is not null) { filterShown.Add(key); }
+        if (c.Session.Question is not null && owner.TryGetValue(c, out var m) && m.Current) { filterShown.Add(key); }
         return filterShown.Contains(key);
     }
 

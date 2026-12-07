@@ -451,6 +451,9 @@ public sealed class FleetTests : IAsyncLifetime
             Assert.Empty(main.TrailingGroupHeaders);
             return true;
         });
+        Return();
+        await Wait.UntilAsync(() => Remote().Current && TestUi.Read(() => main.Sessions.Any(c => c.Id == "there")), "the returned machine's confirmed question passing the filter");
+        Assert.Equal(["there"], TestUi.Read(() => main.Sessions.Select(c => c.Id).ToArray()));
     }
 
     [Fact]
