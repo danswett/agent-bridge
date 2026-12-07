@@ -58,7 +58,7 @@ public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
             var credentials = new AgentCredentials(f.Root, "machine");
             var channel = new Chan();
             var started = DateTimeOffset.UtcNow;
-            var token = credentials.Mint("parent", "launch", 100, started, AgentProtocol.ScopeReadReplyLaunch);
+            var token = credentials.Mint("parent", "launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
             credentials.Accept(channel, credentials.Check(token,
                 new AgentBridge.Local.ProcessAncestry([new AgentBridge.Local.PeerProcess(100, started, "agent.exe")], true)).Accepted!);
             var service = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
