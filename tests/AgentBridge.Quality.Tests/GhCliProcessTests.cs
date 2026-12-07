@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using Fake = AgentBridge.FakeGit.FakeGit;
@@ -18,7 +19,7 @@ public sealed class GhCliProcessTests
     public void Rest_headers_times_out_and_terminates_the_blocking_gh_process()
     {
         using var shim = new GhProcessFixture(block: true);
-        var timeout = TimeSpan.FromSeconds(3);
+        var timeout = TimeSpan.FromSeconds(5);
         var elapsed = Stopwatch.StartNew();
 
         var error = Record.Exception(() => new GhCli().RestHeaders(ApiPath, null, timeout));
@@ -26,6 +27,7 @@ public sealed class GhCliProcessTests
         elapsed.Stop();
         Assert.IsType<TimeoutException>(error);
         Assert.InRange(elapsed.Elapsed, timeout - TimeSpan.FromMilliseconds(100), timeout + TimeSpan.FromSeconds(5));
+        Assert.True(File.Exists(shim.ChildFile), "The shim did not finish starting before the timeout; termination is unverified.");
         using var child = shim.FindChild();
         Assert.True(child is null || child.WaitForExit(5000), "The timed-out gh child is still running.");
         Assert.False(File.Exists(shim.Completed), "The blocking shim completed instead of being terminated.");
@@ -51,6 +53,8 @@ public sealed class GhCliProcessTests
         readonly string currentDirectory = Environment.CurrentDirectory;
         readonly Dictionary<string, string?> environment = [];
         public string Completed => Path.Combine(folder, "completed");
+        public string ChildFile => Path.Combine(folder, "child");
+        string Executable => Path.Combine(folder, OperatingSystem.IsWindows() ? "gh.exe" : "gh");
 
         public GhProcessFixture(bool block)
         {
@@ -60,10 +64,9 @@ public sealed class GhCliProcessTests
                 var executable = OperatingSystem.IsWindows() ? ".exe" : "";
                 foreach (var suffix in new[] { ".dll", ".deps.json", ".runtimeconfig.json" })
                     File.Copy(Path.Combine(source, "AgentBridge.FakeGit" + suffix), Path.Combine(folder, "AgentBridge.FakeGit" + suffix));
-                var shim = Path.Combine(folder, "gh" + executable);
-                File.Copy(Path.Combine(source, "AgentBridge.FakeGit" + executable), shim);
+                File.Copy(Path.Combine(source, "AgentBridge.FakeGit" + executable), Executable);
                 if (!OperatingSystem.IsWindows())
-                    File.SetUnixFileMode(shim, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    File.SetUnixFileMode(Executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
                 Set("PATH", folder);
                 Set("GH_CONFIG_DIR", folder);
@@ -89,21 +92,30 @@ public sealed class GhCliProcessTests
 
         public Process? FindChild()
         {
-            var identity = File.ReadAllLines(Path.Combine(folder, "child"));
             Process child;
-            try { child = Process.GetProcessById(int.Parse(identity[0], CultureInfo.InvariantCulture)); }
+            try { child = Process.GetProcessById(int.Parse(File.ReadAllText(ChildFile), CultureInfo.InvariantCulture)); }
             catch (ArgumentException) { return null; }
-            if (child.StartTime.ToUniversalTime().Ticks == long.Parse(identity[1], CultureInfo.InvariantCulture))
-                return child;
+            try
+            {
+                if (child.HasExited) { child.Dispose(); return null; }
+                if (string.Equals(child.MainModule?.FileName, Executable,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    return child;
+            }
+            catch (Exception error) when ((error is InvalidOperationException or Win32Exception) && child.HasExited)
+            {
+                child.Dispose();
+                return null;
+            }
             child.Dispose();
-            throw new InvalidOperationException("The shim PID was reused; refusing to inspect or terminate another process.");
+            throw new InvalidOperationException("The PID does not name this fixture's executable; refusing to terminate it.");
         }
 
         public void Dispose()
         {
             try
             {
-                if (File.Exists(Path.Combine(folder, "child")))
+                if (File.Exists(ChildFile))
                 {
                     using var child = FindChild();
                     if (child is not null && !child.HasExited)
