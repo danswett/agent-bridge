@@ -26,12 +26,12 @@ public sealed class RetryFenceTests
         var send = h.Episode.TryAsync(1, Guid.NewGuid(), RetryReason.Owner, cancel.Token);
         try
         {
-            await h.Gate.TypingQueued.Task;
+            await TestTimeoutDiagnostics.WaitAsync(h.Gate.TypingQueued.Task, TimeSpan.FromMinutes(1));
             Assert.False(send.IsCompleted);
             await h.Change(change, cancel);
         }
         finally { h.Gate.DoneTyping(); }
-        Assert.True(await send);
+        Assert.True(await TestTimeoutDiagnostics.WaitAsync(send, TimeSpan.FromMinutes(1)));
         Assert.Equal(0, h.Keys);
         Assert.Equal(change is "episode" or "cancel" ? RetryStop.Cancelled : RetryStop.Changed, h.Episode.Stop);
         Assert.Equal(AnswerOutcome.Stale, Assert.Single(h.Episode.Attempts).Outcome);
@@ -69,12 +69,12 @@ public sealed class RetryFenceTests
         using var cancel = new CancellationTokenSource();
         h.KeysDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var send = h.Episode.TryAsync(1, Guid.NewGuid(), RetryReason.Owner, cancel.Token);
-        await h.KeysStarted.Task;
+        await TestTimeoutDiagnostics.WaitAsync(h.KeysStarted.Task, TimeSpan.FromMinutes(1));
         cancel.Cancel();
         Assert.False(send.IsCompleted);
         Assert.False(await h.Episode.TryAsync(2, Guid.NewGuid(), RetryReason.Owner));
         h.KeysDone.SetResult();
-        Assert.True(await send);
+        Assert.True(await TestTimeoutDiagnostics.WaitAsync(send, TimeSpan.FromMinutes(1)));
         Assert.Equal(1, h.Keys);
         Assert.Equal(RetryStop.Cancelled, h.Episode.Stop);
     }

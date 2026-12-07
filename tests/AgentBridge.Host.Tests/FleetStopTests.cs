@@ -606,9 +606,9 @@ public sealed partial class FleetStopTests : IDisposable
         if (injectorSlot) { injector.BeforeSlot = Wait; }
         else { source.BeforeEnding = Wait; }
         var run = End();
-        await entered.Task;
         try
         {
+            await TestTimeoutDiagnostics.WaitAsync(entered.Task, TimeSpan.FromMinutes(1));
             switch (change)
             {
                 case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
