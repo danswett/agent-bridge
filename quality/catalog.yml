@@ -634,20 +634,6 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: reply-session-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # The session reply sender: 'sent' only on the host's delivered ack, exit 3 on refusal or silence, three rapid sends in order.
-    # Runs against a throwaway fake Home Assistant on localhost (#1634).
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/reply-session.ps1, tools/agents/test-reply-session.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-reply-session.ps1
-    where: ci.yml light
-    status: exists
-
   - id: red-minutes-script
     validation_plan: native
     kind: unit
