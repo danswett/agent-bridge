@@ -165,8 +165,10 @@ The request binding includes caller session/process generation, seat epoch,
 receiving device, action, policy version and canonical payload digest.
 An exact replay returns the recorded outcome without another charge or dispatch.
 Changed binding with the same key refuses, including reuse by a new holder.
-A verified current holder, after restart or succession, reconciles an old uncertain
-request without redispatch; it does not replay the old process binding as its own.
+A verified current holder after restart reconciles an old uncertain request
+without redispatch; it does not replay the old process binding as its own.
+Succession requires issued work already drained; the successor may read those
+recorded outcomes, never inherit an unresolved issued effect.
 Using a different ID is a new charged attempt, not a retry authorization.
 Existing pending-launch, collision, replay and uncertainty safeguards still apply.
 No new ID permits a second effect while an earlier launch remains unresolved.
@@ -247,7 +249,8 @@ confirmed-stop/grant and role-ID paths retain their current checks.
 
 **Eligibility precedes fencing:** require exact-process ended proof, or a handover
 authenticated by the current predecessor and bound to its seat/epoch, or an
-existing person-authenticated declaration that the exact predecessor is unavailable.
+a separately recorded person-authenticated declaration of that exact predecessor
+as unavailable, made before the fence transaction.
 The last option supplies an independent disposition when the host cannot attest;
 it is not inferred from a timeout or created by the successor's fence transaction.
 A requesting lead cannot self-declare a healthy predecessor unavailable.
@@ -255,6 +258,8 @@ Normal ended/handover succession needs no per-successor person approval.
 Unreachable recovery has the explicit cost of a person-authenticated unavailable
 disposition; that narrowing of the earlier unresolved wording needs owner approval.
 OPEN 6 must define its exact authentication and persistence before implementation.
+S9p below must implement that person-only declaration, abort and recovery route;
+an owner answer alone does not make these operations available.
 
 The exact predecessor session, stable seat, old epoch and intended successor
 are bound into one authenticated account transaction.
@@ -310,6 +315,9 @@ Recovery is an explicit fresh assignment at a higher epoch, still requiring the
 same eligibility, complete drain and effect proof; an abort does not free unknown
 work or revive the predecessor. Until that proof exists the hold may be indefinite.
 OPEN 6 owns the abort/recovery record contract, not an agent-selected escape hatch.
+Even a proven no-start of the pending successor needs that explicit person abort
+before a fresh recovery assignment: a stated liveness/person-cost trade-off,
+not routine per-successor approval or permission for a blind retry.
 
 **Placement, departure and state:** the relay-backed account seat ledger owns
 current/pending epochs, predecessor/successor binding, drain results and custody.
@@ -356,7 +364,7 @@ OFF/revoked membership during drain refuses activation; uncertain registration
 keeps one pending successor; fresh credentials and nonzero-depth custody inheritance.
 Person-only abort preserves unknown work/fence; recovery cannot revive an old epoch.
 S9/S9b remain gated by their other prerequisites, including S9's fence ordering.
-S10 additionally waits for S9b/S5, OPEN 5 and the approved OPEN 3/6 proof contracts.
+S10 additionally waits for S9b/S9p/S5, OPEN 5 and the approved OPEN 3/6 contracts.
 
 ### OPEN 4 proposal: end scope
 
@@ -494,6 +502,10 @@ runs the matching project/filter plus diff-check. Use fake clocks, process
 observations, channels, launchers and stores: no real hosts/agents or load tests.
 Enablement stays unavailable until S16b's complete controls/audit/kill proof.
 Dependencies are gates, not instructions to stack or duplicate assigned work.
+Numbers preserve seam names, not permission to skip a forward prerequisite.
+For OPEN 1's shared-seat budget, S7 and the store-only S9/S9b must precede
+S4b-r/S4b; S9 no longer depends on hourly spend. S9p also precedes S10 for
+OPEN 2's recommended recovery. Each still needs its independent OPEN/custody gates.
 ### S1 - Versioned account permission model (260 WHOLE)
 Files: new P `FleetRolePolicyRecord.cs`; new T(P) `FleetRolePolicyRecordTests.cs`.
 Tests first: absent/invalid/unknown fields OFF; bounded caps/classes; changed
@@ -540,7 +552,8 @@ last-slot charge; exact/conflicting replay; durable trailing window and restart;
 stale epoch/policy, foreign host, agent store write and untrusted clock refused.
 Keep spend outside generic records writes; no caller can erase or refund it.
 Bind authenticated receiver reservations and audited charge before possible effect.
-Depends: S2b/S7, OPEN 1/3/6, C7 custody release. No Host dispatch wiring yet.
+Depends: S2b/S7/S9b, OPEN 1/3/6, C7 custody release. S9b supplies authenticated
+current seat/epoch reads; no Host dispatch wiring yet.
 Remeasure store/ingress together; if over cap, split into separately assigned,
 disabled store and ingress slices. S4b's 330 estimate includes neither.
 ### S4b - Hourly spend and exact-effect reconciliation (330 WHOLE)
@@ -588,7 +601,9 @@ reuse R `RoleClaim.cs` types without changing its authority contract.
 Tests first: competing successors yield one pending holder; exact predecessor/
 epoch required; old authority fenced before activation; two same-class seats
 independent; crash/uncertain registration keeps reservation occupied.
-Depends: S2/S4b, OPEN 2/3/6. Avoids: C2/C3 provenance, no timeout succession.
+Depends: S2, OPEN 2/3/6. Avoids: C2/C3 provenance, no timeout succession.
+This store-only seam launches nothing and needs no hourly spend service.
+S4b consumes its verified seat state via S9b; S10 still needs charged launch gates.
 Use a dedicated seat namespace outside generic account records; typed seat CAS
 cannot be bypassed by a generic person record write.
 Store-only seam: host-requested successor CAS remains unavailable until S9b.
@@ -599,9 +614,27 @@ new T(L) `FleetRoleSeatIngressTests.cs`.
 Tests first: authenticated live lead/chain/seat/predecessor binding; foreign,
 pending/revoked hosts, stale epoch and OFF refused; competing requests reserve
 once; replay/uncertain response cannot appoint another holder.
+Add authenticated same-account host current-seat/epoch reads, stale/unavailable
+read refusal and agent/host disposition-write refusal for S4b-r's authority source.
 Wire S9's store through the dedicated attested route, never generic records writes.
 Depends: S9/S7/S2b, OPEN 2/3/6, C7 custody release. S9's pure store does not
 depend on this ingress; successor effects remain unwired until S16a.
+
+### S9p - Person succession disposition and recovery (340 WHOLE, proposed)
+Required for OPEN 2's recommended unavailable/abort/recovery path, not yet assigned.
+Files: new L `FleetRoleSeatDispositionIngress.cs`; L `RelayApp.cs`, `RelayHub.cs`;
+new H `FleetRoleSeatPersonCommands.cs`; H `Program.cs`;
+new T(L) `FleetRoleSeatDispositionIngressTests.cs`;
+new T(H) `FleetRoleSeatPersonCommandsTests.cs`.
+Person-facing surface: separately wired person-only host CLI unavailable/abort/
+recover commands, using existing enrolled person-device authentication; no new key.
+Tests first: agent ancestry, host-only signature, foreign/revoked person or mismatched
+predecessor/seat/epoch refused; person declaration precedes fence and is audited;
+abort preserves old fence/unknown work; recovery cannot reopen old epoch or skip drain.
+Typed account route cannot be bypassed by generic records writes or host seat CAS.
+Depends: S9b, approved OPEN 2, OPEN 3/6, C4/C7 custody release. No agent command or
+successor effect enabled. Remeasure; split ingress/CLI into separately assigned,
+disabled slices if needed. S12/S13 policy views are not a substitute for this route.
 
 ### S10 - Successor permission and custody continuation (350 WHOLE)
 Files: H `FleetRoleAuthorization.cs`; new H `FleetRoleContinuation.cs`;
@@ -609,15 +642,19 @@ new T(H) `FleetRoleContinuationTests.cs`.
 Tests first: any admitted lead replaces Chief; other class only Chief/outgoing
 holder; fresh credential at nonzero depth keeps seat/class/lanes/open-PR custody
 and permission; worker/forged predecessor cannot inherit; global OFF refuses.
-Depends: S9b/S5, OPEN 2/5; no runtime launch yet. Avoids: C2/C3 `RoleFor` edits.
+Add person-disposed unavailable/handover eligibility and missing S9p proof refusal;
+no-start/uncertain successor recovery retains the old fence and cannot blind-retry.
+Depends: S9b/S9p/S5, OPEN 2/5; no runtime launch yet. Avoids: C2/C3 `RoleFor` edits.
 
 ### S11a - Bounded class-seat scaling (320 WHOLE)
 Files: new L `FleetRoleSeatScaler.cs`; new T(L) `FleetRoleSeatScalerTests.cs`.
 Tests first: Chief scales existing classes within ratios/total-seat cap; agent
 cannot create class or raise bounds; busy/uncertain-custody seat cannot close.
+Closed/reopened/replaced seat preserves unexpired spend and budget lineage.
 Seat creation alone is not complete scaling: first-holder launch/provenance must
 be admitted and wired under OPEN 7 before the seat can become usable.
 Depends: S9/S10, OPEN 5/7; consume approved Fleet config, no config rollout.
+For OPEN 1's shared budget, also depend on S4b-r's implemented spend service.
 Avoids: C1-C5 and Fleet 1571 files; no unapproved timer/controller enabled.
 
 ### S11b - Class/subject routing to current seat holder (320 WHOLE)
@@ -698,6 +735,11 @@ must be resolved and recorded.
 Host policy reads and successor CAS require S2b/S9b's implemented authenticated
 relay routes, not only OPEN 6's wire decision. Before `Fixes`, verify S16b updates
 both canonical designs and `docs\owner-decisions.md` with all three amendments.
+If OPEN 1 selects the shared budget, require implemented S4b-r account spend
+storage/ingress and authenticated seat reads, not a Host-only coordinator.
+If OPEN 2 selects its recommended recovery, require S9p's person-authenticated
+unavailable/abort/recover ingress and person-facing commands with audit and
+exact seat/epoch proof. The S9 store and host-only S9b route cannot substitute.
 No source, tests, host configuration, credentials, deployment or live agent
 experiment is changed here. CI/independent receipts and merge judgment remain
 with Quality/Chief; the mandatory author self-review is not a receipt.
