@@ -12,7 +12,9 @@ internal static partial class LaunchExitDiagnostics
         var credentials = (spec.Environment?.Where(e => Sensitive.IsMatch(e.Key)).Select(e => e.Value ?? "") ?? [])
             .Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? ""))
-            .Concat(ArgumentCredentials(spec.Arguments));
+            .Concat(ArgumentCredentials(spec.Arguments))
+            // A value styled with escapes ("\e[31m...") is echoed as the console renders it, without them.
+            .SelectMany(value => Controls().Replace(value, "") is var shown && shown != value ? new[] { value, shown } : [value]);
         return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Any(c => !char.IsControl(c))).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
 
@@ -23,23 +25,50 @@ internal static partial class LaunchExitDiagnostics
     {
         for (var i = 0; i < arguments.Count; i++)
         {
-            // The name ends at the first = after a credential name, so --config=...API_KEY="..." is read too.
-            if (arguments[i].IndexOf('=') > 0 && Enumerable.Range(1, arguments[i].Length - 1)
-                .FirstOrDefault(at => arguments[i][at] == '=' && CredentialName(arguments[i][..at])) is > 0 and var at)
+            var argument = arguments[i];
+            // Every key = value is read: --config=...API_KEY="...", and each entry of an inline table
+            // (env={API_KEY="...", TOKEN='...'}). Strings are skipped whole and a # comment ends the argument.
+            for (int at = 0, key = 0; at < argument.Length; at++)
             {
-                var value = arguments[i][(at + 1)..].Trim();
-                var quote = value.Length >= 6 && value[..3] is "\"\"\"" or "'''" && value.EndsWith(value[..3], StringComparison.Ordinal) ? 3
-                    : value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0] ? 1 : 0;
-                if (quote > 0)
-                {
-                    var basic = value[0] == '"';
-                    yield return value = value[quote..^quote];
-                    // A TOML basic string ("...") is echoed decoded: "?\\%~" is the credential ?\%~.
-                    if (basic) { yield return TomlEscape().Replace(value, Decoded); }
-                }
-                else { yield return value; }
+                if (argument[at] == '#' && (at == key || char.IsWhiteSpace(argument[at - 1]))) { break; }
+                if (argument[at] is '{' or ',' or '}') { key = at + 1; continue; }
+                if (argument[at] != '=') { continue; }
+                var (values, end) = Scalar(argument, at + 1, CredentialName(argument[key..at]), key > 0 && argument[key - 1] is '{' or ',');
+                foreach (var value in values) { yield return value; }
+                (key, at) = (end, end - 1);
             }
-            else if (!arguments[i].Contains('=') && arguments[i].StartsWith('-') && CredentialName(arguments[i]) && i + 1 < arguments.Count) { yield return arguments[++i]; }
+            if (!argument.Contains('=') && argument.StartsWith('-') && CredentialName(argument) && i + 1 < arguments.Count) { yield return arguments[++i]; }
+        }
+    }
+
+    // The value at start ends at its closing quote, not at a table delimiter or comment; only a
+    // credential's is returned. A TOML basic string ("...") is echoed decoded: "?\\%~" is ?\%~.
+    static (List<string> Values, int End) Scalar(string argument, int start, bool credential, bool table)
+    {
+        while (start < argument.Length && argument[start] is ' ' or '\t') { start++; }
+        var rest = argument[start..];
+        var quote = rest.StartsWith("\"\"\"", StringComparison.Ordinal) || rest.StartsWith("'''", StringComparison.Ordinal) ? 3
+            : rest.Length > 0 && rest[0] is '"' or '\'' ? 1 : 0;
+        if (quote == 0)
+        {
+            var end = table && argument.IndexOfAny([',', '}'], start) is >= 0 and var stop ? stop : argument.Length;
+            return credential ? ([argument[start..end].Trim()], end) : ([], start);
+        }
+        var close = rest[0] == '\'' ? rest.IndexOf(rest[..quote], quote, StringComparison.Ordinal) : BasicEnd(rest, quote);
+        if (close < 0) { return (credential ? [rest.Trim(), rest[quote..]] : [], argument.Length); }
+        var value = rest[quote..close];
+        List<string> values = !credential ? [] : rest[0] == '"' ? [value, TomlEscape().Replace(value, Decoded)] : [value];
+        // A raw flag value that only starts like a string (--password=""(){}) is echoed whole.
+        if (credential && !table && rest[(close + quote)..].TrimStart() is [not '#', ..]) { values.Add(rest.Trim()); }
+        return (values, start + close + quote);
+        static int BasicEnd(string text, int quote)
+        {
+            for (var j = quote; j < text.Length; j++)
+            {
+                if (text[j] == '\\') { j++; }
+                else if (string.CompareOrdinal(text, j, text, 0, quote) == 0) { return j; }
+            }
+            return -1;
         }
         static string Decoded(Match m) => m.Groups[3].Success
             ? m.Groups[3].Value switch { "b" => "\b", "t" => "\t", "n" => "\n", "f" => "\f", "r" => "\r", "e" => "\u001b", var c => c }

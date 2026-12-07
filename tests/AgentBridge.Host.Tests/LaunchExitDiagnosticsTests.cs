@@ -137,6 +137,29 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     }
 
     [Theory]
+    [InlineData("mcp_servers.f.env={API_KEY=\"!@#$%^&*\"}", "!@#$%^&*")]
+    [InlineData("mcp_servers.f.env = { PATH = \"p=1\", API_KEY = \"!@#$%^&*\", TOKEN = '(){}[]<>' }", "!@#$%^&*", "(){}[]<>")]
+    [InlineData("mcp_servers.f.env.API_KEY = \"!@#$%^&*\" # rotated", "!@#$%^&*")]
+    [InlineData("mcp_servers.f.env.API_KEY=\"\\e[31m!@#$%^&*\\e[0m\"", "!@#$%^&*")]
+    [InlineData("mcp_servers.f.env={TOKEN=\"\\u001b[1m(){}[]<>\\u001B[0m\"}", "(){}[]<>")]
+    public void Toml_inline_table_commented_and_styled_credentials_are_redacted_as_echoed(string argument, string value, string other = "")
+    {
+        var result = LaunchExitDiagnostics.Describe((5, $"{value}\n\u001b[31m{other}\u001b[0m\nnormal failure"),
+            LaunchExitDiagnostics.PrivateOutput(new("fixture.exe", ["-c", argument], app)));
+        Assert.DoesNotContain(value, result);
+        if (other.Length > 0) { Assert.DoesNotContain(other, result); }
+        Assert.Contains("normal failure", result);
+    }
+
+    [Fact]
+    public void Literal_flag_values_are_kept_whole_and_comments_after_a_table_are_not_credentials()
+    {
+        var spec = new StartSpec("fixture.exe", ["--password=\"\"(){}[]<>", "-c", "mcp_servers.f.env={PATH=\"x\"}#TOKEN=\".\""], app);
+        var result = LaunchExitDiagnostics.Describe((5, "\"\"(){}[]<>\napp.dll\nnormal failure"), LaunchExitDiagnostics.PrivateOutput(spec));
+        Assert.DoesNotContain("(){}[]<>", result); Assert.Contains("app.dll", result);
+    }
+
+    [Theory]
     [InlineData("Bearer \nopaquevalue", "opaquevalue")]
     [InlineData("ghp_0123456789abcdefghijk\nlmnopqrstuvwxyz", "lmnopqrstuvwxyz")]
     [InlineData("Bearer abcdefgh\nijklmnopqrstuv", "ijklmnopqrstuv")]
