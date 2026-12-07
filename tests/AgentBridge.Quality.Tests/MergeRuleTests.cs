@@ -3325,6 +3325,76 @@ public partial class MergeRuleTests
         }
     }
 
+    // A rate limit or other transient failure reading main's CI must not error every open pull request: a head keeps
+    // its earlier blocking verdict, an earlier success is held as pending (still not mergeable), and only a head with
+    // no earlier verdict gets the error. A permanent failure still errors every head. The run still fails, so it isn't checkpointed.
+    [Theory]
+    [InlineData("gh api repos/o/r/git/ref/heads/main failed (1): gh: API rate limit exceeded for installation ID 9. (HTTP 403)", true)]
+    [InlineData("gh: HTTP 429", true)]
+    [InlineData("gh: You have exceeded a secondary rate limit. (HTTP 403)", true)]
+    [InlineData("GitHub's GraphQL API answered with errors: RATE_LIMITED", true)]
+    [InlineData("gh: HTTP 502 after 3 attempts", true)]
+    [InlineData("gh: Not Found (HTTP 404)", false)]
+    [InlineData("gh: HTTP 404: unexpected EOF", false)]
+    [InlineData("unreadable plan-base record 'timeout'", false)]
+    public void A_transient_main_read_keeps_each_heads_earlier_verdict(string error, bool transient)
+    {
+        const string Fresh = "2222222123456789abcdef0123456789abcdef01";
+        var failed = GraphQLPullRequest(Head, mergeRule: ("failure", "Needs an independent review of abcdef0"));
+        var passed = GraphQLPullRequest(Older, mergeRule: ("success", "Copilot reviewed 0000000; every check passed"), number: 7);
+        var unjudged = GraphQLPullRequest(Fresh, number: 8);
+        var github = new FakeGitHub(failed, listed: [failed, passed, unjudged], byNumber: new Dictionary<int, string> { [42] = failed, [7] = passed, [8] = unjudged })
+        {
+            MainError = error,
+        };
+        var config = WriteConfig();
+        var output = new StringWriter();
+        try
+        {
+            var exit = MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+
+            Assert.Equal(1, exit);
+            var unread = $"Couldn't read main's CI: {error}";
+            Assert.Equal(
+                (transient
+                    ? new[] { $"{Older} pending merge-rule {unread} ", $"{Fresh} error merge-rule {unread} " }
+                    : new[] { $"{Head} error merge-rule {unread} ", $"{Older} error merge-rule {unread} ", $"{Fresh} error merge-rule {unread} " })
+                .Order(StringComparer.Ordinal),
+                github.Posted.Order(StringComparer.Ordinal));
+            Assert.Equal(transient, output.ToString().Contains("#42 abcdef0 error: " + unread + " (kept the earlier verdict: main's CI is unreadable for now)", StringComparison.Ordinal));
+            Assert.DoesNotContain(github.Checkpoints, c => c.State == "success");
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    // Once main reads again, the next run judges every head afresh: the held verdicts are not sticky.
+    [Fact]
+    public void After_a_rate_limited_main_read_the_next_run_posts_the_real_verdict()
+    {
+        var failed = GraphQLPullRequest(Head, mergeRule: ("failure", "Needs an independent review of abcdef0"));
+        var github = new FakeGitHub(failed) { MainError = "gh: HTTP 429" };
+        var config = WriteConfig();
+        try
+        {
+            var limited = MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Equal(1, limited);
+            Assert.Empty(github.Posted);
+
+            github.MainError = null;
+            var exit = MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+
+            Assert.Equal(0, exit);
+            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file "], github.Posted);
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
     // The sweep marker is a commit status on main's head, and `status` fires on every context: the marker's context must be
     // skipped like merge-rule's own, in the job's `if:` AND in the admission group, or each marker post would start a run.
     [Fact]
@@ -5221,6 +5291,9 @@ public partial class MergeRuleTests
         public string[]? CurrentListed { get; set; }
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
 
+        /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
+        public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
+
         // Main's runs as they are now: after the first lookup of changeAfterLookup's sha, the runs it names (a run that was going has finished).
         bool changed;
 
@@ -5339,7 +5412,7 @@ public partial class MergeRuleTests
             restPaths.Add(path);
             if (path.Contains("/git/ref/heads/", StringComparison.Ordinal))
             {
-                if (failMain) throw new InvalidOperationException("gh: HTTP 502");
+                if (MainError is not null) throw new InvalidOperationException(MainError);
                 using var all = JsonDocument.Parse(Runs());
                 return JsonDocument.Parse(JsonSerializer.Serialize(new { @object = new
                 {
@@ -5362,7 +5435,7 @@ public partial class MergeRuleTests
                     var page = int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
                     return page > mainRunPages.Length ? throw new InvalidOperationException("gh: HTTP 502") : JsonDocument.Parse(mainRunPages[page - 1]);
                 }
-                return failMain ? throw new InvalidOperationException("gh: HTTP 502") : JsonDocument.Parse(Runs());
+                return MainError is not null ? throw new InvalidOperationException(MainError) : JsonDocument.Parse(Runs());
             }
             if (path.Contains("/actions/runs/", StringComparison.Ordinal))
             {

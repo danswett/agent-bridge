@@ -171,6 +171,10 @@ sealed class CopilotWaiverConfig
 sealed record MainFact(string State, string Reason)
 {
     public IReadOnlyList<string> Alerts { get; init; } = [];
+
+    /// <summary>An error that should pass on its own (a rate limit, a 5xx, a timeout); not part of the generation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Transient { get; init; }
 }
 
 /// <summary>A commit status on the head: GitHub keeps every one posted, newest last by time.</summary>
