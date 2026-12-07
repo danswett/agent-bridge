@@ -53,6 +53,14 @@ test('a name is one to sixty-four characters with no control characters, and a r
   assert.equal(vm.setName('😀'.repeat(65)), false);
 });
 
+test('non-string name edits are refused without coercion or changing the old name', () => {
+  const { vm } = approve();
+  for (const bad of [null, undefined, 42, false, {}, [], Symbol('name'), { toString() { throw new Error('must not coerce'); } }]) {
+    assert.equal(vm.setName(bad), false);
+    assert.equal(vm.name, 'Kitchen laptop');
+  }
+});
+
 test('renaming after code confirmation is refused without changing the name handed to signing', () => {
   for (const joinerOk of [false, true]) {
     const { vm, ex, proof, signed } = approve();
@@ -94,6 +102,22 @@ test('with no presence proof approving ends in cannot-approve and never signs or
   const none = new NoPresence();
   assert.equal(none.kind, 'none');
   assert.equal(none.trySign(new Uint8Array([1])), null);
+});
+
+test('absent or changing presence is refused before checking state or reading the transcript', () => {
+  for (const ready of [false, true]) {
+    for (const missing of [null, undefined, 'changing']) {
+      let kindReads = 0;
+      const proof = missing === 'changing' ? { get kind() { return ++kindReads === 1 ? 'none' : 'webauthn'; } } : missing;
+      const ex = approver();
+      const vm = new ApproveViewModel(ex, pending(), proof, () => assert.fail('must not sign'), () => NOW);
+      if (ready) { vm.enterCode1('123 456'); vm.onJoinerOk(); }
+      Object.defineProperty(ex, 'transcriptToSign', { get() { assert.fail('must not read the transcript'); } });
+      assert.equal(vm.approve(), 'cannot-approve');
+      assert.deepEqual([vm.state, vm.statusText], ['cannot-approve', ApproveTexts.CANNOT_APPROVE]);
+      assert.equal(kindReads, missing === 'changing' ? 1 : 0);
+    }
+  }
 });
 
 test('with a presence proof approving waits for the joiner\'s ok, then hands this exchange\'s transcript and the edited name to the caller', () => {

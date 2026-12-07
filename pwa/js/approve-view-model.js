@@ -43,7 +43,7 @@ export class ApproveViewModel {
   get statusText() { return this.#statusText; }
   get name() { return this.#name; }
   get pending() { return this.#pending; }
-  get canApprove() { return this.#proof.kind === 'key' || this.#proof.kind === 'webauthn'; }
+  get canApprove() { const kind = this.#proof?.kind; return kind === 'key' || kind === 'webauthn'; }
   // The id is what the device said: only hex is shown as an id, anything else as a fixed placeholder.
   get idShown() { return typeof this.#pending.id === 'string' && /^[0-9a-f]{16,}$/i.test(this.#pending.id) ? EnrollmentTexts.groups(this.#pending.id.slice(0, 16)) : 'unknown'; }
   get banner() {
@@ -57,7 +57,7 @@ export class ApproveViewModel {
 
   // One to sixty-four characters, nothing hidden. The name freezes once code 1 matches; a later edit needs a fresh exchange.
   setName(value) {
-    if (hasHidden(value) || CONTROLS.test(value)) return false;
+    if (typeof value !== 'string' || hasHidden(value) || CONTROLS.test(value)) return false;
     const trimmed = value.trim();
     if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS) return false;
     if (trimmed !== this.#name && this.#state !== 'waiting-for-code-1') return false;
