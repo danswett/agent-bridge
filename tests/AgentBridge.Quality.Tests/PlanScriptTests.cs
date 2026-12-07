@@ -122,12 +122,13 @@ public class PlanScriptTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var steps = ((YamlSequenceNode)((YamlMappingNode)jobs["product"])["steps"]).Children.Cast<YamlMappingNode>();
-        var windows = steps.Single(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("Invoke-ProductTestRetry", StringComparison.Ordinal));
+        var windows = steps.Single(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("product-test-retry --target", StringComparison.Ordinal));
         var coverage = steps.Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == "dotnet test, with coverage and per-test times");
         var context = new Dictionary<string, string?> { ["env.DOTNET_TARGET"] = "selected.slnf", ["matrix.os"] = os };
         Assert.Equal(retry, MergeRuleTests.IfExpression.Evaluate(windows["if"].ToString(), context));
         Assert.Equal(!retry, MergeRuleTests.IfExpression.Evaluate(coverage["if"].ToString(), context));
-        Assert.Contains("exit (Invoke-ProductTestRetry", windows["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("exit $LASTEXITCODE", windows["run"].ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(". ./quality/product-test-retry.ps1", windows["run"].ToString(), StringComparison.Ordinal);
         Assert.False(windows.Children.ContainsKey("continue-on-error"));
     }
 
