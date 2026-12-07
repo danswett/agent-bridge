@@ -189,7 +189,7 @@ public sealed partial class DeliveryJournal
         // and a message mid-parts is never dropped.
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null || r.State == "parts" && r.Reason is null && !e.Parts ||
-                r.State == "dropped" && !e.Parts && (r.Reason is "purged" || r.Reason is "ttl" && e.Class != "owner"));
+                r.State == "dropped" && !e.Parts && (r.Reason is "purged" or "revoked" || r.Reason is "ttl" && e.Class != "owner"));
     }
 
     void Apply(DeliveryJournalRecord r)

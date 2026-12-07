@@ -45,7 +45,7 @@ public sealed partial class DeliveryJournal
         }
         var ring = list.Find(x => x.Id == r.Header.Id);
         return r.State == "ring-settled" && ring is { State: "ring" or "ring-retired" } ||
-            r.State == "ring-retired" && ring is { Pending: true } && r.Reason is "target-ended" or "lane-clear";
+            r.State == "ring-retired" && ring is { Pending: true } && r.Reason is "target-ended" or "lane-clear" or "not-typed";
     }
 
     void ApplyRing(DeliveryJournalRecord r)

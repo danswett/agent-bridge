@@ -15,28 +15,17 @@ public sealed class MailboxDeliveryTests : IDisposable
     readonly FakeDoors doors = new();
     readonly ProvenReaderGate readers;
     readonly FakeComposer composer = new();
-    readonly List<string> typed = [], woken = [];
+    readonly List<string> typed = [];
     readonly List<DeliveryJournal> journals = [];
-    readonly List<MailboxDelivery> mailboxes = [];
     string mode = MessageDeliverySettings.All;
     Action? onMode;
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position; bool current = true; Action? onRing;
+    long position; bool current = true, revoked, recoverable = true; Action? onRing;
 
-    public MailboxDeliveryTests()
-    {
-        readers = new(doors);
-        target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks);
-        doors.Advertise(target);
-    }
+    public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
-    public void Dispose()
-    {
-        foreach (var m in mailboxes) { m.Dispose(); }
-        foreach (var j in journals) { j.Dispose(); }
-        if (Directory.Exists(folder)) { Directory.Delete(folder, true); }
-    }
+    public void Dispose() { journals.ForEach(j => j.Dispose()); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
     sealed class FakeDoors : IInboxReaderAdverts
     {
@@ -49,7 +38,9 @@ public sealed class MailboxDeliveryTests : IDisposable
     sealed class FakeComposer : IDoorbellComposer
     {
         public readonly List<string> Typed = [];
-        public DoorbellKeys Type(string session, string text) { Typed.Add(text); return DoorbellKeys.Submitted; }
+        public Action? OnType; // after the ring record, before the fence at paste
+        public DoorbellKeys Type(string session, string text, Func<bool> still)
+        { OnType?.Invoke(); if (!still()) { return DoorbellKeys.NotTyped; } Typed.Add(text); return DoorbellKeys.Submitted; }
         public bool SubmitOwnPrefix(string session, string text) => false;
     }
 
@@ -64,25 +55,16 @@ public sealed class MailboxDeliveryTests : IDisposable
         var store = new MailboxStore(Path.Combine(folder, sub ?? "a"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { });
-        MailboxDelivery? mail = null;
-        if (withMailbox)
-        {
-            mail = new(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal, _ => { onRing?.Invoke(); return ++position; }, time);
-            mail.Wake += woken.Add;
-            mailboxes.Add(mail);
-        }
+        var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
+            _ => { onRing?.Invoke(); return ++position; }, _ => recoverable ? (() => current, () => revoked) : null, _ => new HashSet<Guid>()) : null;
         var gate = new DeliveryGate(time);
         var lane = new DeliveryLaneScheduler(journal, gate, _ => box,
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
             Adapter = _ => agent,
             Mailbox = mail,
-            Dispatch = (request, _) =>
-            {
-                if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
-                typed.Add(request.HandoffText!());
-                return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
-            },
+            Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
+                typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
         };
         return new(journal, lane, lines, blobs, ringer, gate);
     }
@@ -116,7 +98,6 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Empty(with.Blobs);
         Assert.Empty(with.Journal.Mailbox(S));
         Assert.Empty(composer.Typed);
-        Assert.Empty(woken);
     }
 
     [Fact]
@@ -135,9 +116,15 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         (box, onRing) = ((true, true), () => current = false);
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
-        (current, onRing) = (true, null);
+        // #5968: the fence runs again at paste and Enter, after the ring record; a flip there types no key and retires the ring.
+        (current, onRing, composer.OnType) = (true, null, () => box = (true, false));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (box, composer.OnType) = ((true, true), () => current = false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(["not-typed", "not-typed"], rig.Journal.Rings(S).Select(r => r.Reason));
+        (current, composer.OnType) = (true, null);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal(Doorbell.Format(new(0, 3, 1, 3, S)), Assert.Single(composer.Typed));
+        Assert.Equal(Doorbell.Format(new(2, 3, 1, 3, S)), Assert.Single(composer.Typed));
         Assert.Contains("--session-id " + S, composer.Typed[0]);
         Assert.Empty(typed);
         Assert.False(rig.Lane.HasPending(S));
@@ -181,14 +168,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(composer.Typed);
         for (var minute = 1; minute < 10; minute++)
-        {
-            time.Advance(TimeSpan.FromMinutes(1));
-            Assert.True(rig.Lane.HasPending(S));
-            await rig.Lane.DeliverNextAsync(S);
-            Assert.Single(composer.Typed);
-        }
-        Assert.NotEmpty(woken);
-        Assert.All(woken, w => Assert.Equal(S, w));
+        { time.Advance(TimeSpan.FromMinutes(1)); Assert.True(rig.Lane.HasPending(S)); await rig.Lane.DeliverNextAsync(S); Assert.Single(composer.Typed); }
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
@@ -239,31 +219,30 @@ public sealed class MailboxDeliveryTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(61));
         var rig = Open(from: before);
         Assert.Contains(S, rig.Lane.PendingTargets());
-        onRing = () => doors.Close(target);
+        recoverable = false; // #5968: recovered mail whose authority is unknown holds
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (recoverable, onRing) = (true, () => doors.Close(target));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         doors.Advertise(target); onRing = null;
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(0, 1, 2, 2, S)), Assert.Single(composer.Typed));
         Assert.Equal("ttl", rig.Journal.Mailbox(S)[0].Reason);
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        revoked = true; // revoked mail is dropped as the typed route drops it, never announced
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal("revoked", rig.Journal.Mailbox(S)[1].Reason);
+        Assert.Single(composer.Typed);
     }
 
     [Fact]
-    public void Filed_mail_is_not_bounded_by_the_visible_composer_but_typed_mail_still_is()
-    {
-        var rig = Open();
-        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, budget: 8).State);
-        doors.Close(target);
-        Assert.Equal("tooLargeToVerify", Offer(rig, budget: 8).Code);
-    }
-
-    [Fact]
-    public void A_proof_lost_mid_offer_never_types_a_body_the_composer_bound_skipped()
+    public void Filed_mail_is_not_bounded_by_the_visible_composer_even_if_the_proof_is_lost_mid_offer_but_typed_mail_still_is()
     {
         var rig = Open();
         var reads = 0;
         onMode = () => { if (++reads == 2) { doors.Close(target); } };
         Assert.Equal(DeliveryOfferState.Queued, Offer(rig, budget: 8).State);
         Assert.Empty(rig.Journal.PendingRecords(S));
+        Assert.Equal("tooLargeToVerify", Offer(rig, budget: 8).Code);
     }
 
     [Fact]

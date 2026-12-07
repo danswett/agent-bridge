@@ -62,8 +62,8 @@ internal sealed partial class MailboxStore
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
-    internal string? Shared(DeliveryQueueItem item, string senderClass) { lock (store) { return freeDisk() < caps.DiskFloor ? "lowDisk" : journal.Mailbox()
-        .Where(e => e.Closed is null).Sum(e => e.Size) + Charge(item) > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
+    internal string? Shared(DeliveryQueueItem item, string senderClass) { lock (store) { if (freeDisk() < caps.DiskFloor) { return "lowDisk"; }
+        var size = Charge(item); Trim(size); return Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
 
     // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
     internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)

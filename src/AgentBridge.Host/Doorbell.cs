@@ -30,13 +30,14 @@ internal static class Doorbell
     }
 }
 
-internal enum DoorbellKeys { Submitted, Interrupted, Uncertain }
+internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 
 // The console side. SubmitOwnPrefix is PR #5527's proof: the same request's recorded typed text, its native write
 // evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
 internal interface IDoorbellComposer
 {
-    DoorbellKeys Type(string session, string text);
+    // Re-reads the console and runs `still` (the caller's fence) right before paste and again before Enter; NotTyped: no key landed.
+    DoorbellKeys Type(string session, string text, Func<bool> still);
     bool SubmitOwnPrefix(string session, string text);
 }
 
@@ -57,15 +58,15 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
 
-    // "rung", or the closed reason nothing was typed. A person's `inbox ring` passes served pages: it skips only the backoff and expires first.
-    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null)
+    // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
+    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null, Func<IReadOnlySet<Guid>>? served = null)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
         {
             var rings = journal.Rings(target.Session);
             if (journal.RingsDamaged || rings.Any(r => r.Pending)) { return "doorbell-parked"; }
-            if (manual is not null) { store.Expire(target.Session, manual, out var deferred); if (deferred) { return "expiry-deferred"; } }
+            if ((manual ?? served) is { } pages) { store.Expire(target.Session, pages, out var deferred); if (deferred) { return "expiry-deferred"; } }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
             if (manual is null && rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
@@ -79,8 +80,11 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
             lastKey[id] = DateTimeOffset.MaxValue;
         }
-        try { if (composer.Type(target.Session, text) == DoorbellKeys.Submitted) { return "rung"; } }
+        var keys = DoorbellKeys.Uncertain;
+        try { if ((keys = composer.Type(target.Session, text, still ?? (() => true))) == DoorbellKeys.Submitted) { return "rung"; } }
         finally { lastKey[id] = time.GetUtcNow(); }
+        if (keys == DoorbellKeys.NotTyped) // no key landed: retire (unless a target-ended check did), never park; never sighted, it holds no tag
+        { lock (store.SessionLock(target.Session)) { if (journal.Rings(target.Session).FirstOrDefault(r => r.Id == id) is { Pending: true } ring) { journal.CloseRing(target.Session, ring, "ring-retired", "not-typed"); } } return "not-current"; }
         // Parked: never re-typed and no timed key retry; only #5527's proof may press Enter for it, once.
         unsure[id] = 0;
         return "doorbell-parked";
@@ -93,7 +97,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         {
             var now = time.GetUtcNow();
             var ring = journal.Rings(target.Session).FirstOrDefault(r =>
-                (r.Pending || r.State == "ring-retired" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
+                (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
                 r.StartedAt == target.StartedAt && position > r.Position && Text(target.Session, r) == consumed);
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
@@ -152,7 +156,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     int? NextTag(DoorbellRing[] rings)
     {
         var now = time.GetUtcNow();
-        var held = rings.Where(r => r.State == "ring-retired" && now - r.Closed!.Value < LateSighting).Select(r => r.Tag).ToHashSet();
+        var held = rings.Where(r => r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting).Select(r => r.Tag).ToHashSet();
         var start = rings.Length == 0 ? 0 : rings[^1].Tag + 1;
         return Enumerable.Range(start, 100).Select(t => t % 100).Cast<int?>().FirstOrDefault(t => !held.Contains(t!.Value));
     }

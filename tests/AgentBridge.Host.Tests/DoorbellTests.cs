@@ -27,7 +27,7 @@ public sealed class DoorbellTests : IDisposable
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof;
         public Action? Before, Pressed;
-        public DoorbellKeys Type(string session, string text) { Before?.Invoke(); Typed.Add(text); return Keys; }
+        public DoorbellKeys Type(string session, string text, Func<bool> still) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public bool SubmitOwnPrefix(string session, string text) { Asked++; if (Proof) { Entered++; Pressed?.Invoke(); } return Proof; }
     }
 

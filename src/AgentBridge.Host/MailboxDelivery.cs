@@ -7,35 +7,19 @@ namespace AgentBridge.Host;
 // #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery,
 // behind messageDelivery.mailbox. A covered, proven Copilot reader's message is filed in its mailbox and one doorbell
 // for everything unread is typed at the lane's next idle safe point; every other message keeps the typed route.
-internal sealed class MailboxDelivery : IDisposable
+// `recover` is a restart's authority for unread mail (null is unknown and holds it, as Restore rebuilds typed records');
+// `served` is the reader's in-flight pages, which expiry never drops.
+internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind> agent, Func<string, bool> fleetLaunched, ProvenReaderGate readers,
+    MailboxStore store, DoorbellRinger ringer, DeliveryJournal journal, Func<string, long> position,
+    Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?> recover, Func<string, IReadOnlySet<Guid>> served)
 {
-    readonly Func<string> mode;
-    readonly Func<string, AgentKind> agent;
-    readonly Func<string, bool> fleetLaunched;
-    readonly ProvenReaderGate readers;
-    readonly MailboxStore store;
-    readonly DoorbellRinger ringer;
-    readonly DeliveryJournal journal;
-    readonly Func<string, long> position;
-    // Each message filed this run keeps its offer's authority; mail recovered after a restart is bound by its authenticated record.
-    readonly ConcurrentDictionary<Guid, (string Session, Func<bool> Current, Func<bool> Revoked)> authority = new();
-    readonly ITimer tick;
-
-    // Raised once a minute for a session owed a doorbell, so the dispatch pump revisits it for the re-ring.
-    internal event Action<string>? Wake;
-
-    internal MailboxDelivery(Func<string> mode, Func<string, AgentKind> agent, Func<string, bool> fleetLaunched, ProvenReaderGate readers,
-        MailboxStore store, DoorbellRinger ringer, DeliveryJournal journal, Func<string, long> position, TimeProvider time)
-    {
-        (this.mode, this.agent, this.fleetLaunched, this.readers) = (mode, agent, fleetLaunched, readers);
-        (this.store, this.ringer, this.journal, this.position) = (store, ringer, journal, position);
-        tick = time.CreateTimer(_ => { foreach (var session in Owing()) { Wake?.Invoke(session); } }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
-    }
+    // Each message filed this run keeps its offer's authority.
+    readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
-    // Mailbox to file, Refused when the shared store refuses both routes, Typed otherwise. Made once per offer,
-    // under the scheduler lock: filed mail is never typed, so the composer bound on its body is skipped.
+    // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
+    // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
     internal Choice Choose(DeliveryQueueItem item)
     {
         var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
@@ -43,7 +27,7 @@ internal sealed class MailboxDelivery : IDisposable
             : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
         var setting = mode();
         var route = MailboxRouting.Decide(setting, agent(item.Target), fleetLaunched(item.Target), health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
-        var code = route == MessageRoute.Typed && setting != MessageDeliverySettings.Off
+        var code = route != MessageRoute.Refused && setting != MessageDeliverySettings.Off
             ? store.Shared(item, MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender))) : null;
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
     }
@@ -56,30 +40,36 @@ internal sealed class MailboxDelivery : IDisposable
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
-        authority[item.Request] = (item.Target, current, revoked); // before filing, so live mail never looks recovered
+        authority[item.Request] = (current, revoked); // before filing, so live mail never looks recovered
         code = store.Accept(item, MailboxSenderClass.Name(sender), priority) switch { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", _ => null };
         if (code is null) { return MessageRoute.Mailbox; }
         authority.TryRemove(item.Request, out _);
         return MessageRoute.Refused;
     }
 
-    // True while some unread message may be announced: recovered mail, or mail whose offer authority still holds.
+    // True only while every unread message may be announced, since the doorbell's range covers them all. Revoked mail takes
+    // the typed route's drop unless the reader holds its page (this round rings nothing); unknown or not-current authority holds.
     internal bool Authorized(string session)
     {
         var mail = journal.Mailbox(session);
         foreach (var e in mail.Where(e => e.State != "mailboxed")) { authority.TryRemove(e.Id, out _); }
-        return mail.Any(e => e.State == "mailboxed" && (!authority.TryGetValue(e.Id, out var a) || a.Current() && !a.Revoked()));
+        var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: authority.TryGetValue(e.Id, out var a) ? a
+            : recover(e) is { } r ? authority[e.Id] = r : default((Func<bool> Current, Func<bool> Revoked)?))).ToArray();
+        var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
+        if (revoked.Length == 0) { return unread.All(u => u.A is { } a && a.Current() && !a.Revoked()); }
+        try { store.Commit(session, revoked); } catch (Exception x) when (x is InvalidOperationException or IOException) { }
+        return false;
     }
 
-    // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending or parked.
-    internal DoorbellTarget? Owed(string session) =>
+    // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
+    // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
+    internal DoorbellTarget? Owed(string session, bool rung = false) =>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid } m && new DoorbellTarget(session, pid,
-            m.StartedAt ?? 0) is var target && readers.Proven(target) && !journal.RingsDamaged && !journal.Rings(session).Any(r => r.Pending) ? target : null;
+            m.StartedAt ?? 0) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
 
-    // At the idle safe point, outside the scheduler lock: due expiry first (a same-millisecond TTL batch defers), then the ringer rechecks `still`.
-    internal bool Ring(DoorbellTarget target, Func<bool> still) => store.Expire(target.Session, () => new HashSet<Guid>(), out var deferred) >= 0 &&
-        !deferred && ringer.Ring(target, position(target.Session), still: still) == "rung";
-
-    public void Dispose() => tick.Dispose();
+    // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
+    // then rechecks `still` before the ring record and the composer runs it again at paste and Enter.
+    internal bool Ring(DoorbellTarget target, Func<bool> still) =>
+        ringer.Ring(target, position(target.Session), still: still, served: () => served(target.Session)) == "rung";
 }

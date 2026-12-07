@@ -213,10 +213,12 @@ internal sealed partial class DeliveryLaneScheduler
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
         {
-            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it) after a recheck under the mailbox lock.
-            try { return mail.Ring(doorbell, () => !cancellation.IsCancellationRequested && screen(session) is { Idle: true, Empty: true } &&
-                mail.Authorized(session) && mail.Owed(session) == doorbell) ? LaneResult.HandedOff : LaneResult.Waiting; }
-            finally { lock (sync) { dispatching.Remove(session); } }
+            // The doorbell is this round's one handoff, typed outside the scheduler lock (Offer files mail holding it). `still` runs under
+            // the mailbox lock before the ring record and again at paste and Enter, so it never takes the scheduler lock.
+            try { return mail.Ring(doorbell, () => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
+                TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot && screen(session) is { Idle: true, Empty: true } &&
+                mail.Authorized(session) && mail.Owed(session, rung: true) == doorbell) ? LaneResult.HandedOff : LaneResult.Waiting; }
+            finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
         var attempt = Guid.NewGuid();
         Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
