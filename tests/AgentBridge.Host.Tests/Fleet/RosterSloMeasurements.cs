@@ -1,20 +1,22 @@
 using System.Diagnostics;
 using System.Globalization;
+using AgentBridge.Host.Fleet;
+using Miss = AgentBridge.Host.Fleet.RosterReadMiss;
 
 // Test-only, directed offline samples, not a production availability estimate.
 internal sealed class RosterSloMeasurements(Action<string> output)
 {
-    internal enum Miss { Truncated, Stale, RelayReadFailed, Timeout }
+    readonly RosterReadMetrics metrics = new(_ => { });
     internal sealed record Sample(string Operation, double Milliseconds, Miss? Cause);
     internal readonly List<Sample> Reads = [];
     internal readonly List<double> FleetVisibility = [];
-    internal const decimal Target = 99.999m;
-    internal decimal Availability => 100m * Reads.Count(s => s.Cause is null) / Reads.Count;
-    internal decimal Budget => ErrorBudget(Reads.Count);
-    internal int Misses => Reads.Count(s => s.Cause is not null);
-    internal bool WithinBudget => FitsBudget(Reads.Count, Misses);
-    internal static decimal ErrorBudget(int reads) => reads * (1m - Target / 100m);
-    internal static bool FitsBudget(int reads, int misses) => misses <= ErrorBudget(reads);
+    internal const decimal Target = RosterReadMetrics.Target;
+    internal RosterReadMetrics.Counts Counts => metrics.Snapshot;
+    internal decimal Availability => Counts.Availability ?? throw new InvalidOperationException("No reads measured");
+    internal decimal Budget => Counts.Budget;
+    internal long Misses => Counts.Misses;
+    internal bool WithinBudget => Counts.WithinBudget;
+    internal static bool FitsBudget(int reads, int misses) => RosterReadMetrics.FitsBudget(reads, misses);
 
     internal void Read(string operation, Func<Miss?> read)
     {
@@ -24,15 +26,11 @@ internal sealed class RosterSloMeasurements(Action<string> output)
         catch (TimeoutException) { cause = Miss.Timeout; }
         catch (IOException) { cause = Miss.RelayReadFailed; }
         Reads.Add(new(operation, Stopwatch.GetElapsedTime(started).TotalMilliseconds, cause));
+        metrics.Record(cause);
         if (cause is { } miss) { output($"miss read={Reads.Count} op={operation} cause={Code(miss)}"); }
     }
 
-    internal static string Code(Miss cause) => cause switch
-    {
-        Miss.Truncated => "truncated", Miss.Stale => "stale",
-        Miss.RelayReadFailed => "relay_read_failed", Miss.Timeout => "timeout",
-        _ => throw new ArgumentOutOfRangeException(nameof(cause)),
-    };
+    internal static string Code(Miss cause) => RosterReadMetrics.Code(cause);
 
     // Nearest rank: for 20 observations p95 is index 18, not the maximum.
     internal static double Percentile(IEnumerable<double> values, double percentile)
