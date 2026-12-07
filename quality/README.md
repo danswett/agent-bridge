@@ -1443,7 +1443,9 @@ currently uncalled x64 build/pack, strict self-test and SBOM definition using th
 A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
 version counter before checkout; its artifacts have separate `full-` names.
 It snapshots the published bytes before running the app. Its caller must grant
-`actions: read` and `contents: read`. The app job grants no signing or release writes.
+`actions: read`, `contents: read` and `id-token: write`, because a reusable workflow
+cannot elevate its caller's permissions, even for an opt-in job.
+Only the separate signing job requests OIDC; the app job grants no signing or release writes.
 The preparatory jobs are cataloged alongside the existing FAST app entries;
 FAST, `full-gate`, release and Pages contracts are unchanged. Publication and
 attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;

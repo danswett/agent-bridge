@@ -88,4 +88,13 @@ Assert ($sign -match '-PackOnly .*?-RequireSignature -SignerEku') 'never rebuild
 Assert ($sign -notmatch 'dotnet (build|publish)|app-self-test.ps1|Start-Process') 'signer never runs app'
 Assert ($sign -match 'if: always\(\)' -and $sign -match 'az logout' -and $sign -match 'az account clear') 'always drops Azure session'
 Assert ($sign -match 'name: full-app-signed-win-x64-\$\{\{ env.APP_VERSION \}\}') 'signed output cannot replace unsigned input'
+$readme = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\quality\README.md') -Raw
+$caller = [regex]::Match($readme, '(?s)Its caller must grant(?<permissions>.*?)\.')
+Assert $caller.Success 'FULL caller permission contract exists'
+foreach ($permission in [regex]::Matches($text, '(?m)^      (?<scope>[a-z-]+): (?<level>read|write)\r?$')) {
+    $scope = $permission.Groups['scope'].Value
+    $level = $permission.Groups['level'].Value
+    $allowed = if ($level -eq 'read') { 'read|write' } else { 'write' }
+    Assert ($caller.Groups['permissions'].Value -match ('`' + [regex]::Escape($scope) + ': (' + $allowed + ')`')) "documented FULL caller grants $scope at least $level"
+}
 Write-Output 'PASS: FULL installer provenance, strict x64 checks, isolated opt-in signer; no publication'
