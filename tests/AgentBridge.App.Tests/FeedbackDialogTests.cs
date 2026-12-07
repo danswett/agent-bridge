@@ -85,6 +85,54 @@ public sealed class FeedbackDialogTests
         Assert.Empty(source.Requests);
     }
 
+    [Theory]
+    [InlineData(true, "Nothing is sent automatically.")]
+    [InlineData(false, "No report was collected or sent.")]
+    public void Recovery_notice_exposes_the_full_consent_or_unavailability_text_to_screen_readers(bool available, string explanation)
+    {
+        var xml = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml"));
+        var notice = xml.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "RecoveryNotice");
+        Assert.Null(notice.Attribute("AutomationProperties.Name"));
+        var view = Make(new Source(), available ? new Sender("sent") : null, new PreviousRun(true));
+        Assert.Contains(explanation, (string)Read(view, "RecoveryText")!);
+    }
+
+    [Fact]
+    public async Task Recovery_without_a_loaded_root_never_queues_an_ordinary_feedback_dialog()
+    {
+        var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "MainWindow.xaml.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowFeedbackAsync");
+        var window = Compile("DeferredFeedbackProbe", """
+            using System;
+            using System.Runtime.InteropServices;
+            using System.Threading.Tasks;
+            public class MainWindow {
+                bool feedbackDialogOpen, feedbackWhenLoaded;
+                readonly RootView Root = new();
+                Func<FeedbackDialog>? CreateFeedbackDialog;
+                public bool Deferred => feedbackWhenLoaded;
+                public Task<bool> Show(bool recovery) => ShowFeedbackAsync(recovery ? () => new FeedbackDialog() : null);
+            """ + method + """
+            }
+            class RootView { public object? XamlRoot { get; set; } }
+            class FeedbackDialog {
+                public object? XamlRoot { get; set; }
+                public event Action<object, object>? Opened;
+                public Task ShowAsync() { Opened?.Invoke(this, this); return Task.CompletedTask; }
+            }
+            static class AppLog { public static void Write(string text) { } }
+            """).GetType("MainWindow")!;
+        var view = Activator.CreateInstance(window)!;
+        async Task Show(bool recovery) => Assert.False(await (Task<bool>)window.GetMethod("Show")!.Invoke(view, [recovery])!);
+        bool Deferred() => (bool)window.GetProperty("Deferred")!.GetValue(view)!;
+        await Show(recovery: true);
+        Assert.False(Deferred());
+        await Show(recovery: false);
+        Assert.True(Deferred());
+        await Show(recovery: true);
+        Assert.True(Deferred());
+    }
+
     [Fact]
     public void Sending_locks_edits_and_Close_cancels_and_clears_the_review()
     {

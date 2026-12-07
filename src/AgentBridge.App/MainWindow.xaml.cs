@@ -268,7 +268,7 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
     {
         if (feedbackDialogOpen) { return false; }
-        if (Root.XamlRoot is not { } root) { feedbackWhenLoaded = true; return false; }
+        if (Root.XamlRoot is not { } root) { feedbackWhenLoaded |= create is null; return false; }
         feedbackDialogOpen = true;
         var opened = false;
         try
