@@ -41,7 +41,8 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 //   * Complete: its top edge is on screen, so Content is all of it. Only a rail box can be
 //     seen cut off (its '┃' rows running from the top of the window); the plain box's lines
 //     with its first rule and glyph row scrolled away cannot be told from output, and are not
-//     a box at all.
+//     a box at all. Text over the CLI's line cap scrolls inside a box still drawn whole, so a
+//     handoff is kept under it (Fit, #6110).
 //   * Vim: the vim mode the main box's footer shows ("-- INSERT --", "-- NORMAL --"); None
 //     when it shows neither, or the box is not the main one. A running turn's row in a window
 //     under 80 columns leaves the label out, so it reads None there too.
@@ -187,8 +188,28 @@ public static partial class CopilotInputBoxReader
     // edge, which spans the frame.
     public static bool Narrow(CopilotInputBox box) => box.Rows[^1].Text.TrimEnd().Length < CompactWidth;
 
-    // What a handoff may type and still verify: the visible wrapped composer, not just its first row. Bytes overestimate display cells.
-    public static int Budget(CopilotInputBox box) => Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3);
+    // What a handoff may type and still read back (#6110): Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) input
+    // lines (`Ne`) and scrolls the rest out of a box still drawn whole, each line wrapped after its last space that fits, with
+    // a cell kept for the cursor (`DUe`). Sized short: a narrower row, two cells for anything not ASCII, a word moved whole.
+    // Null when the box's size cannot be read.
+    public static Func<string, bool>? Fit(CopilotInputBox box)
+    {
+        var (columns, lines) = (box.Rows[^1].Text.TrimEnd().Length - 4, Math.Max(3, (box.ViewportHeight - 4) / 2));
+        return columns <= 0 || box.ViewportHeight <= 0 ? null : text => text.Split('\n').Sum(line => Wrapped(line + " ", columns)) <= lines;
+    }
+
+    static int Wrapped(string line, int columns)
+    {
+        int rows = 1, used = 0, word = 0;
+        foreach (var c in line)
+        {
+            var cells = c < 0x80 ? 1 : 2;
+            if (used + cells > columns) { rows++; used = word < used && word + cells <= columns ? word : 0; }
+            used += cells;
+            word = c == ' ' ? 0 : word + cells;
+        }
+        return rows;
+    }
 
     // What the box's first text row starts with, leading spaces aside, when its text starts with
     // '!' (the frame-off box's shell glyph, or a '!' the CLI has not yet taken as shell mode).

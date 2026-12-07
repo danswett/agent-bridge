@@ -44,9 +44,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "worker") { gate.TypingQueued = new(); await gate.WaitToTypeAsync(); }
         var resuming = scheduler.DeliverNextAsync(id);
         if (mode == "worker") { await gate.TypingQueued!.Task.WaitAsync(TimeSpan.FromSeconds(10)); gate.MarkWorkerUncertain(worker.Task); gate.DoneTyping(); }
-        Assert.Equal(LaneResult.Waiting, await resuming);
+        // #6110: a whole paste whose recovery Enter the transcript records ends delivered.
+        var delivered = mode is "submit" or "submit-fence";
+        Assert.Equal(delivered ? LaneResult.HandedOff : LaneResult.Waiting, await resuming);
         console.BeforeInject = null; worker.TrySetResult();
         Assert.Equal((recovered ? 1 : 0, recovered ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
+        if (delivered) { Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); return; }
         current &= mode != "foreign";
         recovered |= mode == "worker"; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
         Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));

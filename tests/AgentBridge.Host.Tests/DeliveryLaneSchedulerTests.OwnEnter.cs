@@ -109,17 +109,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         await source.RefreshAsync(); await screens.RefreshAsync(id);
 
         var own = mode == "own";
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        // #6110: once the transcript records the words, the parked send ends delivered rather than unconfirmed.
+        var recorded = mode is "own" or "recorded" or "late" or "between" or "attach-recorded";
+        Assert.Equal(own ? LaneResult.HandedOff : LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
         Assert.Equal((own ? 2 : 1, own ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
+        if (own)
+        {
+            Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
+            Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State);
+            return;
+        }
         Assert.Equal(mode == "foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
-        if (own) Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
 
         // Never a second Enter within the attempt, whatever the box still shows.
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(own ? 2 : 1, console.Submits);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, console.Submits);
         current = true; console.Text = ""; exited.SetResult(); await screens.RefreshAsync(id);
         Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
-        Assert.Equal(own ? 2 : 1, console.Submits);
-        Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(original, id, sender).State);
+        Assert.Equal(1, console.Submits);
+        Assert.Equal(recorded ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed, scheduler.Query(original, id, sender).State);
     }
 
     [Fact]

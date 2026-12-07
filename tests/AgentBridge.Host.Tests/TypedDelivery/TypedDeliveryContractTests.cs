@@ -16,14 +16,12 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (a dim suggestion read as a draft in a Claude session the host did not start, and Copilot sends
-    // the agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only
+    // Cases main fails today (a dim suggestion read as a draft in a Claude session the host did not start). They assert only
     // the floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a
-    // (#5977); Claude/Codex handoffs with no resume of their own park typed-unconfirmed since item 3.
+    // (#5977); Claude/Codex handoffs with no resume of their own park typed-unconfirmed since item 3. Copilot sends the agent
+    // recorded behind a parked lane end delivered since #6110.
     static readonly (AgentKind, ComposerFault)[] Red =
     [
-        (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
-        (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
         (AgentKind.Claude, ComposerFault.AdoptedDimSuggestion),
     ];
 
@@ -79,6 +77,42 @@ public sealed class TypedDeliveryContractTests
         Assert.True(owner.MeetsContract && !owner.Uncertain, owner.ToString());
     }
 
+    // #6110: Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) word-wrapped input lines and scrolls the rest out of
+    // its box, where the host cannot read its own words back. Main sized the whole window, typed this, and parked it.
+    [Fact]
+    public async Task A_message_over_the_Copilot_line_cap_is_refused_by_name_before_any_key()
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, body: string.Join(" ", Enumerable.Repeat("lane", 320)));
+        Assert.True(end is { State: DeliveryOfferState.Refused, Typed: false, Pending: false, Uncertain: false }, end.ToString());
+    }
+
+    // #6110: Copilot draws a paste over several frames. Main read the box once, half drawn, and sent no Enter.
+    [Fact]
+    public async Task A_box_still_drawing_the_words_is_submitted_within_one_safe_point()
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => c.Lag = 3);
+        Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
+    }
+
+    // #6110: a recovery look at a box Copilot is still redrawing keeps the lane's words for the next safe point's one fenced
+    // Enter. Main gave them up at that look and left them unsubmitted in the box.
+    [Fact]
+    public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
+    {
+        var reads = 2;
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
+        Assert.True(end.MeetsContract && end.Recorded, end.ToString());
+    }
+
+    // #6110: Copilot took the Enter but recorded the prompt only after the confirmation ended; once it shows, the parked send
+    // is delivered. Main freed the lane and left a stale unconfirmed receipt.
+    [Fact]
+    public async Task A_parked_send_the_agent_later_records_ends_delivered()
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => c.LateRecord = true);
+        Assert.True(end.MeetsContract, end.ToString());
+    }
+
     // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
     static DeliveryJournalRecord[] DamagedHistory()
     {
@@ -114,7 +148,8 @@ public sealed class TypedDeliveryContractTests
             ? Delivered : NothingTyped || Parked;
     }
 
-    static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null)
+    static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -125,6 +160,7 @@ public sealed class TypedDeliveryContractTests
         var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
             : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
         var console = new ComposerConsole(agent, transcript, fault, environment);
+        setup?.Invoke(console);
         var gate = new DeliveryGate();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
         {
@@ -154,20 +190,24 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        var offered = scheduler.Offer(request, id, sender, Body, () => true);
+        var offered = scheduler.Offer(request, id, sender, body, () => true);
         // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
         if (history is null || offered.State != DeliveryOfferState.Refused)
         {
             Assert.Equal(DeliveryOfferState.Pending, offered.State);
             await Pass();
-            console.Settle();
-            if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+            for (var pass = 1; pass < passes; pass++)
+            {
+                console.Settle();
+                settled?.Invoke(console);
+                if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+            }
         }
         await source.RefreshAsync();
         var shown = source.Get(id);
         var state = scheduler.Query(request, id, sender).State;
         return new(agent, fault, state,
-            Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(Body) && !console.Box.Contains(Body),
+            Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(body) && !console.Box.Contains(body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
             Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
