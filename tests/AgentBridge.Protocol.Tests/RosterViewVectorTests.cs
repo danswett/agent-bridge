@@ -40,14 +40,8 @@ public sealed class RosterViewVectorTests
             for (var part = 0; part < parts; part++)
             {
                 var data = bytes.Skip(part * size).Take(size).ToArray();
-                entries.Add((new()
-                {
-                    ["group"] = group,
-                    ["part"] = part,
-                    ["parts"] = parts,
-                    ["bytes"] = data.Length,
-                    ["sha256"] = Hash(data)
-                },
+                entries.Add((new() { ["group"] = group, ["part"] = part, ["parts"] = parts,
+                    ["bytes"] = data.Length, ["sha256"] = Hash(data) },
                     new() { ["group"] = group, ["part"] = part, ["data"] = Convert.ToBase64String(data) }));
             }
         }
@@ -67,13 +61,8 @@ public sealed class RosterViewVectorTests
                 entry.Shard["view"] = view.DeepClone();
                 shards.Add(entry.Shard);
             }
-            pages.Add(new()
-            {
-                ["view"] = view,
-                ["groups"] = (long)Number(recipe, "groups"),
-                ["manifest"] = manifest,
-                ["shards"] = shards
-            });
+            pages.Add(new() { ["view"] = view, ["groups"] = (long)Number(recipe, "groups"),
+                ["manifest"] = manifest, ["shards"] = shards });
         }
         return pages;
     }
@@ -171,31 +160,16 @@ public sealed class RosterViewVectorTests
             if (entry["parts"] is not null) { entry["parts"] = int.MaxValue; }
             else { entry["view"] = view.DeepClone(); entry["sig"] = new string('s', 96); }
         }
-        var manifest = new JsonObject
-        {
-            ["view"] = view.DeepClone(),
-            ["groups"] = long.MaxValue,
-            ["manifest"] = page["manifest"]!.DeepClone(),
-            ["sig"] = new string('s', 96)
-        };
+        var manifest = new JsonObject { ["view"] = view.DeepClone(), ["groups"] = long.MaxValue,
+            ["manifest"] = page["manifest"]!.DeepClone(), ["sig"] = new string('s', 96) };
         Assert.InRange(Bytes(manifest), 1, 16 * 1024);
         foreach (var shard in page["shards"]!.AsArray())
         {
             Assert.InRange(Bytes(shard!), 1, 16 * 1024);
-            var frame = JsonSerializer.SerializeToNode(new
-            {
-                t = "registry",
-                id = long.MinValue,
-                machine = new string('m', 32),
-                name = new string('M', 64),
-                online = false,
-                lastSeen = "2026-12-01T20:00:00Z",
-                record = shard,
-                part = int.MaxValue,
-                of = int.MaxValue,
-                generation = new string('x', 128),
-                revision = long.MaxValue
-            })!;
+            var frame = JsonSerializer.SerializeToNode(new { t = "registry", id = long.MinValue,
+                machine = new string('m', 32), name = new string('M', 64), online = false,
+                lastSeen = "2026-12-01T20:00:00Z", record = shard, part = int.MaxValue, of = int.MaxValue,
+                generation = new string('x', 128), revision = long.MaxValue })!;
             Assert.InRange(Bytes(frame), 1, 24 * 1024);
         }
         var reply = new JsonObject { ["re"] = long.MinValue, ["ok"] = true, ["result"] = page };
