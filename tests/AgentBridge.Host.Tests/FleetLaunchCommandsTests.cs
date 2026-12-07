@@ -24,18 +24,18 @@ public sealed class FleetLaunchCommandsTests
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
     static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
-        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input),
-            openPromptFile, standardInput);
+            openPromptFile, standardInput, time: time);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone(), error.ToString());
     }
 
     [Theory]
-    [InlineData("launched", 0)]
+    [InlineData("launched", 7)]
     [InlineData("queued", 7)]
     [InlineData("waiting-on-person", 8)]
     [InlineData("failed", 9)]
@@ -63,10 +63,10 @@ public sealed class FleetLaunchCommandsTests
         });
         Assert.Equal(exit, result.Exit);
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, LaunchWatch.Op }, operations);
-        Assert.Equal(state == "launched" ? "started" : state == "queued" ? "pending" : state,
+        Assert.Equal(state is "launched" or "queued" ? "pending" : state,
             result.Json.GetProperty("outcome").GetString());
-        Assert.Equal(state == "queued", result.Json.GetProperty("uncertain").GetBoolean());
-        Assert.Equal(state == "launched", result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(state is "launched" or "queued", result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.False(result.Json.GetProperty("registered").GetBoolean());
         Assert.Equal(state, result.Json.GetProperty("state").GetString());
         if (state is "launched" or "waiting-on-person")
         { Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString()); }
@@ -74,7 +74,7 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
-    [InlineData(true, 0)]
+    [InlineData(true, 7)]
     [InlineData(false, 7)]
     public async Task A_slow_submission_uses_the_wait_deadline_only_when_requested(bool wait, int exit)
     {
@@ -89,7 +89,7 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(exit, await running.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(wait ? 1 : 0, channel.Watches);
         using var json = JsonDocument.Parse(output.ToString());
-        Assert.Equal(wait ? "started" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(wait ? "pending" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
     }
 
     sealed class SlowLaunchChannel(FakeTimeProvider time) : IClientChannel
@@ -118,6 +118,32 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Fact]
+    public async Task Watch_reply_after_the_host_deadline_keeps_the_recorded_state_within_the_reply_margin()
+    {
+        var time = new FakeTimeProvider();
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = Run([.. Flags, "--wait", "1"], (op, data) =>
+        {
+            if (op == LaunchWatch.Op)
+            {
+                var (_, deadline) = LaunchWatch.Read(JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                Assert.Equal(time.GetUtcNow().AddSeconds(1), deadline);
+                return reply.Task;
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
+        }, time: time);
+        time.Advance(TimeSpan.FromSeconds(1.1));
+        Assert.False(running.IsCompleted);
+        reply.SetResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(Request.ToString("D"), "following",
+            null, null, time.GetUtcNow(), time.GetUtcNow(), null), ProtocolJson.Options));
+        var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(7, result.Exit);
+        Assert.Equal("following", result.Json.GetProperty("state").GetString());
+        Assert.DoesNotContain("error=", result.Error);
+    }
+
+    [Fact]
     public async Task Wait_has_a_ten_minute_default_and_works_with_json_input()
     {
         var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -139,8 +165,9 @@ public sealed class FleetLaunchCommandsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Wait_stops_at_its_deadline_even_when_submission_or_status_never_answers(bool submission)
+    public async Task Wait_is_bounded_even_when_submission_or_status_never_answers(bool submission)
     {
+        var time = new FakeTimeProvider();
         var watches = 0;
         var launches = 0;
         var never = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -150,7 +177,8 @@ public sealed class FleetLaunchCommandsTests
             if (op == LaunchWatch.Op) { watches++; return never.Task; }
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
-        });
+        }, time: time);
+        time.Advance(TimeSpan.FromSeconds(1) + (submission ? TimeSpan.Zero : LaunchWatch.ReplyMargin));
         try
         {
             var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
@@ -189,9 +217,15 @@ public sealed class FleetLaunchCommandsTests
     [InlineData("queuedAt")]
     [InlineData("changedAt")]
     [InlineData("keptUntil")]
-    public async Task Wait_keeps_invalid_watch_responses_pending_and_does_not_leak_peer_errors(string damage)
+    [InlineData("queuedAt", "2026-01-01")]
+    [InlineData("changedAt", "2026-01-01")]
+    [InlineData("keptUntil", "2026-01-01")]
+    [InlineData("queuedAt", "2026-01-01T00:00:00")]
+    [InlineData("changedAt", "2026-01-01T00:00:00")]
+    [InlineData("keptUntil", "2026-01-01T00:00:00")]
+    public async Task Wait_keeps_invalid_watch_responses_pending_and_does_not_leak_peer_errors(string damage, string? timestamp = null)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var result = await Run([.. Flags, "--wait"], (op, _) =>
         {
             if (op != LaunchWatch.Op)
@@ -201,13 +235,15 @@ public sealed class FleetLaunchCommandsTests
             if (damage == "wrong-request") { status["request"] = Guid.NewGuid().ToString("D"); }
             else if (damage == "missing-state") { status.Remove("state"); }
             else if (damage == "invalid-session") { status["session"] = "fixture-secret-do-not-print"; }
-            else if (damage is "queuedAt" or "changedAt" or "keptUntil") { status[damage] = "fixture-secret-do-not-print"; }
+            else if (damage is "queuedAt" or "changedAt" or "keptUntil") { status[damage] = timestamp ?? "fixture-secret-do-not-print"; }
             else { status["state"] = "fixture-secret-do-not-print"; }
             return Task.FromResult(JsonSerializer.SerializeToElement(status));
         });
         Assert.Equal(7, result.Exit);
         Assert.Equal("pending", result.Json.GetProperty("outcome").GetString());
         Assert.False(result.Json.GetProperty("registered").GetBoolean());
+        Assert.Contains("error=JsonException", result.Error);
+        if (timestamp is not null) { Assert.DoesNotContain(timestamp, result.Error); }
         Assert.DoesNotContain("fixture-secret-do-not-print", result.Error);
     }
 

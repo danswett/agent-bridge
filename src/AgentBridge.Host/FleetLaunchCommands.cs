@@ -33,8 +33,9 @@ public static class FleetLaunchCommands
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
         Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null,
-        Func<LocalEndpoint, Task<IClientChannel>>? connect = null)
+        Func<LocalEndpoint, Task<IClientChannel>>? connect = null, TimeProvider? time = null)
     {
+        time ??= TimeProvider.System;
         var view = new View();
         var exit = 2;
         var stage = "arguments";
@@ -60,17 +61,17 @@ public static class FleetLaunchCommands
                 stage = AgentProtocol.Hello;
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 stage = LaunchProtocol.Launch;
-                var deadline = DateTimeOffset.UtcNow + (wait ?? TimeSpan.Zero);
+                var deadline = time.GetUtcNow() + (wait ?? TimeSpan.Zero);
                 sent = true;
                 var submitting = exchange(LaunchProtocol.Launch, launch);
-                var response = wait is null ? await submitting : await LaunchWatch.UntilAsync(submitting, deadline, TimeProvider.System);
+                var response = wait is null ? await submitting : await LaunchWatch.UntilAsync(submitting, deadline, time);
                 (view, exit) = Received(launch, response);
                 if (wait is not null && exit == 7)
                 {
                     view = view with { Outcome = "pending" };
                     stage = LaunchWatch.Op;
                     var watching = exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
-                    var status = await LaunchWatch.UntilAsync(watching, deadline, TimeProvider.System);
+                    var status = await LaunchWatch.UntilAsync(watching, deadline + LaunchWatch.ReplyMargin, time);
                     (view, exit) = Watched(launch, view, status);
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
@@ -180,9 +181,9 @@ public static class FleetLaunchCommands
     static (View View, int Exit) Watched(FleetLaunchInput input, View view, JsonElement data)
     {
         if (!HasFields(data, "request", "state", "queuedAt", "changedAt")) { throw new JsonException("invalid launch status"); }
-        AgentLaunchStatus status;
-        try { status = data.Deserialize<AgentLaunchStatus>(ProtocolJson.Options) ?? throw new JsonException("missing launch status"); }
-        catch (FormatException e) { throw new JsonException("invalid launch status timestamp", e); }
+        var json = new JsonSerializerOptions(ProtocolJson.Options);
+        json.Converters.Insert(0, new LaunchDeadlineConverter());
+        var status = data.Deserialize<AgentLaunchStatus>(json) ?? throw new JsonException("missing launch status");
         if (!Guid.TryParseExact(status.Request, "D", out var request) || request != input.Request
             || status.QueuedAt == default || status.ChangedAt < status.QueuedAt || status.KeptUntil < status.ChangedAt
             || status.State is not ("queued" or "launching" or "starting" or "following" or "launched" or "waiting-on-person" or "refused" or "failed")
@@ -196,19 +197,15 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
             if (view.SessionId is not null && view.SessionId != session) { throw new JsonException("session mismatch"); }
         }
-        if (status.State == "launched")
-        {
-            if (session is null) { throw new JsonException("missing session"); }
-            return (view with { Outcome = "started", State = status.State, SessionId = session,
-                Session = Guid.Parse(session).ToString("N")[..16], Registered = true, Uncertain = false, Reason = null }, 0);
-        }
-        var pending = status.State is "queued" or "launching" or "starting" or "following" || status.Code == "unconfirmed";
+        if (status.State == "launched" && session is null) { throw new JsonException("missing session"); }
+        // The request store cannot prove the grant's process-bound registration and counter commit.
+        var pending = status.State is "queued" or "launching" or "starting" or "following" or "launched" || status.Code == "unconfirmed";
         var refused = status.State == "refused";
         return (view with
         {
             Outcome = pending ? "pending" : status.State, State = status.State, Registered = false, Uncertain = pending,
             SessionId = session, Session = session is null ? null : Guid.Parse(session).ToString("N")[..16],
-            Reason = status.State == "waiting-on-person" ? "person-required" : status.Code ?? (refused ? "policy" : null)
+            Reason = status.State == "launched" ? "unconfirmed" : status.State == "waiting-on-person" ? "person-required" : status.Code ?? (refused ? "policy" : null)
         }, pending ? 7 : status.State == "waiting-on-person" ? 8 : refused
             ? status.Code is "audit-unavailable" or "unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5 : 9);
     }
