@@ -215,6 +215,18 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
 
+**Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
+UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
+`agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a
+held UUID. Owner words are still admitted, within the caps. The person's repair of one session
+journals a `repaired` record bound to a fingerprint chained over all mailbox history up to the last
+rejection (so it binds batch members, positions and order, and a repair moved before that rejection
+cannot match); that session's new routes resume, its held entries stay held, and any other damage
+(even a restored or moved line, whose stamp then names other history) voids every repair. A damage refusal is an admission refusal, never a
+journal fault: an offer is refused before its payload is saved, the lane is not latched uncertain and owner words still deliver. Accepted risks: a UUID hidden by damage may be admitted again (a duplicate), and a blob only a
+rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
+verb is wired with the person gate.
+
 ## 3. The read path
 
 Two doors, one host operation:
@@ -338,10 +350,13 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
-  overdue message is held only by a replay of the page already serving it, never by a new page,
+  overdue message is held only by a replay of the page already serving it, or by a page splitting
+  one an unacked page already serves whole, never fresh by a new page,
   even while its expiry waits for the next journal millisecond. A message mid-parts never expires,
   and its durable `parts` record, written only by a page holding it, lets later pages hold it,
-  also after a restart. Ring, read and the sweep all skip the reader's in-flight ids, and a
+  also after a restart. Its sender's revoked authority still drops it between parts (#5966) with
+  the rest of that batch; a later commit of its part is refused `revoked` and the doorbell still
+  rings for the mail left. Ring, read and the sweep all skip the reader's in-flight ids, and a
   binding's pages survive a roster omission shorter than a 30-second grace (one back only after the
   grace still loses them); reads, refused ones too,
   and expiry advance it, so an ended session's page ages out and its messages can expire. A journal left uncertain by a
@@ -379,8 +394,8 @@ included. It has no TTL or per-sender
 backlog merge yet: those are the separate "4791 backlog policy" follow-up named in PR #5527 and
 #3574 rules 1-2, a prerequisite for fallback-heavy fleets, not delivered by these leaves. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
-Damaged mailbox history refuses a new UUID with `mailboxUnavailable` and writes nothing, rather than
-choosing either route. A query or unchanged retry of an authentic accepted mail UUID whose outcome
+Damaged mailbox history refuses a new agent or system UUID to an unrepaired session with
+`mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
 is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
