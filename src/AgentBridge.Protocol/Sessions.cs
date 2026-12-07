@@ -887,6 +887,9 @@ public sealed record ReplyRequest
 {
     public required string Id { get; init; }
     public required string Request { get; init; }
+    // The receiving host's claim incarnation, never caller-supplied authority.
+    [JsonIgnore]
+    public Guid? ClaimGeneration { get; init; }
     public string? Text { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // Absent means Steer, preserving older clients' behaviour.
@@ -914,9 +917,9 @@ public sealed record ReplyRequest
     public Action? KeysGoing { get; init; }
     [JsonIgnore]
     public Func<string>? HandoffText { get; init; }
-    // Host-only: trim to the visible composer's byte budget; false holds an oversized head before reservation.
+    // Host-only: given whether a text fits the visible composer (null when unreadable), trims the handoff to it; false holds an oversized head before reservation.
     [JsonIgnore]
-    public Func<int, bool>? LimitHandoff { get; init; }
+    public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
     [JsonIgnore]
     public bool QueueSubmit { get; init; }
     // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
@@ -974,11 +977,12 @@ public sealed record ComposerInput(string Text, IReadOnlyList<IReadOnlyList<int>
 // The same outcomes as an answer, read the same way.
 public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
 {
-    // A resume returns null when its lane may unpark, ResumeDelivered when the agent recorded its own recovery Enter (the
-    // parked sends are delivered), or the reason the lane stays parked.
+    // A resume returns null when its lane may unpark, ResumeDelivered when the agent recorded its own recovery Enter (the parked sends
+    // are delivered), ResumeWatching when it may unpark but the agent may yet record them (#6110), or the reason the lane stays parked.
     [JsonIgnore]
     public Func<Task<string?>>? ResumeHandoff { get; init; }
     public const string ResumeDelivered = "delivered";
+    public const string ResumeWatching = "watching";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }
