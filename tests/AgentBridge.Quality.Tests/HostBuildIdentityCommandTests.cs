@@ -174,7 +174,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         Assert.Contains("host-build-identity --path FILE", global.ToString());
     }
 
-    [Theory]
+    [Theory, Trait("Category", "Process")]
     [InlineData(false, false, true)]
     [InlineData(true, true, true)]
     [InlineData(false, true, false)]
@@ -197,7 +197,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
             Assert.Contains("not a " + (requestedRelease ? "release" : "dev") + " build", output);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public async Task Packaging_stops_on_a_native_reader_failure_even_if_its_output_matches_the_requested_flavor()
     {
         var (code, output) = await PackagingIdentity(root, false,
@@ -207,7 +207,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         Assert.DoesNotContain("IDENTITY:", output);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public async Task Packaging_rejects_unreadable_metadata_without_claiming_a_build_flavor()
     {
         File.WriteAllText(Path.Combine(root, "agent-bridge-host.dll"), "not a PE");
@@ -215,6 +215,68 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         Assert.Equal(1, code);
         Assert.Contains("cannot read the host build identity", output);
         Assert.DoesNotContain("IDENTITY:", output);
+    }
+
+    [Theory]
+    [InlineData(nameof(Packaging_consumes_the_native_identity_and_rejects_the_other_build_flavor))]
+    [InlineData(nameof(Packaging_stops_on_a_native_reader_failure_even_if_its_output_matches_the_requested_flavor))]
+    [InlineData(nameof(Packaging_rejects_unreadable_metadata_without_claiming_a_build_flavor))]
+    public void Packaging_process_tests_are_excluded_from_the_in_process_ring(string name)
+    {
+        var method = typeof(HostBuildIdentityCommandTests).GetMethod(name)!;
+        Assert.Contains(method.GetCustomAttributesData(), attribute =>
+            attribute.AttributeType == typeof(TraitAttribute) &&
+            attribute.ConstructorArguments[0].Value is "Category" &&
+            attribute.ConstructorArguments[1].Value is "Process");
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cancelled_packaging_wait_terminates_the_owned_process_and_its_child(bool alreadyCancelled)
+    {
+        const string command = """
+            $info = [Diagnostics.ProcessStartInfo]::new('pwsh')
+            foreach ($arg in @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 30')) {
+                $info.ArgumentList.Add($arg)
+            }
+            $child = [Diagnostics.Process]::Start($info)
+            $child.Id
+            Start-Sleep -Seconds 30
+            """;
+        using var process = Process.Start(new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command])
+        {
+            RedirectStandardOutput = true,
+        }) ?? throw new InvalidOperationException("pwsh did not start.");
+        Process? child = null;
+        try
+        {
+            using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var id = await process.StandardOutput.ReadLineAsync(startup.Token);
+            child = Process.GetProcessById(int.Parse(id!));
+            using var cancelled = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            if (alreadyCancelled) cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WaitForPackagingExit(process, cancelled.Token));
+            Assert.True(process.HasExited, "The cancelled wait left the packaging process running.");
+            Assert.True(child.WaitForExit(5000), "The cancelled wait left the nested process running.");
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+            if (child is not null)
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill(entireProcessTree: true);
+                    await child.WaitForExitAsync();
+                }
+                child.Dispose();
+            }
+        }
     }
 
     static async Task<(int Code, string Output)> PackagingIdentity(string publish, bool release, string setup = "")
@@ -240,8 +302,23 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-        await process.WaitForExitAsync(timeout.Token);
+        await WaitForPackagingExit(process, timeout.Token);
         return (process.ExitCode, await output + await error);
+    }
+
+    static async Task WaitForPackagingExit(Process process, CancellationToken cancellation)
+    {
+        try
+        {
+            await process.WaitForExitAsync(cancellation);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (process.HasExited) { }
+            await process.WaitForExitAsync();
+            throw;
+        }
     }
 
     static byte[] Assembly(string? key, string? value, bool malformed = false,
