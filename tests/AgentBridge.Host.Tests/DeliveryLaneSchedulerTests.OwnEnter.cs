@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("recorded"), InlineData("late"), InlineData("revoked"), InlineData("advanced")]
     [InlineData("newline"), InlineData("split"), InlineData("leading"), InlineData("wrapped"), InlineData("between"), InlineData("busy-truncated"), InlineData("confirm-truncated")]
-    [InlineData("confirm-restored"), InlineData("late-truncated")]
+    [InlineData("confirm-restored"), InlineData("late-truncated"), InlineData("scan-restored"), InlineData("scan-restored-partial")]
     // #5993: changed while the worker starts and attaches, after Proceed and before the Enter.
     [InlineData("attach-revoked"), InlineData("attach-recorded"), InlineData("attach-uncertain")]
     public async Task Unrecorded_whole_handoff_gets_one_fenced_Enter_only_on_its_own_text_and_never_after_a_record(string mode)
@@ -71,6 +71,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "foreign") console.Text += " other";
         if (mode == "recorded") Fixture.Append(events, Copilot.User(typed, 5));
         if (mode == "advanced") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
+        if (mode.StartsWith("scan-restored", StringComparison.Ordinal))
+        {
+            // r4831281962: seen only by the recovery's first, keyless read for the record, then put back before Unrecorded() measures.
+            var bytes = File.ReadAllBytes(events);
+            if (mode == "scan-restored") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
+            else File.AppendAllText(events, "{\"type\":\"session.info\"");
+            replier.TranscriptOpened = () => { File.WriteAllBytes(events, bytes); replier.TranscriptOpened = null; };
+        }
         if (mode == "late") console.BeforeInject = () => { Fixture.Append(events, Copilot.User(typed, 5)); console.BeforeInject = null; };
         if (mode == "revoked") current = false;
         var exited = new TaskCompletionSource();

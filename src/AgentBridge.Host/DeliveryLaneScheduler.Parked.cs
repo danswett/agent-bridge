@@ -4,8 +4,10 @@ internal sealed partial class DeliveryLaneScheduler
 {
     sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral);
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
-    // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane.
-    readonly List<(string Session, Parked Entry)> watched = [];
+    // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane,
+    // for as long as the host's own late watch (Program's LateWatch): an idle session is not kept in the pump's work set for good.
+    static readonly TimeSpan WatchFor = TimeSpan.FromMinutes(5);
+    readonly List<(string Session, Parked Entry, DateTimeOffset Until)> watched = [];
     bool Watching(string session) => watched.Exists(w => w.Session == session);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
@@ -45,7 +47,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // #4791 item 4: the agent recorded the host's own recovery Enter, so the parked sends end delivered, not a
                 // stale unconfirmed receipt that invites a duplicate resend.
                 Deliver(session, delivered ? entry.Sent : []);
-                if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry)); }
+                if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry, time.GetUtcNow() + WatchFor)); }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral) }; }
                 foreach (var (header, _) in entry.Sent) { fences.Remove((session, header.Id)); }
                 parked.Remove(session); return LaneResult.HandedOff;
@@ -63,8 +65,13 @@ internal sealed partial class DeliveryLaneScheduler
     // Read-only: a watch's resume only reads the transcript once its keys were released, and the lane goes on meanwhile.
     async Task ObserveAsync(string session)
     {
-        (string Session, Parked Entry)[] mine;
-        lock (sync) { mine = uncertain ? [] : [.. watched.Where(w => w.Session == session)]; }
+        (string Session, Parked Entry, DateTimeOffset Until)[] mine;
+        lock (sync)
+        {
+            // An expired watch ends with its sends left unconfirmed, as before #6110.
+            var now = time.GetUtcNow(); watched.RemoveAll(w => w.Until <= now);
+            mine = uncertain ? [] : [.. watched.Where(w => w.Session == session)];
+        }
         foreach (var watch in mine)
         {
             var seen = TargetFailure?.Invoke(session) is not null ? null : await watch.Entry.Resume();
