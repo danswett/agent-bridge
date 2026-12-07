@@ -740,7 +740,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.True(await quick.IsRunningAsync());
     }
 
-    HostManager QuickProbes(TimeSpan? probeWait = null, TimeSpan? callTimeout = null, FakeTimeProvider? clock = null, TimeProvider? callClock = null) => new(manager.Layout, tasks, processes,
+    HostManager QuickProbes(TimeSpan? probeWait = null, TimeSpan? callTimeout = null, FakeTimeProvider? clock = null, TimeProvider? callClock = null, TimeSpan? probePoll = null) => new(manager.Layout, tasks, processes,
         async ct =>
         {
             var ch = await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(5), ct);
@@ -756,7 +756,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         StopTimeout = TimeSpan.FromSeconds(1),
         Poll = TimeSpan.FromMilliseconds(50),
         ProbeWait = probeWait ?? TimeSpan.FromSeconds(5),
-        ProbePoll = TimeSpan.FromMilliseconds(50),
+        ProbePoll = probePoll ?? TimeSpan.FromMilliseconds(50),
         ProbeCallTimeout = callTimeout ?? TimeSpan.FromSeconds(10),
         PackageHosts = () => [],
         Time = clock ?? new FakeTimeProvider(Make.T0),
@@ -774,7 +774,10 @@ public sealed class HostManagerTests : IAsyncLifetime
         {
             if (Interlocked.Increment(ref calls) == 1) { return Finishing; }
             Waiting.TrySetResult();
-            await done.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            // Held until Finish, which every test using it calls in its finally: a wall-clock 30 s
+            // here could have the host answer the held probe with an error on a slow runner,
+            // racing the tests' own 30 s bounds.
+            await done.Task;
             return new ProbeHoldResult(false, null);
         }
         public void Finish() => done.TrySetResult();
@@ -1012,7 +1015,8 @@ public sealed class HostManagerTests : IAsyncLifetime
     {
         var timeout = TimeSpan.FromMilliseconds(500);
         var clock = new ProbeCallClock(timeout);
-        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5), callTimeout: timeout, callClock: clock);
+        // No wall-clock pause between the two holds: the second is asked as soon as the first answers.
+        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5), callTimeout: timeout, callClock: clock, probePoll: TimeSpan.Zero);
         processes.Alive.Add(4242);
         var probe = new ProbeGate();
         host.OnAsync(HostOps.ProbeHold, _ => probe.Answer());
@@ -1023,7 +1027,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         {
             await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
             await clock.CallOutArmed().WaitAsync(TimeSpan.FromSeconds(30));
-            if (pipeGone) { await host.StopAsync(); }
+            if (pipeGone) { await Within(host.StopAsync(), TimeSpan.FromSeconds(30)); }
             else { clock.Advance(timeout); }
             var e = await Assert.ThrowsAsync<HostBusyException>(() => Within(stop, TimeSpan.FromSeconds(30)));
 

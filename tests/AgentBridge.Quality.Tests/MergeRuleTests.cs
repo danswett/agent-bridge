@@ -289,6 +289,58 @@ public partial class MergeRuleTests
         Assert.Contains("held by the label 'hold'", verdict.Reasons);
     }
 
+    const string GuardYaml = """
+
+        outcome_guard:
+          paths: [src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host.Delivery/AgentReplies/**]
+          tests: [tests/AgentBridge.Host.Tests/TypedDelivery/**]
+          statement: no outcome change
+        """;
+
+    [Theory]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", true, "failure")]
+    [InlineData("src/agentbridge.host.delivery/AgentReplies/Inbox.cs", "", true, "failure")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs", true, "success")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", false, "success")]
+    [InlineData("docs/test", "", true, "success")]
+    public void Outcome_guard_needs_a_typed_delivery_test_or_the_statement(string file, string test, bool silent, string state)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var pr = Pr(files: test.Length == 0 ? [file] : [file, test], statuses: [First()]) with { Body = silent ? "Moves a lane." : "Refactor only.\nNo Outcome Change." };
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+        Assert.Equal(state, verdict.State);
+        if (state == "failure")
+            Assert.Equal($"it touches {file} with no typed-delivery test change: change one or state 'no outcome change' in the description", Assert.Single(verdict.Reasons));
+    }
+
+    [Fact]
+    public void Outcome_guard_fails_closed_on_an_incomplete_file_list_and_skips_the_light_read()
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var cut = Pr(files: ["docs/test", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs"], filesComplete: false, statuses: [First(), Second()]);
+        Assert.Contains(MergeRule.Evaluate(config, MainGreen, cut)!.Reasons, r => r.StartsWith("its file list is incomplete with no typed-delivery test", StringComparison.Ordinal));
+        Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, cut with { Body = "no outcome change" })!.State);
+        var light = Pr(files: ["src/AgentBridge.Host/DeliveryDispatchPump.cs"]) with { FullyRead = false };
+        Assert.DoesNotContain(MergeRule.Evaluate(config, MainGreen, light)!.Reasons, r => r.Contains("typed-delivery", StringComparison.Ordinal));
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + GuardYaml.Replace("statement: no outcome change", "statement: ''", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void The_committed_rules_guard_every_delivery_file_and_make_it_sensitive()
+    {
+        var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+        Assert.NotNull(config.OutcomeGuard);
+        string[] delivery = ["src/AgentBridge.Host/DeliveryLaneScheduler.Lanes.cs", "src/AgentBridge.Host/DeliveryDispatchPump.cs",
+            "src/AgentBridge.Host/Lite/LaneScreens.cs", "src/AgentBridge.Host/Lite/LiteDeliver.cs", "src/AgentBridge.Host.Delivery/ReplyService.cs",
+            "src/AgentBridge.Host.Delivery/SubmitGuard.cs", "src/AgentBridge.Host.Delivery/AgentReplies/AgentReplyStore.cs"];
+        foreach (var file in delivery)
+        {
+            var pr = Pr(files: [file], statuses: [First(), Second()]);
+            Assert.Contains(MergeRule.Evaluate(config, MainGreen, pr)!.Reasons, r => r.StartsWith($"it touches {file} with no typed-delivery test", StringComparison.Ordinal));
+            Assert.Equal(file, Assert.Single(MergeRule.Evaluate(config, MainGreen, pr with { Body = "no outcome change" })!.SensitiveFiles));
+        }
+    }
+
     [Theory]
     [InlineData(401, "IN_PROGRESS", null, "pending", false)]
     [InlineData(401, "IN_PROGRESS", null, "pending", true)]
