@@ -1162,10 +1162,11 @@ whole process tree. The existing offline retry checks also run `quality/test-pro
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
 the parser cannot read, also stays red, even beside a known flake. The `typed-delivery-contract` catalog suite
 names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
-in a workflow or `quality/` file holds a negated filter, a skip or a quarantine. Every negated test-name filter must
-resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails.
+in a workflow, or a `quality/` script or config file (never prose), holds a negated filter, a skip or a quarantine. Every negated test-name filter must
+resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails, as does negating one of its trait keys.
 A skipped guard cannot report itself, so `agent-bridge-quality check` (every PR) fails if the guard file is missing,
-loses the plain `[Fact]` on `TypedDeliveryContractIsNeverSkipped`, or gains a Skip, a Trait, a runtime skip, a block comment, `#if` or using alias.
+loses the plain, uncommented `[Fact]` on `TypedDeliveryContractIsNeverSkipped`, or gains a Skip, a Trait, a runtime skip, a block comment, `#if` or using alias,
+or if a workflow or `quality/` negated test-name filter, literal or same-file variable, matches part of the guard's own name.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner

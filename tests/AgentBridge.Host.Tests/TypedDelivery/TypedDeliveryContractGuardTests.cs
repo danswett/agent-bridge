@@ -13,8 +13,7 @@ public sealed class TypedDeliveryContractGuardTests
     public void TypedDeliveryContractIsNeverSkipped()
     {
         var type = typeof(TypedDeliveryContractTests);
-        var methods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
-            .Where(m => m.GetCustomAttributes<FactAttribute>().Any()).ToList();
+        var methods = ContractMethods();
         Assert.NotEmpty(methods);
         foreach (var method in methods)
         {
@@ -32,15 +31,22 @@ public sealed class TypedDeliveryContractGuardTests
         // A runtime skip passes in the log like a test that ran.
         var contract = File.ReadAllText(Path.Combine(root.FullName, "tests", "AgentBridge.Host.Tests", "TypedDelivery", "TypedDeliveryContractTests.cs"));
         Assert.DoesNotMatch(@"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b", contract);
+        // quality/README.md states this policy in prose that names the guard and Skip; prose never filters a test run.
         var sources = Directory.EnumerateFiles(Path.Combine(root.FullName, ".github"), "*", SearchOption.AllDirectories)
             .Concat(Directory.EnumerateFiles(Path.Combine(root.FullName, "quality"), "*", SearchOption.AllDirectories))
-            .Where(f => Path.GetExtension(f) is ".yml" or ".yaml" or ".ps1" or ".psm1" or ".json" or ".md");
+            .Where(f => Path.GetExtension(f) is ".yml" or ".yaml" or ".ps1" or ".psm1" or ".json").ToList();
+        Assert.Contains(sources, f => f.Replace('\\', '/').EndsWith(".github/workflows/ci.yml", StringComparison.Ordinal));
+        Assert.DoesNotContain(sources, f => f.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
         foreach (var file in sources)
             Assert.Empty(Exclusions(File.ReadAllText(file)).Select(e => $"{Path.GetRelativePath(root.FullName, file)}: {e}"));
 
         var retry = File.ReadAllText(Path.Combine(root.FullName, "quality", "product-test-retry.ps1"));
         Assert.Matches(@"\$neverRetried = @\('TypedDeliveryContractTests', 'TypedDeliveryContractGuardTests'\)", retry);
     }
+
+    static List<MethodInfo> ContractMethods() =>
+        typeof(TypedDeliveryContractTests).GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+            .Where(m => m.GetCustomAttributes<FactAttribute>().Any()).ToList();
 
     [Theory]
     [InlineData("$test = 'TypedDeliveryContractTests.A_typed_delivery_ends_recorded_untyped_or_visibly_parked_within_one_safe_point'\n$exclude = \"FullyQualifiedName!=$test\"")]
@@ -52,6 +58,7 @@ public sealed class TypedDeliveryContractGuardTests
     [InlineData("env:\n  CASE: TypedDeliveryContractTests\nrun: echo skipping $env:CASE")]
     [InlineData("$test = 'DiscoveryTests.Windows_names_the_process'\nif ($env:OS -eq 'Windows_NT') { $test = 'TypedDeliveryContractTests' }\n$exclude = \"FullyQualifiedName!~$test\"")]
     [InlineData("dotnet test --filter \"displayname!~Red_on_main\"")]
+    [InlineData("dotnet test --filter \"Contract!=RedOnMain\"")]
     public void A_typed_delivery_exclusion_built_across_lines_or_from_a_partial_name_is_caught(string text) =>
         Assert.NotEmpty(Exclusions(text));
 
@@ -77,13 +84,19 @@ public sealed class TypedDeliveryContractGuardTests
             foreach (var line in lines.Where(l => Excluding.IsMatch(l) && Regex.IsMatch(l,
                 @"(?i)(?:\$(?:env:|script:|global:)?\{?|env\.|%)" + Regex.Escape(name) + @"\b")))
                 yield return line.Trim();
-        var identities = typeof(TypedDeliveryContractTests).GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
-            .Where(m => m.GetCustomAttributes<FactAttribute>().Any()).Select(m => $"{nameof(TypedDeliveryContractTests)}.{m.Name}").ToList();
+        var methods = ContractMethods();
+        var identities = methods.Select(m => $"{nameof(TypedDeliveryContractTests)}.{m.Name}").ToList();
         foreach (Match filter in Regex.Matches(text, @"(?i)(?<![.\w$-])(?:FullyQualifiedName|Name|ClassName|DisplayName)\s*!\s*[=~]\s*(?<v>[^\s&|""'`),;]*)"))
             foreach (var value in Resolve(filter.Groups["v"].Value, text))
                 if (value is null || value.Contains("TypedDelivery", StringComparison.OrdinalIgnoreCase) ||
                     identities.Any(i => i.Contains(value, StringComparison.OrdinalIgnoreCase)))
                     yield return filter.Value;
+        // The contract's own traits (Contract=RedOnMain) are filter keys too; negating one drops the contract.
+        var keys = typeof(TypedDeliveryContractTests).GetCustomAttributesData().Concat(methods.SelectMany(m => m.GetCustomAttributesData()))
+            .Where(a => a.AttributeType == typeof(TraitAttribute)).Select(a => (string)a.ConstructorArguments[0].Value!).Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in keys)
+            foreach (Match filter in Regex.Matches(text, @"(?i)(?<![.\w$-])" + Regex.Escape(key) + @"\s*!\s*[=~]"))
+                yield return filter.Value;
     }
 
     // null is an unresolvable value: an empty, computed or interpolated filter cannot be shown to spare the contract.

@@ -94,14 +94,19 @@ static class Completeness
         var full = Path.Combine(workflowDir, FullLane.File);
         var mergeRule = Path.Combine(root, "quality", "merge-rule.yml");
         var guard = Path.Combine(root, ContractGuardFile);
+        var tracked = ChangedFiles.Tracked(root);
+        var filters = tracked
+            .Where(f => (f.StartsWith(".github/", StringComparison.Ordinal) || f.StartsWith("quality/", StringComparison.Ordinal)) &&
+                Path.GetExtension(f) is ".yml" or ".yaml" or ".ps1" or ".psm1" or ".json" && File.Exists(Path.Combine(root, f)))
+            .Select(f => (f, File.ReadAllText(Path.Combine(root, f))));
         return [.. Check(catalog, graph, new Inputs(
             File.Exists(slnx) ? SolutionProjects(File.ReadAllText(slnx)) : [],
             workflows,
-            ChangedFiles.Tracked(root),
+            tracked,
             File.Exists(ci) ? File.ReadAllText(ci) : null,
             File.Exists(full) ? File.ReadAllText(full) : null,
             File.Exists(mergeRule) ? MergeRuleConfig.Load(mergeRule).MainGreen.Jobs : null)),
-            .. ContractGuard(File.Exists(guard) ? File.ReadAllText(guard) : null)];
+            .. ContractGuard(File.Exists(guard) ? File.ReadAllText(guard) : null), .. ContractFilters(filters)];
     }
 
     internal const string ContractGuardFile = "tests/AgentBridge.Host.Tests/TypedDelivery/TypedDeliveryContractGuardTests.cs";
@@ -110,13 +115,31 @@ static class Completeness
     internal static IEnumerable<Problem> ContractGuard(string? source)
     {
         var why = source is null ? "is missing"
-            : !Regex.IsMatch(source, @"\[Fact\]\s*public void TypedDeliveryContractIsNeverSkipped\(\)") ? "lost the plain [Fact] on TypedDeliveryContractIsNeverSkipped"
+            : !Regex.IsMatch(source, @"(?m)^[ \t]*\[Fact\][ \t]*\r?\n[ \t]*public void TypedDeliveryContractIsNeverSkipped\(\)") ? "lost the plain, uncommented [Fact] on TypedDeliveryContractIsNeverSkipped"
             : Regex.IsMatch(source, @"\b(?:Fact|Theory|InlineData|MemberData|ClassData)(?:Attribute)?\s*\([^\]]*\bSkip\s*=") ? "has a skipped test or data row"
             : Regex.IsMatch(source, @"\bTrait(?:Attribute)?\s*\(") ? "has a Trait, which can take it out of a ring's filter"
             : Regex.IsMatch(source, @"new SkipException|Assert\.Skip\w*\s*\(|\bSkip\.(?:If|Unless)\s*\(") ? "skips at run time"
             : Regex.IsMatch(source, @"/\*|^\s*#\s*(?:if|define)\b|\busing\s+\w+\s*=", RegexOptions.Multiline) ? "has a block comment, #if or using alias that can hide a skip"
             : null;
         if (why is not null) yield return new("contract-guard", $"{ContractGuardFile} {why}; the typed-delivery contract guard must always run (#4791).");
+    }
+
+    // A negated filter matching the guard's name drops the guard with the contract, so check reads workflow and quality/ filters.
+    // A filter value from a variable with no literal assignment in the same file is left to the guard's own fail-closed scan.
+    internal static IEnumerable<Problem> ContractFilters(IEnumerable<(string Path, string Text)> files)
+    {
+        const string guardName = "TypedDeliveryContractGuardTests.TypedDeliveryContractIsNeverSkipped";
+        foreach (var (path, text) in files)
+            foreach (Match filter in Regex.Matches(text, @"(?i)(?<![.\w$-])(?:FullyQualifiedName|Name|ClassName|DisplayName)\s*!\s*[=~]\s*(?<v>[^\s&|""'`),;]*)"))
+            {
+                var name = Regex.Match(filter.Groups["v"].Value, @"^\$(?:env:|script:|global:)?(?<n>\w+)$");
+                IEnumerable<string> values = name.Success
+                    ? Regex.Matches(text, @"(?im)^[ \t]*\$(?:env:|script:|global:)?" + Regex.Escape(name.Groups["n"].Value) + @"\s*=\s*(['""])(?<l>[^'""\r\n]+)\1")
+                        .Select(m => m.Groups["l"].Value)
+                    : [filter.Groups["v"].Value];
+                if (values.Any(v => v.Length > 0 && guardName.Contains(v, StringComparison.OrdinalIgnoreCase)))
+                    yield return new("contract-guard", $"{path} filters out {filter.Value}, which drops the typed-delivery contract guard (#4791).");
+            }
     }
 
     public static IReadOnlyList<string> SolutionProjects(string slnxXml) =>
