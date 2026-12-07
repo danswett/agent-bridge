@@ -228,6 +228,18 @@ lookup and same-id retries return distinct `expired-retention`, never unknown or
 proof of non-delivery; never resend with a new id. There is no timer or GC thread.
 Tombstones still consume document/entry capacity. Compaction, scalable account
 storage, production policy, durable admission and runtime wiring remain deferred.
+An inert `RelayMessageReceiptHandler` answers `message-receipt` using the authenticated
+account, sender device/principal and explicit target host/request. Other senders see
+byte-identical `not-found` responses to unknown requests; owners see retained states,
+including `failed` with reason `expired`, or `expired-retention` tombstones, distinct
+from unknown and storage `unavailable`. Results echo the target host and request id
+for mailbox correlation. Dispatch, CLI and the legacy replay lookup remain unchanged.
+The supported stored states are only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention`. Session-delivery and non-expiry failure reads are deferred
+with their writers and schema support; records using those states return
+`unavailable`. Admission refusals such as `queue-bound` are not stored receipts.
+There are no stored `Reason` or `ReceiptExpiresAt` fields: the only returned failure
+reason is `expired`, and retention uses `TerminalAt` plus configured duration.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
