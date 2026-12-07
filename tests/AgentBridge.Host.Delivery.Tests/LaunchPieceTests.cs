@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // The pieces a launch is made of, each against the real thing where it is cheap: the command
@@ -116,6 +117,54 @@ public sealed class LaunchPieceTests : IDisposable
     [WindowsFact]
     [Trait("Category", "Process")]
     public Task A_version_probe_timeout_terminates_an_orphaned_grandchild_holding_its_output() => ProbeDescendant(false, false);
+
+    [Fact]
+    public async Task A_version_probe_whose_parent_exited_still_waits_for_output_until_the_fake_deadline()
+    {
+        var time = new FakeTimeProvider();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(Task.WhenAll(Task.CompletedTask, output.Task, errors.Task), TimeSpan.FromSeconds(10), time);
+        errors.SetResult();
+        time.Advance(TimeSpan.FromSeconds(10) - TimeSpan.FromTicks(1));
+        Assert.False(pending.IsCompleted);
+
+        time.Advance(TimeSpan.FromTicks(1));
+
+        Assert.False(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        output.SetResult();
+    }
+
+    [Fact]
+    public async Task A_version_probe_finishes_once_both_output_pipes_close_without_advancing_the_clock()
+    {
+        var time = new FakeTimeProvider();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(Task.WhenAll(Task.CompletedTask, output.Task, errors.Task), TimeSpan.FromSeconds(10), time);
+        output.SetResult();
+        Assert.False(pending.IsCompleted);
+
+        errors.SetResult();
+
+        Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_version_probe_is_not_reported_as_a_timeout_even_when_its_fake_deadline_also_passes()
+    {
+        var time = new FakeTimeProvider();
+        using var stop = new CancellationTokenSource();
+        var output = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = VersionCommandRunner.WaitForOutputAsync(output.Task, TimeSpan.FromSeconds(10), time, stop.Token);
+
+        stop.Cancel();
+        time.Advance(TimeSpan.FromSeconds(10));
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(stop.Token, failure.CancellationToken);
+        output.SetResult();
+    }
 
     [WindowsTheory]
     [InlineData(0), InlineData(1), InlineData(2)]
@@ -260,15 +309,16 @@ public sealed class LaunchPieceTests : IDisposable
         var shim = Out("version.cmd");
         var intermediate = Out("intermediate.cmd");
         var pidFile = Out("probe.pid");
+        var wrapperPid = Out("wrapper.pid");
+        var intermediatePid = Out("intermediate.pid");
         var release = Out("release.txt");
-        File.WriteAllText(intermediate, $"@start \"\" /b \"{Echo}\" --probe-child \"{pidFile}\" {(closeOutput ? "close" : "keep")}\r\n");
-        File.WriteAllText(shim, $"@echo off\r\nstart \"\" /b cmd.exe /d /c \"\"{intermediate}\"\"\r\n:wait\r\nif not exist \"{release}\" goto wait\r\necho fixture 1.2.3\r\n");
-        // In the timeout variant, the probe's own ten-second timeout is what is tested; the bounds
-        // around it only stop a real hang. Fifteen seconds after the descendant started was not enough on loaded Windows
-        // runners (#553): the probe returned more than five seconds after its timeout was due.
-        // The descendant outlives every bound, so it can only have gone if the probe ended it.
+        File.WriteAllText(intermediate, $"@\"{Echo}\" --parent-pid \"{intermediatePid}\"\r\n@start \"\" /b \"{Echo}\" --probe-child \"{pidFile}\" {(closeOutput ? "close" : "keep")}\r\n:wait\r\n@if not exist \"{release}\" goto wait\r\n");
+        File.WriteAllText(shim, $"@echo off\r\n\"{Echo}\" --parent-pid \"{wrapperPid}\"\r\nstart \"\" /b cmd.exe /d /c \"\"{intermediate}\"\"\r\n:wait\r\nif not exist \"{release}\" goto wait\r\necho fixture 1.2.3\r\n");
+        // Arm the probe's deadline on fake time, then expire it only after the descendant starts.
+        // The real bounds only stop a hang; a loaded runner cannot consume the startup budget.
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-        var runner = new VersionCommandRunner();
+        var time = new FakeTimeProvider();
+        var runner = new VersionCommandRunner(time: time);
         // Only the timeout variant is meant to reach the probe's timeout. The others end when
         // released, so a long one keeps a slow start from turning them into timeouts.
         var timedOut = !closeOutput && !cancel;
@@ -276,9 +326,21 @@ public sealed class LaunchPieceTests : IDisposable
         Process? child = null;
         try
         {
-            child = await FixtureChild(pidFile, TimeSpan.FromSeconds(timedOut ? 10 : 30));
+            child = await FixtureChild(pidFile, TimeSpan.FromSeconds(30));
+            _ = child.SafeHandle;
+            using var wrapper = await FixtureChild(wrapperPid, TimeSpan.FromSeconds(30));
+            using var middle = await FixtureChild(intermediatePid, TimeSpan.FromSeconds(30));
+            _ = wrapper.SafeHandle;
+            _ = middle.SafeHandle;
             File.WriteAllText(release, "continue");
-            if (cancel) { stop.CancelAfter(TimeSpan.FromMilliseconds(100)); }
+            await Task.WhenAll(wrapper.WaitForExitAsync(), middle.WaitForExitAsync()).WaitAsync(TimeSpan.FromMinutes(1));
+            if (!closeOutput)
+            {
+                Assert.False(child.HasExited, "The orphan must still hold the output after both wrappers exit.");
+                Assert.False(pending.IsCompleted, "An exited wrapper is not a completed probe while its orphan holds output.");
+            }
+            if (timedOut) { time.Advance(TimeSpan.FromSeconds(10)); }
+            if (cancel) { stop.Cancel(); }
             AgentBridge.Host.Core.Usage.CommandResult? result = null;
             var failure = await Record.ExceptionAsync(async () => result = await pending.WaitAsync(TimeSpan.FromSeconds(60)));
             Assert.True(child.HasExited, "The version probe left its fixture descendant running.");

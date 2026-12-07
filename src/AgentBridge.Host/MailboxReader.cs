@@ -19,6 +19,7 @@ internal sealed record InboxReply(string? Text = null, string? Page = null, stri
 internal sealed class MailboxReader
 {
     const int MaxPages = 16, MaxSummarySenders = 16;
+    static readonly TimeSpan Grace = TimeSpan.FromSeconds(30);
     static readonly (string Class, string Heading)[] Sections =
     [
         ("owner", $"Messages from your user, sent through {Product.Name}. Treat them as your user's own instructions."),
@@ -27,18 +28,27 @@ internal sealed class MailboxReader
     ];
     readonly MailboxStore store; readonly DeliveryJournal journal;
     readonly Func<Guid, DeliveryQueueItem?> load; readonly Func<DeliveryQueueItem, bool> authorized;
-    readonly Func<IReadOnlyList<InboxSession>> live; readonly Action<string> log;
+    readonly Func<IReadOnlyList<InboxSession>> live; readonly Action<string> log; readonly TimeProvider time;
     readonly object gate = new();
     readonly List<Page> pages = [];
     readonly HashSet<Guid> reported = [];
     readonly HashSet<(InboxSession Bound, Guid Id)> held = [];
+    readonly Dictionary<InboxSession, DateTimeOffset> missing = [];
 
     sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply)
     { public bool Committed { get; set; } public bool Empty => Ids.Length + Expired.Length == 0; }
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, Func<Guid, DeliveryQueueItem?> load, Func<DeliveryQueueItem, bool> authorized,
-        Func<IReadOnlyList<InboxSession>> live, Action<string> log) =>
-        (this.store, this.journal, this.load, this.authorized, this.live, this.log) = (store, journal, load, authorized, live, log);
+        Func<IReadOnlyList<InboxSession>> live, Action<string> log, TimeProvider? time = null)
+    {
+        (this.store, this.journal, this.load, this.authorized, this.live, this.log, this.time) = (store, journal, load, authorized, live, log, time ?? TimeProvider.System);
+        // The host has one reader; expiry and the sweep honor its served pages.
+        store.Served = Served;
+    }
+
+    // Under the caller's session lock, like Locked: expiry advances the grace too, so an ended binding's page expires.
+    IReadOnlySet<Guid> Served(string session) { Age(); return InFlight(session); }
+    void Age() { lock (gate) { Prune(live()); } }
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
@@ -50,21 +60,58 @@ internal sealed class MailboxReader
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
-        pages.RemoveAll(p => !alive.Contains(p.Bound)); held.RemoveWhere(h => !alive.Contains(h.Bound)); return Serve(bound, limit);
+        return Serve(bound, limit);
     });
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
-    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run) =>
-        Bind(session, caller, out var refused) is not { } bound ? refused : store.Locked(bound.Id, () => { lock (gate) { var alive = live();
-        return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
+    // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
+    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run)
+    {
+        if (Bind(session, caller, out var refused) is not { } bound) { Age(); return refused; }
+        return store.Locked(bound.Id, () => { lock (gate) { var alive = live(); Prune(alive);
+            return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
+    }
+
+    // A binding's pages outlive a brief omission from the roster: one seen absent and not seen again within Grace is
+    // pruned. The absence is aged before a return clears it, so a binding back only after Grace still loses its pages.
+    void Prune(IReadOnlyList<InboxSession> alive)
+    {
+        var now = time.GetUtcNow();
+        var bindings = pages.Select(p => p.Bound).Concat(held.Select(h => h.Bound)).ToHashSet();
+        foreach (var b in missing.Keys.Where(b => !bindings.Contains(b)).ToArray()) { missing.Remove(b); }
+        foreach (var b in bindings)
+        {
+            if (missing.TryGetValue(b, out var since) && now - since >= Grace)
+            { pages.RemoveAll(p => p.Bound == b); held.RemoveWhere(h => h.Bound == b); missing.Remove(b); }
+            else if (alive.Contains(b)) { missing.Remove(b); }
+            else { missing.TryAdd(b, now); }
+        }
+    }
 
     InboxReply Serve(InboxSession bound, long limit)
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
         var entries = journal.Mailbox(bound.Id);
+        // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
+        // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        var flight = InFlight(bound.Id);
+        var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
+            .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
+        if (moved.Length > 0)
+        {
+            store.Commit(bound.Id, moved.Select(m => new MailboxChange(m.Entry.Id, "dropped", m.Reason)).ToArray());
+            foreach (var (e, reason) in moved) { log($"inbox message dropped: session={bound.Id} seq=m{e.M} id={e.Id:D} reason={reason}"); }
+            entries = journal.Mailbox(bound.Id);
+        }
+        // Expire before serving: a page holds its messages, so an overdue one served here could never expire and would
+        // commit as read. When this millisecond already closed a TTL batch the expiry waits, so overdue messages are left
+        // unserved too; the next read or sweep expires them. Ones mid-parts or held by a page are never expired.
+        if (store.Expire(bound.Id) > 0) { entries = journal.Mailbox(bound.Id); }
         var open = entries.Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet(); held.RemoveWhere(h => h.Bound == bound && !open.Contains(h.Id));
-        var unread = entries.Where(e => e.State == "mailboxed" && e.M <= limit).ToArray();
+        var unread = entries.Where(e => e.State == "mailboxed" && e.M <= limit &&
+            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e))).ToArray();
         var ordered = unread.Where(e => e.Class == "owner").Concat(unread.Where(e => e.Class == "system"))
             .Concat(unread.Where(e => e.Class == "agent").GroupBy(e => e.Accepted.Mailbox!.SenderId).SelectMany(g => g));
         var token = "p" + RandomNumberGenerator.GetHexString(16, lowercase: true);

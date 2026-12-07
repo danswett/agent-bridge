@@ -89,11 +89,18 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     string Recorded(string id, object content) =>
         Copilot.Event("human_response.recorded", new { toolCallId = id, requestId = "r", actor = "human_response", response = new { responseKind = "ask_user", content } }, second++);
 
-    async Task<SecureChannel> OpenAsync()
-    {
-        await client.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
-        return await client.Hub.OpenAsync(host.Id);
-    }
+    // Each end sees the other before the handshake, and the handshake is then decided by the
+    // channel's own signal: ready, or failed (undeliverable, the peer gone, the relay ended). The
+    // hub's 15 s default was a clock a loaded windows-latest runner outlasted with nothing failed
+    // (#5392); HandshakeGuard only stops a hang, with what each end saw.
+    Task<SecureChannel> OpenAsync() => ReplyChannel.OpenAsync(
+        () => client.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience),
+        () => host.Relay.WaitForPeerAsync(p => p.Id == client.Id, Patience),
+        () => client.Hub.OpenAsync(host.Id, HandshakeGuard),
+        () => $"client sees host {client.Relay.Presence.Any(p => p.Id == host.Id)}, relay {client.Relay.Completion.Status}, channels {client.Hub.ChannelCount}; "
+            + $"host sees client {host.Relay.Presence.Any(p => p.Id == client.Id)}, relay {host.Relay.Completion.Status}, channels {host.Hub.ChannelCount}");
+
+    static readonly TimeSpan HandshakeGuard = TimeSpan.FromMinutes(2);
 
     static async Task<(string Outcome, string? Reason)> AnswerAsync(SecureChannel ch, object fields, string? request = null, string question = "q1")
     {
