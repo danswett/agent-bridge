@@ -346,7 +346,9 @@ sender-status propagation/reconnect handling, and Fleet's wait are separate rema
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
    cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
-   machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
+   machine off (the command exits 0 when it does; it exits 1 if messaging is still on afterwards), across restarts, until a start can write the setting off.
+   If the kill epoch itself cannot be saved, the command exits 1 even with the setting off, because the running
+   host pushes only the saved epoch and no other machine would be told; fix the folder and run it again. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
