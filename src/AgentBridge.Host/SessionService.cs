@@ -228,6 +228,9 @@ public sealed class SessionService
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
+    // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
+    // null until the mailbox is activated (#5865), as on the pipe.
+    internal Func<JsonElement, object>? Inbox { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -757,6 +760,29 @@ public sealed class SessionService
 
     bool DevicesOffered(IProtocolChannel channel) => SignInEntrypointApproved && SignIn is not null && SignInDevices is not null && channel is SecureChannel;
 
+    // A relay device's inbox.person (#5970): one host-log row per call, ok or refused with a fixed reason.
+    // The row names the device, the verb and a valid session id; never a body, sender, filter or text.
+    internal object InboxFromDevice(SecureChannel channel, JsonElement data, bool person)
+    {
+        // Read as MailboxPersonCommands reads it, so the row names what runs; unreadable is "invalid", still audited.
+        InboxPersonRequest? asked = null;
+        try { asked = data.Deserialize<InboxPersonRequest>(ProtocolJson.Options); }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or NotSupportedException) { }
+        var verb = asked?.Verb is { } named and ("show" or "spill" or "purge" or "ring") ? named : "invalid";
+        var session = asked?.Session is { } id && MailboxStore.ValidSession(id) ? id : "invalid";
+        void Audit(string outcome) => log($"relay inbox.person: device={channel.PeerId} verb={verb} session={session} {outcome}");
+        if (!person || Inbox is null)
+        {
+            Audit(person ? "refused reason=not-active" : "refused reason=no-person-pin");
+            throw new InvalidOperationException(person ? "the inbox is not active on this machine" : "the inbox requires a current person pin");
+        }
+        object reply;
+        try { reply = Inbox(data); }
+        catch { Audit("refused reason=failed"); throw; }
+        Audit(reply is InboxPersonReply { Refused: { } why } ? $"refused reason={why}" : "ok");
+        return reply;
+    }
+
     List<string> Offered(IProtocolChannel channel)
     {
         List<string> offered = [Capabilities.SessionsRead, Capabilities.SessionsPatch, Capabilities.SessionsHandles, Capabilities.HelloChanged, Capabilities.SessionsFocus];
@@ -787,6 +813,8 @@ public sealed class SessionService
         if (Restore is not null) { offered.Add(RestoreProtocol.Capability); }
         if (Manage is not null) { offered.AddRange(Manage.Offered(channel)); }
         if (Diagnostics?.Offered(channel) == true) { offered.Add(DiagnosticsProtocol.Capability); }
+        // RemoteAuthorization takes it away from all but a current person pin; the pipe offers its own.
+        if (Inbox is not null && channel is SecureChannel) { offered.Add(MailboxPersonCommands.Op); }
         // Transfers are signed by a device through the relay, and go through its blob store.
         if (transfers is not null && channel is SecureChannel)
         {

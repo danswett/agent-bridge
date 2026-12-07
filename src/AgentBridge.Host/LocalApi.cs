@@ -22,14 +22,15 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null) =>
-                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority);
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null) =>
+                Handler(sessions, control, callers, log, authorization, credentials,
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
-        Func<string, JsonElement, Func<bool>, object>? priority) => async (channel, op, data) =>
+        Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers) => async (channel, op, data) =>
     {
         try
         {
@@ -67,6 +68,26 @@ public static class LocalApi
                 actual => credentials.FleetGrant.CheckDispatch(actual, request));
         }
         if (op is "launches.status" or "launches.list") { return sessions.LaunchStatus(data, op == "launches.list"); }
+        if (op == FleetRoleLaunchSettings.Op)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            var read = data.ValueKind == JsonValueKind.Object && !data.EnumerateObject().Any();
+            var person = caller.Kind == CallerKind.App && credentials?.IsCredentialed(channel) != true;
+            var policyReader = read && caller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } held
+                && held.Scope != AgentPolicy.ScopeNone;
+            if (channel is not LocalChannel || !person && !policyReader)
+            { throw Refuse(op, caller, "person-only: only the local app may change role launch settings; reads need the app or a live session read credential", log); }
+            void AuthorizeChange()
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the setting change", log); }
+            }
+            var result = control.RoleLaunchSettings(data, AuthorizeChange);
+            if (policyReader && credentials?.Of(channel) is null)
+            { throw Refuse(op, caller, "the credential is no longer live", log); }
+            return result;
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -104,13 +125,15 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
-        if (op is "priority.issue" or "priority.revoke")
+        // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
+        if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)
         {
             bool Person() => channel is LocalChannel local && callers.Classify(channel, fresh: true).Kind == CallerKind.HostCli
                 && credentials?.IsCredentialed(channel) != true && GrantCommands.PersonInvocation(
                     local.Peer?.Ancestry ?? ProcessAncestry.Unknown, () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector()));
-            if (!Person() || priority is null) { throw Refuse(op, callers.Classify(channel), "person-invoked host CLI required", log); }
-            return priority(op, data, Person);
+            if (!Person() || (op == MailboxPersonCommands.Op ? inbox is null : priority is null))
+            { throw Refuse(op, callers.Classify(channel), "person-invoked host CLI required", log); }
+            return op == MailboxPersonCommands.Op ? inbox!(data) : priority!(op, data, Person);
         }
         // The scheduled-task launcher (#3305 S1a): judged by the host with the hello rule, from its own process chain, never by what it says about itself.
         if (op is ScriptAdmission.AdmitOp or ScriptAdmission.FinishedOp)
@@ -180,16 +203,17 @@ public static class LocalApi
             {
                 var attempted = false;
                 bool Append(AgentAuditEntry entry, string? text) { attempted = true; return audit?.Append(entry, text) == true; }
-                try { return await AgentBridge.Host.Lite.LiteAgentSend.HandleAsync(credentials, lite, channel, data, appendAttempt: Append); }
+                try { return await AgentBridge.Host.Lite.LiteAgentSend.HandleAsync(credentials, lite, channel, data, appendAttempt: Append, replies: replyMarkers); }
                 catch (Exception) when (!attempted && credentials?.ScriptPrincipal(channel) is not null)
                 {
                     AuditScriptAction(credentials.ScriptPrincipal(channel), op, "refused", audit);
                     throw;
                 }
             }
-            if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, lite as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
+            if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, (lite is AgentBridge.Host.Lite.LiteSendLimits limited ? limited.Inner : lite) as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
             if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit); }
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit); }
+            if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
             // Pipe only, and Windows only for now (§3.4): a relay channel never reaches this handler.
             if (op == AgentProtocol.Hello)
             {

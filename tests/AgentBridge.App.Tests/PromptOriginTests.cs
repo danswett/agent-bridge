@@ -204,10 +204,14 @@ public sealed class PromptOriginTests
     public void A_legacy_envelope_never_supplies_the_origin_of_an_automatic_turn(TurnKind kind)
     {
         var session = Prompt(text: Envelope + Report);
-        Assert.Null(PromptOrigin.Of(session with { Activity = session.Activity with { Kind = kind } }));
+        var origin = Assert.IsType<PromptOrigin>(PromptOrigin.Of(session with { Activity = session.Activity with { Kind = kind } }));
+        Assert.False(origin.Unverified);
+        Assert.Equal(kind == TurnKind.Notification ? "Notification" : "Scheduled", origin.Label);
+        Assert.Equal(Envelope + Report, origin.Text);
         var row = Assert.Single(HistoryDraw.Rows([new HistoryTurn { Id = "notice", At = Since, Kind = kind, Prompt = new() { Text = Envelope + Report } }], null));
-        Assert.Null(row.Disclosure);
-        Assert.Equal(Envelope + Report, row.Prompt);
+        Assert.Equal(origin.Label, row.Disclosure?.Origin.Label);
+        Assert.Equal(Envelope + Report, row.Disclosure?.Origin.Text);
+        Assert.Null(row.Prompt);
     }
 
     [Theory]
