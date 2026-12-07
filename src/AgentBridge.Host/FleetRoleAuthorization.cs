@@ -209,7 +209,7 @@ internal static class FleetRoleAuthorization
     static bool Worker(string role) => role is "builder" or "reviewer";
     static string Word(string value) => LaunchProtocol.IsRole(value) ? value : "unknown";
     static string? Session(string? value) => value is not null && FleetSessionId.IsCanonical(value) ? value : null;
-    static bool Valid(FleetRoleLaunchPolicy policy) => policy.LivePerMachine is >= 1 and <= 60
+    internal static bool Valid(FleetRoleLaunchPolicy policy) => policy.LivePerMachine is >= 1 and <= 60
         && policy.LaunchesPerCallerPerHour is >= 1 and <= 60 && policy.LeadRoles.Count is > 0 and <= 16
         && policy.LeadRoles.All(LaunchProtocol.IsRole)
         && policy.LeadRoles.Distinct(StringComparer.Ordinal).Count() == policy.LeadRoles.Count;

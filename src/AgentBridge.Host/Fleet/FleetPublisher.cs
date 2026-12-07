@@ -28,7 +28,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -39,7 +40,13 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
             if (share && source.Held is not null) { return false; }
-            var usable = snapshot.Select(s => (Session: s, Node: HaContract.NodeId(s.Id))).Where(entry =>
+            var usable = snapshot.Select(s =>
+            {
+                var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
+                var state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                    : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString());
+                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
+            }).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
@@ -52,12 +59,12 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 launch = null;
             }
             else { invalidOffersReported = false; }
-            var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
-            var captured = CaptureFields(ordered.Select(e => e.Session), relaySupportsSessionRole, relaySupportsDisplayRole);
+            var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
+            (string Id, object Item) Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt)
                 {
-                    var (s, node) = entry;
+                    var (s, node, _, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
@@ -68,7 +75,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         sessionRole = fields.SessionRole,
                         displayRole = fields.DisplayRole,
                         fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
-                        state = s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status, since = s.StatusSince,
+                        state,
+                        since,
                         error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
@@ -79,7 +87,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 }
             var sessions = ordered.Select(e => Project(e, null).Item).ToList();
             var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
-            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value };
+            // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
+            if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
+            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
+                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null };
             var truncated = usable.Length > 64;
             int? total = truncated ? usable.Length : null;
             var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);
@@ -96,8 +107,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(), launch,
                     health = observedHealth?.Fresh(at),
                 }, ProtocolJson.Options);
-                // Reserve the relay's maximum signature field before invoking a hardware signer.
-                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 265) <= recordBudget) { break; }
+                // P-256 DER takes at most 96 base64url characters plus 9 JSON bytes; fit before hardware signing.
+                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 105) <= recordBudget) { break; }
                 // Session routing takes priority; offers must not evict an otherwise fitting session.
                 if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
                 if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
