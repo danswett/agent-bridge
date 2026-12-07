@@ -174,6 +174,7 @@ export class BridgeConnection {
     this.known = null;
     this.channels.attach(null);
     r?.close();
+    this.#registryOffline();
     this.#setState('stopped');
   }
 

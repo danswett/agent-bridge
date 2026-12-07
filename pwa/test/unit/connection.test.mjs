@@ -499,21 +499,23 @@ test('a change heard while the get reply arrives outlives that snapshot, unless 
   }
 });
 
-test('a slow-down refusal of the registry get is logged and asked again later; any other is logged, and a drop leaves nothing live', async (t) => {
-  const { conn, relays } = connected();
-  const logs = [];
-  conn.on('log', (line) => logs.push(line));
-  await conn.start();
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  relays[0].onRegistry({ t: 'registry', id: 1, error: 'slow-down' });
-  t.mock.timers.tick(1000);
-  relays[0].onRegistry({ t: 'registry', id: 1, error: 'too-large-for-client-update-needed' });
-  t.mock.timers.tick(60_000);
-  assert.equal(relays[0].watched, 2);
-  assert.match(logs.join('\n'), /slow-down[\s\S]*too-large-for-client-update-needed/);
-  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
-  relays[0].onRegistry({ t: 'registry', known: [] });
-  relays[0].close(1006, 'gone');
-  assert.equal(conn.registry.snapshot()[0].live, false);
-  conn.stop();
-});
+for (const ending of ['drop', 'stop']) {
+  test(`a slow-down refusal of the registry get is logged and asked again later; any other is logged, and a ${ending} leaves nothing live`, async (t) => {
+    const { conn, relays } = connected();
+    const logs = [];
+    conn.on('log', (line) => logs.push(line));
+    await conn.start();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    relays[0].onRegistry({ t: 'registry', id: 1, error: 'slow-down' });
+    t.mock.timers.tick(1000);
+    relays[0].onRegistry({ t: 'registry', id: 1, error: 'too-large-for-client-update-needed' });
+    t.mock.timers.tick(60_000);
+    assert.equal(relays[0].watched, 2);
+    assert.match(logs.join('\n'), /slow-down[\s\S]*too-large-for-client-update-needed/);
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+    relays[0].onRegistry({ t: 'registry', known: [] });
+    if (ending === 'stop') { conn.stop(); } else { relays[0].close(1006, 'gone'); }
+    assert.equal(conn.registry.snapshot()[0].live, false);
+    conn.stop();
+  });
+}
