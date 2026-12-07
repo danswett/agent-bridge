@@ -4,7 +4,10 @@ using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class FleetLaunchCommandsTests
@@ -36,7 +39,9 @@ public sealed class FleetLaunchCommandsTests
     [InlineData("queued", 7)]
     [InlineData("waiting-on-person", 8)]
     [InlineData("failed", 9)]
-    public async Task Wait_returns_the_recorded_outcome_from_one_watch_without_resubmitting(string state, int exit)
+    [InlineData("refused", 5, "busy")]
+    [InlineData("refused", 5, "refused")]
+    public async Task Wait_returns_the_recorded_outcome_from_one_watch_without_resubmitting(string state, int exit, string? code = null)
     {
         var operations = new List<string>();
         var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -50,7 +55,7 @@ public sealed class FleetLaunchCommandsTests
                 Assert.InRange(deadline, before.AddSeconds(2), DateTimeOffset.UtcNow.AddSeconds(2));
                 return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(request, state,
                     state is "launched" or "waiting-on-person" ? Session.ToString("D") : null,
-                    state == "failed" ? "process-exited" : null, before, before, null), ProtocolJson.Options));
+                    state == "failed" ? "process-exited" : code, before, before, null), ProtocolJson.Options));
             }
             var pending = Receipt(false) with { Result = new(LaunchOutcome.Unconfirmed), Permissions = null, Usage = null };
             return Task.FromResult(JsonSerializer.SerializeToElement(
@@ -65,6 +70,51 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(state, result.Json.GetProperty("state").GetString());
         if (state is "launched" or "waiting-on-person")
         { Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString()); }
+        if (code is not null) { Assert.Equal(code, result.Json.GetProperty("reason").GetString()); }
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_slow_submission_uses_the_wait_deadline_only_when_requested(bool wait, int exit)
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync(wait ? [.. Flags, "--wait"] : Flags, "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(TimeSpan.FromSeconds(20));
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = Receipt(false) }, ProtocolJson.Options));
+        Assert.Equal(exit, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(wait ? 1 : 0, channel.Watches);
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal(wait ? "started" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
+    }
+
+    sealed class SlowLaunchChannel(FakeTimeProvider time) : IClientChannel
+    {
+        public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Watches { get; private set; }
+        public string PeerId => "fixture";
+        public string PeerName => "Fixture";
+        public string PeerKind => "host";
+        public bool IsOpen => true;
+        public Task Closed => throw new NotSupportedException();
+        public Exception? CloseReason => null;
+        public System.Threading.Channels.ChannelReader<ChannelEvent> Events => throw new NotSupportedException();
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+        {
+            if (op == LaunchProtocol.Launch) { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
+            if (op == LaunchWatch.Op) { Watches++; }
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), [])
+                : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null,
+                    time.GetUtcNow(), time.GetUtcNow(), null) : new { };
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
+        }
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => throw new NotSupportedException();
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Fact]
@@ -86,15 +136,17 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(7, result.Exit);
     }
 
-    [Fact]
-    public async Task Wait_stops_at_its_deadline_even_when_the_status_source_never_answers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Wait_stops_at_its_deadline_even_when_submission_or_status_never_answers(bool submission)
     {
         var watches = 0;
         var launches = 0;
         var never = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         var running = Run([.. Flags, "--wait", "1"], (op, _) =>
         {
-            if (op == LaunchProtocol.Launch) { launches++; }
+            if (op == LaunchProtocol.Launch) { launches++; if (submission) { return never.Task; } }
             if (op == LaunchWatch.Op) { watches++; return never.Task; }
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
@@ -106,7 +158,7 @@ public sealed class FleetLaunchCommandsTests
             Assert.Equal("pending", result.Json.GetProperty("outcome").GetString());
             Assert.True(result.Json.GetProperty("uncertain").GetBoolean());
             Assert.Equal(1, launches);
-            Assert.Equal(1, watches);
+            Assert.Equal(submission ? 0 : 1, watches);
         }
         finally { never.TrySetResult(JsonSerializer.SerializeToElement(new { })); }
     }
@@ -134,6 +186,9 @@ public sealed class FleetLaunchCommandsTests
     [InlineData("missing-state")]
     [InlineData("invalid-session")]
     [InlineData("unknown-state")]
+    [InlineData("queuedAt")]
+    [InlineData("changedAt")]
+    [InlineData("keptUntil")]
     public async Task Wait_keeps_invalid_watch_responses_pending_and_does_not_leak_peer_errors(string damage)
     {
         var now = DateTimeOffset.UtcNow;
@@ -146,6 +201,7 @@ public sealed class FleetLaunchCommandsTests
             if (damage == "wrong-request") { status["request"] = Guid.NewGuid().ToString("D"); }
             else if (damage == "missing-state") { status.Remove("state"); }
             else if (damage == "invalid-session") { status["session"] = "fixture-secret-do-not-print"; }
+            else if (damage is "queuedAt" or "changedAt" or "keptUntil") { status[damage] = "fixture-secret-do-not-print"; }
             else { status["state"] = "fixture-secret-do-not-print"; }
             return Task.FromResult(JsonSerializer.SerializeToElement(status));
         });

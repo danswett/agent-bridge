@@ -14,12 +14,15 @@ Valid status outcomes and list output are unchanged. See
 `fleet launch --wait [<seconds>]` submits once, then attaches to the same request
 with one `launch.watch` call, not a client polling loop. The default is 600
 seconds; an explicit duration must be a positive whole number of seconds.
+Submission and watching share this deadline; the ordinary 15-second submission
+timeout does not shorten an explicit wait.
 The switch also works alongside `--json <path|->`; it is a CLI option, not a
 field sent in the launch request.
 
 The CLI exits 0 for a confirmed launch, 7 for a still-pending record or a lost
 answer, 8 for a recorded `waiting-on-person`, and 9 for a recorded failure.
-Admission refusals retain their existing exit codes. Pending is never permission
+Admission refusals retain their existing exit codes, including watched `busy`
+and `refused` records (exit 5). Pending is never permission
 to submit again. Malformed watch answers remain pending, with sanitized stderr;
 the original launch is not retried. Calls without `--wait` are unchanged.
 

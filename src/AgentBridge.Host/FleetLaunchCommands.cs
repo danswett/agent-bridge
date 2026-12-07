@@ -32,7 +32,8 @@ public static class FleetLaunchCommands
             standardInput: Console.OpenStandardInput);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
-        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null,
+        Func<LocalEndpoint, Task<IClientChannel>>? connect = null)
     {
         var view = new View();
         var exit = 2;
@@ -48,9 +49,12 @@ public static class FleetLaunchCommands
             else
             {
                 stage = "connect";
-                await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+                await using var channel = exchange is not null ? null : connect is not null
+                    ? await connect(LocalEndpoint.For(Path.Combine(root, profile)))
+                    : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: wait is not null && op == LaunchProtocol.Launch ? Timeout.InfiniteTimeSpan : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
@@ -176,12 +180,14 @@ public static class FleetLaunchCommands
     static (View View, int Exit) Watched(FleetLaunchInput input, View view, JsonElement data)
     {
         if (!HasFields(data, "request", "state", "queuedAt", "changedAt")) { throw new JsonException("invalid launch status"); }
-        var status = data.Deserialize<AgentLaunchStatus>(ProtocolJson.Options) ?? throw new JsonException("missing launch status");
+        AgentLaunchStatus status;
+        try { status = data.Deserialize<AgentLaunchStatus>(ProtocolJson.Options) ?? throw new JsonException("missing launch status"); }
+        catch (FormatException e) { throw new JsonException("invalid launch status timestamp", e); }
         if (!Guid.TryParseExact(status.Request, "D", out var request) || request != input.Request
             || status.QueuedAt == default || status.ChangedAt < status.QueuedAt || status.KeptUntil < status.ChangedAt
             || status.State is not ("queued" or "launching" or "starting" or "following" or "launched" or "waiting-on-person" or "refused" or "failed")
             || status.Code is { } code && !Reasons.Contains(code, StringComparer.Ordinal)
-                && code is not ("process-exited" or "not-ready-in-time" or "not-registered-in-time" or "abort-unverified" or "restarted" or "queue-timeout" or "failed" or "unconfirmed"))
+                && code is not ("process-exited" or "not-ready-in-time" or "not-registered-in-time" or "abort-unverified" or "restarted" or "queue-timeout" or "failed" or "unconfirmed" or "busy" or "refused"))
         { throw new JsonException("invalid launch status fields"); }
         string? session = null;
         if (status.Session is { } full)
