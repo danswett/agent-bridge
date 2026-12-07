@@ -83,7 +83,8 @@ collection identity and rebuilt for mutable custom rosters. Current online/stale
 checks and completeness projection remain outside the index.
 It returns stable candidate rows, never a holder or send
 target; incomplete machines remain marked without suppressing other candidates.
-Names retain the content gate. The Fleet adapter remains a follow-up,
+Names retain the content gate. The native Fleet CLI adapter calls this branch,
+without selecting a holder. The legacy Fleet adapter remains a follow-up,
 not a duplicate of the exact-ID index or end-to-end SLO harness. Successor-stable
 role-ID routing still needs its own binding/holder contract.
 
