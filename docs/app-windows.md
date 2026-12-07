@@ -490,6 +490,28 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 
 ### Updates: Velopack, one version for app and host
 
+**Session survival boundary** ([restart-survival issue](https://github.com/danswett/agent-bridge/issues/5314)):
+the app's planned `HostManager.StopAsync` uses the host pipe, then may end its
+recorded launcher PID and profile logon task after a bounded wait. Fake-process
+tests pin those requests and targets, not the OS effects on job descendants.
+The existing Windows session-job release test pins breakaway permission and
+absence of kill-on-close; it is a real-process test, not a fake restart proof.
+A fresh `SessionSource.StartAsync` discovers live sessions before returning.
+Fake Copilot, Claude and Codex process bindings reappear with the same session
+and fleet node ids; incomplete discovery retains already discovered rows, but
+a new host does not blindly restore remembered roster rows.
+
+`PackageProcesses.Others` only refuses conflicting package profiles; it does
+not select processes to terminate. Agent images/arguments inside `current`
+do not make them another profile. `PackageHandoff` passes package/root arguments
+to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
+the external updater's termination scope or explain an incident.
+The [message-delivery contract](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)
+also distinguishes recovered durable lane payloads (fresh authority required)
+from memory-only busy-Claude receipts, watches and slots. Forgetting the latter
+does not prove loss of a prompt already held by Claude; no replay is authorized.
+These fake-only pins are not installed-host/update qualification.
+
 **Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
 `UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
 respawn. Its adapter must track the actual apply operation, including delegated workers,

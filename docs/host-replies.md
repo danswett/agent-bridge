@@ -7,11 +7,22 @@ worker, the agent-ha-bridge guard (G5), the elevation guard, request memory, and
 `DeliveryGate` shared with `AnswerService`, so an answer and a reply can never type into
 one session at once.
 
+## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
+
+`serve`'s single, non-evicting `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
+including skim/schedule/notification replies, in its profile. Each tail read flushes before publication: session,
+one-based sequence, zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp, never text.
+Replay deduplicates offsets, checks hash/turn/time and detects missing messages on full replay. Unread windows/boundaries/time/text log `transcript-gap`.
+Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not receipts, without blocking display; torn appends are truncated/logged and rebuilt.
+
+Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+
 ## Which agents
 
 The optional host lane uses the shared strict readiness and generation fences for
 all three adapters; Claude normal sends wait for idle even with its legacy busy
-queue enabled. Journaled handoffs never retry Enter. Codex's prepared native key is
+queue enabled. Journaled handoffs never retry Enter, except the one owner-approved
+Copilot Enter in [message delivery](message-delivery.md). Codex's prepared native key is
 Tab, still refused without exact adapter/terminal qualification. See
 [message delivery](message-delivery.md); no capability or flag default changes.
 
@@ -149,7 +160,12 @@ safe empty main box's own footer says `Waiting for background agents` or
 `Waiting for background commands`, with `esc stop agents` or `ctrl+c stop agents`
 and no interrupt/edit hint. Counts, a waiting tool call or printed output alone
 never qualify. These footer checks stay on both the text and Enter; a transition
-to generation stops the remaining keys. Only the transcript's own new
+to generation stops the remaining keys. Once the words are in the box, CLI
+1.0.114-1.0.121 draws the same control as `ctrl+c clear input`, with `ctrl+q enqueue`
+while it is processing; an active turn's `interrupt` still takes its place, so the
+Enter's checks, and the post-paste read, accept that form only while the box holds
+text and still refuse any interrupt or edit hint. Before #4791 the Enter refused it
+and the words stayed unsubmitted in the box. Only the transcript's own new
 `user.message` confirms delivery. Missing confirmation is `unconfirmed`, never
 permission to type again. This is Enter, not native Ctrl+Q queue submission.
 

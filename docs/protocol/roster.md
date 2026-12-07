@@ -270,6 +270,10 @@ the added field. No rollout or new action authority is claimed.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  On an expired read or sweep, relay memory erases session JSON but retains ordering,
+  last-seen and completeness metadata; an internal `truncated`-only projection keeps public
+  counts conservative. Erased records stay offline until replaced; projections never go on wire.
+  An erased record's pending offline announcement remains due even if UTC rolls back before the sweep.
 
 * **`registry-subscribe`** (any device, no reply): from then until the socket closes, the relay sends that
   socket one `registry-changed` frame per change, for its own account only. A client that wants the

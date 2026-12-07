@@ -94,6 +94,11 @@ public sealed class HostControl
     // Deliberately not in HostStatus: that is the app's local-pipe contract.
     public DepartureStatus Departure => options.Lifecycle?.Departure ?? DepartureStatus.None;
     readonly HostControlOptions options;
+    internal object RoleLaunchSettings(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleLaunchSettings.Handle(options.Folder, data, log, authorizeChange); }
+    }
+
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
