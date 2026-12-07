@@ -213,6 +213,8 @@ static partial class MergeRuleCommand
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
           number title state isDraft baseRefName headRefOid
+        """ + (checks ? " body" : "") + """
+
           labels(first: 100) { totalCount nodes { name } }
           reviews(last: 100) { nodes { author { __typename login } state body commit { oid } } }
           commits(last: 1) { nodes { commit {
@@ -1765,6 +1767,7 @@ static partial class MergeRuleCommand
             codeScanning)
         {
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
+            Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
