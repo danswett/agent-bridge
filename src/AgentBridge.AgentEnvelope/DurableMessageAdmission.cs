@@ -84,7 +84,8 @@ public static class DurableMessageAdmission
             p.Add != Codec.Base64Url(SHA256.HashData(senderKey!)) ||
             b.SenderPrincipal != $"agent:{p.Machine}/{p.Session}" || !Text(p.Session, 128) ||
             !Bytes(p.Instance, 12) || !Text(p.Agent, 64) ||
-            (requireLaunchEvidence && (!Bytes(p.Credential, 16) || !Text(p.Launcher, 64))))
+            ((requireLaunchEvidence || !string.IsNullOrEmpty(p.Credential)) && !Bytes(p.Credential, 16)) ||
+            ((requireLaunchEvidence || !string.IsNullOrEmpty(p.Launcher)) && !Text(p.Launcher, 64)))
         { throw new CapsuleException("principal"); }
         if (claim.Action != "session.reply") { throw new CapsuleException("action"); }
         if (claim.DataSha256 is not { Length: 43 } || body.Length is < 1 or > 4096)

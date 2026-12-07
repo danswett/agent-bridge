@@ -158,6 +158,45 @@ public class DurableMessageEligibilityTests
         e.Resign(); e.Refuses("principal");
     }
 
+    public static IEnumerable<object?[]> OptionalLaunchEvidence()
+    {
+        foreach (var credential in new[] { null, "", Codec.Base64Url(new byte[16]) })
+        foreach (var launcher in new[] { null, "", new string('x', 64) })
+        { yield return [credential, launcher]; }
+    }
+
+    [Theory]
+    [MemberData(nameof(OptionalLaunchEvidence))]
+    public void Missing_or_well_formed_launch_metadata_remains_optional_for_normal_messages(
+        string? credential, string? launcher)
+    {
+        using var e = new Example();
+        e.Claim = e.Claim with { Principal = e.Claim.Principal with
+            { Credential = credential!, Launcher = launcher! } };
+        e.Resign();
+        Assert.NotNull(e.Admit());
+    }
+
+    [Theory]
+    [InlineData("credential", 21, 'A')]
+    [InlineData("credential", 23, 'A')]
+    [InlineData("credential", 22, '!')]
+    [InlineData("launcher", 65, 'x')]
+    [InlineData("launcher", 1, ' ')]
+    [InlineData("launcher", 1, '\n')]
+    [InlineData("launcher", 1, '\u007f')]
+    public void Supplied_launch_metadata_must_be_bounded_and_well_formed_before_signature_verification(
+        string field, int length, char character)
+    {
+        using var e = new Example(); var value = new string(character, length);
+        e.Claim = e.Claim with { Principal = field == "credential"
+            ? e.Claim.Principal with { Credential = value }
+            : e.Claim.Principal with { Launcher = value } };
+        e.Resign(); e.Refuses("principal");
+        e.Signature = [];
+        e.Refuses("principal");
+    }
+
     [Theory]
     [InlineData("context", "account")]
     [InlineData("sender", "session-unavailable")]

@@ -30,6 +30,8 @@ That does not prove relay-to-host wiring or release remaining runtime/policy hol
 S2's inert `DurableMessageEligibility` now reuses the signed claim, device proof,
 body hash and account/trust/kill/target checks, with current live sender and target
 incarnations instead of transient launch credentials or an ordinary-send grant.
+Missing launch metadata is allowed; supplied credentials and launcher names retain
+their format and size validation before the claim is serialized for authentication.
 Permission modes are descriptive, including unknown restored modes. The legacy
 grant-shaped admission profile retains its contract. S1 remains a prerequisite;
 production proof packaging (O1), lane admission/drain/recovery (S7/F1), typed
