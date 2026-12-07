@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Transport;
 using Azure;
 using Azure.Identity;
@@ -27,16 +28,28 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     public sealed record Receipt(Guid Request, string State, string? Reason = null);
     public sealed record Delivery(Offer Message, DateTimeOffset AcceptedAt);
     sealed record Entry(Guid Request, string TargetHost, string SenderHost, string Principal, string Session,
-        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null);
+        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RelayMessageEvidence? Evidence = null);
     sealed record Document(int Version, List<Entry> Entries);
 
-    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default)
+    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default) =>
+        AcceptAsync(account, host, offer, null, ct);
+
+    // Evidence is written with the capsule or not at all. A replay keeps the first admission's evidence.
+    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, RelayMessageEvidence? evidence,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(offer);
         if (offer.Request == Guid.Empty || !Wire.IsDeviceId(offer.SenderHost) ||
             !Text(offer.Principal) || !Text(offer.Session) || offer.Capsule is not { Length: > 0 and <= MaxCapsuleBytes })
         { throw new ArgumentException("Invalid relay message offer.", nameof(offer)); }
         offer = offer with { SenderHost = offer.SenderHost.ToLowerInvariant() };
+        if (evidence is not null)
+        {
+            evidence = evidence with { Device = evidence.Device?.ToLowerInvariant()! };
+            if (!Binds(evidence, offer.SenderHost) || evidence.Account != account)
+            { throw new ArgumentException("Invalid relay message evidence.", nameof(evidence)); }
+        }
         var capsule = offer.Capsule.ToArray();
         var digest = Convert.ToHexString(SHA256.HashData(capsule));
         return ChangeAsync(account, host, entries =>
@@ -53,7 +66,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             CheckAdmissionBounds(target, offer);
             CheckAccountBounds(entries, offer);
             entries.Add(new(offer.Request, host.ToLowerInvariant(), offer.SenderHost, offer.Principal, offer.Session,
-                digest, capsule, clock.GetUtcNow(), Queued));
+                digest, capsule, clock.GetUtcNow(), Queued, Evidence: evidence));
             return (new Receipt(offer.Request, Queued), true);
         }, ct);
     }
@@ -162,7 +175,9 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 e.State is not (Queued or DeliveredToHost or FailedExpired or ExpiredRetention) ||
                 (e.State is DeliveredToHost or FailedExpired ? e.TerminalAt is null : e.TerminalAt is not null) ||
                 (e.State == Queued ? e.Capsule is not { Length: > 0 and <= MaxCapsuleBytes } ||
-                    Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null))
+                    Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null) ||
+                (e.Evidence is not null && (!Binds(e.Evidence, e.SenderHost) || e.Evidence.Account is not
+                    { Length: > 0 and <= 20 } || e.Evidence.Account.Any(c => c is < '0' or > '9'))))
             { throw new InvalidDataException(); }
         }
         return (stored, document);
@@ -175,7 +190,11 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         var legacy = "messages/v1/" + Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(account + "\n" + host.ToLowerInvariant())));
         if (await store.ReadAsync(legacy, ct) is not null) { throw new RelayQueueException("migration-required"); }
-        return await ReadAsync(name, ct);
+        var mailbox = await ReadAsync(name, ct);
+        // Evidence is bound to the account whose document holds it; a moved entry is not custody.
+        if (mailbox.Document.Entries.Any(e => e.Evidence is { } evidence && evidence.Account != account))
+        { throw new InvalidDataException(); }
+        return mailbox;
     }
 
     async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
@@ -197,6 +216,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     static bool Text(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 256;
+    static bool Binds(RelayMessageEvidence evidence, string senderHost) =>
+        evidence.Profile == RelayMessageEvidence.HostSocketRoster && evidence.Device == senderHost;
     static string Name(string account, string host)
     {
         if (account is not { Length: > 0 and <= 20 } || account.Any(c => c is < '0' or > '9') || !Wire.IsDeviceId(host))

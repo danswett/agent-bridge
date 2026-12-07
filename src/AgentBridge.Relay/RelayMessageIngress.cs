@@ -40,7 +40,8 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
                 !capsule.AsSpan(0, 4).SequenceEqual("ABMC"u8) || capsule[4] != 1 || capsule[5] != 4)
             { throw new RelayQueueException("bad-request"); }
             if (!await roster.HostsApprovedAsync(account, device, host, ct)) { throw new RelayQueueException("not-approved"); }
-            receipt = await queue.AcceptAsync(account, host, new(request, device, principal, session, capsule), ct);
+            receipt = await queue.AcceptAsync(account, host, new(request, device, principal, session, capsule),
+                new RelayMessageEvidence(account, device, RelayMessageEvidence.HostSocketRoster), ct);
         }
         catch (RelayQueueException e) { error = e.Code; }
         catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
