@@ -40,8 +40,7 @@ public sealed class RelayMessageConnectionTests
     static async Task AssertCarriesNothing(RelayMessageConnection connection, RelayMessageClose reason, Socket? socket = null)
     {
         Assert.Equal(reason, connection.Closed);
-        var delivered = new List<RelayMessageDelivery>();
-        connection.Delivered += delivered.Add;
+        var delivered = new List<RelayMessageDelivery>(); connection.Delivered += delivered.Add;
         foreach (var send in Sends(connection)) { Assert.Equal(reason, (await Assert.ThrowsAsync<RelayMessageClosedException>(send)).Reason); }
         socket?.Raise(Deliver(Guid.NewGuid()));
         Assert.Empty(delivered);
@@ -64,13 +63,16 @@ public sealed class RelayMessageConnectionTests
     [InlineData(CloseCodes.AuthFailed, nameof(RelayMessageClose.AuthenticationFailed))]
     [InlineData(CloseCodes.ProofFailed, nameof(RelayMessageClose.AuthenticationFailed))]
     [InlineData(CloseCodes.Removed, nameof(RelayMessageClose.Refused))]
-    public async Task A_refused_sign_in_is_closed_with_its_typed_reason(int code, string expected)
+    public async Task A_refused_sign_in_is_closed_with_its_typed_reason_unless_the_connection_was_disposed_first(int code, string expected)
     {
         var reason = Enum.Parse<RelayMessageClose>(expected);
         await using var connection = new RelayMessageConnection(Account, Device,
             _ => throw new RelayRefusedException((WebSocketCloseStatus)code, "refused"));
         Assert.Equal(reason, await connection.ConnectAsync());
         await AssertCarriesNothing(connection, reason);
+        var signIn = new TaskCompletionSource<IRelayMessageSocket>(); var late = new RelayMessageConnection(Account, Device, _ => signIn.Task);
+        var connecting = late.ConnectAsync(); await late.DisposeAsync(); signIn.SetException(new RelayRefusedException((WebSocketCloseStatus)code, "refused"));
+        Assert.Equal(RelayMessageClose.Disposed, await connecting); await AssertCarriesNothing(late, RelayMessageClose.Disposed);
     }
 
     [Theory]
@@ -105,8 +107,7 @@ public sealed class RelayMessageConnectionTests
         var socket = new Socket(); var connects = 0;
         await using var connection = new RelayMessageConnection(Account, Device, _ => { connects++; return Task.FromResult<IRelayMessageSocket>(socket); });
         Assert.Equal(RelayMessageClose.None, await connection.ConnectAsync());
-        var delivered = new List<RelayMessageDelivery>();
-        connection.Delivered += delivered.Add;
+        var delivered = new List<RelayMessageDelivery>(); connection.Delivered += delivered.Add;
         var request = Guid.NewGuid();
         var put = connection.PutAsync(request, Target.ToUpperInvariant(), "s", "p", [9, 8]);
         socket.Raise(new { t = "message-result", host = Target, request = Guid.NewGuid(), state = "queued" });
@@ -140,8 +141,7 @@ public sealed class RelayMessageConnectionTests
         var socket = new Socket();
         await using var connection = new RelayMessageConnection(Account, Device, _ => Task.FromResult<IRelayMessageSocket>(socket));
         await connection.ConnectAsync();
-        var delivered = new List<RelayMessageDelivery>();
-        connection.Delivered += delivered.Add;
+        var delivered = new List<RelayMessageDelivery>(); connection.Delivered += delivered.Add;
         var big = new byte[DurableMessageCapsule.MaxBytes + 1];
         await Assert.ThrowsAsync<ArgumentException>(() => connection.PutAsync(Guid.NewGuid(), Target, "s", "p", big));
         await Assert.ThrowsAsync<ArgumentException>(() => connection.PutAsync(Guid.NewGuid(), "not-a-device", "s", "p", [1]));
@@ -154,7 +154,7 @@ public sealed class RelayMessageConnectionTests
     }
 
     [Fact]
-    public async Task A_send_cut_short_by_a_lost_or_disposed_socket_fails_with_its_typed_reason_but_caller_cancellation_stays_cancellation()
+    public async Task A_send_cut_short_or_left_blocked_by_a_lost_or_disposed_socket_fails_with_its_typed_reason_but_caller_cancellation_stays_cancellation()
     {
         var sending = new TaskCompletionSource(); var socket = new Socket { OnSend = ct => ct.CanBeCanceled ? Task.Delay(Timeout.Infinite, ct) : sending.Task };
         var connection = new RelayMessageConnection(Account, Device, _ => Task.FromResult<IRelayMessageSocket>(socket)); await connection.ConnectAsync();
@@ -165,8 +165,8 @@ public sealed class RelayMessageConnectionTests
         Assert.True(socket.Disposed);
         sending = new(); await connection.ConnectAsync();
         put = connection.PutAsync(Guid.NewGuid(), Target, "s", "p", [1]);
-        await connection.DisposeAsync(); sending.SetException(new ObjectDisposedException("socket"));
-        Assert.Equal(RelayMessageClose.Disposed, (await Assert.ThrowsAsync<RelayMessageClosedException>(() => put)).Reason);
+        await connection.DisposeAsync(); // The blocked send is never completed or faulted: closing alone must fail the request.
+        Assert.Equal(RelayMessageClose.Disposed, (await Assert.ThrowsAsync<RelayMessageClosedException>(() => put.WaitAsync(TimeSpan.FromSeconds(10)))).Reason);
     }
 
     [Fact]
@@ -176,8 +176,7 @@ public sealed class RelayMessageConnectionTests
         var opened = new List<Socket>();
         await using var connection = new RelayMessageConnection(Account, Device, _ => { var s = sockets.Dequeue(); opened.Add(s); return Task.FromResult<IRelayMessageSocket>(s); });
         await connection.ConnectAsync();
-        var delivered = new List<RelayMessageDelivery>();
-        connection.Delivered += delivered.Add;
+        var delivered = new List<RelayMessageDelivery>(); connection.Delivered += delivered.Add;
         var put = connection.PutAsync(Guid.NewGuid(), Target, "s", "p", [1]);
         opened[0].Ended.SetResult();
         Assert.Equal(RelayMessageClose.Disconnected, (await Assert.ThrowsAsync<RelayMessageClosedException>(() => put)).Reason);

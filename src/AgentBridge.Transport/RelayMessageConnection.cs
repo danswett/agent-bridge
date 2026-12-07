@@ -39,11 +39,7 @@ internal sealed class RelayMessageConnection(string account, string device,
     internal const int MaxWaiting = 256, MaxName = 256;
     static readonly int MaxEncodedCapsule = 4 * ((DurableMessageCapsule.MaxBytes + 2) / 3);
 
-    sealed class Binding(IRelayMessageSocket socket)
-    {
-        public IRelayMessageSocket Socket => socket;
-        public Action<JsonElement>? Receive;
-    }
+    sealed class Binding(IRelayMessageSocket socket) { public IRelayMessageSocket Socket => socket; public Action<JsonElement>? Receive; }
 
     readonly string device = device.ToLowerInvariant();
     readonly object gate = new();
@@ -133,8 +129,12 @@ internal sealed class RelayMessageConnection(string account, string device,
         }
         try
         {
-            try { await binding.Socket.SendMessageControlAsync(control, ct); }
-            // A socket lost or disposed mid-send fails the request with its typed close reason; the caller's cancellation still throws.
+            // Closure is watched alongside the send, so a send failed or stuck on a lost or disposed socket fails with its typed reason; caller cancellation still throws.
+            try
+            {
+                var send = binding.Socket.SendMessageControlAsync(control, ct); _ = send.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                await await Task.WhenAny(send, done.Task);
+            }
             catch (Exception e) when (e is WebSocketException or IOException or ObjectDisposedException || e is OperationCanceledException && !ct.IsCancellationRequested)
             { await DropAsync(RelayMessageClose.Disconnected, binding); }
             return await done.Task.WaitAsync(ct);
@@ -188,7 +188,8 @@ internal sealed class RelayMessageConnection(string account, string device,
             if (only is not null && bound != only) { return closed; }
             binding = bound;
             bound = null;
-            if (closed != RelayMessageClose.Disposed) { closed = reason; }
+            // Disposal is final: a sign-in or socket failing after it still reports Disposed.
+            reason = closed = closed == RelayMessageClose.Disposed ? closed : reason;
             failed = [.. waiting.Values];
             waiting.Clear();
         }
