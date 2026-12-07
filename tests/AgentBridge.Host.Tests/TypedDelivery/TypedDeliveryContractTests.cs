@@ -80,10 +80,10 @@ public sealed class TypedDeliveryContractTests
 
         // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
         // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
-        // agent recorded must not still read unconfirmed behind a parked lane, which tells the person to clear a box
-        // that is already empty and holds the lane for nothing.
-        public bool MeetsContract => Fault is ComposerFault.None or ComposerFault.DimSuggestion ? Delivered
-            : Recorded ? !(State == DeliveryOfferState.Unconfirmed && Parked) : NothingTyped || Parked;
+        // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
+        // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass.
+        public bool MeetsContract => Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion ? Delivered
+            : NothingTyped || Parked;
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault)
@@ -112,12 +112,13 @@ public sealed class TypedDeliveryContractTests
         var sender = new DeliverySender("agent", Owner: false);
         var request = Guid.NewGuid();
         var results = new List<string>();
+        // No modelled fault throws; a dispatch or resume exception leaves the request Unconfirmed with a notice, which
+        // would satisfy the floor, so it must fail the case rather than be recorded as a result.
         async Task Pass()
         {
             await source.RefreshAsync();
             await screens.RefreshAsync(id);
-            try { results.Add((await scheduler.DeliverNextAsync(id)).ToString()); }
-            catch (Exception e) { results.Add(e.GetType().Name); }
+            results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
         Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, () => true).State);
