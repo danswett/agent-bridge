@@ -6,7 +6,6 @@ namespace AgentBridge.Host.Delivery.Launch;
 internal static partial class LaunchExitDiagnostics
 {
     public const int MaxLines = 20, MaxBytes = 4096;
-
     public static (string[] Words, string[] Values) PrivateOutput(StartSpec spec)
     {
         var credentials = (spec.Environment?.Where(e => Sensitive.IsMatch(e.Key)).Select(e => e.Value ?? "") ?? [])
@@ -15,17 +14,17 @@ internal static partial class LaunchExitDiagnostics
             .Select(a => a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim('"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : ""));
         return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
-
     public static string? Describe((int? Code, string Output) exit, (string[] Words, string[] Values) privateOutput)
     {
         if (exit is { Code: null, Output.Length: 0 }) { return null; }
         var output = string.Join('\n', Controls().Replace(exit.Output, "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
-        output = PrivateKey.Replace(output, "[redacted]");
-        output = OrphanPrivateKeyEnd.Replace(output, "[redacted]");
-        output = UrlCredentials().Replace(output, "$1[redacted]@");
-        // Sensitive rows and known values can overlap, so their union is found before either is replaced.
+        // Keep positions stable until known values and other credential spans are masked together.
         var hidden = new bool[output.Length];
-        foreach (var m in SensitiveRows.Matches(output).Concat(privateOutput.Values.SelectMany(value => Regex.Matches(output, Wrapped(value), Ignore)))) { Array.Fill(hidden, true, m.Index, m.Length); }
+        foreach (var m in privateOutput.Values.SelectMany(value => Regex.Matches(output, Wrapped(value), Ignore))) { Array.Fill(hidden, true, m.Index, m.Length); }
+        output = PrivateKey.Replace(output, m => new string('\0', m.Length));
+        output = OrphanPrivateKeyEnd.Replace(output, m => new string('\0', m.Length));
+        output = UrlCredentials().Replace(output, m => m.Groups[1].Value + new string('\0', m.Length - m.Groups[1].Length - 1) + "@");
+        foreach (Match m in SensitiveRows.Matches(output)) { Array.Fill(hidden, true, m.Index, m.Length); }
         output = Regex.Replace(string.Concat(output.Select((c, i) => hidden[i] ? '\0' : c)), "\0+", "[redacted]");
         foreach (var value in privateOutput.Words.Where(word => word.Length >= 3).OrderByDescending(value => value.Length))
         { output = Regex.Replace(output, Wrapped(value), "[redacted]", Ignore); }
@@ -40,7 +39,6 @@ internal static partial class LaunchExitDiagnostics
         output = string.Concat(runes.Skip(first).Select(r => r.ToString()));
         return $"exit code {exit.Code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unavailable"}; console stdout/stderr:\n{output}";
     }
-
     static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant);
     static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => c == ' ' ? @"[ \n\u2028\u2029]*" : Regex.Escape(c.ToString())));
     static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----");
