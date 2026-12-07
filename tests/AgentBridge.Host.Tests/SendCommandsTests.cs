@@ -1,8 +1,12 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class SendCommandsTests
@@ -69,7 +73,7 @@ public sealed class SendCommandsTests
     [InlineData("moved", "0123456789abcdef")]
     [InlineData("replaced", "0123456789abcdef")]
     [InlineData("replaced", "agent_bridge_0123456789abcdef")]
-    [InlineData("reactivated", "01234567-89ab-cdef-0123-456789abcdef")]
+    [InlineData("resumed", "01234567-89ab-cdef-0123-456789abcdef")]
     [InlineData("rescoped", "01234567-89ab-cdef-0123-456789abcdef")]
     [InlineData("ended", "0123456789abcdef")]
     [InlineData("gone", "0123456789abcdef")]
@@ -78,12 +82,12 @@ public sealed class SendCommandsTests
     {
         var calls = new List<string>();
         var canonical = id.Length == 36 ? id : null;
-        var first = With(Found(sessionId: canonical), "activationId", "activation-1");
+        var first = With(Found(sessionId: canonical), "startedAt", "2026-12-07T10:00:00Z");
         var again = race switch
         {
             "moved" => With(first, "machine", new string('4', 32)),
             "replaced" => With(first, "sessionId", "01234567-89ab-cdef-0123-456789abcdee"),
-            "reactivated" => With(first, "activationId", "activation-2"),
+            "resumed" => With(first, "startedAt", "2026-12-07T10:00:05Z"),
             "rescoped" => With(first, "fleetScope", "other-account"),
             "ended" => With(first, "state", "dead"),
             "ambiguous" => JsonSerializer.SerializeToElement(new { result = "ambiguous", fleetScope = "fixture-account" }),
@@ -123,6 +127,83 @@ public sealed class SendCommandsTests
         }, new StringReader("hello")));
         Assert.Equal(2, finds);
         Assert.Equal("delivered", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    // The fence uses what hosts really publish: FleetPublisher's startedAt, read back by FleetList.Parse and projected by fleet.find.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_resume_as_a_new_process_through_the_real_roster_refuses_but_the_same_process_delivers(bool resumed)
+    {
+        var device = new string('3', 32);
+        var started = new DateTimeOffset(2026, 12, 7, 10, 0, 0, TimeSpan.Zero);
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)], Binding = _ => new SessionProcess(41, started) };
+        var publisher = new FleetPublisher(source, device, time: new FakeTimeProvider(started.AddMinutes(1)));
+        var records = new List<JsonElement>();
+        Task Put(JsonElement record, CancellationToken ct)
+        {
+            Assert.Null(RosterFields.Check(record, device, out _, out _, out _));
+            records.Add(record.Clone());
+            return Task.CompletedTask;
+        }
+        Assert.True(await publisher.PublishAsync(Put));
+        if (resumed) { source.Binding = _ => new SessionProcess(42, started.AddSeconds(30)); }
+        Assert.True(await publisher.PublishAsync(Put, force: true));
+        var node = records[0].GetProperty("sessions")[0].GetProperty("node").GetString()!;
+        JsonElement Find(JsonElement record) => JsonSerializer.SerializeToElement(FleetList.Find(new("fixture-account",
+            [.. RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = device, online = true, record })]).Select(m => m with { MessagingTrust = LiteFleetRoster.Trust })]),
+            node, null), ProtocolJson.Options);
+        var finds = 0;
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await SendCommands.RunAsync(["send", "--session-id", node, "--text", "hello"], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(Find(records[finds++])); }
+            if (op == LiteAgentSend.Op) { sends++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        });
+        Assert.Equal(2, finds);
+        Assert.Equal(resumed ? 1 : 0, exit);
+        Assert.Equal(resumed ? 0 : 1, sends);
+        Assert.Equal(resumed ? "targetChanged" : "delivered", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData("offline")]
+    [InlineData("incomplete")]
+    [InlineData("unverified")]
+    public async Task A_fresh_recheck_that_cannot_check_the_row_refuses_with_its_own_reason_not_as_a_change(string result)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            var fresh = op == "fleet.find" && JsonSerializer.SerializeToElement(data, ProtocolJson.Options).TryGetProperty("fresh", out _);
+            return Task.FromResult(fresh ? JsonSerializer.SerializeToElement(new { result, fleetScope = "fixture-account", machines = Array.Empty<string>() }) : Found());
+        }, new StringReader("hello")));
+        var reply = SingleReply(output);
+        Assert.Equal("refused", reply.GetProperty("outcome").GetString());
+        Assert.Equal(result, reply.GetProperty("code").GetString());
+    }
+
+    [Theory]
+    [InlineData("refused: local fleet registry update is still being published")]
+    [InlineData("refused: expired credential")]
+    public async Task Any_other_refusal_on_the_fresh_recheck_sends_nothing(string refusal)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            var fresh = op == "fleet.find" && JsonSerializer.SerializeToElement(data, ProtocolJson.Options).TryGetProperty("fresh", out _);
+            return fresh ? throw new HostErrorException(refusal) : Task.FromResult(Found());
+        }, new StringReader("hello")));
+        var reply = SingleReply(output);
+        Assert.Equal("refused", reply.GetProperty("outcome").GetString());
+        Assert.Equal("notSent", reply.GetProperty("code").GetString());
     }
 
     [Theory]

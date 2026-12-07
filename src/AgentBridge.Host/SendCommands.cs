@@ -108,6 +108,13 @@ public static class SendCommands
                     JsonElement? again;
                     try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
                     catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
+                    // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
+                    if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
+                        && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                    {
+                        error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
+                        return new("refused", reason, "");
+                    }
                     if (again is not { } recheck || !Same(recheck))
                     {
                         error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
@@ -116,12 +123,15 @@ public static class SendCommands
                     machine = target.Machine;
                     session = target.Node;
 
-                    (string Scope, string Machine, string Node, string? SessionId, string? Activation) Target(JsonElement reply)
+                    // startedAt is the host's published process start: a resume as a new process under the same session ID changes it,
+                    // unless it started in the same whole second. A host that publishes none cannot be told apart this way (roster
+                    // activationId is not produced yet).
+                    (string Scope, string Machine, string Node, string? SessionId, string? StartedAt) Target(JsonElement reply)
                     {
                         var scope = SessionsFindCommands.Text(reply, "fleetScope");
                         var row = reply.GetProperty("session");
                         var match = SessionsFindCommands.ReadRoutingMatch(row, sessionId!, pin);
-                        return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "activationId"));
+                        return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "startedAt"));
                     }
 
                     bool Same(JsonElement reply)
