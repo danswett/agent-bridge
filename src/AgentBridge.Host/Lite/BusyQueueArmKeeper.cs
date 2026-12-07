@@ -24,7 +24,8 @@ public sealed class BusyQueueArmKeeper(BusyQueueStore store, TimeProvider time)
         {
             if (store.Get(request, principal) is not { Held: true }) { return; }
             // The session ended: no arm is left to keep and no prompt can be taken, so the slot is released (sessionEnded) and the keeper stops.
-            if (Ended(ended)) { store.Settle(request, BusyQueueStore.Unconfirmed, "sessionEnded", held: false, principal: principal); return; }
+            // Guarded: the watcher may have settled the send delivered since the held check above, and that result stands.
+            if (Ended(ended)) { store.SettleIf(request, r => r.Held && r.State != BusyQueueStore.Delivered, BusyQueueStore.Unconfirmed, "sessionEnded", held: false, principal: principal); return; }
             try { keep(); }
             catch (Exception e) when (e is not OutOfMemoryException) { }
             try { await Task.Delay(Every, time, ct); }

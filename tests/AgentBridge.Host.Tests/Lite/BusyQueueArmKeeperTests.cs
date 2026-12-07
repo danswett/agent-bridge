@@ -52,4 +52,19 @@ public sealed class BusyQueueArmKeeperTests
         Assert.Equal((BusyQueueStore.Unconfirmed, "sessionEnded", false), (rec.State, rec.Reason, rec.Held));
         Assert.False(s.SlotHeld("sess1"));
     }
+
+    // The watcher may settle the record delivered between the keeper's held check and its session-end settle; the delivered result stands.
+    [Fact]
+    public async Task A_send_the_watcher_settles_delivered_just_before_the_session_ends_stays_delivered()
+    {
+        var s = new BusyQueueStore(clock); var r = Guid.NewGuid().ToString();
+        s.TryBegin(r, "agent:m/a", "sess1"); s.KeysWent(r, "agent:m/a"); s.Settle(r, BusyQueueStore.Unconfirmed, "noRow", held: true, "agent:m/a");
+        await new BusyQueueArmKeeper(s, clock).KeepAsync(r, () => { }, default, () =>
+        {
+            s.Settle(r, BusyQueueStore.Delivered, null, held: false, "agent:m/a");
+            return true;
+        }, "agent:m/a").WaitAsync(TimeSpan.FromSeconds(5));
+        var rec = s.Get(r, "agent:m/a")!;
+        Assert.Equal((BusyQueueStore.Delivered, (string?)null, false), (rec.State, rec.Reason, rec.Held));
+    }
 }
