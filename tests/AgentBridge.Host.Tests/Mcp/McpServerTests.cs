@@ -64,9 +64,9 @@ public sealed class McpServerTests
     [Fact]
     public async Task Tools_are_listed_by_the_capabilities_the_host_names_and_the_acting_ones_need_an_accepted_principal()
     {
-        var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "usage")), List);
+        var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
-        var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage")), List);
+        var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session", "reply_to_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
@@ -212,7 +212,7 @@ public sealed class McpServerTests
     [Fact]
     public async Task Whatever_it_is_asked_the_server_sends_the_host_only_the_agent_ops_of_its_tools()
     {
-        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage");
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage");
         await RunAsync(With(conn), Call(1, "list_agent_sessions"), Call(2, "read_agent_session", """{"session_id":"s"}"""), Call(3, "reply_to_agent_session", """{"session_id":"s","text":"x"}"""),
             Call(4, "launch_agent_session", "{}"), Call(5, "get_launch_options"), Call(6, "read_agent_usage"), Call(7, "host.stop"), Call(8, "session.stop"), Call(9, "read_agent_session", """{"session_id":"host.stop"}""")            , Call(10, "end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111"}"""),
                         Call(11, "send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x"}"""));

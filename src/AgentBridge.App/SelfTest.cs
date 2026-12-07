@@ -103,6 +103,7 @@ static partial class SelfTest
         CheckFonts(window, Check);
             await CheckInlineMono(window, Check);
             await CheckCodeBlocks(window, Check, outFile);
+            await CheckMarkdownTables(window, Check, outFile);
             await CheckUnparsableMarkdown(window, Check);
             // Written down first: without its fix, the next check ends the process (0xC000027B).
             await Write(outFile, result, checks, failures, "a word too long for WinUI's text layout");
@@ -197,6 +198,20 @@ static partial class SelfTest
                 Check(main.Selected == openBefore && openBefore != moving, $"leaves the open session open while another row moves and takes focus ({main.Selected?.Id ?? "none"})");
             }
             else { Check(false, "finds a row that can move down"); }
+            // A row moved from its menu into a collapsed group folds away, and the group's header takes keyboard focus (#1618 G6).
+            if (Rows(window).Select(r => r.Card).FirstOrDefault(c => c is { Row: not null, Pinned: false } && c != main.Selected && c.Question is null) is { } folding)
+            {
+                var group = main.CreateGroup($"Self-test {Guid.NewGuid():N}"[..18]);
+                main.SetGroupCollapsed(group, true);
+                folding.WantsRowFocus = true;
+                folding.Row!.MoveToGroup(group);
+                bool OnHeader() => Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is FrameworkElement f && AutomationProperties.GetAutomationId(f) == "GroupHeader-" + group;
+                var onHeader = await Until(OnHeader, TimeSpan.FromSeconds(5));
+                Check(onHeader && !main.Sessions.Contains(folding), $"gives keyboard focus to a collapsed group's header when a row moves into it ({FocusedName(window)})");
+                main.DeleteGroupAndFocus(group);
+                await Task.Delay(300);
+            }
+            else { Check(false, "finds a row to move into a collapsed group"); }
             // Keyboard focus put on a row by itself opens nothing (SingleSelectionFollowsFocus is
             // off); once an arrow key has moved it there, the row with focus is opened.
             var ordered = Rows(window).OrderBy(Top).ToList();

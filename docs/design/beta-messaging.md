@@ -131,6 +131,14 @@ both servers until Node is deleted). Pipe discovery (`AGENT_BRIDGE_PIPE`, then t
 `agent.hello`, capability-listed tools, "no host, no tools" and the unattributed-caller limits do not change. Node is deleted in the
 slice after parity is shown, not in the same one.
 
+**Authenticated discovery (#6100).** Plain `hello` deliberately limits an agent process to read/usage capabilities; it is not the
+agent tool inventory. The .NET MCP connection also uses the accepted `agent.hello` session principal and scope: `read`, `read+reply`
+and `read+reply+launch` expose `read_inbox` and `get_launch_options`; only `read+reply+launch` additionally exposes
+`launch_agent_session`, `end_agent_session` and `read_launch_result`. An absent, unknown or `none` scope, a script principal or a
+malformed principal adds none of these tools. This does not advertise `session.reply` or change the plain hello response. Discovery
+is not authorization: the host still checks live credentials, ancestry, grants, policy and capacity at each applicable operation;
+mailbox acknowledgement still waits for the MCP result to flush.
+
 **Parity list** (each must pass the shared contract cases before Node is retired):
 
 | Tool | Host op | Note |
