@@ -1541,15 +1541,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
-The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 --receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
-The existing PowerShell publisher and CI script tests remain until the separate
-caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
+The PowerShell publisher and its script tests are retired. CI's `post-receipt`
+suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
+throwaway key; it never publishes receipts or reads an authorized host's key.
 
 ### The silent-revert guard (#4465)
 

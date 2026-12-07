@@ -620,17 +620,18 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: post-receipt-script
+  - id: post-receipt
     validation_plan: native
     kind: unit
     ring: 0
     select: affected
-    # The receipts App's posting script: argument refusals and a dry run with a throwaway key.
+    # Native receipt parity: argument refusals, exact status bodies and a throwaway signing key.
     # Nothing reaches GitHub and the real key is never read.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/post-receipt.ps1, quality/test-post-receipt.ps1]
-    command: pwsh -NoProfile -File quality/test-post-receipt.ps1
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
     where: ci.yml light
     status: exists
 
