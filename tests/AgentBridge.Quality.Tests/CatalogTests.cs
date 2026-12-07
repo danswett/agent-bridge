@@ -65,6 +65,8 @@ public class CatalogTests
     // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
     [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
     [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "lab-nightly")]
+    [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "lab-nightly")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
     {
         var root = AppContext.BaseDirectory;
