@@ -79,7 +79,13 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
     // place: a redo that ended held or resumed is not logged as one that went whole.
     public void Resume(string outcome)
     {
-        lock (gate) { resume = resume == ResumeRedone || resume.StartsWith(ResumeRedone + "-", StringComparison.Ordinal) ? $"{ResumeRedone}-{outcome}" : outcome; }
+        lock (gate)
+        {
+            resume = resume == ResumeRedone || resume.StartsWith(ResumeRedone + "-", StringComparison.Ordinal) ? $"{ResumeRedone}-{outcome}" : outcome;
+            // The form finished or asked afresh: a screen check that failed before no longer says
+            // how it ended (the legacy check keeps it), and a redo's own failure sets it again.
+            if (outcome is ResumeResumed or ResumeRedone) { failedCheck = null; }
+        }
     }
 
     public void Failed(FormCheck failed, int row)
@@ -87,13 +93,15 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
         lock (gate) { failedCheck = failed; check = $"{CopilotFormScreen.Name(failed)}{(row >= 0 ? $"@{row.ToString(CultureInfo.InvariantCulture)}" : "")}"; }
     }
 
-    internal void Observe(Session? value)
+    internal void Observe(Session? value, string? requested)
     {
         lock (gate)
         {
             agent = value?.Agent switch { AgentKind.Copilot => "copilot", AgentKind.Claude => "claude", AgentKind.Codex => "codex", _ => "unknown" };
-            questionType = value?.Question?.Kind switch { QuestionKind.Form => "form", QuestionKind.Approval => "approval", _ => "unknown" };
-            var observed = value?.Question?.Fields.Take(64).ToArray() ?? [];
+            // A stale answer would otherwise take the shape of whatever the session asks now.
+            var asked = value?.Question is { } q && q.Id == requested ? q : null;
+            questionType = asked?.Kind switch { QuestionKind.Form => "form", QuestionKind.Approval => "approval", _ => "unknown" };
+            var observed = asked?.Fields.Take(64).ToArray() ?? [];
             shapeFields = observed.Length;
             kinds = observed.Select(f => f.Type switch
             {
@@ -128,11 +136,11 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
                 reads = new { count = reads, reReads = rereads, steady },
                 stages = new { received = 0, slot = reached.Slot, typed = reached.Typed, confirmed = reached.Confirmed },
                 elapsed = timeline.Elapsed(), outcome, reason,
-                // Only a Copilot form counts its fields as it goes; any other answer types every field
-                // in one final part, so a typed but unconfirmed one has done them all.
-                fieldsDone = outcome == "delivered" ? shapeFields
-                    : agent == "copilot" && questionType == "form" ? Math.Clamp(taken, 0, shapeFields)
-                    : reached.Typed is null ? 0 : shapeFields,
+                // Only a Copilot form counts its fields as it goes, and the person may finish one at
+                // the machine (Late), so even delivered it reports its own count; any other answer
+                // types every field in one final part, so a typed one has done them all.
+                fieldsDone = agent == "copilot" && questionType == "form" ? Math.Clamp(taken, 0, shapeFields)
+                    : outcome == "delivered" || reached.Typed is not null ? shapeFields : 0,
             });
         }
     }

@@ -578,7 +578,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (!options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             var session = source.GetForDelivery(request.Id);
-            trace.Observe(session);
+            trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;

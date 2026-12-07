@@ -19,6 +19,7 @@ public sealed class AnswerAttemptRecordTests
     [InlineData("screen", AnswerOutcome.Refused)]
     [InlineData("platform", AnswerOutcome.Refused)]
     [InlineData("closed", AnswerOutcome.Stale)]
+    [InlineData("another", AnswerOutcome.Stale)]
     [InlineData("unconfirmed", AnswerOutcome.Unconfirmed)]
     [InlineData("approval", AnswerOutcome.Refused)]
     [InlineData("approval-screen", AnswerOutcome.Refused)]
@@ -62,7 +63,7 @@ public sealed class AnswerAttemptRecordTests
             HostVersion = "0.1.7",
         }, logged.Add);
         if (stop == "closed") { Fixture.Append(events, Copilot.ToolDone("q1", 4)); await source.RefreshAsync(); }
-        var answer = CopilotPlannerTests.Answer(new Dictionary<string, string> { [FieldName] = Canary }) with { Id = Id, Question = "q1" };
+        var answer = CopilotPlannerTests.Answer(new Dictionary<string, string> { [FieldName] = Canary }) with { Id = Id, Question = stop == "another" ? "q0" : "q1" };
         if (approval)
         {
             answer = answer with
@@ -109,6 +110,14 @@ public sealed class AnswerAttemptRecordTests
             Assert.Equal("form.not-shown." + CopilotFormScreen.Name(FormCheck.Message), record.GetProperty("reason").GetString());
             Assert.Empty(injector.Sends);
         }
+        if (stop == "another")
+        {
+            // A stale answer never takes the shape of the question the session has opened since.
+            Assert.Equal("copilot", record.GetProperty("agent").GetString());
+            Assert.Equal("unknown", record.GetProperty("shape").GetProperty("type").GetString());
+            Assert.Equal(0, record.GetProperty("shape").GetProperty("fields").GetInt32());
+            Assert.Equal(0, record.GetProperty("shape").GetProperty("kinds").GetArrayLength());
+        }
         if (stop == "delivered")
         {
             Assert.Equal(JsonValueKind.Null, record.GetProperty("reason").ValueKind);
@@ -133,21 +142,56 @@ public sealed class AnswerAttemptRecordTests
     [InlineData(AgentKind.Copilot, QuestionKind.Form, 0)]
     public void A_fully_typed_unconfirmed_answer_counts_its_fields_done_unless_a_Copilot_form_counted_them(AgentKind agent, QuestionKind kind, int done)
     {
+        var trace = Observed(agent, kind, 1);
+        var timeline = new DeliveryTimeline(TimeProvider.System, "answer", Guid.NewGuid(), _ => { });
+        Assert.Equal(0, Read(trace, timeline, AnswerOutcome.Unconfirmed).GetProperty("fieldsDone").GetInt32());
+        timeline.Typed(false);
+        Assert.Equal(done, Read(trace, timeline, AnswerOutcome.Unconfirmed).GetProperty("fieldsDone").GetInt32());
+    }
+
+    // The person may finish a part-typed Copilot form at the machine (Late), so delivered is no
+    // proof the host typed every field; any other agent's delivered answer was typed whole.
+    [Theory]
+    [InlineData(AgentKind.Copilot, QuestionKind.Form, 1)]
+    [InlineData(AgentKind.Claude, QuestionKind.Form, 2)]
+    public void A_delivered_answer_counts_only_the_fields_a_Copilot_form_took(AgentKind agent, QuestionKind kind, int done)
+    {
+        var trace = Observed(agent, kind, 2);
+        trace.Taken(1);
+        var timeline = new DeliveryTimeline(TimeProvider.System, "answer", Guid.NewGuid(), _ => { });
+        Assert.Equal(done, Read(trace, timeline, AnswerOutcome.Delivered).GetProperty("fieldsDone").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(CopilotAnswerTrace.ResumeResumed)]
+    [InlineData(CopilotAnswerTrace.ResumeRedone)]
+    public void A_form_recovered_then_unconfirmed_reports_the_confirmation_not_the_earlier_screen_check(string recovery)
+    {
+        var trace = Observed(AgentKind.Copilot, QuestionKind.Form, 2);
+        trace.Failed(FormCheck.Message, 3);
+        trace.Resume(recovery);
+        var timeline = new DeliveryTimeline(TimeProvider.System, "answer", Guid.NewGuid(), _ => { });
+        Assert.Equal("answer.unconfirmed", Read(trace, timeline, AnswerOutcome.Unconfirmed).GetProperty("reason").GetString());
+        // The legacy line keeps the check that failed before the recovery.
+        Assert.Contains($" check={CopilotFormScreen.Name(FormCheck.Message)}@3 ", trace.Line(new AnswerResult(AnswerOutcome.Unconfirmed)));
+    }
+
+    static CopilotAnswerTrace Observed(AgentKind agent, QuestionKind kind, int fields)
+    {
         var trace = new CopilotAnswerTrace(TimeProvider.System, "r", "s");
         trace.Observe(new Session
         {
             Id = "s", Agent = agent, Status = SessionStatus.Waiting, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity(),
-            Question = new Question { Id = "q", Kind = kind, Message = "m", AskedAt = DateTimeOffset.UnixEpoch, Fields = [new Field { Name = "decision", Type = FieldType.Choice }] },
-        });
-        var timeline = new DeliveryTimeline(TimeProvider.System, "answer", Guid.NewGuid(), _ => { });
-        int FieldsDone()
-        {
-            using var doc = JsonDocument.Parse(trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(AnswerOutcome.Unconfirmed), null));
-            return doc.RootElement.GetProperty("fieldsDone").GetInt32();
-        }
-        Assert.Equal(0, FieldsDone());
-        timeline.Typed(false);
-        Assert.Equal(done, FieldsDone());
+            Question = new Question { Id = "q", Kind = kind, Message = "m", AskedAt = DateTimeOffset.UnixEpoch,
+                Fields = Enumerable.Range(0, fields).Select(i => new Field { Name = $"f{i}", Type = FieldType.Choice }).ToList() },
+        }, "q");
+        return trace;
+    }
+
+    static JsonElement Read(CopilotAnswerTrace trace, DeliveryTimeline timeline, AnswerOutcome outcome)
+    {
+        using var doc = JsonDocument.Parse(trace.Record(Guid.NewGuid(), null, timeline, new AnswerResult(outcome), null));
+        return doc.RootElement.Clone();
     }
 
     [Fact]
