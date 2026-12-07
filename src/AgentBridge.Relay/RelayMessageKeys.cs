@@ -70,10 +70,11 @@ public sealed class RelayMessageKeys(RelayTargetKeyStore keys, IRelayMessageRost
             result["publicKey"] = Convert.ToBase64String(key.PublicKey);
             result["signature"] = Convert.ToBase64String(key.Signature);
         }
-        // Caller or disconnect cancellation propagates with no reply, even for a refusal: a sender
-        // need not observe the token itself.
+        // Caller or disconnect cancellation propagates with no reply, even for a refusal: a sender need not
+        // observe the token, so a stalled send cannot hold the operation and a late send is not success.
         lifetime.Token.ThrowIfCancellationRequested();
-        await peer.SendAsync(result, lifetime.Token);
+        await peer.SendAsync(result, lifetime.Token).WaitAsync(lifetime.Token);
+        lifetime.Token.ThrowIfCancellationRequested();
     }
 
     async Task RequireApprovalAsync(CancellationToken ct)

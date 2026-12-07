@@ -245,6 +245,24 @@ public class RelayMessageKeysTests
         Assert.Empty(host.Replies);
     }
 
+    [Fact]
+    public async Task A_pending_reply_send_ends_at_cancellation_and_a_late_send_is_not_success()
+    {
+        var control = Publish(); control["t"] = "message-key-rotate";
+        var pending = new TaskCompletionSource();
+        var stalled = new Peer(Host) { PendingSend = pending.Task };
+        var operation = Keys(stalled).HandleAsync(JsonSerializer.SerializeToElement(control));
+        Assert.Single(stalled.Replies);
+        stalled.Lifetime.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(5)));
+        pending.SetResult();
+
+        var late = new Peer(Host);
+        late.OnSend = late.Lifetime.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Keys(late).HandleAsync(JsonSerializer.SerializeToElement(control)));
+    }
+
     sealed class Peer(string device) : IRelayMessagePeer
     {
         public string Account => "7";
@@ -258,8 +276,13 @@ public class RelayMessageKeysTests
         public Task<bool>? PendingApproval { get; init; }
         public Task<bool> ApprovedAsync(CancellationToken ct) => ApprovalFailure is null
             ? PendingApproval ?? Task.FromResult(Approved) : Task.FromException<bool>(ApprovalFailure);
+        public Task? PendingSend { get; init; }
+        public Action? OnSend;
         public Task SendAsync(object control, CancellationToken ct)
-        { Replies.Add(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
+        {
+            Replies.Add(JsonSerializer.SerializeToElement(control)); OnSend?.Invoke();
+            return PendingSend ?? Task.CompletedTask;
+        }
     }
 
     sealed class Trusted(RosterVerifier roster) : IRelayMessageRoster
