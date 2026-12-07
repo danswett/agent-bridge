@@ -23,6 +23,7 @@ public static class AuditCommands
         {
             "archive" => AuditArchiveCommand.Run(args, profileRoot, output, error),
             "gate" => AuditGateCommand.Run(args, profileRoot, output, error),
+            "phone" => PhoneApprovalEvidenceCommand.Run(args, profileRoot, output, error),
             _ => Read(args, profileRoot, output, error, null),
         };
 
@@ -90,7 +91,7 @@ public static class AuditCommands
                         if (jsonReader.Read() || jsonReader.BytesConsumed != bytes.Length) { throw new JsonException(); }
                         var row = Read(doc.RootElement);
                         if (row is null) { continue; }
-                        if (row.Gate is not null && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
+                        if ((row.Gate is not null || row.Action == FleetEndBatch.Op) && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
                         if (row.PreviousTailIncomplete) { error.WriteLine("audit: recovered incomplete final record; report incomplete."); }
                         if (since is { } start && row.At < start
                             || options.TryGetValue("--action", out var action) && row.Action != action
@@ -153,6 +154,7 @@ public static class AuditCommands
     {
         error.WriteLine("usage: agent-bridge-host audit [--profile <name>] [--action <action>] [--outcome <outcome>] [--since <ISO time with offset>]");
         error.WriteLine("       agent-bridge-host audit gate --since <ISO time with offset> [--profile <name>] [--messages <file>] [--json]");
+        error.WriteLine("       " + PhoneApprovalEvidenceCommand.Usage["usage: ".Length..]);
         return 2;
     }
 }
