@@ -3,11 +3,17 @@
 Status: proposed, design only (R8b, Nov 23, 2026 PT). No code, workflow change, variable or deployment is made
 or authorized by this document. Sensitive: the merge gate; two independent model families through Quality.
 
-Sources: `.github/workflows/merge-rule.yml`, `tools/AgentBridge.Quality/MergeRuleCommand.cs`,
-[quality/README.md](../../quality/README.md) section 4.9, and Actions data read on Nov 23 (the runs and jobs
-APIs, read only). **Measured** below means read from that data in this session. **Quoted** means the figure comes
+Part of https://github.com/danswett/agent-bridge/issues/4104.
+
+Historical baseline: workflow behavior, budgets, PR states and measurements below describe the Nov 23 snapshot,
+not today's main. Sources are the [workflow](https://github.com/danswett/agent-bridge/blob/b2cd638e790aee22475ecfd52d3f30e653ab9231/.github/workflows/merge-rule.yml),
+[evaluator](https://github.com/danswett/agent-bridge/blob/b2cd638e790aee22475ecfd52d3f30e653ab9231/tools/AgentBridge.Quality/MergeRuleCommand.cs)
+and [quality guide](https://github.com/danswett/agent-bridge/blob/b2cd638e790aee22475ecfd52d3f30e653ab9231/quality/README.md)
+section 4.9 at the original proposal head, and Actions data read on Nov 23 (the runs and jobs
+APIs, read only). **Measured** below means the original author read that data in the Nov 23 session. **Quoted** means the figure comes
 from R8b's brief, which cites the 18eaece1 write-up (`merge-rule-triggers-proposal.md`) and P0; that file could not
 be read from this session, so its figures are quoted and not re-derived.
+The concurrency argument was corrected Dec 7, 2026 PT; no historical counts were remeasured.
 
 ## What happened
 
@@ -49,11 +55,13 @@ that saw it green)". Concretely:
    Sweeps and per-head runs therefore write to the same heads, and share the lock.
 3. **Admission already coalesces.** The workflow-level group (`merge-rule-admit-...`) keys a run by pull request
    number or head sha, or `backstop`, `dispatch`, `sweep`, so duplicates collapse to one running and one waiting per
-   key, and only a new head cancels its own obsolete admission. The job-level lock is the second, global stage.
+   key. A synchronize event can cancel its PR's earlier workflow, not just an unstarted admission. The job-level
+   lock is the second, global stage; it does not prevent enclosing workflow cancellation.
 
-## Option 1: per-head groups, the newest supersedes
+## Option 1: per-key groups, conditional on a safe publication boundary
 
-Replace the job-level group with one per head (and per sweep kind), reusing the admission key:
+**Not safe as a workflow-only change.** The original candidate replaces the global job-level group with one
+per admission key (PR number or head sha, plus separate sweep kinds):
 
 ```yaml
 concurrency:
@@ -61,22 +69,47 @@ concurrency:
   cancel-in-progress: false
 ```
 
-and **no `queue: max`**. Behaviour: per key at most one job running and one waiting; a newer arrival replaces the
-waiting one (GitHub's default, which `docs/app-windows.md` also relies on for `publish`), and a running job is never
-cancelled. So **no run is cancelled past its judge step**: only jobs that have not started are displaced. The
-sweep keys (`sweep`, `backstop`, `dispatch`) keep serializing among themselves, and with `FLEET_MERGERULE=off` the
-expression already maps every event to `sweep`, which is one group, as today.
+and **no `queue: max`**. Per key, this job-level group admits at most one running job and one waiting; a newer
+arrival replaces the waiting one. Its `cancel-in-progress: false` only prevents this group from cancelling the
+running job. It does not protect the enclosing workflow: in the baseline, a `pull_request_target/synchronize`
+event can cancel a previous workflow in the same PR-number admission group while its judge is already posting.
+A cancellation-safe admission/publication design is therefore a prerequisite, not a property of this snippet.
 
-Capacity: jobs for different heads run in parallel, and obsolete waiting jobs never run, so the work that reaches
-the judge step is bounded by distinct heads in flight rather than by events.
+The copied expression creates distinct `merge-rule-judge-sweep`, `merge-rule-judge-backstop` and
+`merge-rule-judge-dispatch` groups. Each serializes only its own key, not the other sweep kinds or scoped writers,
+although every sweep can write every open head. Schedule and dispatch branches precede the `FLEET_MERGERULE=off`
+branch, so even off-mode does not collapse all events into one group. One shared sweep key would reduce sweep
+overlap, but would not serialize a scoped writer against a sweep. A PR-number key and a SHA key can also target
+the same commit; an admission key is not a same-head publication lock.
 
-**What it breaks, and what it needs.** Per-head runs and sweeps no longer share a lock, so ordering 1 is lost
-between them: a per-head run holding an older read of main can post to head X after a sweep's newer verdict on X.
-Options to close it, none of which is workflow-only: (a) the evaluator re-reads main's state (head sha and the
-newest CI run's state) just before posting and re-evaluates if it moved, a small change to `MergeRuleCommand`
-beside the existing pull-request re-read; or (b) sweeps keep the global lock and per-head runs take it only while
-main is not green, which needs the evaluator to say so before the job starts. (a) is preferred. Without it, Option 1
-should not ship.
+Capacity: independent preparation could run in parallel and obsolete waiting jobs could be dropped. Total judge
+work is not bounded only by distinct heads: separate keys, sweep fan-out and red-main widening still consume the
+shared API budget. No throughput gain is established until safe publication and that work are measured together.
+
+**What it breaks.** Removing the shared writer lock loses ordering 1. A main reread immediately before posting
+does not close the gap: writer A rereads green main and pauses before its status POST; main turns red; writer B
+rereads red and posts failure on head X; A resumes and posts success on X. Every reread was fresh at the time, yet
+an older success overwrites the newer failure. Rechecking only when a read differs cannot detect a change after
+the last read. A lock taken only when main is red also misses A, which read green.
+
+**Required boundary before changing groups.** Every writer of a given head, including all sweep kinds, scoped
+paths, widened runs and off-mode, must share serialization covering the final main read, fresh PR facts,
+re-evaluation and completion of the status write. A snapshot read before acquiring that boundary is not enough.
+Keep the existing global writer lock until an implementation proves this property; a per-head replacement must
+identify the same commit across PR/SHA keys and make sweeps acquire the same boundary for each head. A genuinely
+atomic version-fenced publisher is an alternative only with a proof that a stale POST cannot become authoritative;
+a separate generation check followed by an ordinary status POST is still a check/write race.
+
+This boundary prevents competing writers from reversing verdict order; it does not make main's CI and a GitHub
+status POST one atomic operation. Do not claim instantaneous invalidation when main changes. The implementation
+must also prove cancellation cannot release writer ownership while an in-flight POST can still land, or allow a
+cancelled writer to publish after its successor. No new lock service, machine or persistent state is chosen here.
+
+Before any implementation removes serialization, add deterministic fake interleaving regressions: pause A after
+its final green read, let B attempt a red failure on the same head, then resume A; show B cannot publish ahead of
+A and be overwritten (or that a genuinely atomic fence rejects A). Exercise scoped/scoped and scoped/sweep
+writers, every sweep kind and off-mode, plus workflow cancellation during publication. These are future acceptance
+tests, not tests run or behavior shipped by this documentation-only PR.
 
 ## Option 2: do less work per run, no group change
 
@@ -92,19 +125,20 @@ those two were misses, and why, is not established here.
 
 What this option can reach depends on the profile: the judge's GitHub reads are the part to cut (fewer or batched
 reads, skipping heads whose inputs have not changed). A verdict cache keyed by main's sha, the newest CI run's
-state and the head would touch ordering 1 too (a cached verdict is an old read of main), so it needs the same
-re-check as Option 1(a). 205e98bd's profile (quoted from R8b's relay; not re-derived here): the judge step is about 22 seconds, and #4022
+state and the head would touch ordering 1 too (a cached verdict is an old read of main), so it must be validated
+inside the same final read/re-evaluate/write boundary described in Option 1, not trusted after a standalone
+reread. 205e98bd's profile (quoted from R8b's relay; not re-derived here): the judge step is about 22 seconds, and #4022
 cuts GitHub reads per run from about 12 to about 4 points, which R8b puts at about 250 runs an hour. That is
 the Option 2 capacity figure to use; the brief's earlier 5 to 10 times is not derived here. Against about 650 runs
 an hour arriving (measured), Option 2 alone does not clear the queue, which is why Option 1 stays in the
 recommendation. The runs that sat in progress for hours were runs that never started (jobs queued, no runner),
 as described above.
 
-## The GraphQL budget: when a full judgement may start
+## The historical GraphQL budget: proposed limits on full judgements
 
 The token's budget is 1,000 GraphQL points an hour for the repository, shared by every workflow. One **full**
 (`--all`) judgement costs about 115 points (R8b, quoted), so at most about 8 an hour fit even if nothing else
-reads. **Rule:** a full judgement starts only when main's CI state changed (a CI push run on main completed, red
+reads. **Proposed constraint, not enacted by this note:** a full judgement starts only when main's CI state changed (a CI push run on main completed, red
 or fixes-main flips) or from the 30-minute backstop or sweep cron. Every other event is **scoped** to its head
 (#4022).
 
@@ -114,7 +148,7 @@ or fixes-main flips) or from the 30-minute backstop or sweep cron. Every other e
 first post-cut runs had not finished when I read (0 successes created after 14:20:10Z), so there is no post-cut
 measurement yet. #4022 is open, not merged.
 
-| Event | Executed (success + failure) | Skipped / cancelled | Scope on current main |
+| Event | Executed (success + failure) | Skipped / cancelled | Scope on Nov 23 main |
 |---|---|---|---|
 | `pull_request_target` | 273 | 0 / 138 | scoped `--pr` |
 | `status` | 195 | 2,428 / 117 | scoped `--sha` (the App's own `merge-rule` statuses skip) |
@@ -161,16 +195,21 @@ after #4016 and #4022 to be read before Option 1 is dropped.
 
 ## Recommendation
 
-Do Option 2's judge-step reductions as 205e98bd's profile supports, then Option 1 with the evaluator's main re-check
-before posting. Do not remove `queue: max` or add per-head groups without that re-check. Do not use
-`cancel-in-progress: true` on `evaluate`: it can cancel a job after it has begun posting.
+Prefer measured Option 2 reductions while retaining the shared global writer lock. Option 1 remains conditional
+on the shared same-head publication boundary (or a proven atomic fence), cancellation safety and deterministic
+interleaving tests above; a main reread alone is insufficient. Revalidate this historical proposal against current
+main before implementing it. Do not remove `queue: max` or replace the global group on the strength of this note.
+Do not use `cancel-in-progress: true` on `evaluate`: it can cancel a job after it has begun posting, and job-level
+`false` alone does not protect against enclosing workflow cancellation.
 
 ## Rollback
 
-`FLEET_MERGERULE=off` (a repository variable, read on every run) puts back the earlier path in full: the 45-second
-settle, a build of main's evaluator and every run sweeping every pull request. It is slower, not safer to rely on
-for capacity. For the workflow change itself, revert the commit (Quality pushes workflow changes). A change that
-only adds the evaluator's main re-check is inert until the group is changed.
+In the baseline, `FLEET_MERGERULE=off` (a repository variable, read on every run) selects the 45-second settle,
+a build of main's evaluator and every admitted run sweeping every pull request. Its shared writer serialization
+comes from the existing global job lock, not the admission expression. Off-mode cannot restore a lock removed by
+Option 1 and could amplify concurrent full sweeps instead. Restoring that lock requires a reviewed workflow
+revert or a separately proven safe rollback design before rollout. The variable is not a capacity remedy or
+authority to change settings. No variable, workflow or deployment is changed here.
 
 ## The 24 hours after the cut
 
