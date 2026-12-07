@@ -1100,7 +1100,13 @@ Generic mode preserves the raw absolute URI/folder as the sole package and audit
 `ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
 port (including `:443`), query or fragment; it writes the normalized URI, requires the
 three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
-never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+never echo input. `ab-ci-smoke.yml` uses this command in `ab-ci` mode, after the existing
+Quality delivery action verifies the signed executable for the exact checked-out commit.
+Source-build fallback is forbidden there: a restore cannot bootstrap the tool before its
+mirror config exists. A missing/invalid signed artifact fails the smoke; it must be available
+from that commit's `quality-tool.yml` main push before running the self-hosted smoke.
+Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` still use the retained
+PowerShell builders; their callers and the legacy parity tests remain active.
 
 ### CI: speed, runners and what gates main
 
