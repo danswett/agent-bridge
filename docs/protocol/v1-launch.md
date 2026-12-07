@@ -115,7 +115,7 @@ Request `data`:
 | `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
 | `claim` | Optional opaque string, 1-200 characters without control characters. Accepted by local agent and native grant launches and stored on the principal-scoped request record. No claim reservation, uniqueness or authority is implemented yet |
-| `endWhenIdle` | Optional boolean, stored only on that record. It does not enable idle ending, authorize ending or change the launch |
+| `endWhenIdle` | Optional boolean, stored only on that record, where it survives a host restart. It does not enable idle ending, authorize ending or change the launch. `true` is refused with `resume`, `transfer`, `coordinatorRole` or `displayRole` `lead` on agent and native grant launches, which are the ones that store it; a person's launch ignores it |
 | `queueDeadline`, `followingDeadline` | Optional complete timestamps, stored only on that record; no queue, following timeout, abort or restart behavior changes yet |
 
 Agency task-profile evidence records the profiles dispatched in argv, not an

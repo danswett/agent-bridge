@@ -57,6 +57,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
+        if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
+            EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }
         return input;
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>

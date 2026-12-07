@@ -45,10 +45,10 @@ public static class SubmitGuard
         (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly) ||
             allowWorkingWait && BackgroundWaitCandidate(session) && screen.BackgroundWait);
 
-    // The same evidence admitted before typing must survive up to both the paste and submit key.
-    public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer) =>
-        screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer) :
-        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer) :
+    // The same evidence admitted before typing must survive up to both the paste and submit key; held: the box holds text.
+    public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer, bool? held = null) =>
+        screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer, held ?? screen.Content.Length > 0) :
+        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer, held ?? screen.Content.Length > 0) :
         [new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)];
 
     public static ReplyRefusal? ComposerRefusal(AgentKind agent, Composer box, bool strictClaude = false) =>
