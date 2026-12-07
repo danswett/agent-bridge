@@ -13,12 +13,12 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (no resume for Claude/Codex handoffs, none for a Copilot Enter that was written but not taken, a
-    // dim suggestion read as a draft, and Copilot sends the agent recorded that still end unconfirmed behind a parked lane: a
-    // stale receipt and a stuck park). They assert only the floor main meets; items 3/4 move each to Meets as it is fixed.
+    // Cases main fails today (no resume for Claude/Codex handoffs, a dim suggestion read as a draft, and Copilot sends the
+    // agent recorded that still end unconfirmed behind a parked lane: a stale receipt and a stuck park). They assert only the
+    // floor main meets; items 3/4 move each to Meets as it is fixed. A Copilot Enter written but not taken met it in 4a (#5977).
     static readonly (AgentKind, ComposerFault)[] Red =
     [
-        (AgentKind.Copilot, ComposerFault.EnterSwallowed), (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
+        (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
         (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
         (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.ScreenChangePartway),
         (AgentKind.Claude, ComposerFault.ForeignParagraph), (AgentKind.Claude, ComposerFault.UnreadableScreen),
