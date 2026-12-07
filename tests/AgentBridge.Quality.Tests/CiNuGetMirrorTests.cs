@@ -81,7 +81,8 @@ public class CiNuGetMirrorTests
         Assert.Equal("pwsh", Scalar(mirror, "shell"));
         Assert.Null(Scalar(mirror, "continue-on-error"));
         Assert.Contains("[guid]::NewGuid()", run);
-        Assert.Contains("$env:AGENT_BRIDGE_NUGET_SOURCE | dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --out $cfg", run);
+        Assert.Contains("dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg", run);
+        Assert.DoesNotContain("$env:AGENT_BRIDGE_NUGET_SOURCE", run);
         Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
         Assert.Contains("\"RestoreConfigFile=$cfg\", \"NUGET_MIRROR_CONFIG=$cfg\"", run);
         Assert.True(run.IndexOf("exit $LASTEXITCODE", StringComparison.Ordinal) < run.IndexOf("Add-Content", StringComparison.Ordinal));

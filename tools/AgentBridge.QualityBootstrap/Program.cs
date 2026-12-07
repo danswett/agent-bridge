@@ -8,14 +8,15 @@ internal static class BootstrapProgram
         : Run(new NativeSource(), Environment.GetEnvironmentVariable, Console.Error,
             OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64);
 
-    internal static int RunCommand(IReadOnlyList<string> args, TextWriter output, TextReader input)
+    internal static int RunCommand(IReadOnlyList<string> args, TextWriter output, TextReader input,
+        Func<string, string?>? environment = null)
     {
         if (args.Count == 0 || args[0] != "nuget-mirror-config")
         {
             output.WriteLine("Quality bootstrap: unknown command.");
             return 2;
         }
-        return NugetMirrorConfigCommand.Run(args.Skip(1).ToArray(), output, input);
+        return NugetMirrorConfigCommand.Run(args.Skip(1).ToArray(), output, input, environment);
     }
 
     internal static int Run(IBootstrapSource source, Func<string, string?> environment, TextWriter error, bool windowsX64)

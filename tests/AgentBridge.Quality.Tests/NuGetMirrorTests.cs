@@ -14,6 +14,8 @@ public class NuGetMirrorTests
     [InlineData("generic", Mirror)]
     [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io/nuget/v3/index.json")]
     [InlineData("ab-ci", "HTTPS://PACKAGEFEEDPROXY.MICROSOFT.IO/a/../nuget/v3/index.json")]
+    [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io")]
+    [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io/feed/\u00e9/index.json")]
     public void Native_and_legacy_generators_write_equivalent_configurations(string mode, string source)
     {
         var folder = Fixture.ScratchFolder();
@@ -28,6 +30,11 @@ public class NuGetMirrorTests
             Assert.True(XNode.DeepEquals(XDocument.Load(legacy), XDocument.Load(native)),
                 "Native and legacy NuGet XML must have identical elements, attributes and values.");
             Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(native));
+            var bootstrap = Path.Combine(folder, "bootstrap.config");
+            Assert.Equal(0, AgentBridge.QualityBootstrap.BootstrapProgram.RunCommand(
+                ["nuget-mirror-config", "--mode", mode, "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", bootstrap],
+                new StringWriter(), new StringReader("unused"), _ => source));
+            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(bootstrap));
         }
         finally
         {
