@@ -78,6 +78,7 @@ public class StalePwaWorkflowTests
     // The csproj compiles src/AgentBridge.Transport/ProfileFolders.cs, which the first sparse checkout left out, so every scheduled run failed to build before it read
     // anything (#5128 review). Any file the project pulls in from outside its own folder must sit under a checked-out cone.
     [Fact]
+    [Trait("Category", "Process")]
     public void Its_sparse_checkout_holds_every_file_the_quality_tool_project_builds_from()
     {
         var steps = Steps();
