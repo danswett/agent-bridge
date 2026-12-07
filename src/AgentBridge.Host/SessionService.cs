@@ -40,6 +40,8 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
+    internal Func<bool>? FleetLaunchSwitch { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.
@@ -51,9 +53,11 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
+    internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
+    internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
     internal object LaunchStatus(JsonElement data, bool list)
     {
@@ -105,17 +109,29 @@ public sealed class SessionService
     {
         if (launcher is null || audit is null) { return new(LaunchOutcome.Refused, "fleet launch service or audit is unavailable"); }
         if (ReadOnly?.Invoke() is { } readOnly) { return new(LaunchOutcome.Refused, readOnly); }
-        // #2770 must wire atomic, durable hourly/live admission before fleet activation.
-        string? Check() => refusal() ?? (launcher.FleetConfig is { } actual ? dispatchCheck(actual) : "fleet dispatch settings are unavailable")
-            ?? "fleet launch is disabled until fleet hourly/live admission controls are wired";
+        if (FleetLaunchSwitch?.Invoke() != true)
+        { return new(LaunchOutcome.Refused, "fleet launch is off until the owner enables it (agents.fleetLaunch.enabled in config.json); the hourly and live admission controls apply once it is on"); }
+        // The route is a config switch, off by default (FleetLaunchGrant.CheckLaunch); the hourly and live admission is atomic and durable in LaunchService (#2770).
+        string? Check() => refusal() ?? (launcher.FleetConfig is { } actual ? dispatchCheck(actual) : "fleet dispatch settings are unavailable");
         if (Check() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null),
             fleet: true, refusal: Check);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        // A refusal for a cap names the cap and the limits in force, on a row of its own (the launch intent row only says "reserved"); best effort, the refusal stands.
+        if (result is { Outcome: LaunchOutcome.Refused, Reason: { } why } && why.StartsWith("fleet launch limit:", StringComparison.Ordinal))
+        { audit.Append(new AgentAuditEntry("local", request.Request ?? "", principal, [], "fleet.launch.cap", request.Request ?? "", "refused", why) { Grant = "fleet" }); }
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // An agent's own session.launch (#3237 S3), after AgentPipeLaunch's checks: the card's launch
     // service, with the attributed agent principal as provenance and peer.
+    // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
+    // Throws, so the caller refuses, when the record is unfinished or unreadable.
+    internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
+    internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null)
@@ -130,7 +146,7 @@ public sealed class SessionService
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
             refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
@@ -177,6 +193,8 @@ public sealed class SessionService
     // Approve on an approval the host escaped anything in, confirmed from a person's device through
     // the relay only (EscapedApprovals, #803).
     public EscapedApprovals? EscapedApprovals { get; init; }
+    // Clear and send (#804): offered in hello to a person's approved device while replies.clearAndSend is confirm. Nothing acts on a clear yet (3b).
+    public ReplyClearConfirmations? ReplyClear { get; init; }
 
     // update.*, through the relay only, and never on a read-only machine (UpdateService).
     public UpdateService? Updates { get; init; }
@@ -209,6 +227,13 @@ public sealed class SessionService
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
+    // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
+    // null until the mailbox is activated (#5865), as on the pipe.
+    internal Func<JsonElement, object>? Inbox { get; init; }
+    // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
+    // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
+    public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -229,6 +254,7 @@ public sealed class SessionService
         {
             push.Watching = Watching;
             push.Presences = Presences;
+            if (launcher is not null) { push.TrustQuestions = launcher.TrustQuestions; }
         }
     }
 
@@ -277,6 +303,13 @@ public sealed class SessionService
                 return Attach(channel, op, data);
             case Ops.SessionStop:
                 return await StopAsync(channel, data, actionAudit);
+            case SessionWindows.Show:
+                if (data.ValueKind != JsonValueKind.Object
+                    || data.Deserialize<ShowWindowRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } windowRequest)
+                { throw new ArgumentException("session.window.show needs a session id"); }
+                if (ShowSessionWindow is null) { return new ShowWindowResult(ShowWindowOutcome.Refused, "this host cannot show session windows"); }
+                return source.Get(windowRequest.Id) is not null && source.ProcessOf(windowRequest.Id) is { Id: > 0, StartedAt: not null } windowProcess
+                    ? await ShowSessionWindow(windowProcess) : new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process");
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -306,6 +339,10 @@ public sealed class SessionService
                 return await transfers.ServeAsync(secure, data);
             case Lite.LiteReceiver.Op when LiteReceiver is not null && channel is SecureChannel secure:
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
+            case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
+                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
+            case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
+                return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
             // A person's device through the relay, with a command it signed. Never this machine's
@@ -324,6 +361,8 @@ public sealed class SessionService
             // Never this machine's pipe: a LocalChannel falls through to an unknown op.
             case DiagnosticsProtocol.Get when Diagnostics is not null && channel is SecureChannel:
                 return await Diagnostics.HandleAsync(channel, data);
+            case "load.get" when LoadEnabled() && Load is not null && Direct(channel):
+                return Load.Figures();                                  // only the figures launch admission reads, never the relay's full record (#2982)
             case "load.get" or "load.subscribe" or "load.unsubscribe" when LoadEnabled() && Load is not null && channel is SecureChannel:
                 return await Load.HandleAsync(channel, op);
             case Ops.SessionsList:
@@ -332,7 +371,22 @@ public sealed class SessionService
                 {
                     var id = String(data, "id") ?? throw new ArgumentException("session.get needs an id");
                     if (String(data, "agent") is { } agent) { return (object?)await source.GetAgentAsync(id, agent) ?? new { missing = true }; }
-                    return (object?)source.Get(id) ?? new { missing = true };
+                    var session = source.Get(id);
+                    if (session is null) { return new { missing = true }; }
+                    if (String(data, "include") != "queue") { return session; }
+                    string? Option(string name)
+                    {
+                        if (!data.TryGetProperty(name, out var value) || value.ValueKind == JsonValueKind.Null) { return null; }
+                        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 and <= 256 } text)
+                        { throw new ArgumentException(name + " must be a nonempty string of at most 256 characters"); }
+                        return text;
+                    }
+                    var cursor = Option("queueCursor"); var request = Option("queueRequest");
+                    if (cursor is not null && request is not null || request is not null && !Guid.TryParseExact(request, "D", out _))
+                    { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
+                    var queue = PendingQueue?.Invoke(id, cursor, request) ?? SessionQueue.Unavailable;
+                    return SessionBudget.Fit(session, SessionBudget.MaxSessionBytes - ProtocolJson.ByteCount(queue) - 16)
+                        with { Queue = queue };
                 }
             case Ops.SessionsSubscribe:
                 return await SubscribeAsync(channel, data);
@@ -512,6 +566,7 @@ public sealed class SessionService
         {
             if (AnswerGate(session, question, operation, "person-client") is not { } gate) { return null; }
             gate = gate with { Path = channel is SecureChannel ? "relay" : "local" };
+            if (request.CardTarget is { } card && GateAuditMetadata.CardTargetShape(card)) { gate = gate with { ClientReportedCardTarget = card }; }
             if (channel is SecureChannel viaRelay && ClientOf?.Invoke(viaRelay) is { } client) { gate = gate with { ClientKind = client.Kind, ClientPlatform = client.Platform }; }
             var principal = channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local";
             var intent = new AgentAuditEntry(gate.Path, gate.Operation.ToString(), principal, [], Ops.SessionAnswer,
@@ -535,7 +590,7 @@ public sealed class SessionService
         return progress ? result with { Timings = watch.Timings } : result;
     }
 
-    static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
+    internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
     {
         if (!Guid.TryParse(session.Id, out var incarnation) || incarnation == Guid.Empty) { return null; }
         var native = session.Agent switch
@@ -705,6 +760,29 @@ public sealed class SessionService
 
     bool DevicesOffered(IProtocolChannel channel) => SignInEntrypointApproved && SignIn is not null && SignInDevices is not null && channel is SecureChannel;
 
+    // A relay device's inbox.person (#5970): one host-log row per call, ok or refused with a fixed reason.
+    // The row names the device, the verb and a valid session id; never a body, sender, filter or text.
+    internal object InboxFromDevice(SecureChannel channel, JsonElement data, bool person)
+    {
+        // Read as MailboxPersonCommands reads it, so the row names what runs; unreadable is "invalid", still audited.
+        InboxPersonRequest? asked = null;
+        try { asked = data.Deserialize<InboxPersonRequest>(ProtocolJson.Options); }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or NotSupportedException) { }
+        var verb = asked?.Verb is { } named and ("show" or "spill" or "purge" or "ring") ? named : "invalid";
+        var session = asked?.Session is { } id && MailboxStore.ValidSession(id) ? id : "invalid";
+        void Audit(string outcome) => log($"relay inbox.person: device={channel.PeerId} verb={verb} session={session} {outcome}");
+        if (!person || Inbox is null)
+        {
+            Audit(person ? "refused reason=not-active" : "refused reason=no-person-pin");
+            throw new InvalidOperationException(person ? "the inbox is not active on this machine" : "the inbox requires a current person pin");
+        }
+        object reply;
+        try { reply = Inbox(data); }
+        catch { Audit("refused reason=failed"); throw; }
+        Audit(reply is InboxPersonReply { Refused: { } why } ? $"refused reason={why}" : "ok");
+        return reply;
+    }
+
     List<string> Offered(IProtocolChannel channel)
     {
         List<string> offered = [Capabilities.SessionsRead, Capabilities.SessionsPatch, Capabilities.SessionsHandles, Capabilities.HelloChanged, Capabilities.SessionsFocus];
@@ -722,6 +800,7 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
+        if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
@@ -729,10 +808,13 @@ public sealed class SessionService
         if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); }
         if (TrustAnswers?.Available == true && channel is SecureChannel) { offered.Add(TrustProtocol.Capability); }
         if (answers?.Available == true && channel is SecureChannel peer && EscapedApprovals?.Offers(peer.PeerId) == true) { offered.Add(EscapedApproval.Capability); }
+        if (replies is not null && channel is SecureChannel clearer && ReplyClear?.Offers(clearer.PeerId) == true) { offered.Add(AgentBridge.Protocol.ReplyClear.Capability); }
         if (Updates?.Offered(channel) == true) { offered.Add(UpdateProtocol.Capability); }
         if (Restore is not null) { offered.Add(RestoreProtocol.Capability); }
         if (Manage is not null) { offered.AddRange(Manage.Offered(channel)); }
         if (Diagnostics?.Offered(channel) == true) { offered.Add(DiagnosticsProtocol.Capability); }
+        // RemoteAuthorization takes it away from all but a current person pin; the pipe offers its own.
+        if (Inbox is not null && channel is SecureChannel) { offered.Add(MailboxPersonCommands.Op); }
         // Transfers are signed by a device through the relay, and go through its blob store.
         if (transfers is not null && channel is SecureChannel)
         {
@@ -753,7 +835,10 @@ public sealed class SessionService
         var (watch, progress) = Watch(request.Progress);
         if (replies is null) { return new ReplyResult(AnswerOutcome.Refused, "this host does not take replies; reply at the machine"); }
         var takeBack = BeginTakeBack(request.Id, request.Request);
-        var result = await replies.ReplyAsync(request, channel.PeerId, watch: watch);
+        // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
+        var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
+        request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
+        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
             push?.Replied(channel.PeerId, request.Id);
