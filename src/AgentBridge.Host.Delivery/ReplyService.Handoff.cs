@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Windows;
@@ -84,8 +85,8 @@ public sealed partial class ReplyService
     // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text, read back exactly,
     // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
     // before the one Enter so a late record never gets a second submit. `recorded` says the agent took the words (#6110).
-    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority,
-        Func<bool> recorded, Func<bool>? unrecorded = null)
+    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, string transcript, InjectionResult write,
+        Func<bool, string?> authority, Func<bool> recorded, Func<bool>? unrecorded = null)
     {
         string? owned = unrecorded is not null
             ? write.Status == InjectionStatus.Typed && write.TextWritten == words.Length && words.Length > 0
@@ -103,8 +104,21 @@ public sealed partial class ReplyService
             log($"lane resume {request.Request} refused={why}");
             return reason;
         }
-        return async () =>
+        var empty = false;
+        // #6110: an empty box with no record yet is watched read-only, keys released, so a late record still delivers.
+        return async () => await Look() is var looked && looked is null && empty && await RecordedAsync() ? ReplyResult.ResumeDelivered : looked;
+        async Task<bool> RecordedAsync()
         {
+            for (var started = options.Time.GetTimestamp(); ;)
+            {
+                using var written = options.Writes?.Next(transcript);
+                if (recorded() || options.Time.GetElapsedTime(started) >= options.ConfirmTimeout) { return recorded(); }
+                await TranscriptWrites.WaitAsync(written, options.PollInterval, options.Time);
+            }
+        }
+        async Task<string?> Look()
+        {
+            empty = false;
             // Latched before any busy or claim return: an advance later truncated away still relinquishes.
             if (unrecorded?.Invoke() == false) { owned = null; }
             var key = Guid.Parse(request.Request);
@@ -117,7 +131,7 @@ public sealed partial class ReplyService
                     if (gate.HasUncertainWorker) { return Refuse("uncertain", keep: true); }
                     var screen = await InputBoxAsync(session.ProcessId!.Value);
                     // An empty box: the words went, and the transcript says whether the agent took them.
-                    if (screen.Box is not null) { owned = null; return recorded() ? ReplyResult.ResumeDelivered : null; }
+                    if (screen.Box is not null) { owned = null; empty = !recorded(); return empty ? null : ReplyResult.ResumeDelivered; }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
                         Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
                     if (!Current(false)) { return Refuse("authority"); }
@@ -141,14 +155,14 @@ public sealed partial class ReplyService
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                     ])]) { Proceed = Fence, Final = Fence };
                     owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
                     return recorded() ? ReplyResult.ResumeDelivered : reason;
                 }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
-        };
+        }
     }
 
     // MSGREL-4B: the Claude/Codex recovery Enter owns only one drawn input row reading exactly the prompt glyph, one

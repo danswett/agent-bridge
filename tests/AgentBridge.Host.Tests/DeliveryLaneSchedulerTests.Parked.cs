@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
@@ -48,8 +49,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         var delivered = mode is "submit" or "submit-fence";
         Assert.Equal(delivered ? LaneResult.HandedOff : LaneResult.Waiting, await resuming);
         console.BeforeInject = null; worker.TrySetResult();
+        Assert.Equal(mode == "worker-fence", logs.Any(l => l.EndsWith(" refused=fence", StringComparison.Ordinal)));
         Assert.Equal((recovered ? 1 : 0, recovered ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
-        if (delivered) { Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); return; }
+        if (delivered)
+        {
+            Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = "";
+            await source.RefreshAsync(); await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+            Assert.Equal((2, DeliveryOfferState.Delivered), (console.Submits, scheduler.Query(fresh, id, sender).State)); return;
+        }
         current &= mode != "foreign";
         recovered |= mode == "worker"; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
         Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
@@ -62,5 +69,29 @@ public sealed partial class DeliveryLaneSchedulerTests
         await screens.RefreshAsync(id); Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered), (scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
         await source.RefreshAsync(); Assert.Null(source.Get(id)!.QueueDeferral); Assert.NotEqual(SessionStatus.Errored, source.Get(id)!.Status);
+    }
+
+    // #6110: the recovery look finds the box empty before the agent records the words; the late record still ends delivered.
+    [Fact]
+    public async Task An_empty_recovery_look_watches_for_a_late_record()
+    {
+        using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { InterruptSubmit = true, SubmitUnknown = true };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time); await screens.RefreshAsync(id);
+        var gate = new DeliveryGate(); var writes = new TranscriptWrites();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.FromSeconds(10), Writes = writes });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        var sender = new DeliverySender("agent"); var original = Guid.NewGuid(); scheduler.Offer(original, id, sender, "body", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        var words = console.Text; console.Text = ""; var resuming = scheduler.DeliverNextAsync(id);
+        for (var i = 0; i < 1000 && writes.Waited == 0 && !resuming.IsCompleted; i++) { await Task.Delay(10); }
+        Fixture.Append(events, Copilot.User(words, 5)); writes.Written(events);
+        Assert.Equal(LaneResult.HandedOff, await resuming);
+        Assert.Equal((0, DeliveryOfferState.Delivered), (console.Submits, scheduler.Query(original, id, sender).State));
     }
 }

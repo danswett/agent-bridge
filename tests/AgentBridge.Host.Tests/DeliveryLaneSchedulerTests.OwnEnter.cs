@@ -117,8 +117,10 @@ public sealed partial class DeliveryLaneSchedulerTests
         {
             Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
             Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State);
+            await source.RefreshAsync(); await screens.RefreshAsync(id); await scheduler.DeliverNextAsync(id); Assert.Equal(2, console.Submits);
             return;
         }
+        if (mode.StartsWith("attach-", StringComparison.Ordinal)) Assert.Contains(logs, l => l.EndsWith(" refused=fence", StringComparison.Ordinal));
         Assert.Equal(mode == "foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
 
         // Never a second Enter within the attempt, whatever the box still shows.

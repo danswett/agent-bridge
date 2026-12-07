@@ -88,6 +88,18 @@ public class CopilotInputBoxTests
         Assert.False(fits(new string('\u754c', (width - 4) * lines / 2)));
     }
 
+    // A space at the wrap edge is the break: it takes no cell on the next row, so rows of exactly the width stay one row each.
+    [Theory]
+    [InlineData(22, true)]
+    [InlineData(20, false)]
+    public void A_space_at_the_wrap_edge_is_consumed(int height, bool fits)
+    {
+        string[] screen = [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', 99), "\u2503",
+            "\u2579" + new string('\u2580', 99), " Interactive \u00B7 / commands \u00B7 ? help"];
+        var fit = CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read(screen).Box!)!;
+        Assert.Equal(fits, fit(string.Join(" ", Enumerable.Repeat(new string('a', 48) + " " + new string('b', 47), 8))));
+    }
+
     [Fact]
     public void What_is_in_the_box_is_shown_escaped_and_no_more_than_500_characters_of_it()
     {

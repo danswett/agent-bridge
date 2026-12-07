@@ -32,6 +32,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int? FailAtWrite;
         public int Dispatches;
         public int ComposerBudget = 16 * 1024;
+        public Func<string, bool>? ComposerFit;
         public string? LastFrame;
         public Func<bool>? StillCurrent;
         public bool Active = true;
@@ -71,7 +72,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                     {
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         BeforeLimit?.Invoke();
-                        if (request.LimitHandoff?.Invoke(ComposerBudget > 0 ? t => System.Text.Encoding.UTF8.GetByteCount(t) <= ComposerBudget : null) == false) { return new(AnswerOutcome.Refused); }
+                        if (request.LimitHandoff?.Invoke(ComposerFit ?? (ComposerBudget > 0 ? t => System.Text.Encoding.UTF8.GetByteCount(t) <= ComposerBudget : null)) == false) { return new(AnswerOutcome.Refused); }
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();

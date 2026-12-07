@@ -105,9 +105,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null,         DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
-                    Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
-                        lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -176,9 +176,9 @@ public sealed class LiteDeliver(
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
             // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
-            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer;             an unreadable one (null) never does. Offer rechecks every fence after this await.
-                        var fit = await ComposerFitAsync(pid, ct);
-                        return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (null) never does. Offer rechecks every fence after this await.
+            var fit = await ComposerFitAsync(pid, ct);
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var composer = await ComposerAsync(session, pid, busyQueue, ct);

@@ -204,6 +204,8 @@ public static partial class CopilotInputBoxReader
         foreach (var c in line)
         {
             var cells = c < 0x80 ? 1 : 2;
+            // A space that does not fit is the break itself: the next row starts empty.
+            if (used + cells > columns && c == ' ') { rows++; used = word = 0; continue; }
             if (used + cells > columns) { rows++; used = word < used && word + cells <= columns ? word : 0; }
             used += cells;
             word = c == ' ' ? 0 : word + cells;
