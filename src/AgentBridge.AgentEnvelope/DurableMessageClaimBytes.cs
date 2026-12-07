@@ -9,8 +9,8 @@ namespace AgentBridge.AgentEnvelope;
 // a durable message claim, independent of any serializer. Five roster-framed parts: the
 // admission-v2 domain, the eight-part Binding frame, the nine-part Principal frame, DataSha256 and
 // Action. Each field has one ASCII spelling and a bound; anything else is a fixed refusal, never
-// bytes for a partial claim. Computed SenderId is not signed. Admission still signs v1 until its
-// own slice selects this.
+// bytes for a partial claim. Computed SenderId is not signed. DurableMessageAdmission signs and
+// verifies exactly this frame when the sender selects SigningVersion.
 public static class DurableMessageClaimBytes
 {
     public const int SigningVersion = 2;

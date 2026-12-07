@@ -12,7 +12,7 @@ namespace AgentBridge.Transport.Tests;
 // produced, so these bytes are not just what this codec happens to write.
 public class DurableMessageClaimBytesTests
 {
-    static readonly JsonObject Fixture = JsonNode.Parse(File.ReadAllText(Path.Combine(VectorsFolder(), "durable-message-claim.json")))!.AsObject();
+    internal static readonly JsonObject Fixture = JsonNode.Parse(File.ReadAllText(Path.Combine(VectorsFolder(), "durable-message-claim.json")))!.AsObject();
 
     static string VectorsFolder()
     {
@@ -25,7 +25,7 @@ public class DurableMessageClaimBytesTests
 
     static JsonObject Vector(string name) => Fixture["vectors"]!.AsArray().Single(v => (string)v!["name"]! == name)!.AsObject();
 
-    static DurableMessageClaim Claim(JsonObject vector)
+    internal static DurableMessageClaim Claim(JsonObject vector)
     {
         var c = vector["claim"]!; var b = c["binding"]!; var p = c["principal"]!;
         string S(JsonNode n, string key) => (string)n[key]!;
@@ -74,8 +74,8 @@ public class DurableMessageClaimBytesTests
         Assert.Contains("\0\0\0\as<>&'\"\\\0\0\0", Encoding.Latin1.GetString(frame));
         Assert.DoesNotContain("SenderId", Encoding.Latin1.GetString(frame));
         Assert.DoesNotContain("{", Encoding.Latin1.GetString(frame));
-        // The serializer-default v1 bytes are exactly what this replaces.
-        Assert.NotEqual(frame, DurableMessageAdmission.SigningBytes(c1));
+        // Admission signs exactly this frame, not the serializer-default v1 JSON it replaced.
+        Assert.Equal(frame, DurableMessageAdmission.SigningBytes(c1));
         Assert.EndsWith("0000000100", Convert.ToHexStringLower(frame[..^(4 + 43 + 4 + 13)]));
     }
 

@@ -9,7 +9,9 @@ This note specifies a language-independent replacement for serializer-dependent
 signing. It changes no implementation, capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
 cross-verify. This is the single proposed claim-byte contract, not another inbox,
-receipt or delivery design.
+receipt or delivery design. Slices 1 (.NET codec) and 2 (.NET v2 signature and
+device proof in `DurableMessageAdmission`) are built; the table below records the
+pre-slice source.
 
 ## Existing implementation and boundaries
 
