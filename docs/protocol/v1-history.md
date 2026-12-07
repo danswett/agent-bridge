@@ -331,7 +331,8 @@ and render all replies in the current turn, not just the latest live text. A liv
 `responseId` is one streaming slot; a page replaces it by the same part id, without a
 second copy. Clients must not infer message boundaries from text prefixes. The
 existing text/count caps still apply. If `responseId` is absent, the legacy
-single-live-reply fallback is unchanged; older hosts omit it.
+single-live-reply fallback is unchanged; older hosts omit it. A client applies it to an id-less last part only: a reply with no
+id that follows an identified one starts a new part and never rewrites that one (#3649).
 Older clients ignore the optional field and continue reading `response`/`own.response`.
 Codex can revise the same identified slot after a full history page: a part's time
 and non-truncated text are not completion markers. Clients accept newer live
@@ -349,15 +350,23 @@ Legacy text dedup counts currently retained texts only.
 Claude keeps the first part id across contiguous blocks with the same message id;
 a marked delegate notice breaks that continuity, even when live ignores its stale run.
 Text after a tool or question in the same record keeps its identity: the index counts those
-parts as history does, once per call id in the readable turn. It omits identity for composite
-legacy text (text, tool, text of one message), duplicate records, an unreadable record, a turn
-whose prompt was not read, or more than 4,096 assistant records in a turn. A window that opens
+parts as history does, once per call id in the readable turn. Composite legacy text (one message's
+text blocks split by a thinking block, a tool or a delivered notice, shown live as one reply whose text
+grows) keeps the id its FIRST part had, which does not change as it grows (#3649: with no id a client
+rewrote the last reply's part, so a Chief's briefing was replaced); history then shows the parts. A
+composite that crosses a turn, or whose first part had no id, has none. It omits identity for duplicate
+records, an unreadable record, a turn whose prompt was not read, or more than 4,096 assistant records
+in a turn. A window that opens
 inside a turn whose prompt was read (a long turn) keeps identity for each text record whose message
 id first appears in the window, because the id is the record's hash and its index in that record,
 which unread earlier records cannot change. History skips a repeated tool call without a part, so
 the doubt stays open through tool-only records until the first record with text or thinking: every
 message seen up to and including that record may continue an earlier response, and those messages,
-and text after a tool in the same record, stay without identity. A readable new prompt
+and text after a tool in the same record, stay without identity. An unreadable record (a complete line that is
+not valid JSON, or one over the line cap) opens the same doubt, since it may have held text of a message that
+continues after it: the first message after it has no identity and the replies after that keep theirs (#3649;
+a client rewrites the last reply's part for a reply with no identity), except that an unreadable record that
+may start a turn leaves the turn unknown. A readable new prompt
 reestablishes identity; text never supplies an id.
 Codex joins only explicit nonempty, exact assistant-item ids within a readable turn, keeping
 the first record's part id across both streams and updates. Distinct ids retain equal
