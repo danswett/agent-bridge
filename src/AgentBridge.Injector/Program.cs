@@ -19,8 +19,13 @@ namespace AgentBridge.Injector;
 //                         a key may have landed whatever happens next
 //   wrote <n>             send n is complete
 //   ok                    every send is complete
-//   fail <stage> <code>   it stopped: usage, plan, attach, input, write or partial, with
+//   fail <stage> <code>   it stopped: usage, plan, attach, input, final, write or partial, with
 //                         the Win32 error
+//
+// A plan whose second line is "final" ends at an "end" line, and stdin stays open: for each
+// send, once attached with the console input open and before reading the screen, it says
+// "ready <n>" and types only if the next stdin line is "go"; anything else, or none, is
+// "fail final 0" with nothing of that send written.
 //
 // A send may name rows of the console's visible window and their text: it is typed only if,
 // inside the same attach, every one still reads so; otherwise "fail screen 0" and nothing of
@@ -28,7 +33,8 @@ namespace AgentBridge.Injector;
 // "~<row>" shows none of the given parts (split at '·' and at runs of two or more spaces,
 // trimmed), "+<row>" contains one of the given texts, "-<row>" contains none of them, "_<row>"
 // is blank (ASCII spaces at most) and so is every row below it, "^<row>" starts, leading
-// spaces aside, with none of them. With --screen nothing is typed at all: it says "row <base64>" for each row
+// spaces aside, with none of them; "!<row>" contains none ignoring case. With --screen
+// nothing is typed at all: it says "row <base64>" for each row
 // of the visible window, top to bottom, then "ok". With --widen nothing is typed either: only
 // while <pid> is still the process created at <created> (a FILETIME), held open throughout,
 // else "fail process <code>", the console's screen buffer is made at least <columns> wide
@@ -46,6 +52,8 @@ internal static unsafe partial class Program
     const string Header = SubmitKeys.Protocol;
 
     static Stream output = Stream.Null;
+    static StreamReader? commands;
+    static bool final;
 
     static int Main(string[] args)
     {
@@ -88,14 +96,17 @@ internal static unsafe partial class Program
 
     static List<KeySend>? Read(Stream input)
     {
-        using var buffer = new MemoryStream();
-        input.CopyTo(buffer);
-        var lines = Encoding.UTF8.GetString(buffer.ToArray()).Split('\n');
-        if (lines.Length == 0 || lines[0].TrimEnd('\r') != Header) { return null; }
+        // Line by line, not to the end: a plan with a final check ends at "end", and stdin stays open for "go" (#5993).
+        commands = new StreamReader(input, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+        if (commands.ReadLine() != Header) { return null; }
+        final = false;
         var sends = new List<KeySend>();
-        foreach (var raw in lines.Skip(1))
+        for (var first = true; ; first = false)
         {
-            var line = raw.TrimEnd('\r');
+            var line = commands.ReadLine();
+            if (line is null) { return final ? null : sends; }
+            if (final && line == "end") { return sends; }
+            if (first && line == "final") { final = true; continue; }
             if (line.Length == 0) { continue; }
             var parts = line.Split(' ');
             if (parts.Length < 5 || (parts.Length - 5) % 2 != 0 || parts[0] != "send"
@@ -108,7 +119,7 @@ internal static unsafe partial class Program
                 for (var k = 5; k < parts.Length; k += 2)
                 {
                     var value = Encoding.UTF8.GetString(Convert.FromBase64String(parts[k + 1]));
-                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
+                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
                     else { expect.Add((int.Parse(parts[k], NumberStyles.None, CultureInfo.InvariantCulture), value)); }
                 }
                 sends.Add(new KeySend(text, submit,
@@ -118,7 +129,6 @@ internal static unsafe partial class Program
             catch (FormatException) { return null; }
             catch (OverflowException) { return null; }
         }
-        return sends;
     }
 
     static string? Send(uint pid, int index, KeySend send)
@@ -139,6 +149,12 @@ internal static unsafe partial class Program
         }
         try
         {
+            if (final)
+            {
+                // Attached, the input open: the host re-asks its final check now and answers "go" only if it still holds.
+                Say($"ready {index}");
+                if (commands?.ReadLine() != "go") { return "fail final 0"; }
+            }
             if (send.Expect.Count > 0 || send.Checks.Count > 0)
             {
                 var (rows, failure) = Window();
@@ -532,6 +548,7 @@ internal static unsafe partial class Program
         '~' => !Parts(rows[row]).Any(values.Contains),
         '+' => values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
         '-' => !values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
+        '!' => !values.Any(v => rows[row].Contains(v, StringComparison.OrdinalIgnoreCase)),
         _ => !values.Any(v => rows[row].TrimStart(' ').StartsWith(v, StringComparison.Ordinal)),
     };
 

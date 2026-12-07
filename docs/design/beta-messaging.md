@@ -83,6 +83,13 @@ No new code is needed for the rule. A message from another person is `notSameAcc
 `LiteReceiver` and `agent.send` today. PR2 adds the test that proves each is returned for the case that earns it, and nothing returns
 free text. A code a client does not know is shown as a generic refusal.
 
+**Sending side (#5881).** The host verb `agent.send` with a `machine` refuses an id that is not a present host as `noSuchMachine`
+before any channel opens. It then judges the opened relay channel by the receiver's own rule (`SamePersonSend`) before anything
+leaves: a peer that is not a present host of this person's account is `refused` with `notSameAccount`, and a host whose key does not
+match its id is `refused` with `notPeer`; neither is sent or queued.
+The cross-machine leg is the `ICrossMachineDelivery` seam (today the relay channel); the mailbox (#5863) replaces it there, and the
+rule and outcomes do not change. The MCP send tool (section 4) is #5882.
+
 ## 4. Sends from an agent: the MCP server
 
 Today `reply_to_agent_session` and `list_agent_sessions` act on this machine only ([mcp-fleet-mode.md](mcp-fleet-mode.md),
@@ -94,6 +101,9 @@ argument before PR5 starts.
 - `reply_to_agent_session` takes an optional `machine` (the exact 32-hex device id from a fleet row). With it, the MCP server asks the
   **local host** for `agent.send`; without it, the call is exactly today's local reply. This is the one change the owner decision's
   substance (messaging same-person sessions on other machines) points at.
+  **As built (#5882):** a separate tool, `send_to_agent_session` (`machine`, `session_id`, `text` up to 4096 characters), not a
+  `machine` on `reply_to_agent_session`: that tool needs `sessions.reply`, which an agent connection's hello never offers, while
+  `agent.send` needs only the accepted principal. `reply_to_agent_session` is unchanged ([local-pipe.md](../protocol/local-pipe.md#the-mcp-server-mcp)).
 - `list_agent_sessions` takes the opt-in `scope: "fleet"` already proposed in mcp-fleet-mode.md. That is a read surface with its own
   open owner CHANGE items there (the C6 dependencies #1401 and #55, and `machineName` returned only with `include: "content"`); this design
   does not settle them. Rows are the allowlisted `fleet.list` rows; `name` and `machineName` are untrusted text; no `cwd`.
@@ -101,7 +111,8 @@ argument before PR5 starts.
   started by the agent CLI as a stdio child of the session, so the host classes it by ancestry as that agent, with the agent's own
   `AGENT_BRIDGE_TOKEN`, and only agent ops. It never uses app-only pipe ops or a person's authority.
 - Outcomes are the five of `agent.send` (`delivered`, `refused`, `undeliverable`, `unconfirmed`, `off`), unchanged; `unconfirmed` is
-  never resent, and nothing falls back to Home Assistant.
+  never resent, and nothing falls back to Home Assistant. As built (#5882), the lane's `queued` and `pending` also pass through
+  unchanged; both are accepted work that may still arrive and are never resent.
 - Only messaging is widened. `launch_agent_session`, `read_launch_result`, `get_launch_options`, stop, approvals and keys stay local
   and as written (section 1).
 
