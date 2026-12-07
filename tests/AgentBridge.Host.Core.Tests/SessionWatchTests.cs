@@ -217,6 +217,18 @@ public class SessionWatchTests
         Assert.Empty(Watch().Evaluate([S(SessionStatus.Idle, T.AddHours(-2), "restarted", response: "Done.")], T));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Old answer.")]
+    public void A_failed_stop_preserves_unknown_delivery_and_raises_neither_idle_nor_finished(string? response)
+    {
+        var w = Watch(null, "s1");
+        var idle = S(SessionStatus.Idle, T.AddHours(-1), response: response);
+        Assert.Empty(w.Evaluate([idle], T));
+        Assert.Empty(w.Evaluate([idle with { Status = SessionStatus.Ending, StatusSince = T.AddMinutes(1) }], T.AddMinutes(1)));
+        Assert.Empty(w.Evaluate([idle], T.AddMinutes(31)));
+    }
+
     [Fact]
     public void An_owned_session_that_vanishes_with_no_end_on_record_is_missing_to_its_owner()
     {
@@ -225,6 +237,25 @@ public class SessionWatchTests
         var n = Assert.Single(w.Evaluate([], T));
         Assert.Equal((WatchRule.Missing, "s1", Boss), (n.Rule, n.Session, n.Owner));
         Assert.Empty(w.Evaluate([], T.AddMinutes(1)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Losing_the_owner_record_discards_missing_tracking_until_the_session_is_seen_again(bool alreadyMissing)
+    {
+        string? owner = Boss;
+        var w = new SessionWatch(new WatchSettings(), _ => owner, _ => false);
+        var working = S(SessionStatus.Working, T.AddHours(-1));
+        w.Evaluate([working], T.AddMinutes(-1));
+        if (alreadyMissing) Assert.Equal(WatchRule.Missing, Assert.Single(w.Evaluate([], T)).Rule);
+        owner = null;
+        Assert.Empty(w.Evaluate([], T.AddMinutes(31)));
+        owner = Boss;
+        Assert.Empty(w.Evaluate([], T.AddMinutes(32)));
+        Assert.Empty(w.Evaluate([working], T.AddMinutes(33)));
+        var n = Assert.Single(w.Evaluate([], T.AddMinutes(34)));
+        Assert.Equal((WatchRule.Missing, Boss, TimeSpan.Zero), (n.Rule, n.Owner, n.InState));
     }
 
     [Fact]

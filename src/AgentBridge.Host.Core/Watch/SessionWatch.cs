@@ -66,12 +66,13 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
         {
             foreach (var id in owned.Where(id => !ids.Contains(id)).ToList())
             {
-                if (ended(id)) { owned.Remove(id); missingSince.Remove(id); continue; }
+                var owner = ownerOf(id);
+                if (owner is null || ended(id)) { owned.Remove(id); missingSince.Remove(id); continue; }
                 if (!missingSince.TryGetValue(id, out var since)) missingSince[id] = since = now;
                 if (now - since > settings.MissingForget) { owned.Remove(id); missingSince.Remove(id); continue; }
                 var key = (WatchRule.Missing, id);
                 live.Add(key);
-                if (Due(key, since, now, out var final)) notices.Add(new WatchNotice(WatchRule.Missing, id, ownerOf(id), now - since, final));
+                if (Due(key, since, now, out var final)) notices.Add(new WatchNotice(WatchRule.Missing, id, owner, now - since, final));
             }
         }
         // A session that left the state, or went away, starts a fresh episode next time.
@@ -111,7 +112,7 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
         var delivery = !known
             ? s.Status == SessionStatus.Idle ? Delivery.Unknown : Delivery.No
             : s.Status == SessionStatus.Working ? Delivery.No
-            : s.Status == SessionStatus.Idle && was.Status != SessionStatus.Idle
+            : s.Status == SessionStatus.Idle && was.Status is SessionStatus.Working or SessionStatus.Waiting
                 ? string.IsNullOrWhiteSpace(NotificationClasses.MainResponse(s)) ? Delivery.No : Delivery.Yes
             : was.Delivery;
         seen[s.Id] = (s.Status, delivery);
