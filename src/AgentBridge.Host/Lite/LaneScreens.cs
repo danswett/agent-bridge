@@ -13,17 +13,21 @@ namespace AgentBridge.Host.Lite;
 // step cannot make an old snapshot fresh. Unknown never admits a delivery.
 internal sealed class LaneScreens
 {
-    public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan MaxAge = RosterScreenProof.MaxAge;
+    // Unchanged readings wake the fleet row at most this often; the pump re-reads at most 2 s apart while mail waits.
+    static readonly TimeSpan ObservedEvery = TimeSpan.FromSeconds(1);
 
     readonly Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read;
     readonly TimeProvider time;
     readonly TimeSpan maxAge;
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
-    sealed record Snapshot(bool? Idle, bool? Empty, long At);
+    sealed record Snapshot(bool? Idle, bool? Empty, long At, long Signaled, DateTimeOffset Seen);
     internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
 
     public Func<string, string?> TargetFailure { get; init; } = _ => null;
+    // Raised after a read whose reading changed, or whose last wake is a second old, so the fleet row keeps fresh proof.
+    public event Action? Observed;
 
     public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
     {
@@ -63,10 +67,13 @@ internal sealed class LaneScreens
     public async Task RefreshAsync(string session, CancellationToken cancellationToken = default)
     {
         var at = time.GetTimestamp();
+        var seen = time.GetUtcNow();
         (bool? Idle, bool? Empty) value;
         try { value = await read(session, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { value = (null, null); }
-        snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at), (_, old) => old.At > at ? old : new Snapshot(value.Idle, value.Empty, at));
+        var stored = snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at, at, seen), (_, old) => old.At > at ? old
+            : new Snapshot(value.Idle, value.Empty, at, (old.Idle, old.Empty) == value && time.GetElapsedTime(old.Signaled, at) < ObservedEvery ? old.Signaled : at, seen));
+        if (stored.At == at && stored.Signaled == at) { Observed?.Invoke(); }
     }
 
     public (bool? Idle, bool? Empty) Get(string session)
@@ -74,6 +81,14 @@ internal sealed class LaneScreens
         if (!snapshots.TryGetValue(session, out var snapshot)) { return (null, null); }
         var age = time.GetElapsedTime(snapshot.At);
         return age >= TimeSpan.Zero && age <= maxAge ? (snapshot.Idle, snapshot.Empty) : (null, null);
+    }
+
+    // What Get answers, dated by the wall time its read began (kept, never redated by a later clock step); null when Get would answer unknown.
+    public RosterScreenProof? Proof(string session)
+    {
+        if (!snapshots.TryGetValue(session, out var snapshot) || snapshot is { Idle: null, Empty: null }) { return null; }
+        var age = time.GetElapsedTime(snapshot.At);
+        return age >= TimeSpan.Zero && age <= maxAge ? new(snapshot.Idle, snapshot.Empty, snapshot.Seen) : null;
     }
 
     static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)

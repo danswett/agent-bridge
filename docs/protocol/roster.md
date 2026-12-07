@@ -189,6 +189,21 @@ alone never override omission, stale/offline status, scope, or a clock discontin
 Deploy reader hosts before enabling publishers; strict older readers may refuse
 the added field. No rollout or new action authority is claimed.
 
+### Screen and composer proof
+
+Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
+optional session `screenIdle` and `mainInputReady` booleans with the required
+`screenObservedAt` (`YYYY-MM-DDTHH:mm:ss.fffZ`, when the host's screen read began).
+`screenIdle` is the lane screen reader's idle reading; `mainInputReady` means it
+accepted one complete, empty main input box outside shell or vim-normal mode.
+An absent reading is unknown; a reading without its time, a time without a reading,
+a non-boolean or another time format rejects the whole record. The host publishes
+only its lane's own reads that are at most 3 seconds old; a read whose reading
+changed, or whose last wake is a second old, wakes the fixed 75 ms publication
+window, and no new screen reads are made for the roster. Readers treat proof more
+than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
+proof grants nothing: a deliverer still reads the screen itself before typing.
+
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
   `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
   one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
@@ -199,7 +214,7 @@ the added field. No rollout or new action authority is claimed.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
+  session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.

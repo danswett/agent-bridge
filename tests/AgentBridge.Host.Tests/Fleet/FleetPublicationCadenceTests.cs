@@ -20,11 +20,11 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
 
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
-    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false)
+    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
-            relaySupportsFieldObservedAt: observations);
+            relaySupportsFieldObservedAt: observations, relaySupportsScreenProof: screenProof);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -54,6 +54,69 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal(clock.Time.GetUtcNow(), row.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset());
         Assert.NotEqual(first.GetProperty("sessions")[0].GetProperty("fieldObservedAt").GetRawText(), row.GetProperty("fieldObservedAt").GetRawText());
     }
+    [Fact]
+    public async Task A_screen_read_wakes_the_row_with_its_composer_proof_and_read_time_and_stale_or_absent_proof_reads_unknown()
+    {
+        var reading = ((bool?)true, (bool?)true);
+        var screens = new AgentBridge.Host.Lite.LaneScreens((_, _) => Task.FromResult(reading), clock);
+        var observed = 0;
+        screens.Observed += () => { observed++; publication.MetadataCommitted(); };
+        publication = new(source, "machine", share: true, time: clock, screen: screens.Proof);
+        var id = source.Sessions[0].Id;
+        var registry = new SessionRegistry(clock);
+        JsonElement Row(JsonElement record) => record.GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
+        var heartbeat = clock.Expect(20000);
+        Start((record, token) =>
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            return Put(record, token);
+        }, screenProof: true);
+        var absent = Row(await Read());
+        Assert.False(absent.TryGetProperty("screenIdle", out _) || absent.TryGetProperty("screenObservedAt", out _));
+        Assert.Null(RosterScreenProof.Read(absent));
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        await screens.RefreshAsync(id);
+        await coalescing;
+        var readAt = clock.GetUtcNow();
+        heartbeat = clock.Expect(20000);
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        var fresh = Row(await Read());
+        await heartbeat;
+        Assert.True(fresh.GetProperty("screenIdle").GetBoolean());
+        Assert.True(fresh.GetProperty("mainInputReady").GetBoolean());
+        Assert.Equal(readAt, fresh.GetProperty("screenObservedAt").GetDateTimeOffset());
+        Assert.Equal(new RosterScreenProof(true, true, readAt), RosterScreenProof.Read(fresh)!.Fresh(clock.GetUtcNow()));
+        // An unchanged reading inside a second neither wakes nor republishes.
+        await screens.RefreshAsync(id);
+        Assert.Equal(1, observed);
+        clock.Time.Advance(TimeSpan.FromMilliseconds(3001));
+        Assert.Null(RosterScreenProof.Read(fresh)!.Fresh(clock.GetUtcNow()));
+        coalescing = clock.Expect(75);
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        var stale = Row(await Read());
+        Assert.False(stale.TryGetProperty("screenIdle", out _) || stale.TryGetProperty("mainInputReady", out _) || stale.TryGetProperty("screenObservedAt", out _));
+    }
+
+    [Theory]
+    [InlineData("""{"screenIdle":false,"screenObservedAt":"2026-12-01T01:00:00.000Z"}""", true)]
+    [InlineData("""{"screenIdle":true}""", false)]
+    [InlineData("""{"screenObservedAt":"2026-12-01T01:00:00.000Z"}""", false)]
+    [InlineData("""{"mainInputReady":"true","screenObservedAt":"2026-12-01T01:00:00.000Z"}""", false)]
+    [InlineData("""{"mainInputReady":false,"screenObservedAt":"2026-12-01T01:00:00Z"}""", false)]
+    public void A_relay_takes_only_screen_proof_bound_to_an_exact_read_time(string proof, bool valid)
+    {
+        var row = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(proof)!;
+        row["id"] = JsonSerializer.SerializeToElement("0000000000000001");
+        row["node"] = JsonSerializer.SerializeToElement("agent_bridge_0000000000000001");
+        row["state"] = JsonSerializer.SerializeToElement("idle");
+        row["since"] = JsonSerializer.SerializeToElement("2026-12-01T01:00:00Z");
+        var record = JsonSerializer.SerializeToElement(new { v = 1, machine = "machine", epoch = "0123456789abcdef", seq = 1, at = "2026-12-01T01:00:00Z", truncated = false, sessions = new[] { row } });
+        Assert.Equal(valid ? null : "bad-record", RosterFields.Check(record, "machine", out _, out _, out _));
+    }
+
     public async Task DisposeAsync()
     {
         await stop.CancelAsync();

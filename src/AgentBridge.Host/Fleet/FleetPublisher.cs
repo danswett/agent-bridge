@@ -12,7 +12,7 @@ namespace AgentBridge.Host.Fleet;
 public sealed partial class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
-    Func<DateTimeOffset, MachineHealth>? health = null)
+    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, RosterScreenProof?>? screen = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -28,7 +28,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false, bool relaySupportsLaneDelivery = false)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false, bool relaySupportsLaneDelivery = false,
+        bool relaySupportsScreenProof = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -54,6 +55,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             var captured = CaptureFields(ordered.Select(e => e.Session), relaySupportsSessionRole, relaySupportsDisplayRole);
+            // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
+            var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
                 {
@@ -61,6 +64,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var id = node["agent_bridge_".Length..];
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
+                    var proof = proofs[s.Id];
                     return (id, new
                     {
                         id, node, name = fields.Name,
@@ -75,6 +79,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
+                        screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
                     });
                 }
             var sessions = ordered.Select(e => Project(e, null).Item).ToList();
