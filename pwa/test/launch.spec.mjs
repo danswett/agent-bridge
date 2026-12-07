@@ -285,6 +285,16 @@ test.describe('bringing a session from another machine', () => {
     expect(sent[0].agent).toBe('codex');
   });
 
+  test('a malformed signed command is refused locally before anything is sent', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'resume').selectOption(`@${STUDIO}/${AWAY}`);
+    await page.evaluate(() => { crypto.subtle.sign = async () => new ArrayBuffer(0); });
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the signed command is malformed.');
+    expect(await log(page)).toEqual([]);
+  });
+
   test("the other machine's refusal is shown in its words", async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
