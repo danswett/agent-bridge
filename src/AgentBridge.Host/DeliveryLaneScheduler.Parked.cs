@@ -4,6 +4,9 @@ internal sealed partial class DeliveryLaneScheduler
 {
     sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral);
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
+    // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane.
+    readonly List<(string Session, Parked Entry)> watched = [];
+    bool Watching(string session) => watched.Exists(w => w.Session == session);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
@@ -33,7 +36,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 // The fleet wire admits only LaneErrors' closed reasons; any other keeps the park's own.
-                if (reason is not null && !delivered)
+                if (reason is not null && !delivered && reason != ReplyResult.ResumeWatching)
                 {
                     var wire = reason is "composer-unverified" or "foreign-draft" ? reason : entry.Deferral.LaneError;
                     parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = wire } };
@@ -41,14 +44,31 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 // #4791 item 4: the agent recorded the host's own recovery Enter, so the parked sends end delivered, not a
                 // stale unconfirmed receipt that invites a duplicate resend.
-                if (delivered)
-                { foreach (var (header, body) in entry.Sent) { if (journal.Uncertain) { break; } journal.Write(session, header, body, DeliveryState.Delivered); } }
-                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+                Deliver(session, delivered ? entry.Sent : []);
+                if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry)); }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral) }; }
                 foreach (var (header, _) in entry.Sent) { fences.Remove((session, header.Id)); }
                 parked.Remove(session); return LaneResult.HandedOff;
             }
         }
         finally { lock (sync) { dispatching.Remove(session); } }
+    }
+
+    void Deliver(string session, (DeliveryHeader Header, string Body)[] sent)
+    {
+        foreach (var (header, body) in sent) { if (journal.Uncertain) { break; } journal.Write(session, header, body, DeliveryState.Delivered); }
+        if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+    }
+
+    // Read-only: a watch's resume only reads the transcript once its keys were released, and the lane goes on meanwhile.
+    async Task ObserveAsync(string session)
+    {
+        (string Session, Parked Entry)[] mine;
+        lock (sync) { mine = uncertain ? [] : [.. watched.Where(w => w.Session == session)]; }
+        foreach (var watch in mine)
+        {
+            var seen = TargetFailure?.Invoke(session) is not null ? null : await watch.Entry.Resume();
+            lock (sync) { if (seen != ReplyResult.ResumeWatching && watched.Remove(watch) && seen == ReplyResult.ResumeDelivered && !uncertain) { Deliver(session, watch.Entry.Sent); } }
+        }
     }
 }

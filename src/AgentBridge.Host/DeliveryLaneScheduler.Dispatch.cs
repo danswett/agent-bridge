@@ -247,6 +247,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
+        await ObserveAsync(session);
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)

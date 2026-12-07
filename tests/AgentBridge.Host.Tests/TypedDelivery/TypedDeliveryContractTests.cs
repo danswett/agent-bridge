@@ -80,13 +80,12 @@ public sealed class TypedDeliveryContractTests
         Assert.True(owner.MeetsContract && !owner.Uncertain, owner.ToString());
     }
 
-    // #6110: Copilot CLI 1.0.122 shows at most max(3, (height - 4) / 2) word-wrapped input lines and scrolls the rest out of
-    // its box, where the host cannot read its own words back. Main sized the whole window, typed this, and parked it.
+    // #6110: Copilot CLI 1.0.122 scrolls input past max(3, (height - 4) / 2) wrapped lines out of reach; main typed this and parked it.
     [Fact]
     public async Task A_message_over_the_Copilot_line_cap_is_refused_by_name_before_any_key()
     {
         var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, body: string.Join(" ", Enumerable.Repeat("lane", 320)));
-        Assert.True(end is { State: DeliveryOfferState.Refused, Typed: false, Pending: false, Uncertain: false }, end.ToString());
+        Assert.True(end is { State: DeliveryOfferState.Refused, Code: "tooLargeToVerify", Typed: false, Pending: false, Uncertain: false }, end.ToString());
     }
 
     // #6110: Copilot draws a paste over several frames. Main read the box once, half drawn, and sent no Enter.
@@ -97,23 +96,12 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
     }
 
-    // #6110: a recovery look at a box Copilot is still redrawing keeps the lane's words for the next safe point's one fenced
-    // Enter. Main gave them up at that look and left them unsubmitted in the box.
+    // #6110: a recovery look at a box still being redrawn keeps the words for the next safe point; main gave them up there.
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
     {
-        var reads = 2;
-        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
+        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
-    }
-
-    // #6110: Copilot took the Enter but recorded the prompt only after the confirmation ended; once it shows, the parked send
-    // is delivered. Main freed the lane and left a stale unconfirmed receipt.
-    [Fact]
-    public async Task A_parked_send_the_agent_later_records_ends_delivered()
-    {
-        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => c.LateRecord = true);
-        Assert.True(end.MeetsContract, end.ToString());
     }
 
     // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
@@ -179,7 +167,7 @@ public sealed class TypedDeliveryContractTests
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -249,15 +237,11 @@ public sealed class TypedDeliveryContractTests
             Assert.Equal(DeliveryOfferState.Pending, offered.State);
             await Pass();
             for (var pass = 1; pass < passes; pass++)
-            {
-                console.Settle();
-                settled?.Invoke(console);
-                if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
-            }
+            { console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); } }
         }
         await source.RefreshAsync();
         var shown = source.Get(id);
-        var state = scheduler.Query(request, id, sender).State;
+        var queried = scheduler.Query(request, id, sender); var state = queried.State;
         return new(agent, fault, state,
             Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(body) && !console.Box.Contains(body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
@@ -265,7 +249,7 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
     }
 
     static (string Id, string Transcript) Session(Fixture fixture, AgentKind agent)

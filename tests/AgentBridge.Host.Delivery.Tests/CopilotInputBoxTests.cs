@@ -70,17 +70,17 @@ public class CopilotInputBoxTests
         }
     }
 
-    // #6110: Copilot CLI 1.0.122 shows max(3, (height - 4) / 2) input lines, each wrapped after its last space that fits with
-    // a cell for the cursor; the rest scrolls out of the box. Characters alone fit far more than the window shows.
+    // #6110: Copilot CLI 1.0.122 shows max(3, (height - 4) / 2) input lines, no more than it has rows for, each wrapped after its last
+    // space that fits with a cell for the cursor; the rest scrolls out of the box. Characters alone fit far more than it shows.
     [Theory]
     [InlineData(100, 30, 13)]
     [InlineData(80, 24, 10)]
     [InlineData(80, 8, 3)]
+    [InlineData(100, 5, 2)]
+    [InlineData(100, 4, 1)]
     public void A_handoff_fits_the_CLI_line_cap_with_word_wrap(int width, int height, int lines)
     {
-        string[] screen = [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
-            "\u2579" + new string('\u2580', width - 1), " Interactive \u00B7 / commands \u00B7 ? help"];
-        var fits = CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read(screen).Box!)!;
+        var fits = Fit(width, height);
         var full = string.Join(" ", Enumerable.Repeat(new string('x', width - 5), lines));
         Assert.True(fits(full));
         Assert.False(fits(full + "x"));
@@ -88,17 +88,15 @@ public class CopilotInputBoxTests
         Assert.False(fits(new string('\u754c', (width - 4) * lines / 2)));
     }
 
+    static Func<string, bool> Fit(int width, int height) => CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - 4),
+        "\u257B" + new string('\u2584', width - 1), "\u2503", "\u2579" + new string('\u2580', width - 1), " Interactive \u00B7 / commands \u00B7 ? help"]).Box!)!;
+
     // A space at the wrap edge is the break: it takes no cell on the next row, so rows of exactly the width stay one row each.
     [Theory]
     [InlineData(22, true)]
     [InlineData(20, false)]
-    public void A_space_at_the_wrap_edge_is_consumed(int height, bool fits)
-    {
-        string[] screen = [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', 99), "\u2503",
-            "\u2579" + new string('\u2580', 99), " Interactive \u00B7 / commands \u00B7 ? help"];
-        var fit = CopilotInputBoxReader.Fit(CopilotInputBoxReader.Read(screen).Box!)!;
-        Assert.Equal(fits, fit(string.Join(" ", Enumerable.Repeat(new string('a', 48) + " " + new string('b', 47), 8))));
-    }
+    public void A_space_at_the_wrap_edge_is_consumed(int height, bool fits) =>
+        Assert.Equal(fits, Fit(100, height)(string.Join(" ", Enumerable.Repeat(new string('a', 48) + " " + new string('b', 47), 8))));
 
     [Fact]
     public void What_is_in_the_box_is_shown_escaped_and_no_more_than_500_characters_of_it()

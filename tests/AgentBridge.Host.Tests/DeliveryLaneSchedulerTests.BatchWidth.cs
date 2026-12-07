@@ -25,10 +25,13 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     // A frame's header is one unbroken word, wrapped hard at the width: two frames need two rows at 160 columns but four at 100.
     [Theory]
-    [InlineData(40, 10, 0)]
-    [InlineData(100, 10, 1)]
+    [InlineData(100, 4, 0)]
+    [InlineData(100, 5, 1)]
+    [InlineData(100, 6, 1)]
     [InlineData(100, 12, 2)]
+    [InlineData(160, 4, 1)]
     [InlineData(160, 6, 2)]
+    [InlineData(200, 4, 1)]
     [InlineData(200, 6, 2)]
     public async Task Journal_batching_types_only_the_frames_the_launch_width_composer_fits_and_keeps_the_rest_queued(int width, int height, int fits)
     {
@@ -43,7 +46,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         var result = await f.Next();
         if (fits == 0)
         {
-            // Three rows at 40 columns cannot show even one framed offer: the head is refused once and nothing is typed.
+            // One usable row at 100 columns cannot show even one framed offer: the head is refused once and nothing is typed.
             Assert.Equal(LaneResult.Waiting, result);
             Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"),
                 (f.Scheduler.Query(ids[0], "target", agent).State, f.Scheduler.Query(ids[0], "target", agent).Code));

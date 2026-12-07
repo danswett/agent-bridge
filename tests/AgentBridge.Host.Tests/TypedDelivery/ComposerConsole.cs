@@ -22,21 +22,14 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public string Box { get; private set; } = "";
     public string HostTyped { get; private set; } = "";
     public List<string> Recorded { get; } = [];
-    // #6110, as Copilot CLI 1.0.122 draws: Lag screen reads after each paste show only part of it, and a LateRecord prompt
-    // reaches the transcript only at the next safe point.
+    // #6110, as Copilot CLI 1.0.122 draws: Lag screen reads after each paste show only part of it.
     public int Lag { get; set; }
-    public bool LateRecord { get; set; }
 
     bool armed = fault != ComposerFault.None;
     bool working, picker, unreadable;
     int second = 20, lagging, undrawn;
-    string? late;
 
-    public void Settle()
-    {
-        working = picker = unreadable = false;
-        if (late is not null) { Fixture.Append(transcript, Copilot.User(late, second++)); late = null; }
-    }
+    public void Settle() => working = picker = unreadable = false;
 
     // The next reads show the box half drawn, as a redraw after a turn does.
     public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
@@ -77,11 +70,10 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     // stays on its row), a word too long for a row cut. The box shows its last max(3, (height - 4) / 2) rows (`Ne`).
     static IEnumerable<string> Wrap(string line, int columns)
     {
-        while (line.Length > columns)
+        for (int cut; line.Length > columns; line = line[(cut > 0 ? cut : columns)..])
         {
-            var cut = line[columns] == ' ' ? columns + 1 : line.LastIndexOf(' ', columns - 1) + 1;
+            cut = line[columns] == ' ' ? columns + 1 : line.LastIndexOf(' ', columns - 1) + 1;
             yield return line[..(cut > 0 ? cut : columns)];
-            line = line[(cut > 0 ? cut : columns)..];
         }
         yield return line;
     }
@@ -168,7 +160,6 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
         if (Box.Length == 0) { return; }
         Recorded.Add(Box);
-        if (LateRecord) { (late, Box) = (Box, ""); return; }
         Fixture.Append(transcript, agent switch
         {
             AgentKind.Claude => ClaudePrompt(Box, second++),
