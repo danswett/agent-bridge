@@ -64,6 +64,29 @@ function Invoke-Stage([System.Collections.IDictionary]$Files) {
 }
 
 try {
+    $driver = Join-Path $scratch 'inherited-output.ps1'
+    $inputResults = Join-Path $scratch 'inherited-results'
+    New-Item -ItemType Directory $inputResults -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $inputResults 'run.trx'), $sample)
+    [IO.File]::WriteAllText($driver, @'
+param($Stage, $Results, $Out, $CallerFolder)
+$to = $CallerFolder
+& $Stage -Results $Results -Out $Out
+exit $LASTEXITCODE
+'@)
+    foreach ($sameFolder in $true, $false) {
+        $callerFolder = Join-Path $scratch "caller-$sameFolder"
+        $existingOutput = $sameFolder ? $callerFolder : (Join-Path $scratch 'other-output')
+        New-Item -ItemType Directory $callerFolder -Force | Out-Null
+        $sentinel = Join-Path $callerFolder 'keep.txt'
+        [IO.File]::WriteAllText($sentinel, 'caller-owned')
+        New-Item -ItemType Directory $existingOutput -Force | Out-Null
+        $said = @(& pwsh -NoProfile -NonInteractive -File $driver -Stage $stage -Results $inputResults -Out $existingOutput -CallerFolder $callerFolder 2>&1) -join "`n"
+        Require ($LASTEXITCODE -eq 1 -and $said.Contains('staging failed; nothing is uploaded.')) "An output collision must fail explicitly: $said"
+        Require ((Test-Path -LiteralPath $sentinel) -and [IO.File]::ReadAllText($sentinel) -ceq 'caller-owned') 'A failure before staging owns an output must preserve the caller''s $to folder and contents.'
+        Require (Test-Path -LiteralPath $existingOutput) 'The pre-existing output folder must be left alone.'
+    }
+
     $r = Invoke-Stage ([ordered]@{ 'quagga_ZEBRABOX_1.trx' = $sample; 'retry-Fake.Hooks.Tests/quagga_ZEBRABOX_2.trx' = $sample })
     Require ($r.Code -eq 0 -and $r.Files.Count -eq 2) "A real-shape file must be rebuilt. Exit $($r.Code): $($r.Said)"
     $names = @($r.Files | ForEach-Object { [IO.Path]::GetRelativePath($r.Out, $_.FullName).Replace('\', '/') } | Sort-Object)

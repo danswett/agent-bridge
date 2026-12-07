@@ -34,7 +34,7 @@ public sealed partial class ReplyService
                 || (clearing && !fromScreen && request.ClearDraftSource?.Invoke() != draft)
                 || probe.Active() is not null || guard.Refuse(pid) is not null || LaunchHeld?.Invoke(session.Id) is not null)
                 return Changed;
-            if (source.Get(session.Id) is not { Agent: AgentKind.Copilot, Status: SessionStatus.Idle, Question: null } live
+            if (source.GetForDelivery(session.Id) is not { Agent: AgentKind.Copilot, Status: SessionStatus.Idle, Question: null } live
                 || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
                 || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
                 return Changed;

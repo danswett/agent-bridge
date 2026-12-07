@@ -29,7 +29,7 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 
 // Agent actions and person host-CLI management, one JSON line per event in <profile>\audit\agents-YYYY-MM-DD.jsonl
-// or launches-YYYY-MM-DD.jsonl for session.launch, with a separate 16 MiB launch-history quota,
+// or launches-YYYY-MM-DD.jsonl for session.launch and fleet.role.accounting, with a separate 16 MiB launch-history quota,
 // in a folder only this user can open. It keeps the SHA-256 and length of any text an event
 // carried and never the text, so reading the log leaks nothing a prompt held. Agent files target
 // 30 days and 64 MiB, oldest files first, never deleting the day's file being written.
@@ -76,6 +76,7 @@ public sealed partial class AgentAuditLog
     internal Func<string, FileStreamOptions, FileStream> OpenAppendStream { get; init; } = (file, options) => new(file, options);
     bool failing;
     bool retentionFailing;
+    readonly HashSet<string> batchDays = new(StringComparer.Ordinal);
 
     public AgentAuditLog(string profileFolder, TimeProvider? time = null, Action<string>? log = null, long maxBytes = MaxBytes)
     {
@@ -135,7 +136,7 @@ public sealed partial class AgentAuditLog
                 using var folderLock = Lock(folder, timing: LockTiming);
                 Resume(folder);
                 // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
-                var evidence = entry.Gate is not null || entry.Action == "push";
+                var evidence = entry.Gate is not null || entry.Action is "push" or FleetEndBatch.Op;
                 if (evidence) { Bootstrap(folder); }
                 if (entry.Gate is { } metadata)
                 {
@@ -150,7 +151,7 @@ public sealed partial class AgentAuditLog
                     }
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
-                var launch = entry.Action == "session.launch";
+                var launch = entry.Action is "session.launch" or "fleet.role.accounting";
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
@@ -186,6 +187,7 @@ public sealed partial class AgentAuditLog
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
                 if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
+                if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
                 // The line is already written: a retention fault is its own problem, not a lost event.
                 try { if (!launch) { Retain(folder, now); retentionFailing = false; } }
@@ -267,6 +269,7 @@ public sealed partial class AgentAuditLog
                 try
                 {
                     using var doc = JsonDocument.Parse(raw);
+                    if (BatchRow(doc.RootElement)) { throw new IOException("unanchored batch history"); }
                     if (doc.RootElement.TryGetProperty("previousTailIncomplete", out var incomplete) && incomplete.GetBoolean())
                     { fault = "audit-incomplete"; }
                 }
@@ -558,7 +561,7 @@ public sealed partial class AgentAuditLog
             var folder = Path.Combine(profile, FolderName);
             var fault = HeadFault(folder, launch);
             if (ReadHead(folder, launch) is null && Files(folder, launch).SelectMany(File.ReadLines).Any(raw =>
-                JsonSerializer.Deserialize<JsonElement>(raw, Json).TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null))
+                JsonSerializer.Deserialize<JsonElement>(raw, Json) is var row && (row.TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null || BatchRow(row))))
             { return "audit-incomplete"; }
             return VerifyProfile(profile, launch, log, chainOnly: true).Intact ? fault
                 : ReadHead(folder, launch) is null ? "audit-incomplete" : "coverage-break";
@@ -758,6 +761,8 @@ public sealed partial class AgentAuditLog
         value = default;
         return false;
     }
+    // The case-insensitive reader keeps the last of duplicate "action" aliases; any alias naming the batch op is batch evidence.
+    static bool BatchRow(JsonElement row) => row.ValueKind == JsonValueKind.Object && row.EnumerateObject().Any(p => p.Name.Equals("action", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String && string.Equals(p.Value.GetString(), FleetEndBatch.Op, StringComparison.OrdinalIgnoreCase));
     // Said when it changes, not on every append (Retain runs after each one).
     string? runsSaid;
     void SayOnce(string line)
@@ -782,6 +787,8 @@ public sealed partial class AgentAuditLog
                         try
                         {
                             using var doc = JsonDocument.Parse(line);
+                            // Batch bindings never expire, including refusals without a single-stop intent.
+                            if (BatchRow(doc.RootElement)) { unreadable.Add(name); batchDays.Add(name); }
                             // The reader's own rules (Web defaults) match property names whatever their letter case, so this does too.
                             if (!Member(doc.RootElement, "gate", out var gate)) { continue; }
                             if (gate.ValueKind != JsonValueKind.Object || !Member(gate, "run", out var id) || !id.TryGetGuid(out var run)) { unreadable.Add(name); continue; }
@@ -830,10 +837,11 @@ public sealed partial class AgentAuditLog
         {
             if (day >= today) { break; }
             if (day > anchor.AddDays(-KeepDays) && (archive || total <= maxBytes)) { break; }
+            if (batchDays.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds batch replay evidence"); break; }
             // Active-run evidence never leaves the live files (#2971): not deleted and not archived. Stopping here keeps the oldest-first order.
             var runs = scanned ??= ScanRuns(folder, now);
             if (runs.Active > 0) { SayOnce($"agent audit: {runs.Active} active gate run(s), {runs.Abandoned} abandoned (no seal after {AbandonedAfter.TotalDays:0} days); none is expired"); }
-            if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
+            if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run or unreadable/batch replay evidence ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
             var size = info.Length;
             string? destination = null;
             if (archive)

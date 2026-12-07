@@ -60,7 +60,8 @@ public static class LiteComposition
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
-        var targetFence = TargetFence(launches, currentSettings, modeOn);
+        Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
+        var targetFence = TargetFence(launches, fenceSettings, modeOn);
         if (gate is not null)
         {
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
@@ -69,7 +70,7 @@ public static class LiteComposition
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
@@ -79,7 +80,7 @@ public static class LiteComposition
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
         bool Current() => account() == saved.Account && targetFence(saved.Target)() &&
             source.ProcessOf(saved.Target) == saved.Process &&
-            source.Get(saved.Target) is { Agent: AgentKind.Copilot, Question: null } live &&
+            source.GetForDelivery(saved.Target) is { Question: null } live && SubmitGuard.Supports(live.Agent) &&
             live.ProcessId == saved.Process.Id && live.Status is SessionStatus.Idle or SessionStatus.Working &&
             (saved.Address == saved.Target || LiteDeliver.FromNodeId(source, saved.Address, out _) == saved.Target);
         return (Current, Revoked);

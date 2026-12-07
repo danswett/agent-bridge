@@ -1,0 +1,7 @@
+{"Order":100,"Args":[],"Code":2,"Text":"reading-stamp: error: expected --path FILE --id ID --clock TIME --limit-minutes N; use --help.","Usage":[
+  "  reading-stamp --path FILE --id ID --clock TIME --limit-minutes N",
+  "      Checks one archived JSON reading's host and timestamp with an explicit clock.",
+  "      Clock and since must include a complete ISO date (yyyy-MM-dd).",
+  "      N is 0..60. Exit 0 = matching host and ok stamp, 1 = not valid, 2 = error.",
+  "      Primitive only: not identity, provenance, a full gate or retirement permission."
+]}

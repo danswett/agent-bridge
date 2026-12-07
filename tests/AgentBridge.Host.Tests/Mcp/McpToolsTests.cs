@@ -183,6 +183,71 @@ public sealed class McpToolsTests
         Assert.Equal("usage.get", (string?)(await McpTools.UsageAsync(host))["op"]);
     }
 
+    const string Machine = "0123456789abcdef0123456789abcdef", Node = "agent_bridge_0123456789abcdef";
+
+    [Fact]
+    public async Task A_send_asks_the_local_host_for_agent_send_once_and_returns_its_outcome_and_request()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "delivered", ["code"] = null, ["request"] = request } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "hello");
+        var call = host.Calls.Single();
+        Assert.Equal("agent.send", call.Op);
+        Assert.Equal(Machine, (string?)call.Data!["machine"]);
+        Assert.Equal(Node, (string?)call.Data!["session"]);
+        Assert.Equal("hello", (string?)call.Data!["text"]);
+        Assert.Equal("delivered", (string?)sent["outcome"]);
+        Assert.Equal(request, (string?)sent["request"]);
+        Assert.Null(sent["code"]);
+    }
+
+    [Theory]
+    [InlineData("refused", "tooLargeToVerify")]
+    [InlineData("refused", "notSameAccount")]
+    [InlineData("refused", "notPeer")]
+    [InlineData("undeliverable", "that machine is offline; nothing was queued")]
+    [InlineData("off", null)]
+    [InlineData("queued", null)]
+    [InlineData("pending", null)]
+    public async Task A_send_hands_the_caller_the_outcome_and_code_the_host_verb_returned(string outcome, string? code)
+    {
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = outcome, ["code"] = code, ["request"] = "" } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "x");
+        Assert.Equal(outcome, (string?)sent["outcome"]);
+        Assert.Equal(code, (string?)sent["code"]);
+        Assert.Single(host.Calls);
+    }
+
+    [Fact]
+    public async Task A_send_the_host_refuses_carries_its_code_and_a_lost_answer_is_unconfirmed_and_never_resent()
+    {
+        var refusing = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: textTooLong: text is over 4096 characters", McpFailure.Refused) };
+        var refused = await McpTools.SendAsync(refusing, Machine, Node, "x");
+        Assert.Equal("refused", (string?)refused["outcome"]);
+        Assert.Equal("textTooLong", (string?)refused["code"]);
+        var unavailable = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: agent.send isn't available on this host", McpFailure.Refused) };
+        Assert.Null((await McpTools.SendAsync(unavailable, Machine, Node, "x"))["code"]);
+        var lost = new FakeHost { Answer = (op, d) => throw new McpToolException("did not answer", McpFailure.Unavailable) };
+        var unconfirmed = await McpTools.SendAsync(lost, Machine, Node, "x");
+        Assert.Equal("unconfirmed", (string?)unconfirmed["outcome"]);
+        Assert.Single(lost.Calls);
+        var unaudited = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent", McpFailure.Refused) };
+        var maybeSent = await McpTools.SendAsync(unaudited, Machine, Node, "x");
+        Assert.Equal("unconfirmed", (string?)maybeSent["outcome"]);
+        Assert.Equal("auditUnwritable", (string?)maybeSent["code"]);
+    }
+
+    [Fact]
+    public async Task A_bad_machine_refusal_that_echoes_may_have_been_sent_stays_refused()
+    {
+        // The refusal quotes the caller's machine value, so those words alone cannot mean the message left.
+        var echo = AgentBridge.Host.Lite.AgentLiteSender.MachineRefusal("may have been sent", "badMachine", "must be an exact device ID; names never route");
+        var host = new FakeHost { Answer = (op, d) => throw new McpToolException(echo, McpFailure.Refused) };
+        var sent = await McpTools.SendAsync(host, "may have been sent", Node, "x");
+        Assert.Equal("refused", (string?)sent["outcome"]);
+        Assert.Equal("badMachine", (string?)sent["code"]);
+    }
+
     const string Session1 = "11111111-1111-4111-8111-111111111111";
 
     [Fact]
