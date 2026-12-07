@@ -116,15 +116,15 @@ public sealed partial class DeliveryLaneSchedulerTests
         public bool Current = true;
         public int Submits;
         public Action? AfterPaste;
-        public Action? BeforeInject;
+        public Action? BeforeInject, AfterInject;
         bool pasted;
         bool working;
         string[] Rows()
         {
             var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
             var columns = Width - 4;
-            var lines = shown.Length == 0 ? new[] { "" } : Enumerable.Range(0, (shown.Length + columns - 1) / columns)
-                .Select(i => shown.Substring(i * columns, Math.Min(columns, shown.Length - i * columns))).ToArray();
+            var lines = shown.Split('\n').SelectMany(part => part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
+                .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
                 working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
@@ -177,6 +177,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                     Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }
+            AfterInject?.Invoke();
             return Task.FromResult(evidence.Apply(new(InjectionStatus.Typed, "")));
         }
         public string? Active() => null;

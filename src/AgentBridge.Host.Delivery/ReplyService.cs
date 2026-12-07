@@ -411,6 +411,8 @@ public sealed partial class ReplyService : ISessionReplier
         public Func<(bool Found, DateTimeOffset? At)> Find => find;
         public long? At { get; set; }
         public bool Ended { get; set; }
+        // Latched: the transcript grew past `from` during the wait, even if it is truncated back later.
+        public bool Advanced { get; set; }
     }
 
     // What a reply that went is confirmed by, and what its confirmation saw.
@@ -646,14 +648,23 @@ public sealed partial class ReplyService : ISessionReplier
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
         ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null
-            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || !Unrecorded() ? confirmed
-            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, Unrecorded) };
+            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
+            // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
+            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
+            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => !seen.Advanced && Unrecorded()) };
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
+        // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
         bool Unrecorded()
         {
-            if (boundary is null || Jsonl.Length(transcript) != from) { return false; }
-            using var stream = Jsonl.Open(transcript);
-            return stream is not null && boundary.Holds(stream);
+            if (boundary is null) { return false; }
+            try
+            {
+                using var stream = Jsonl.Open(transcript);
+                if (stream is null) { return false; }
+                TranscriptOpened?.Invoke();
+                return boundary.Holds(stream) && stream.Length == from;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
         }
 
         static Attempt Done(ReplyResult r) => new(r, null);
@@ -1089,6 +1100,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             using var written = options.Writes?.Next(transcript);
             var since = CopilotPrompts.Since(transcript, from);
+            if (since.ScannedTo > from || since.Prompts.Count > 0 || Jsonl.Length(transcript) > from) { seen.Advanced = true; }
             foreach (var prompt in since.Prompts)
             {
                 if (!matches(prompt.Content)) { other = true; continue; }

@@ -55,8 +55,19 @@ public sealed partial class ReplyService
         return remaining.Length == 0;
     }
 
-    // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text is owned, and the
-    // transcript is checked again just before the one Enter so a late record never gets a second submit.
+    // Tests only: runs between opening the transcript and validating it in the unrecorded-handoff fence.
+    internal Action? TranscriptOpened;
+
+    // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
+    // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
+    // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
+    static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
+        && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
+        && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
+
+    // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text, read back exactly,
+    // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
+    // before the one Enter so a late record never gets a second submit.
     Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority,
         Func<bool>? unrecorded = null)
     {
@@ -71,6 +82,8 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
+            // Latched before any busy or claim return: an advance later truncated away still relinquishes.
+            if (unrecorded?.Invoke() == false) { owned = null; }
             var key = Guid.Parse(request.Request);
             if (!gate.TryClaim(session.Id, key)) { return reason; }
             try
@@ -86,8 +99,10 @@ public sealed partial class ReplyService
                     { owned = null; return reason; }
                     if (owned is null || !Holds(box.Content, owned))
                     { if (owned is not null) { reason = "foreign-draft"; } owned = null; return reason; }
-                    if (box.Working || !Current(true)) { return reason; }
+                    // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
+                    if (unrecorded is not null && !Exact(box, owned)) { owned = null; return reason; }
                     if (unrecorded?.Invoke() == false) { owned = null; return reason; }
+                    if (box.Working || !Current(true)) { return reason; }
                     var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [

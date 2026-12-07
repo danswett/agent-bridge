@@ -9,12 +9,14 @@ public sealed partial class DeliveryLaneSchedulerTests
     // Plan item 4(a), owner Q2 Dec 6: a whole handoff whose Enter went unrecorded gets ONE more fenced Enter on its own text.
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("recorded"), InlineData("late"), InlineData("revoked"), InlineData("advanced")]
+    [InlineData("newline"), InlineData("split"), InlineData("leading"), InlineData("wrapped"), InlineData("between"), InlineData("busy-truncated"), InlineData("confirm-truncated")]
     public async Task Unrecorded_whole_handoff_gets_one_fenced_Enter_only_on_its_own_text_and_never_after_a_record(string mode)
     {
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
         fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
-        var console = new BatchConsole(events, "", "") { SwallowEnter = true };
+        // One drawn row is the only exact read; the same text wrapped at 100 columns fails closed.
+        var console = new BatchConsole(events, "", "") { SwallowEnter = true, Width = mode == "wrapped" ? 100 : 200 };
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
@@ -26,6 +28,20 @@ public sealed partial class DeliveryLaneSchedulerTests
         source.QueueDeferral = scheduler.ReadDeferral;
         var sender = new DeliverySender("agent"); var current = true; var original = Guid.NewGuid();
         scheduler.Offer(original, id, sender, "body", () => current);
+        if (mode == "confirm-truncated")
+        {
+            // Seen during the confirmation wait, then truncated back before the recovery read: relinquished for good.
+            var length = new FileInfo(events).Length;
+            console.AfterInject = () => { Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5)); console.AfterInject = null; };
+            replier.TranscriptOpened = () =>
+            {
+                using (var file = new FileStream(events, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) file.SetLength(length);
+                replier.TranscriptOpened = null;
+            };
+            Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+            Assert.True(last!.ResumeHandoff is null && console.Submits == 1, last.Reason);
+            return;
+        }
 
         Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
         Assert.True(last!.ResumeHandoff is not null, last.Reason + "\n" + string.Join("\n", logs));
@@ -36,6 +52,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "advanced") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
         if (mode == "late") console.BeforeInject = () => { Fixture.Append(events, Copilot.User(typed, 5)); console.BeforeInject = null; };
         if (mode == "revoked") current = false;
+        // Person edits the loose Holds forgives (a hard newline at a space or mid-word, a leading space) must not get the Enter.
+        if (mode == "newline") console.Text = typed[..typed.IndexOf(' ')] + "\n" + typed[(typed.IndexOf(' ') + 1)..];
+        if (mode == "split") console.Text = typed.Insert(2, "\n");
+        if (mode == "leading") console.Text = " " + typed;
+        // A record appended after the final fence opened the transcript, before it measured it.
+        if (mode == "between") console.BeforeInject = () =>
+        {
+            replier.TranscriptOpened = () => { Fixture.Append(events, Copilot.User(typed, 5)); replier.TranscriptOpened = null; };
+            console.BeforeInject = null;
+        };
+        if (mode == "busy-truncated")
+        {
+            // Seen advanced while busy, then truncated back to the very same bytes: still relinquished.
+            var length = new FileInfo(events).Length; Fixture.Append(events, Copilot.TurnStart(5));
+            await source.RefreshAsync(); await screens.RefreshAsync(id);
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, console.Submits);
+            using (var file = new FileStream(events, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) file.SetLength(length);
+        }
         await source.RefreshAsync(); await screens.RefreshAsync(id);
 
         var own = mode == "own";
