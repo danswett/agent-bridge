@@ -6,7 +6,7 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null);
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -113,7 +113,7 @@ public static partial class LiteAgentSend
             else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
         }
         AppendTerminal(name);
-        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation);
+        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention);
 
         void AppendTerminal(string terminal)
         {

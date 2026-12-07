@@ -83,29 +83,35 @@ public sealed class AgentLiteSender(
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
-        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var timeout = new CancellationTokenSource(ackTimeout, time);
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         using var watching = new CancellationTokenSource();
         var switchedOff = false;
         // The mode can be turned off while we wait; the receiver may already have typed the text, so that is unconfirmed.
-        var watcher = Task.Run(async () =>
+        async Task WatchAsync()
         {
             try
             {
-                using var tick = new PeriodicTimer(watchEvery);
-                while (await tick.WaitForNextTickAsync(watching.Token))
+                using var tick = new PeriodicTimer(watchEvery, time);
+                while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false))
                 {
                     if (!mode.On) { switchedOff = true; flight.Cancel(); return; }
                 }
             }
             catch (OperationCanceledException) { }
-        });
-        flight.CancelAfter(ackTimeout);
+        }
+        var watcher = WatchAsync();
+        LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !mode.On ? ModeSwitchedOff : code);
         try
         {
-            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token);
+            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token).ConfigureAwait(false);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
+            // An off receiver refuses before parsing the envelope, so it has no verified request id.
+            // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
-            return ack.Status switch
+            return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null),
                 "pending" => Out(LiteKind.Pending, ack.Code),
@@ -114,16 +120,16 @@ public sealed class AgentLiteSender(
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
                 "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
         }
-        catch (LitePeerOfflineException) { return Out(LiteKind.Undeliverable, OfflineText); }
+        catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Out(LiteKind.Unconfirmed, switchedOff ? ModeSwitchedOff : TimedOut); }
-        catch (TimeoutException) { return Out(LiteKind.Unconfirmed, TimedOut); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Out(LiteKind.Unconfirmed, ChannelLost); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
+        catch (TimeoutException) { return Unconfirmed(TimedOut); }
+        catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
         // The watcher must be finished before the sources are disposed, or its next tick would fault unobserved.
-        finally { watching.Cancel(); await watcher; }
+        finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)

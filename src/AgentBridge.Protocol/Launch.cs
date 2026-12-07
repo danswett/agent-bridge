@@ -114,6 +114,15 @@ public static partial class LaunchProtocol
         };
     }
 
+    // endWhenIdle is only recorded for now (#5650); S13 acts on it (docs/design/native-launcher.md 4.6), which never ends a
+    // lead or a resumed session. Kept out of Check so request records stored before this rule still load.
+    public static string? CheckEndWhenIdle(LaunchRequest launch)
+    {
+        if (launch.EndWhenIdle != true) { return null; }
+        if (launch.Resume is not null || launch.Transfer is not null) { return "endWhenIdle is only for a new session"; }
+        return launch.CoordinatorRole is not null || launch.DisplayRole == "lead" ? "endWhenIdle is refused for a lead" : null;
+    }
+
     public static string? CheckMcpProfiles(IReadOnlyList<string>? profiles)
     {
         if (profiles is null) { return null; }

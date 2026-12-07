@@ -84,10 +84,13 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(person, Session);
         store.Bound(person, Session, Process with { Id = 701 });
         Assert.False(Open().WasFleetLaunched(Session));
+        Assert.True(Open().HasFleetLaunchProvenance(Session));
         store.Preparing(Guid.NewGuid(), "");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
         File.WriteAllText(Path, "{ not json");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
     }
 
     [Fact]
@@ -108,6 +111,27 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(bare, second);
         store.Bound(bare, second, Process);
         Assert.Null(Open().RoleOf(second));
+    }
+
+    [Theory]
+    [InlineData("fleet", null, null)]
+    [InlineData(null, "quality-lead", null)]
+    [InlineData(null, null, "one-shot")]
+    [InlineData(null, null, null)]
+    public void Any_retained_fleet_marker_survives_an_ordinary_resume_for_route_refusal(string? grant, string? role, string? sessionRole)
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, grant, role, sessionRole: sessionRole);
+        store.Bound(first, Session, Process);
+        var resumed = Guid.NewGuid();
+        store.Preparing(resumed, Session);
+        store.Bound(resumed, Session, Process with { Id = 701 });
+
+        var reopened = Open();
+        Assert.False(reopened.WasFleetLaunched(Session));
+        Assert.Equal(grant is not null || role is not null || sessionRole is not null, reopened.HasFleetLaunchProvenance(Session));
+        Assert.False(reopened.HasFleetLaunchProvenance(Guid.NewGuid().ToString()));
     }
 
     [Fact]

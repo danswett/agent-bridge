@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
-public class MergeRuleTests
+public partial class MergeRuleTests
 {
     const string Head = "abcdef0123456789abcdef0123456789abcdef01";
     const string Older = "0000000123456789abcdef0123456789abcdef01";
@@ -287,6 +287,58 @@ public class MergeRuleTests
         Assert.Equal("main is red", verdict.Reasons[0]);
         Assert.Contains("draft: mark it ready for review", verdict.Reasons);
         Assert.Contains("held by the label 'hold'", verdict.Reasons);
+    }
+
+    const string GuardYaml = """
+
+        outcome_guard:
+          paths: [src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host.Delivery/AgentReplies/**]
+          tests: [tests/AgentBridge.Host.Tests/TypedDelivery/**]
+          statement: no outcome change
+        """;
+
+    [Theory]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", true, "failure")]
+    [InlineData("src/agentbridge.host.delivery/AgentReplies/Inbox.cs", "", true, "failure")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs", true, "success")]
+    [InlineData("src/AgentBridge.Host/DeliveryDispatchPump.cs", "", false, "success")]
+    [InlineData("docs/test", "", true, "success")]
+    public void Outcome_guard_needs_a_typed_delivery_test_or_the_statement(string file, string test, bool silent, string state)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var pr = Pr(files: test.Length == 0 ? [file] : [file, test], statuses: [First()]) with { Body = silent ? "Moves a lane." : "Refactor only.\nNo Outcome Change." };
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+        Assert.Equal(state, verdict.State);
+        if (state == "failure")
+            Assert.Equal($"it touches {file} with no typed-delivery test change: change one or state 'no outcome change' in the description", Assert.Single(verdict.Reasons));
+    }
+
+    [Fact]
+    public void Outcome_guard_fails_closed_on_an_incomplete_file_list_and_skips_the_light_read()
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + GuardYaml);
+        var cut = Pr(files: ["docs/test", "tests/AgentBridge.Host.Tests/TypedDelivery/New.cs"], filesComplete: false, statuses: [First(), Second()]);
+        Assert.Contains(MergeRule.Evaluate(config, MainGreen, cut)!.Reasons, r => r.StartsWith("its file list is incomplete with no typed-delivery test", StringComparison.Ordinal));
+        Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, cut with { Body = "no outcome change" })!.State);
+        var light = Pr(files: ["src/AgentBridge.Host/DeliveryDispatchPump.cs"]) with { FullyRead = false };
+        Assert.DoesNotContain(MergeRule.Evaluate(config, MainGreen, light)!.Reasons, r => r.Contains("typed-delivery", StringComparison.Ordinal));
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + GuardYaml.Replace("statement: no outcome change", "statement: ''", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void The_committed_rules_guard_every_delivery_file_and_make_it_sensitive()
+    {
+        var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+        Assert.NotNull(config.OutcomeGuard);
+        string[] delivery = ["src/AgentBridge.Host/DeliveryLaneScheduler.Lanes.cs", "src/AgentBridge.Host/DeliveryDispatchPump.cs",
+            "src/AgentBridge.Host/Lite/LaneScreens.cs", "src/AgentBridge.Host/Lite/LiteDeliver.cs", "src/AgentBridge.Host.Delivery/ReplyService.cs",
+            "src/AgentBridge.Host.Delivery/SubmitGuard.cs", "src/AgentBridge.Host.Delivery/AgentReplies/AgentReplyStore.cs"];
+        foreach (var file in delivery)
+        {
+            var pr = Pr(files: [file], statuses: [First(), Second()]);
+            Assert.Contains(MergeRule.Evaluate(config, MainGreen, pr)!.Reasons, r => r.StartsWith($"it touches {file} with no typed-delivery test", StringComparison.Ordinal));
+            Assert.Equal(file, Assert.Single(MergeRule.Evaluate(config, MainGreen, pr with { Body = "no outcome change" })!.SensitiveFiles));
+        }
     }
 
     [Theory]
@@ -1875,7 +1927,8 @@ public class MergeRuleTests
                 var output = new StringWriter();
                 Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
                 var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
-                Assert.Equal(run == 0 ? 27 : 25, calls);
+                // Includes the merge-rule-sweep marker read on main (#5521).
+                Assert.Equal(run == 0 ? 28 : 26, calls);
                 Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
                 Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
                 Assert.Equal(2 * (run + 1), github.Posted.Count);
@@ -1898,7 +1951,7 @@ public class MergeRuleTests
             var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
             Assert.Equal(0, MergeRuleCommand.Run(args, output, github, OnMain));
             var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
-            Assert.Equal(4, calls);
+            Assert.Equal(5, calls);
             Assert.Contains("duplicate sweep coalesced", output.ToString(), StringComparison.Ordinal);
             Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
             Assert.Single(github.Posted);
@@ -1933,9 +1986,11 @@ public class MergeRuleTests
         {
             var output = new StringWriter();
             Assert.Equal(1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
-            Assert.Equal("GitHub API calls: 6.", Assert.Single(output.ToString().Split('\n'),
+            // The failed sweep-marker read and its conservative pending marker post count too (#5521).
+            Assert.Equal("GitHub API calls: 8.", Assert.Single(output.ToString().Split('\n'),
                 line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal)).Trim());
-            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted, p => p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
+            Assert.StartsWith($"{MainCommit} pending merge-rule-sweep ", Assert.Single(github.Posted, p => !p.StartsWith(Head, StringComparison.Ordinal)), StringComparison.Ordinal);
             Assert.Empty(github.Checkpoints);
         }
         finally { File.Delete(config); }
@@ -2230,7 +2285,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([.. scope, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.DoesNotContain(github.Posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
-            Assert.Equal(scoped ? [] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
+            Assert.Equal(scoped ? ["pending", "success"] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -2353,7 +2408,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
-            Assert.Empty(github.Checkpoints);
+            Assert.Equal(["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }

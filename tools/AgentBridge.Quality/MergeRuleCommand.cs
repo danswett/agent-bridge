@@ -176,11 +176,11 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
 /// --post, sets each head's `merge-rule` status (quality/README.md §4.9). Without --post it's a dry
 /// run that only prints, so anyone can see what the workflow would post.
 /// </summary>
-static class MergeRuleCommand
+static partial class MergeRuleCommand
 {
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
-                     [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main]
+                     [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -192,6 +192,8 @@ static class MergeRuleCommand
               origin/main's commit with no local changes to them: run it from a freshly
               fetched origin/main checkout, never a pull request's worktree, which would judge
               itself. --allow-non-main judges anyway, with a warning.
+              --if-changed requires --all: skips a completed sweep while main and open PRs match
+              its authorized marker, under an hour old. --force-sweep always judges.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -211,6 +213,8 @@ static class MergeRuleCommand
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
           number title state isDraft baseRefName headRefOid
+        """ + (checks ? " body" : "") + """
+
           labels(first: 100) { totalCount nodes { name } }
           reviews(last: 100) { nodes { author { __typename login } state body commit { oid } } }
           commits(last: 1) { nodes { commit {
@@ -392,6 +396,8 @@ static class MergeRuleCommand
         var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
         if (modes != 1)
             throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA or --all.");
+        if (options.ContainsKey("if-changed") && !options.ContainsKey("all"))
+            throw new ArgumentException("--if-changed requires --all.");
         var configPath = options.GetValueOrDefault("config")
             ?? Path.Combine(ChangedFiles.RepoRoot(Directory.GetCurrentDirectory()), "quality", "merge-rule.yml");
         var config = MergeRuleConfig.Load(configPath);
@@ -436,6 +442,13 @@ static class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
+        var markerHead = !origin.Dirty && !origin.OtherRules
+            && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head)
+            && (options.ContainsKey("all") || widened || !coalesce && session.Main.State != "success") ? origin.Head : null;
+        var markerReadable = true;
+        var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output, out markerReadable);
+        var markerCoversMain = marker is { State: "success" } && marker.Main == generation[..16];
+        string? openDigest = null;
         bool CompletedGeneration()
         {
             try
@@ -452,12 +465,32 @@ static class MergeRuleCommand
                 return false;
             }
         }
-        var sweep = coalesce && (widened || options.ContainsKey("force-sweep") || !CompletedGeneration());
+        if (markerHead is not null && options.ContainsKey("if-changed") && !options.ContainsKey("force-sweep"))
+        {
+            openDigest = ReadHeadsFingerprint(session, output);
+            if (markerCoversMain && marker!.Heads == openDigest && marker.At is { } at
+                && now >= at && now - at < TimeSpan.FromHours(1) && CompletedGeneration())
+            {
+                output.WriteLine($"Nothing has changed since the last full judgement; not judging. API: {session.Cost}.");
+                return 0;
+            }
+        }
+        var sweep = coalesce && (widened || options.ContainsKey("force-sweep") || options.ContainsKey("if-changed") || !CompletedGeneration());
         if (coalesce && options.ContainsKey("all") && !sweep)
         {
             output.WriteLine($"Main evidence generation already drained; duplicate sweep coalesced. API: {session.Cost}.");
             return problems == 0 ? 0 : 1;
         }
+        if (sweep && markerHead is null && !origin.Dirty && !origin.OtherRules
+            && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head))
+        {
+            markerHead = origin.Head;
+            marker = ReadSweepMarker(session, markerHead, output, out markerReadable);
+        }
+        var markerCheckpoint = markerHead is not null && (marker is not null || !markerReadable);
+        var legacyDrain = !coalesce && (options.ContainsKey("pr") || options.ContainsKey("sha"))
+            && session.Main.State != "success" && (!markerCoversMain || !CompletedGeneration());
+        var legacyCheckpoint = markerHead is not null && !coalesce && (legacyDrain || widened);
         bool Checkpoint(string state)
         {
             try
@@ -468,7 +501,8 @@ static class MergeRuleCommand
                         && Login(s.GetProperty("creator")) == config.StatusPoster);
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
-                    && (state == "pending" || current.GetProperty("state").GetString() == state)) return true;
+                    && (state == "pending" || current.GetProperty("state").GetString() == state)
+                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success")) return true;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 return true;
             }
@@ -479,7 +513,7 @@ static class MergeRuleCommand
                 return false;
             }
         }
-        var invalidated = !post || !(options.ContainsKey("all") || sweep) || Checkpoint("pending");
+        var invalidated = !post || !(options.ContainsKey("all") || sweep || legacyCheckpoint || markerCheckpoint && !markerCoversMain) || Checkpoint("pending");
         var probedAt = session.Now();
         bool EvidenceChanged()
         {
@@ -497,10 +531,18 @@ static class MergeRuleCommand
         // worst of their verdicts. A held or unreviewed one then can't ride on another's success.
         // Legacy red-main runs always sweep. Coalesced writers drain each changed generation,
         // red or recovered, before queued duplicates; a matching completed generation stays scoped.
-        widened |= (options.ContainsKey("pr") || options.ContainsKey("sha")) && (coalesce ? sweep : session.Main.State != "success");
+        widened |= (options.ContainsKey("pr") || options.ContainsKey("sha")) && (coalesce ? sweep : legacyDrain);
         if (widened)
             output.WriteLine(session.Main.State == "success" ? "Main evidence needs a full drain after recovery."
                 : $"Main isn't green ({session.Main.State}): judging every open pull request, not only the one asked for.");
+        var completeMarker = marker is not null || options.ContainsKey("if-changed") || widened && !coalesce;
+        if (post && markerHead is not null && (options.ContainsKey("all") || widened || sweep))
+        {
+            if (completeMarker) openDigest ??= ReadHeadsFingerprint(session, output);
+            if ((marker is { State: "success" } || !markerReadable) && !PostSweepMarker(session, markerHead,
+                marker?.Main ?? generation[..16], marker?.Heads ?? openDigest ?? "", "pending", output, options.GetValueOrDefault("target-url")))
+                problems++;
+        }
         List<PullRequestFacts> prs;
         string? listCut = null;
         if (!widened && options.TryGetValue("pr", out var number))
@@ -633,8 +675,11 @@ static class MergeRuleCommand
         {
             dirty = dirty || EvidenceChanged();
             dirty |= sweep && !drained && listCut is null && problems == 0;
-            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep)) Checkpoint("success");
+            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep || markerCheckpoint || legacyCheckpoint)) Checkpoint("success");
             if (dirty) output.WriteLine("Main evidence changed during the drain; judging again before releasing the writer.");
+            if (!dirty && drained && problems == 0 && markerHead is not null && openDigest is not null
+                && completeMarker)
+                PostSweepMarker(session, markerHead, generation[..16], openDigest, "success", output, options.GetValueOrDefault("target-url"));
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
             output.WriteLine(options.TryGetValue("sha", out var s) ? $"No open pull request into {config.Base} has head {s}." : $"No open pull requests into {config.Base}.");
@@ -1702,7 +1747,7 @@ static class MergeRuleCommand
             // are judged on their own terms above.
             var receiptContexts = ReceiptContexts(config);
             checks.AddRange(statuses
-                .Where(s => s.Context != MergeRule.StatusContext && !receiptContexts.Contains(s.Context))
+                .Where(s => s.Context != MergeRule.StatusContext && s.Context != SweepContext && !receiptContexts.Contains(s.Context))
                 .Select(s => new CheckFact(s.Context, s.State switch { "success" => "success", "pending" or "expected" => "pending", _ => "failure" }, s.State)));
         }
 
@@ -1722,6 +1767,7 @@ static class MergeRuleCommand
             codeScanning)
         {
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
+            Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
@@ -1858,7 +1904,7 @@ static class MergeRuleCommand
         return (parts[0], parts[1]);
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)

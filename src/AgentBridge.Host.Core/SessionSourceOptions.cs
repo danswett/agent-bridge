@@ -51,6 +51,9 @@ public sealed class SessionSourceOptions
     // Legacy unbound sources may restore rows; a host-bound source only restores discovery holds.
     public string? StateFile { get; init; }
 
+    // Copilot assistant text receipts, only persisted by a serving host.
+    public string? AssistantMessageJournalFile { get; init; }
+
     // Runs between reading a registration and checking it did not change meanwhile, so a test
     // can change it there. Null outside tests.
     public Action<string>? AfterRegistrationRead { get; init; }

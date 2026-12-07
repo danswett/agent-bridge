@@ -295,7 +295,11 @@ public sealed record FleetListSession(string Machine, string Node, string State,
 public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MachineName,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastSeen, bool Complete,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null)
+{
+    // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => Health?.LaneDelivery?.Attention;
+}
 
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
 // agent.hello lists its own account's sessions. The reply is built field by field from
