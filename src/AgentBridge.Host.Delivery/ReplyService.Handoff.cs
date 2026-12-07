@@ -136,7 +136,9 @@ public sealed partial class ReplyService
 
     // The Claude/Codex form of ResumeHandoff's unrecorded case (#5977): a lane handoff whose whole words were typed and
     // whose Enter went with nothing recorded since may press one more fenced Enter, once, while the box shows exactly them.
-    Func<Task<string?>> AgentResumeHandoff(Session session, string requestId, string words, Func<string?> authority, Func<bool> unrecorded)
+    // `confirm` watches the transcript from the original boundary, as the send's own confirmation did.
+    Func<Task<string?>> AgentResumeHandoff(Session session, string requestId, string words, Func<string?> authority, Func<bool> unrecorded,
+        Func<Task<ReplyResult>> confirm)
     {
         var agent = session.Agent;
         string? owned = words.Length > 0 ? words : null;
@@ -168,12 +170,15 @@ public sealed partial class ReplyService
                     string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
                     owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {requestId}"); }
-                    return reason;
+                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    log($"lane recovered {requestId}");
                 }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
+            // #4791 item 4: the fence held nothing recorded since the boundary up to the Enter, so the agent recording these
+            // words now took that Enter: the send is delivered. Watched after typing is released; unseen leaves it parked.
+            return await confirm() is { Outcome: AnswerOutcome.Delivered, Stage: not ReplyStage.Queued } ? ReplyResult.ResumeDelivered : reason;
         };
     }
 }

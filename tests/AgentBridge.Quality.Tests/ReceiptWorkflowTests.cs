@@ -22,6 +22,9 @@ public sealed class ReceiptWorkflowTests
         var setup = Assert.Single(steps, s => s.Children.TryGetValue("uses", out var action) &&
             action.ToString().StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) &&
             s.Children.TryGetValue("if", out var condition) && condition.ToString().Contains("'post-receipt'", StringComparison.Ordinal));
+        Assert.Contains("contains(fromJSON(env.SUITES), 'full-red-script')", setup["if"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("contains(fromJSON(env.SUITES), 'red-minutes')", setup["if"].ToString(), StringComparison.Ordinal);
+        Assert.Equal("global.json", ((YamlMappingNode)setup["with"])["global-json-file"].ToString());
         Assert.True(steps.IndexOf(setup) < steps.IndexOf(run));
         Assert.DoesNotContain("pwsh", run.ToString(), StringComparison.Ordinal);
         Assert.False(run.Children.ContainsKey("continue-on-error"));

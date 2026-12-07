@@ -176,7 +176,7 @@ Malformed, duplicate, unknown or unbound fields reject the whole record.
 Legacy rows without the object remain readable, with unknown field observation times.
 
 Times identify the host's first snapshot observation of the current value/binding,
-not its publication heartbeat or the source event's time. State also tracks `since`.
+not its publication heartbeat or the source event's time. State also tracks `since` and an open form.
 Unchanged fields retain their own times; clears remove optional values and stamps,
 and a changed process binding resets them. A failed put retains the measurement for
 retry. Source/name/role commits use the existing fixed 75 ms publication window.
@@ -199,10 +199,20 @@ the added field. No rollout or new action authority is claimed.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
+  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
+  A pending question form publishes `awaitingAnswer`, with `since` equal to its `askedAt`,
+  only when this connection's `ready.capabilities` includes `rosterAwaitingAnswer`.
+  Older relays receive `waiting`, never `working` or `idle` for that pending form.
+  Ending retains precedence; ordinary states and approval waits are unchanged.
+  Answering the form restores the underlying session state on the next publication.
+  No question text, fields or answers are included. Display-role discovery accepts the
+  same closed state vocabulary, including exact `awaitingAnswer` filtering.
+  ID/name matching also treats it as live, and optional roster snapshots preserve it.
+  Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
+  older reader hosts can omit unfamiliar states from their ID/name matching.
   Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
@@ -260,6 +270,11 @@ the added field. No rollout or new action authority is claimed.
   noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
   older-than-60-second records and observations are omitted; an observation more than
   60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
+  Optional `laneDelivery` is `{value, since, observedAt}` while the host has stopped lane delivery (messaging audit item 5):
+  `value` is `journal`, `worker` or `pump-exception`, `since` is when it stopped, and the member is absent once delivery
+  resumes. The host sends it only when `ready` also advertises `rosterLaneDeliveryV1`, because older relays refuse an
+  unknown health member; extra members or other values reject the record. `fleet.list` shows it as the machine's
+  `attention`, `lane delivery stopped: <value> since <UTC time>`, under the same 60-second freshness rule.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
