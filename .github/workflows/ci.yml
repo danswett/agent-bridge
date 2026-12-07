@@ -1039,11 +1039,15 @@ jobs:
             runner: windows-latest
             out: out/app
             artifact: agent-bridge-windows
+            timeout: 19
           - runtime: win-arm64
             runner: windows-11-arm
             out: out/app-arm64
             artifact: agent-bridge-windows-arm64
+            timeout: 22
     runs-on: ${{ matrix.runner }}
+    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018).
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
