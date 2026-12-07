@@ -2016,7 +2016,7 @@ public sealed class AgentLiteDeliveryTests
     {
         readonly string folder = Directory.CreateTempSubdirectory("ab-lite-claims-").FullName;
         readonly AgentBridge.Transport.P256KeyPair key = AgentBridge.Transport.P256KeyPair.Generate();
-        public ReplyClaimLedger Open(bool ready = true) { var ledger = new ReplyClaimLedger(folder, key, _ => { }); if (ready) { Assert.True(ledger.Initialize()); } return ledger; }
+        public ReplyClaimLedger Open(bool ready = true, Action<string>? sync = null) { var ledger = new ReplyClaimLedger(folder, key, _ => { }, null, null, sync: sync); if (ready) { Assert.True(ledger.Initialize()); } return ledger; }
         public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
     }
     static readonly LiteDelivery ClaimUnconfirmed = new(false, LiteCodes.DeliveryUnconfirmed) { Outcome = LiteKind.Unconfirmed };
@@ -2053,6 +2053,16 @@ public sealed class AgentLiteDeliveryTests
         var off = new Fixture { Claims = unready.Open(ready: false) }; off.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, LiteCodes.ClaimUnavailable), await Send(off));
         Assert.Single(f.Typed); Assert.Empty(other.Typed); Assert.Empty(off.Typed);
+    }
+    [Fact]
+    public async Task A_delivered_reply_the_ledger_cannot_record_is_unconfirmed_and_never_typed_again()
+    {
+        using var claims = new Claimed();
+        Fixture? f = null;
+        f = new Fixture { Claims = claims.Open(sync: _ => { if (f?.Typed.Count > 0) { throw new IOException("fixture"); } }) }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(ClaimUnconfirmed, await Send(f));
+        Assert.Equal(new LiteDelivery(false, LiteCodes.ClaimUnavailable), await Send(f));
+        Assert.Single(f.Typed);
     }
     // D2b: with the flag on, a reply that only reached Claude's queue is reported queued, not delivered; flag off is unchanged.
     [Theory]

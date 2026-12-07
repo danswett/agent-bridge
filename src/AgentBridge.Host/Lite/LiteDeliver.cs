@@ -281,7 +281,8 @@ public sealed class LiteDeliver(
         // never typed again; only NoKeysSent releases it (the refusal below drops it), so the sender may resend.
         if (claim?.Generation is not null)
         {
-            if (result.Outcome == AnswerOutcome.Delivered) { claim.Settle(!(busyQueue && result.Stage == ReplyStage.Queued)); }
+            // A delivered claim the ledger could not record stays unconfirmed there, so the sender is told unconfirmed too.
+            if (result.Outcome == AnswerOutcome.Delivered) { if (!claim.Settle(!(busyQueue && result.Stage == ReplyStage.Queued))) { return Unconfirmed(); } }
             else if (result.Outcome == AnswerOutcome.Unconfirmed || result.KeyDisposition != ReplyKeyDisposition.NoKeysSent)
             {
                 claim.Settle(false);
@@ -313,7 +314,7 @@ public sealed class LiteDeliver(
 
     static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-    // One acquired reply claim (#5724), settled once: Settle records delivered or unconfirmed; Drop, on a refusal or an exception,
+    // One acquired reply claim (#5724), settled once: Settle records delivered or unconfirmed (false when delivered did not stick); Drop, on a refusal or an exception,
     // releases it unless keys may have gone, which leaves it unconfirmed.
     internal sealed class ClaimHold
     {
@@ -321,7 +322,7 @@ public sealed class LiteDeliver(
         public Guid? Generation { get; private set; }
         public bool KeysOut { get; set; }
         public void Hold(ReplyClaimLedger claims, string id, string requestId, Guid generation) => (ledger, session, request, Generation) = (claims, id, requestId, generation);
-        public void Settle(bool delivered) { if (Take() is { } g) { ledger!.Complete(session, request, g, delivered); } }
+        public bool Settle(bool delivered) => Take() is not { } g || ledger!.Complete(session, request, g, delivered).State == ReplyClaimState.Delivered || !delivered;
         public void Drop() { if (Take() is { } g) { _ = KeysOut ? ledger!.Complete(session, request, g, false) : ledger!.Release(session, request, g, noKeysSent: true); } }
         Guid? Take() { if (settled || Generation is null) { return null; } settled = true; return Generation; }
     }

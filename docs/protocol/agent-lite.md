@@ -323,8 +323,11 @@ delivery gate, so the claim outlives the 150 s replay memory and a restart. A cl
 an id that was `delivered` answers `delivered` and types nothing; one still in flight or ended uncertain answers
 `unconfirmed` (code `deliveryUnconfirmed`) and types nothing. The same id with other text is refused `requestReused`; an
 unready ledger refuses `claimUnavailable`, both before any gate. A refusal that sent no keys (`NoKeysSent`) releases the
-claim so a corrected resend can deliver; a refusal or failure that may have sent keys settles the claim `unconfirmed`
-and is acknowledged `unconfirmed`, never `refused`. Lane deliveries and Home Assistant do not claim yet (cut 4).
+claim so a corrected resend can deliver; a refusal that may have sent keys settles the claim `unconfirmed` and is
+acknowledged `unconfirmed`, never `refused`. A delivered reply the ledger cannot record is acknowledged `unconfirmed`. A
+delivery that throws after keys may have gone also settles the claim `unconfirmed`, but keeps the receiver's existing
+`deliveryFailed` acknowledgement. Within the 150 s replay memory a same-id resend is still refused `replay` before the
+ledger, as above; the ledger answers resends after it. Lane deliveries and Home Assistant do not claim yet (cut 4).
 
 ### Durable lane terminal prerequisite
 
