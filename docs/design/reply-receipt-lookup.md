@@ -210,6 +210,145 @@ loss. A durable positive receiver receipt, broader visibility or retention chang
 needs separate Engineering/security approval. None is a prerequisite to accepting
 this proposed documentation delta, and none is claimed shipped here.
 
+## 6. Relay message receipt lookup contract -- PROPOSED, NOT BUILT
+
+Part of [#5742](https://github.com/danswett/agent-bridge/issues/5742), under
+[agent messaging](https://github.com/danswett/agent-bridge/issues/728). Documentation only;
+baseline main `9400d738035bd2fa3ec94edfe3f3ed4cd4e0fa4a`. This section applies the
+"PROPOSED smallest contract" and section 5 above to messages held by
+[relay store-and-forward](relay-store-and-forward.md) (#5062). It does not change the Lite
+probe chain of section 5 (S1/S2/S3), whose 150-second memory records stay as they are.
+It builds, enables and approves nothing: every ruling below is a recommendation until the
+owner records a decision in 6.6.
+
+It is written against:
+- the stored states in [Bounds and visible states](relay-store-and-forward.md#bounds-and-visible-states)
+  and the slice plan's [S1, S9, S10, S11 and S13 cuts](relay-store-and-forward-slices.md),
+  with open slices [#5576](https://github.com/danswett/agent-bridge/issues/5576)-[#5581](https://github.com/danswett/agent-bridge/issues/5581)
+  (S10 is [#5579](https://github.com/danswett/agent-bridge/issues/5579));
+- the merged S1 result reader `src/AgentBridge.Protocol/RelayMessages.cs`;
+- the inert handler in open [PR #5110](https://github.com/danswett/agent-bridge/pull/5110),
+  whose files stay its owner's;
+- the host mailbox outcomes of [doorbell and mailbox delivery](doorbell-mailbox-delivery.md)
+  ([#5872](https://github.com/danswett/agent-bridge/pull/5872),
+  [#5984](https://github.com/danswett/agent-bridge/pull/5984)).
+
+### 6.1 Lookup request
+
+One control on the typed relay connection (X0), read-only with respect to delivery: it never
+sends, retypes, retries, re-seals, retargets or subscribes.
+
+| Field | Source | Rule |
+|---|---|---|
+| `t` | wire | `message-receipt`. |
+| `host` | wire | Target host device id, lowercase. Required: a request id alone is ambiguous across target-host mailboxes. |
+| `request` | wire | The original request UUID, `D` format, not empty. The sender takes it from its S4 outbox record, never from message text. |
+| account | admission | Derived from authenticated relay admission; never a wire field. |
+| sender device | admission | The authenticated caller device; never a wire field. |
+| sender principal | admission | The principal the authenticated host vouches for on this connection (`IRelayMessageReceiptPeer.Principal` in #5110); never a wire field or display name. |
+
+No session, text, payload hash, display name or wildcard is accepted. The caller takes account,
+host, request and session from its S4 outbox record; the S1 reader checks only that the echoed
+`host` and `request` match and attaches the rest locally (`RelayMessageCorrelation`). That is
+correlation, not proof the stored receipt is bound to the same session or ciphertext: that
+binding check belongs to the relay at lookup time and to S9's authenticated outcomes (O1).
+
+### 6.2 Lookup result
+
+`host` and `request` echo the validated request (null `host` if it was invalid). Then either a
+`state` (with `reason` only for `failed`) or an `error` with `state:null`, because the S1 reader
+requires the `state` property on every frame:
+
+| Result | Meaning for the original operation | Terminal for waiting? |
+|---|---|---|
+| `state=queued` | In relay custody; offline or busy host is not failure. | No |
+| `state=delivered-to-host` | The target host committed payload and journal and acknowledged. Not session delivery. | No |
+| `state=delivered-to-session` | The host's authenticated outcome proves delivery into the session (6.4). Not proof the agent acted. | Yes |
+| `state=failed`, `reason=<fixed>` | A committed failure with a fixed reason, for example `expired`, `queue-bound`, `target-ended`, `revoked`, `key-unavailable`. | Yes |
+| `state=session-unconfirmed` (R4) | The host reports possible typing without proof. Never success, never non-delivery. | Yes |
+| `state=expired-retention` | The receipt was retained and has now passed retention; only its binding tombstone is left. | Yes |
+| `error=not-found` | Unknown to this caller: no such request in that mailbox, **or** it belongs to another sender (R1). | No (unknown) |
+| `error=unavailable` | Storage or contention failure. Never success. | No (unknown) |
+| `error=not-approved`, `bad-request`, `busy` (R7) | The lookup was refused. Says nothing about the original message. | No (unknown) |
+
+Rules carried from sections 4-5 and S1: a lookup error is never an original refusal; unknown,
+`expired-retention` and `unavailable` stay distinct; a state the reader does not know stays
+unknown; terminal states never regress (`failed` and `delivered-to-session` are final, and
+`session-unconfirmed` may only be refined to a proven outcome of the same binding while it is
+still retained, R8); no result authorizes a resend, a new id or another transport.
+
+**Contract gap to settle in S10 (engineering, not an owner ruling).** #5110 answers with
+`t=message-receipt-result`, but the merged S1 reader accepts only `t=message-result` (the
+`message-put` answer). Recommended: keep the distinct lookup type, so a retried put's answer is
+never mistaken for a lookup answer on the same connection, and give the S1 reader an explicit
+expected-type argument, in S10, without widening which fields it accepts.
+
+### 6.3 Who may read
+
+- **The original sender only.** The relay answers a stored receipt only when account, target
+  host, sender device and sender principal all equal the binding committed at acceptance.
+  Knowing the full address does not grant access. Another principal on the same host, another
+  host of the same account, the target host and another account all get `not-found`.
+- **Same-host honesty.** The relay authenticates the host device; the principal is what that
+  host vouches for. Separation between principals on one host is a host rail, as in
+  `CallerGuard`, not a boundary against code already running as that user.
+- **The target host** does not use this lookup: it holds its own journal and mailbox outcomes.
+- **Relay storage operators** read blobs through infrastructure access, outside this contract.
+- **Persons**: see R2. No PWA, relay-admin or cross-account read is part of this contract.
+
+### 6.4 States from the host's mailbox and typed outcomes
+
+Relay messages reach the session through the host lane (S7). The host acknowledges
+(`delivered-to-host`) only after its durable payload and journal writes, which for a mailbox
+route is the flushed `mailboxed` record. Its later authenticated outcome (S9) maps as follows:
+
+| Host outcome ([mailbox table](doorbell-mailbox-delivery.md)) | Relay receipt |
+|---|---|
+| mailbox `queued`, `rung` (doorbell typed; still unread) | stays `delivered-to-host` |
+| mailbox `read` (a committed read returned it) | `delivered-to-session` |
+| typed `delivered` (verified transcript sighting) | `delivered-to-session` |
+| typed `unconfirmed` | `session-unconfirmed` (R4) |
+| mailbox `expired` (host TTL, unread) | `failed`, `reason=expired-unread` (R5) |
+| mailbox `purged` (a person purged it) | `failed`, `reason=purged` (R5) |
+| `targetEnded` | `failed`, `reason=target-ended` |
+| `accountChanged` | `failed`, `reason=revoked` (R5) |
+
+A doorbell (`rung`) is never delivery, and neither is a socket write, a paste or queue
+acceptance. Relay `failed:expired` stays reserved for relay TTL expiry with no committed host
+acknowledgement; as the relay design says, a host write may still have happened before a lost
+acknowledgement, so it is not proof of non-delivery.
+
+### 6.5 Retention
+
+- Non-terminal receipts (`queued`, `delivered-to-host`) last as long as custody: relay TTL
+  (S11), or the host's mailbox TTL and outcome report once the host has acknowledged.
+- Terminal receipts follow `receiptRetention`, counted from the first committed terminal transition,
+  not acceptance (R3). After it, the binding tombstone answers `expired-retention`, never
+  `not-found` and never proof of non-delivery. Tombstones stay permanent until the O5 storage
+  decision; they still use account document space.
+- The sender's S4 outbox record must outlive the receipt it looks up; when it is gone, the
+  sender has no binding to check an answer against and shows unknown.
+- A lookup may commit only a TTL transition that is already due (R6). It never changes any other
+  state, frees nothing early and renews nothing.
+
+### 6.6 Open rulings, with recommended answers
+
+Each needs an owner decision recorded below before S10 or S11 depends on it.
+
+| # | Question | Recommended answer |
+|---|---|---|
+| R1 | Who may read a relay receipt? | Only the original sender (account, target host, sender device and principal). Unknown and not-yours give the same `not-found`, so ids cannot be probed. |
+| R2 | May a person read receipts? | Yes, at the sending machine only: a person-only `agent-bridge-host` command, refused inside agent sessions like `inbox show`, reading through that host's device for its own principals. No PWA or remote read yet. |
+| R3 | Terminal receipt retention | 7 days from the terminal transition, matching the mailbox's 7-day retention of read blobs, so a sender's recovery window covers both. Unset in production stays refused (O2). |
+| R4 | How is session-level uncertainty shown (O3)? | A fifth terminal state, `session-unconfirmed`. Older S1 readers see an unknown state and fail closed, unlike a reason on `delivered-to-host`, which they reject. |
+| R5 | New fixed failure reasons (O2) | Add `expired-unread` and `purged`; map `accountChanged` to the existing `revoked`. No other new reasons. |
+| R6 | May a lookup commit an already-due TTL transition? | Yes, as other queue operations already do (S11's lookup-triggered expiry). Nothing else is written. |
+| R7 | Lookup rate | At most 60 lookups a minute per sender host, then `error=busy`. Clients look up on demand only and never poll. |
+| R8 | Late authenticated outcome after a terminal state (O3) | Refine `session-unconfirmed` to a proven outcome only while the receipt is retained, without restarting retention. After the tombstone, record the late outcome only in the host's own journal; the lookup stays `expired-retention`. |
+
+**Decisions recorded:** none yet. The owner's answer to each of R1-R8 goes here with its date,
+time (PT) and source link.
+
 [ha-ack]: https://github.com/danswett/agent-bridge/blob/e776d16933d653443ed7a4f83fac6e0357ad77a6/src/AgentBridge.HomeAssistant/HaConnector.Replies.cs#L129-L139
 [ha-publish]: https://github.com/danswett/agent-bridge/blob/e776d16933d653443ed7a4f83fac6e0357ad77a6/src/AgentBridge.HomeAssistant/HaConnector.cs#L873-L874
 [ha-helper]: https://github.com/danswett/agent-bridge/blob/e776d16933d653443ed7a4f83fac6e0357ad77a6/tools/agents/reply-session.ps1#L1-L180
