@@ -69,6 +69,8 @@ internal sealed class RelayMessageLane(IRelayPullSource source, IRelayLaneHandof
         try { status = handoff.Offer(message); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
+            // The last message's handoff has no next iteration to notice a token it canceled.
+            Canceled(cancellation);
             log($"relay message {id}: lane handoff failed ({e.GetType().Name}); left queued at the relay");
             return false;
         }

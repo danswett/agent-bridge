@@ -146,15 +146,20 @@ public sealed class RelayMessageLaneTests
         using var stopAck = new CancellationTokenSource();
         relay.CancelOnFailure = stopAck;
         var failedAck = await Assert.ThrowsAsync<OperationCanceledException>(() => lane.TickAsync(stopAck.Token));
+        relay.AckFailure = null;
+        relay.CancelOnFailure = null;
+        // The only message's handoff cancels and throws: no later iteration would notice the token.
+        using var stopHandoff = new CancellationTokenSource();
+        relay.Answer = _ => { stopHandoff.Cancel(); throw new InvalidOperationException(Secret); };
+        var failedHandoff = await Assert.ThrowsAsync<OperationCanceledException>(() => lane.TickAsync(stopHandoff.Token));
 
-        Assert.All(new[] { failedPull, failedAck }, e =>
+        Assert.All(new[] { failedPull, failedAck, failedHandoff }, e =>
         {
             Assert.Null(e.InnerException);
             Assert.DoesNotContain(Secret, e.ToString(), StringComparison.Ordinal);
         });
         Assert.Same(message, Assert.Single(relay.Queued));
-        relay.AckFailure = null;
-        relay.CancelOnFailure = null;
+        relay.Answer = _ => new(DeliveryOfferState.Queued);
         Assert.Equal(new RelayLaneTick(true, 1, 1, 0), await lane.TickAsync(CancellationToken.None));
     }
 
