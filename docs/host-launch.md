@@ -82,6 +82,15 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
+value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
+starts. The host types replies and lane messages into that box, and a screen read returns a
+suggestion as words, with no faint mark to tell it from a draft, so a suggestion held delivery
+as `composerNotEmpty`
+([Claude Code docs](https://code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off)).
+The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
+did not start keeps the person's own setting.
+
 ## Terminal process isolation
 
 For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
