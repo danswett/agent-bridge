@@ -44,6 +44,23 @@ public class BootstrapArtifactPinTests
     public void Malformed_or_ambiguous_documents_refuse_with_a_named_cause(string json) =>
         Assert.Equal("pin-malformed", Assert.Throws<BootstrapRefusal>(() => BootstrapArtifactPin.Parse(json)).Cause);
 
+    [Theory]
+    [InlineData("name")]
+    [InlineData("commit")]
+    [InlineData("sha256")]
+    public void Escapes_that_are_not_text_refuse_as_malformed_pins(string field)
+    {
+        // JsonDocument.Parse accepts half a surrogate pair; only reading the text throws.
+        var json = Pin(new string('a', 40), new string('b', 64));
+        json = field switch
+        {
+            "name" => json.Replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"\\uD800\":1", StringComparison.Ordinal),
+            "commit" => json.Replace(new string('a', 40), "\\uD800", StringComparison.Ordinal),
+            _ => json.Replace(new string('b', 64), "\\uD800", StringComparison.Ordinal)
+        };
+        Assert.Equal("pin-malformed", Assert.Throws<BootstrapRefusal>(() => BootstrapArtifactPin.Parse(json)).Cause);
+    }
+
     [Fact]
     public void Missing_files_and_missing_values_fail_closed()
     {

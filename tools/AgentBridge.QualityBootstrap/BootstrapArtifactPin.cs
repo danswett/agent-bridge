@@ -37,5 +37,7 @@ public sealed record BootstrapArtifactPin(string Commit, string Sha256)
             return new(commit.GetString()!, hash.GetString()!);
         }
         catch (JsonException) { throw new BootstrapRefusal("pin-malformed"); }
+        // Parse lets half a surrogate pair (\uD800 alone) through; reading that name or value throws.
+        catch (InvalidOperationException) { throw new BootstrapRefusal("pin-malformed"); }
     }
 }
