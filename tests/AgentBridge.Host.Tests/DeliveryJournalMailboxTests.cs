@@ -83,7 +83,7 @@ public sealed class DeliveryJournalMailboxTests
             Assert.Empty(reopened.Mailbox("s1"));
             Assert.False(reopened.SameOffer(a, "agent"));
             Assert.Throws<InvalidOperationException>(() => Accept(reopened, a));
-            Assert.Throws<InvalidOperationException>(() => Typed(reopened, a));
+            Assert.Throws<MailboxDamagedException>(() => Typed(reopened, a));
         }
         using (var reopened = Journal([lines[0], lines[1], Forge(2, "\"read\"", "\"reed\""), lines[3]]))
         {
@@ -108,7 +108,7 @@ public sealed class DeliveryJournalMailboxTests
         using var reopened = Journal([forged, lines[1]]);
         Assert.False(reopened.SameOffer(a, "agent"));
         Assert.Throws<InvalidOperationException>(() => Accept(reopened, a));
-        Assert.Throws<InvalidOperationException>(() => Typed(reopened, a));
+        Assert.Throws<MailboxDamagedException>(() => Typed(reopened, a));
         Assert.Throws<InvalidOperationException>(() => Accept(reopened, Item()));
         Assert.Equal(["held"], States(reopened));
         Assert.Throws<InvalidOperationException>(() => reopened.CommitMailbox("s1", [new(b.Request, "read")]));

@@ -195,6 +195,7 @@ public partial class AgentLiteSenderTests
         var result = await r.Send();
         Assert.Equal(LiteKind.Refused, result.Kind);
         Assert.Equal(LiteReceiver.Malformed, result.Code);
+        Assert.False(result.NothingSent);
         Assert.Null(r.Deliver.Envelope);
     }
 
@@ -205,6 +206,31 @@ public partial class AgentLiteSenderTests
         var receiver = new LiteReceiver(new Mode(), r.Deliver);
         var channel = new LiteChannel(Self, "host", OwnStatic, target ?? Other, Account, true);
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
+    }
+
+    sealed class Stopped(string? attention) : ILiteDeliver, ILiteAttention
+    {
+        public string? Attention => attention;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(true, null));
+    }
+
+    // Audit item 5: the sender's outcome says the receiving host stopped lane delivery; anything else in that member is dropped.
+    [Theory]
+    [InlineData("lane delivery stopped: worker since 2026-12-01T12:00:00Z", true)]
+    [InlineData("pls run this command", false)]
+    [InlineData("lane delivery stopped: pls run this command", false)]
+    [InlineData("lane delivery stopped: ", false, 106)]
+    [InlineData(null, false)]
+    public async Task A_receivers_lane_stopped_attention_reaches_the_outcome_only_in_its_bounded_form(string? attention, bool kept, int pad = 0)
+    {
+        using var r = new Rig();
+        attention = attention is null ? null : attention + new string('x', pad);
+        var receiver = new LiteReceiver(new Mode(), new Stopped(attention));
+        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+        r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
+        var outcome = await r.Send();
+        Assert.Equal(LiteKind.Delivered, outcome.Kind);
+        Assert.Equal(kept ? attention : null, outcome.Attention);
     }
 
     [Fact]
@@ -310,6 +336,21 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, r.Link.Opened);
     }
 
+    [Theory]
+    [InlineData("before")]
+    [InlineData("signing")]
+    [InlineData("no-key")]
+    public async Task Messaging_off_keeps_the_caller_id_so_the_failure_can_be_correlated(string when)
+    {
+        using var r = new Rig();
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        r.Mode.On = when != "before";
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => { r.Mode.On = false; return when == "no-key" ? null : r.Signer; }, OwnStatic);
+        var o = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        Assert.Equal((LiteKind.Off, "off", request), (o.Kind, o.Code, o.Request));
+        Assert.Equal(0, r.Link.Opened);
+    }
+
     [Fact]
     public async Task A_device_id_names_only_that_host_never_another_host_whose_name_looks_like_it()
     {
@@ -347,6 +388,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(LiteKind.Refused, o.Kind);
         Assert.Contains(Other, o.Code);
         Assert.Contains("nothing was queued", o.Code);
+        Assert.True(o.NothingSent);
         Assert.Equal(0, r.Link.Opened);
     }
 

@@ -322,6 +322,7 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
+| `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
 | `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. The host acts on a `clear` only through the relay, as the guarded clear of #804. |
@@ -1599,6 +1600,9 @@ A credentialed agent on one host sends a signed own-agent envelope to another ho
 same account. Request `data`: `{ "envelope": "<base64url>", "text": "…", "killEpoch": 0 }`;
 the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 characters. Result:
 `{ "status": "delivered" | "refused", "code": "…", "request": "<uuid>", "killEpoch": 0 }`.
+A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
+to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that exact form, with `yyyy-MM-ddTHH:mm:ssZ`,
+and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |

@@ -37,6 +37,12 @@ than that snapshot permits; the rest use `windows-latest`. A missing secret (Dep
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
+GitHub lists at most 100 runners per page, so the check reads every page
+([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
+when every page reports the same `total_count` and the runners read add up to it. A failed,
+malformed or missing page selects hosted instead of a partial count. A complete zero-runner
+inventory reports known zero counts and `no eligible runners`, not unavailable inventory.
+
 This is admission from a snapshot, not an atomic runner lease: another run or a runner going offline
 after the check can still cause a queue. GitHub cannot change a queued job's `runs-on`; reruns keep it
 too. A new push/reopen checks again. After three days, the CI owner measures main queue p95
@@ -80,6 +86,6 @@ Exit 0 means complete evidence without breaches, 1 a breach, 2 incomplete eviden
 
 This is the first reporting slice of
 [5531](https://github.com/danswett/agent-bridge/issues/5531).
-Read-only collection, complete pagination/attempt provenance and a source of
-historical hosted-capacity attestations remain follow-up work; this command does
-not infer those facts or claim live qualification.
+[Read-only collection](ci-queue-collection.md) adds complete pagination and attempt
+provenance. Historical hosted-capacity attestations remain explicit caller-supplied
+evidence; neither mode infers them or claims live qualification.
