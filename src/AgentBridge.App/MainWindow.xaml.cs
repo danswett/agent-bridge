@@ -235,6 +235,7 @@ public sealed partial class MainWindow : Window
     }
 
     internal bool FeedbackOpen => feedbackDialogOpen;
+    internal Func<FeedbackDialog>? CreateFeedbackDialog { get; set; }
 
     internal async Task ShowFeedbackAsync()
     {
@@ -243,15 +244,8 @@ public sealed partial class MainWindow : Window
         feedbackDialogOpen = true;
         try
         {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = root,
-                Title = "Send feedback",
-                Content = "Feedback isn't available in the Windows app yet.",
-                CloseButtonText = "Close",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            AutomationProperties.SetAutomationId(dialog, "FeedbackUnavailable");
+            var dialog = CreateFeedbackDialog?.Invoke() ?? new FeedbackDialog();
+            dialog.XamlRoot = root;
             await dialog.ShowAsync();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException)

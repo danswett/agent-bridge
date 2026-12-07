@@ -214,6 +214,9 @@ try {
     $r = Run-Case 'plain'
     $retry = $r.Calls[1]
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $retry[[array]::IndexOf($retry, '--filter') + 1] -ceq 'FullyQualifiedName=Example.Tests.Plain') 'a plain failed case still retries once by its fully qualified method'
+    $script:cases[0] = @{ Id = 'one'; Class = 'TypedDeliveryContractTests'; Method = 'Contract'; Name = 'TypedDeliveryContractTests.Contract' }
+    $r = Run-Case 'contract'
+    Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'TypedDeliveryContractTests.Contract is a never-retried contract test; the job stays red.') 'a failed typed-delivery contract test is never retried'
     $script:cases[0] = $theoryCase
     $r = Run-Case 'solution' 'all.slnx'
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) 'whole-solution and selected-solution targets both retry'
