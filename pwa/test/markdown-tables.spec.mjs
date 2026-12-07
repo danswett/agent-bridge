@@ -31,6 +31,12 @@ for (const width of [390, 1440]) {
         await page.keyboard.press('Tab');
         const region = regions.nth(i);
         await expect(region).toBeFocused();
+        expect(await region.evaluate((e) => {
+          e.setAttribute('data-focus-quiet', '');
+          const outline = getComputedStyle(e).outlineStyle;
+          e.removeAttribute('data-focus-quiet');
+          return outline;
+        })).toBe('none');
         const bounds = await region.evaluate((e) => ({
           viewport: e.clientWidth, extent: e.scrollWidth, overflow: getComputedStyle(e).overflowX,
           page: document.documentElement.scrollWidth, window: innerWidth,
