@@ -221,6 +221,7 @@ relative slot/version in `root\active-slot.json` is the activation commit point 
 both stable app and host launchers. C prepares complete validated slots **without
 activation**. Never rewrite a running slot or equate directory appearance with activation.
 
+Slot preparation counts ZIP32/ZIP64 directory headers before materializing entries (10,000 maximum), caps nuspec/deps metadata at 4 MiB, rejects Velopack link markers and requires distinct case-insensitive matches for every existing payload file.
 D must first prove atomic pointer publication on Windows (candidate: `ReplaceFileW`
 for an existing pointer; initial publication and crash durability need separate proof),
 read-once slot pinning, and legacy migration/recovery. Keep legacy `root\current`

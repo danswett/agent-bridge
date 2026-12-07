@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using AgentBridge.App.Core;
@@ -175,20 +175,43 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.False(Directory.Exists(Root));
     }
 
-    [Fact]
-    public void The_entry_limit_is_enforced_even_when_the_directory_count_is_forged()
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void Archive_preflight_accepts_bounded_zip32_and_zip64_but_counts_actual_headers(int oversized, bool zip64)
     {
-        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Create))
+        MakePackage();
+        if (oversized == 1)
         {
+            using var zip = ZipFile.Open(Package, ZipArchiveMode.Update);
             for (var i = 0; i < 10001; i++) { zip.CreateEntry($"padding/{i}"); }
         }
-        using (var file = File.OpenWrite(Package))
+        using (var file = File.Open(Package, FileMode.Open, FileAccess.ReadWrite))
         {
-            file.Position = file.Length - 14;
-            file.Write([1, 0, 1, 0]);
+            file.Position = file.Length - 22;
+            var end = new byte[22]; file.ReadExactly(end); file.Position -= 22;
+            var count = oversized switch { 1 or 3 => (ushort)1, 2 => (ushort)10001, _ => BinaryPrimitives.ReadUInt16LittleEndian(end.AsSpan(10)) };
+            if (zip64)
+            {
+                var at = file.Position;
+                using var writer = new BinaryWriter(file, System.Text.Encoding.UTF8, leaveOpen: true);
+                writer.Write(0x06064b50u); writer.Write(44L); writer.Write(0x002D002Du); writer.Write(0L);
+                writer.Write((long)count); writer.Write((long)count);
+                writer.Write((long)BinaryPrimitives.ReadUInt32LittleEndian(end.AsSpan(12)));
+                writer.Write((long)BinaryPrimitives.ReadUInt32LittleEndian(end.AsSpan(16)));
+                writer.Write(0x07064b50u); writer.Write(0u); writer.Write(at); writer.Write(1u);
+            }
+            BinaryPrimitives.WriteUInt16LittleEndian(end.AsSpan(8), zip64 ? ushort.MaxValue : count);
+            BinaryPrimitives.WriteUInt16LittleEndian(end.AsSpan(10), zip64 ? ushort.MaxValue : count);
+            if (oversized == 3) { file.Position -= 4; file.Write("PK\u0001\u0002"u8); BinaryPrimitives.WriteUInt32LittleEndian(end.AsSpan(16), (uint)(file.Position - 4)); }
+            file.Write(end);
         }
-        Assert.Contains("entry limit", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
-        Assert.False(Directory.Exists(Root));
+        if (oversized > 0) { var error = Assert.Throws<InvalidDataException>(() => Prepare()); if (oversized != 3) { Assert.Contains("entry limit", error.Message); } Assert.False(Directory.Exists(Root)); }
+        else { Prepare(); Assert.True(Directory.Exists(Slot)); }
     }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);

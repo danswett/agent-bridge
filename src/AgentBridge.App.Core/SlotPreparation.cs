@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -32,6 +33,7 @@ public static class SlotPreparation
         NoLinks(Path.GetFullPath(package));
         using var held = DownloadMark.Hold(package, digest)
             ?? throw new PackageMismatchException("Slot preparation refused: package bytes do not match the release digest.");
+        BoundArchive(held);
         using var zip = new ZipArchive(held, ZipArchiveMode.Read);
         var (files, manifestIdentity, runtime, bundledHostw) = Payload(zip, version, releaseIdentity);
         Prepared Winner()
@@ -70,10 +72,54 @@ public static class SlotPreparation
         }
     }
 
+    static void BoundArchive(Stream archive)
+    {
+        var tail = new byte[(int)Math.Min(archive.Length, 65557)];
+        archive.Position = archive.Length - tail.Length;
+        archive.ReadExactly(tail);
+        var end = tail.AsSpan().LastIndexOf("PK\u0005\u0006"u8);
+        if (end < 0 || tail.Length - end < 22) { throw new InvalidDataException("Missing slot archive directory."); }
+        long directory = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(end + 16));
+        long entries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(end + 10));
+        using var reader = new BinaryReader(archive, System.Text.Encoding.UTF8, leaveOpen: true);
+        if (directory == uint.MaxValue || entries == ushort.MaxValue
+            || BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(end + 4)) == ushort.MaxValue)
+        {
+            var locator = archive.Length - tail.Length + end - 20;
+            if (locator < 0) { throw new InvalidDataException("Missing ZIP64 directory locator."); }
+            archive.Position = locator;
+            if (reader.ReadUInt32() != 0x07064b50) { throw new InvalidDataException("Invalid ZIP64 directory locator."); }
+            archive.Position += 4;
+            var zip64 = reader.ReadInt64();
+            if (zip64 < 0 || zip64 > archive.Length - 56) { throw new InvalidDataException("Invalid ZIP64 directory offset."); }
+            archive.Position = zip64;
+            if (reader.ReadUInt32() != 0x06064b50) { throw new InvalidDataException("Invalid ZIP64 directory."); }
+            archive.Position = zip64 + 32;
+            entries = reader.ReadInt64();
+            archive.Position += 8;
+            directory = reader.ReadInt64();
+        }
+        if (entries < 0 || entries > 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
+        if (directory < 0 || directory > archive.Length - 4) { throw new InvalidDataException("Invalid slot archive directory offset."); }
+        archive.Position = directory;
+        // Count fixed-size headers before ZipArchive materializes any entry names or extra fields.
+        for (var count = 0; archive.Position <= archive.Length - 46 && reader.ReadUInt32() == 0x02014b50; count++)
+        {
+            if (count >= 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
+            archive.Position += 24;
+            var skip = reader.ReadUInt16() + reader.ReadUInt16() + reader.ReadUInt16() + 12;
+            if (archive.Position > archive.Length - skip) { throw new InvalidDataException("Truncated slot archive directory."); }
+            archive.Position += skip;
+        }
+        archive.Position = 0;
+    }
+
+    static PayloadStream Metadata(ZipArchiveEntry entry) => entry.Length <= 4 * 1024 * 1024 ? new(entry)
+        : throw new InvalidDataException("Slot metadata exceeds the size limit.");
+
     static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
     {
         const string prefix = "lib/app/";
-        if (zip.Entries.Count > 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
         long expanded = 0;
         var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -84,6 +130,7 @@ public static class SlotPreparation
             expanded += entry.Length;
             var path = entry.FullName.TrimEnd('/');
             if (!SlotPayloadRules.SafeRelative(path) || !names.Add(path)
+                || path.EndsWith(".__symlink", StringComparison.OrdinalIgnoreCase)
                 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0
                 || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
             { throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}"); }
@@ -95,7 +142,7 @@ public static class SlotPreparation
         foreach (var required in Required.Where(n => !bundledHostw || !hostwSidecars.Contains(n))) { Require(files, required); }
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1) { throw new InvalidDataException("Slot package requires its release manifest."); }
-        using var manifest = new PayloadStream(manifests[0]);
+        using var manifest = Metadata(manifests[0]);
         var metadata = XDocument.Load(manifest).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
         if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
             || metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "version")?.Value is not { } actualVersion
@@ -105,7 +152,7 @@ public static class SlotPreparation
         foreach (var executable in new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" })
         {
             if (executable == "agent-bridge-hostw" && bundledHostw) { continue; } // Its embedded closure is mandatory after extraction.
-            using var stream = new PayloadStream(files[executable + ".deps.json"]);
+            using var stream = Metadata(files[executable + ".deps.json"]);
             using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
             var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString()!;
             if ((!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
@@ -126,7 +173,7 @@ public static class SlotPreparation
     static void Validate(string directory, Dictionary<string, ZipArchiveEntry> expected, string runtime, bool bundledHostw)
     {
         var pending = new Stack<string>([directory]);
-        var count = 0;
+        var matched = new HashSet<string>(expected.Comparer);
         while (pending.TryPop(out var folder))
         {
             NoLinks(folder);
@@ -140,7 +187,7 @@ public static class SlotPreparation
                     { throw new InvalidDataException($"Existing slot has an unexpected directory: {name}"); }
                     pending.Push(path); continue;
                 }
-                if (!expected.TryGetValue(name, out var entry))
+                if (!matched.Add(name) || !expected.TryGetValue(name, out var entry))
                 { throw new InvalidDataException($"Existing slot has an unexpected file: {name}"); }
                 using var actual = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                 using var source = new PayloadStream(entry);
@@ -148,10 +195,9 @@ public static class SlotPreparation
                 if (actual.Length != entry.Length || !digest.Matches(actual))
                 { throw new InvalidDataException($"Slot payload differs from the verified package: {name}"); }
                 if (bundledHostw && string.Equals(name, "agent-bridge-hostw.exe", StringComparison.OrdinalIgnoreCase)) { HostwBundle.Verify(actual, digest, runtime); }
-                count++;
             }
         }
-        if (count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
+        if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
     }
 
     sealed class PayloadStream(ZipArchiveEntry entry) : Stream
