@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -211,6 +212,106 @@ public class RelayMessageIngressTests
         World.Remove("remove" + revoked, "G", revoked, "T");
         await app.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [World.Entry("remove" + revoked).Canonical()]);
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
+    }
+
+    sealed class Evidence : IRelayMessageAdmissionLog
+    {
+        public readonly List<RelayMessageAdmissionRecord> Records = [];
+        public void Record(RelayMessageAdmissionRecord record) { lock (Records) { Records.Add(record); } }
+    }
+
+    static RelayMessageIngress Ingress(WebApplication app, Store store, Evidence evidence) =>
+        new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
+            NullLogger<RelayMessageQueue>.Instance, evidence);
+
+    // Each put must leave exactly one record, whatever the outcome.
+    static async Task<(JsonElement Reply, RelayMessageAdmissionRecord Record)> Admit(RelayMessageIngress ingress,
+        Evidence evidence, JsonElement put, bool hostSocket = true)
+    {
+        var before = evidence.Records.Count;
+        var reply = JsonSerializer.SerializeToElement(
+            await ingress.HandleAsync("7", World.Id("H"), hostSocket, put, CancellationToken.None));
+        var record = Assert.Single(evidence.Records.Skip(before));
+        Assert.Equal(("7", World.Id("H")), (record.Account, record.SenderDevice));
+        return (reply, record);
+    }
+
+    static void Reason(RelayMessageAdmissionRecord record, RelayMessageAdmissionReason reason, string key, bool admitted)
+    { Assert.Equal(reason, record.Reason); Assert.Equal(key, record.Key); Assert.Equal(admitted, record.Admitted); }
+
+    [Fact]
+    public async Task Every_admitted_or_refused_put_records_one_reason_key_and_no_message_text()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var request = Guid.NewGuid(); var put = Put(request, "private-session-name");
+
+        var (reply, record) = await Admit(ingress, evidence, put);
+        Assert.Equal("queued", reply.GetProperty("state").GetString());
+        Reason(record, RelayMessageAdmissionReason.Queued, "queued", admitted: true);
+        Assert.Equal((World.Id("T"), request), (record.TargetHost, record.Request));
+        var text = JsonSerializer.Serialize(record);
+        Assert.DoesNotContain("private-session-name", text);
+        Assert.DoesNotContain("agent:sender", text);
+        Assert.DoesNotContain(put.GetProperty("capsule").GetString()!, text);
+
+        Reason((await Admit(ingress, evidence, put)).Record, RelayMessageAdmissionReason.Queued, "queued", true);
+        Reason((await Admit(ingress, evidence, Put(request, "changed"))).Record,
+            RelayMessageAdmissionReason.RequestConflict, "request-conflict", false);
+        Reason((await Admit(ingress, evidence, Put(Guid.NewGuid()), hostSocket: false)).Record,
+            RelayMessageAdmissionReason.NotApproved, "not-approved", false);
+        Reason((await Admit(ingress, evidence, Put(Guid.NewGuid(), capsule: "AQID"))).Record,
+            RelayMessageAdmissionReason.BadRequest, "bad-request", false);
+        Reason((await Admit(ingress, evidence, JsonSerializer.SerializeToElement(
+            new { t = "message-ack", request, host = World.Id("T"), session = "a" }))).Record,
+            RelayMessageAdmissionReason.Unsupported, "unsupported", false);
+        store.Fail = true;
+        var (unavailable, failed) = await Admit(ingress, evidence, Put(Guid.NewGuid()));
+        Refused(unavailable, "unavailable");
+        Reason(failed, RelayMessageAdmissionReason.Unavailable, "unavailable", false);
+    }
+
+    [Fact]
+    public async Task Replaying_a_put_whose_custody_expired_records_one_expired_refusal()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var request = Guid.NewGuid(); var put = Put(request);
+        Assert.True((await Admit(ingress, evidence, put)).Record.Admitted);
+
+        // Another replica with a TTL commits the expiry; this ingress only sees the stored outcome.
+        var later = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow.AddHours(1));
+        Assert.Empty(await new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, later,
+            TimeSpan.FromMinutes(1)).PendingAsync("7", World.Id("T")));
+
+        var (reply, record) = await Admit(ingress, evidence, put);
+        Assert.Equal(("failed", "expired"), (reply.GetProperty("state").GetString(), reply.GetProperty("reason").GetString()));
+        Reason(record, RelayMessageAdmissionReason.Expired, "expired", admitted: false);
+        Assert.Equal(request, record.Request);
+    }
+
+    [Fact]
+    public async Task A_put_over_the_mailbox_bound_records_one_bound_refusal_and_takes_no_custody()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var queue = Queue(store);
+        // Halve on each refusal so even the smallest capsule no longer fits.
+        for (var size = RelayMessageQueue.MaxCapsuleBytes; size > 0;)
+        {
+            try
+            {
+                await queue.AcceptAsync("7", World.Id("T"), new(Guid.NewGuid(), World.Id("H"), "agent:sender", "fill",
+                    RandomNumberGenerator.GetBytes(size)));
+            }
+            catch (RelayQueueException e) when (e.Code == "queue-bound") { size /= 2; }
+        }
+        var writes = store.Inner.Writes;
+
+        var (reply, record) = await Admit(ingress, evidence, Put(Guid.NewGuid()));
+        Refused(reply, "queue-bound");
+        Reason(record, RelayMessageAdmissionReason.QueueBound, "queue-bound", admitted: false);
+        Assert.Equal(writes, store.Inner.Writes);
     }
 
     sealed class Store : IRosterStore

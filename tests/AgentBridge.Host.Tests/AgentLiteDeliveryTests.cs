@@ -75,7 +75,7 @@ public sealed class AgentLiteDeliveryTests
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
-        public bool Watch;
+        public bool Watch, KeepArm;
         public string? Transcript;
         public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
@@ -98,7 +98,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -1055,15 +1055,16 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task With_the_lane_flag_on_a_Claude_send_stays_on_the_legacy_path_and_never_touches_the_lane()
+    public async Task With_the_lane_flag_on_a_Claude_send_waits_when_its_composer_is_unknown()
     {
         var f = new Fixture { Agent = AgentKind.Claude }; f.Launch(LaunchProtocol.Ask);
-        using var lane = Composition(f);
+        using var lane = Composition(f, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
-        // The legacy path read the composer (the fixture's box is Copilot's layout, so it is not empty to Claude); the lane was never asked.
-        Assert.Equal(LiteCodes.ComposerNotEmpty, result.Code);
-        Assert.Null(result.Outcome);
-        Assert.False(lane.HasPending(Target));
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.True(lane.HasPending(Target));
+        Assert.Empty(f.Typed);
     }
 
     [Fact]
@@ -1204,16 +1205,14 @@ public sealed class AgentLiteDeliveryTests
     [Fact]
     public async Task With_the_lane_flag_on_a_replay_query_to_a_Claude_target_types_nothing()
     {
-        // A query is never a send: with the flag on a Claude target has no lane (it keeps the legacy typing path), so a replay is refused as main does.
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
         var deliver = f.Build(composition: lane);
-        Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
-        Assert.Single(f.Typed);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
         var replay = await ((ILiteReplayQuery)deliver).QueryAsync(Envelope("hi"), "hi", default);
-        Assert.Equal(LiteReceiver.Replay, replay.Code);
+        Assert.Equal(LiteKind.Pending, replay.Outcome);
         Assert.False(replay.Typed);
-        Assert.Single(f.Typed);
+        Assert.Empty(f.Typed);
     }
 
     [Fact]
@@ -1286,9 +1285,10 @@ public sealed class AgentLiteDeliveryTests
                 if (FailWrite) { throw new IOException("full"); }
                 Disk.Add(bytes);
             }, f.Log.Add, replay);
-            Lane = new(Journal, new DeliveryGate(), _ => (f.Status == SessionStatus.Idle, f.Rows == EmptyBox),
+            Lane = new(Journal, new DeliveryGate(), _ => SubmitGuard.Read(f.Get(Target)!, f.Rows),
                 (_, _, _) => throw new InvalidOperationException("legacy dispatch"), n => f.Log.Add(n.Reason), f.Clock)
             {
+                Adapter = _ => f.Agent,
                 BatchDispatch = true,
                 Dispatch = (request, _) =>
                 {
@@ -1382,10 +1382,14 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
     }
 
-    [Fact]
-    public async Task A_busy_relay_offer_is_pending_and_idle_dispatch_preserves_fifo_and_verified_sender()
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_busy_relay_offer_is_pending_and_idle_dispatch_preserves_fifo_and_verified_sender(AgentKind agent)
     {
-        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : agent == AgentKind.Codex ? CodexBox : EmptyBox,
+            Status = SessionStatus.Working, BusyQueue = true }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
         Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
         Assert.Equal(LiteKind.Pending, (await r.Send("second", "33333333-3333-3333-3333-333333333333")).Outcome);
@@ -2005,31 +2009,25 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true, Stage = stage, Outcome = outcome }; f.Launch(LaunchProtocol.Ask);
         return f;
     }
-    // Option 2 (owner decision on #3866, #3828 design "Busy sends to Claude"): with laneDelivery on, a Claude target keeps the legacy
-    // busy-queue typing path while claudeBusyQueue is on; Copilot stays on the lane; nothing changes with the flag off.
-    [Fact]
-    public async Task With_the_lane_on_and_the_flag_on_a_busy_claude_is_typed_on_the_legacy_path_and_the_lane_never_sees_it()
+    static readonly string[] CodexBox = ["\u203A Ask Codex to do anything", "", "  ? for shortcuts"];
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_lane_holds_Claude_until_idle_regardless_of_the_legacy_busy_queue_switch(bool busyQueue)
     {
-        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; f.Launch(LaunchProtocol.Ask);
-        using var r = new LaneRig(f);
-        Assert.Equal(new LiteDelivery(true, null), await r.Send());
-        Assert.False(Assert.Single(f.Typed).RequireIdle);
-        Assert.Empty(r.Records);
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = busyQueue }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, realScreens: true);
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        f.Status = SessionStatus.Idle; await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.True(Assert.Single(f.Typed).RequireIdle);
+        Assert.True(f.Typed[0].RequireEmptyBox);
     }
     [Fact]
-    public async Task With_the_lane_on_and_the_flag_off_a_claude_is_still_refused_not_a_reply_target_with_no_keys()
-    {
-        foreach (var status in new[] { SessionStatus.Idle, SessionStatus.Working })
-        {
-            var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = status }; f.Launch(LaunchProtocol.Ask);
-            using var r = new LaneRig(f);
-            Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await r.Send());
-            Assert.Empty(f.Typed);
-            Assert.Empty(r.Records);
-        }
-    }
-    [Fact]
-    public async Task With_the_lane_on_the_flag_does_not_move_a_copilot_off_the_lane_and_a_claude_keeps_every_legacy_guard()
+    public async Task The_lane_holds_a_Claude_draft_and_refuses_a_question_before_keys()
     {
         var copilot = new Fixture { Status = SessionStatus.Working, BusyQueue = true }; copilot.Launch(LaunchProtocol.Ask);
         using var c = new LaneRig(copilot);
@@ -2037,21 +2035,25 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(copilot.Typed);
         var draft = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> /clear", .. ClaudeBox.Skip(2)], Status = SessionStatus.Working, BusyQueue = true }; draft.Launch(LaunchProtocol.Ask);
         using var d = new LaneRig(draft);
-        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await d.Send());
+        Assert.Equal(LiteKind.Pending, (await d.Send()).Outcome);
+        draft.Status = SessionStatus.Idle;
+        Assert.Equal(LaneResult.Waiting, await d.Lane.DeliverNextAsync(Target));
         var asking = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true, Asking = true }; asking.Launch(LaunchProtocol.Ask);
         using var q = new LaneRig(asking);
         Assert.Equal(new LiteDelivery(false, "busy"), await q.Send());
         Assert.Empty(draft.Typed.Concat(asking.Typed));
     }
     [Fact]
-    public async Task With_the_lane_on_a_claude_is_typed_the_same_words_as_without_it()
+    public async Task A_Claude_lane_send_keeps_the_escaped_words_and_verified_attribution()
     {
         const string words = "ｆｉｌｅ check"; // fullwidth letters, which the lane's journal normalisation would fold
         var plain = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; plain.Launch(LaunchProtocol.Ask);
         Assert.True((await Send(plain, words)).Typed);
         var lane = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working, BusyQueue = true }; lane.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(lane);
-        Assert.True((await r.Send(words)).Typed);
+        Assert.Equal(LiteKind.Pending, (await r.Send(words)).Outcome);
+        lane.Status = SessionStatus.Idle;
+        await r.Lane.DeliverNextAsync(Target);
         Assert.Equal(Assert.Single(plain.Typed).Text, Assert.Single(lane.Typed).Text);
     }
     [Fact]
@@ -2102,10 +2104,12 @@ public sealed class AgentLiteDeliveryTests
     [Fact]
     public async Task A_send_the_injector_stopped_after_keys_going_types_nothing_and_leaves_no_held_slot()
     {
-        var f = BusyClaude(outcome: AnswerOutcome.Refused); f.InjectorStops = true; var lite = f.Build();
+        var f = BusyClaude(outcome: AnswerOutcome.Refused); f.InjectorStops = true; f.Drivers = new SessionDrivers(); f.KeepArm = true; var lite = f.Build();
         Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await SendNew(lite));
         Assert.Empty(f.Store.Records());
         Assert.False(f.Store.SlotHeld(Target));
+        Assert.Null(f.Drivers.For(Target).PendingAt);
+        Assert.Null(f.Drivers.Shown(Target).Kind);
         f.InjectorStops = false; f.Outcome = AnswerOutcome.Delivered;
         Assert.True((await SendNew(lite)).Typed);
     }
@@ -2186,14 +2190,159 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal((BusyQueueStore.Delivered, false), (done.State, done.Held));
             Assert.False(taken.Store.SlotHeld(Target));
 
-            var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path + ".none";
+            var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(silent.Build())).Outcome);
+            File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Assert.Single(silent.Typed).Text! }, new { type = "tool_use", input = new { type = "user" } } } } }) + "\n");   // Claude quoting the frame has not taken it
             await Tick(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
             var ended = silent.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Unconfirmed, "watchEnded", true), (ended.State, ended.Reason, ended.Held));
             Assert.True(silent.Store.SlotHeld(Target));
         }
         finally { File.Delete(path); }
+    }
+    // D2b-2c (#3856): the slot survives a host restart (derived from the transcript), a Claude restart frees it, and a held send keeps its arm.
+    static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
+    [Theory]
+    [InlineData(false, false, false, false, true)]
+    [InlineData(false, false, true, false, true)]
+    [InlineData(false, true, false, false, true)]
+    [InlineData(false, true, true, false, true)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(true, false, true, false, true)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(true, true, true, false, true)]
+    [InlineData(false, false, false, true, true)]
+    [InlineData(false, false, false, true, false)]
+    public async Task Transcript_derived_admission_on_a_live_or_restarted_host_requires_complete_history_to_prove_the_slot_free(bool script, bool stale, bool ignored, bool truncated, bool enqueued)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "lite-derived-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        var principal = Envelope("hi").Body.Principal with { Kind = script ? "script" : "agent", Identity = "script:SENDER/script-9" };
+        var frame = LiteDeliver.Frame(principal, Req, "earlier message", stale ? First : null, ignored);
+        var other = LiteDeliver.Frame(principal with { Machine = "OTHER", Identity = "script:OTHER/other-script" }, Req, "other message");
+        File.WriteAllText(path, enqueued ? TakenRow(other) + "\n" + EnqueueRowAt(frame, "2026-11-23T10:05:00.000Z") + "\n" + TakenRow(other) + "\n" : "");
+        if (truncated) { File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", content = new string('x', 4 << 20) }) + "\n"); }
+        try
+        {
+            var host = BusyClaude(ReplyStage.Queued); host.Transcript = path; host.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:00:00Z"); host.Launch(LaunchProtocol.Ask);
+            Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(host.Build()));   // the store is empty, the transcript is not
+            Assert.Empty(host.Typed);
+            Assert.Empty(host.Store.Records());                                                   // no record is left behind
+            var newer = BusyClaude(ReplyStage.Queued); newer.Transcript = path; newer.ProcessAt = DateTimeOffset.Parse("2026-11-23T11:00:00Z"); newer.Launch(LaunchProtocol.Ask);
+            Assert.Equal(truncated ? new LiteDelivery(false, "queueHeld") : new LiteDelivery(false, null) { Outcome = LiteKind.Queued }, await SendNew(newer.Build()));
+            File.AppendAllText(path, TakenRow(frame) + "\n");
+            Assert.Equal(truncated ? new LiteDelivery(false, "queueHeld") : new LiteDelivery(false, null) { Outcome = LiteKind.Queued }, await SendNew(host.Build()));
+            if (truncated) { Assert.Empty(newer.Typed); Assert.Empty(host.Typed); }
+        }
+        finally { File.Delete(path); }
+    }
+    [Theory]
+    [InlineData(AnswerOutcome.Delivered, ReplyStage.Queued, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, null, false)]
+    [InlineData(AnswerOutcome.Refused, null, false)]
+    [InlineData(AnswerOutcome.Delivered, null, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, null, true)]
+    public async Task Completion_after_restart_admission_cannot_rehold_the_old_send_but_preserves_delivery(AnswerOutcome outcome, ReplyStage? stage, bool throws)
+    {
+        var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
+        BusyQueueStore.Holding? first = null;
+        f.AfterKeys = () =>
+        {
+            first = f.Store.Holder(Target);
+            Assert.Equal(new LiteDelivery(false, "queueHeld"), SendNew(lite).GetAwaiter().GetResult());
+            f.AfterKeys = null;
+            f.ProcessAt = f.ProcessAt.AddMinutes(1); f.Launch(LaunchProtocol.Ask);
+            Assert.Equal(LiteKind.Queued, SendNew(lite).GetAwaiter().GetResult().Outcome);
+            f.Outcome = outcome; f.Stage = stage;
+            if (throws) { f.ThrowAfterKeys = new IOException("injector"); }
+        };
+        if (throws) { await Assert.ThrowsAsync<IOException>(() => SendNew(lite)); }
+        else { await SendNew(lite); }
+        var old = f.Store.Get(first!.Request, first.Principal)!;
+        var delivered = outcome == AnswerOutcome.Delivered && stage != ReplyStage.Queued;
+        Assert.Equal((delivered ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, delivered ? null : "claudeRestart", false), (old.State, old.Reason, old.Held));
+        Assert.NotEqual(first.Request, f.Store.Holder(Target)!.Request);
+        Assert.Equal((null, 0L), f.Store.Tracking(first.Request, first.Principal));
+        f.Clock.Advance(BusyQueueStore.Window);
+        f.Store.TryBegin(Guid.NewGuid().ToString(), "other", "other");
+        Assert.Null(f.Store.Get(first.Request, first.Principal));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_stale_older_process_start_frees_nothing_and_keys_going_after_restart_settlement_cannot_rehold_a_prekey_or_delivered_record(bool delivered)
+    {
+        var f = BusyClaude(); f.Store.TryBegin(Req, "p", Target);
+        f.Store.Track(Req, null, 0, "p", DateTimeOffset.UnixEpoch);
+        var held = f.Store.Holder(Target);
+        Assert.False(LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(-1)) || f.Store.Get(Req, "p")!.State != BusyQueueStore.InFlight);
+        if (delivered) { f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, "p"); }
+        LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(1));
+        f.Store.KeysWent(Req, "p");
+        var old = f.Store.Get(Req, "p")!;
+        Assert.Equal((delivered ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, delivered ? null : "claudeRestart", false), (old.State, old.Reason, old.Held));
+    }
+    [Fact]
+    public async Task A_prompt_consumed_before_a_claude_restart_is_delivered_not_unconfirmed()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "lite-consumed-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        File.WriteAllText(path, "");
+        try
+        {
+            var f = BusyClaude(ReplyStage.Queued); f.Transcript = path; var lite = f.Build();
+            await SendNew(lite);
+            var first = Assert.Single(f.Store.Records());
+            File.AppendAllText(path, TakenRow(Assert.Single(f.Typed).Text!) + "\n");
+            f.ProcessAt = DateTimeOffset.UnixEpoch.AddMinutes(1); f.Launch(LaunchProtocol.Ask);
+            Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
+            Assert.Equal(BusyQueueStore.Delivered, f.Store.Get(first.Request, first.Principal)!.State);
+        }
+        finally { File.Delete(path); }
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unconfirmed_reply_keeps_its_exact_arm_when_held_or_watcher_confirmed(bool taken)
+    {
+        var f = BusyClaude(outcome: AnswerOutcome.Unconfirmed); f.Drivers = new SessionDrivers();
+        var d = f.Drivers.For(Target);
+        d.Observe(Shown(1, SessionStatus.Working, "first"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        var envelope = Envelope("hi"); const string peer = "agent:SENDER/sess-9";
+        f.Store.TryBegin(Req, peer, Target);
+        await f.Build().ReplyAsAgentAsync(new ReplyRequest { Id = Target, Request = Req, Text = "hi", KeysGoing = () => f.Store.KeysWent(Req, peer) },
+            envelope, default, f.Store, _ => f.Store.Settle(Req, taken ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, null, !taken, peer));
+        Assert.NotNull(d.PendingAt);
+        d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow().AddSeconds(30), f.Drivers.Arm);
+        Assert.True(d.PromptIsAgents);
+        Assert.Equal(!taken, f.Store.SlotHeld(Target));
+    }
+    [Theory]
+    [InlineData(AnswerOutcome.Delivered, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, true)]
+    public async Task A_held_claude_send_keeps_its_verified_arm_past_the_window_through_the_shared_attribution_path(AnswerOutcome outcome, bool throws)
+    {
+        var f = BusyClaude(ReplyStage.Queued, outcome); f.Drivers = new SessionDrivers(); f.KeepArm = true;
+        if (throws) { f.ThrowAfterKeys = new IOException("injector"); }
+        var d = f.Drivers.For(Target);
+        var first = f.Clock.GetUtcNow();
+        d.Observe(Shown(1, SessionStatus.Working, "first"), first, f.Drivers.Arm);
+        try
+        {
+            if (throws) { await Assert.ThrowsAsync<IOException>(() => SendNew(f.Build())); }
+            else { Assert.Equal(outcome == AnswerOutcome.Unconfirmed ? LiteKind.Unconfirmed : LiteKind.Queued, (await SendNew(f.Build())).Outcome); }
+            await Tick(f, () => d.PendingAt > first, TimeSpan.FromMinutes(2));
+            Assert.True(d.PendingAt > first);
+            f.Clock.Advance(TimeSpan.FromMinutes(11));
+            await Tick(f, () => d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+            Assert.True(d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10));
+            d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow(), f.Drivers.Arm);
+            Assert.Equal((true, "sess-9 on SENDER"), d.PromptSender);
+        }
+        finally
+        {
+            foreach (var held in f.Store.Records()) { f.Store.Release(held.Request, held.Principal); }
+            f.Clock.Advance(BusyQueueArmKeeper.Every);
+        }
     }
     [Fact]
     public async Task A_claude_session_is_still_refused_when_busy_or_its_input_box_is_not_on_screen_or_holds_a_command()
@@ -2216,12 +2365,13 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
     }
     [Fact]
-    public async Task A_claude_session_is_not_offered_to_the_lane_whose_handoff_is_copilots_alone()
+    public async Task An_idle_Claude_session_uses_the_lane_handoff_once()
     {
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
-        Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await r.Send());
-        Assert.Empty(f.Typed);
+        Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
     }
     [Fact]
     public async Task An_unknown_session_is_refused_with_nothing_typed()

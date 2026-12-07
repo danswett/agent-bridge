@@ -21,6 +21,9 @@ public interface ISessionLauncher
     Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default);
 
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default);
+    // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
+    Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAsync(request, peer, cancellationToken);
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) =>
@@ -36,6 +39,7 @@ public interface ISessionLauncher
     bool IsAgentLaunched(string session, SessionProcess? process) => IsFleetWorker(session, process);
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool WasFleetLaunched(string session) => false;
+    bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
@@ -148,8 +152,8 @@ public sealed class LaunchServiceOptions
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
-    // Test-only: observes the whole follower task, including its cleanup.
-    internal Action<Task>? FollowingStarted { get; init; }
+    // Test-only: observes the follower and its decision before LaunchAsync's continuation.
+    internal Action<Task, Task<LaunchResult>>? FollowingStarted { get; init; }
 
     // Folders no session is launched in (Folders.IsSystemDirectory). Temp is one, which is
     // where tests keep their workspaces, so they replace it.
@@ -840,12 +844,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
         LaunchOnceAsync(request, peer, null);
+    public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        LaunchOnceAsync(request, peer, null, dispatch: dispatch);
     public Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) => LaunchOnceAsync(request, principal, prepare, fleet: true);
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool IsAgentLaunched(string session, SessionProcess? process) => provenance.IsAgentLaunched(session, process);
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
+    public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
@@ -1045,6 +1052,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return Refused(Withdrawn);
+        }
+        catch (SessionConsoleUnavailableException e)
+        {
+            log($"launch {Short(key)}: {e.Message}");
+            return Refused("the session console runtime is unavailable; repair the host installation before retrying");
         }
         catch (Exception e)
         {
@@ -1491,6 +1503,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
+                if (e is SessionConsoleUnavailableException) { throw; }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
@@ -1526,8 +1539,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
 
         var following = Task.Run(() => FollowAsync(follow));
-        options.FollowingStarted?.Invoke(following);
-        var waited = await Task.WhenAny(follow.Decided.Task, Task.Delay(options.RegistrationWait, options.Time));
+        var registrationWait = Task.Delay(options.RegistrationWait, options.Time);
+        options.FollowingStarted?.Invoke(following, follow.Decided.Task);
+        var waited = await Task.WhenAny(follow.Decided.Task, registrationWait);
         if (waited == follow.Decided.Task) { return await follow.Decided.Task; }
         // A session that registered but whose window is not yet seen ready (Copilot) did appear;
         // it is the window that is not known.

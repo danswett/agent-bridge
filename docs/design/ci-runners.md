@@ -19,13 +19,18 @@ and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job u
 revoke, so it must never share a job with PR code. Only the shard list leaves the job.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
-three-step hosted job and its inherited workflow environment are pinned, including
+four-step hosted job and its inherited workflow environment are pinned, including
 credential admission, read-only token scope, bounded fail-open inventory and shards-only
 output. Changes to the pool job or workflow environment deliberately update the reviewed
 policy contract too; comments, mapping order and step display names
 are not part of it. Mutation cases reject extra code, privileges, key references outside
 the pool job, weakened admission and capacity/fallback changes. This is a regression
 guard, not live runner or credential qualification.
+
+The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
+and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
+disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
 than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
@@ -75,6 +80,6 @@ Exit 0 means complete evidence without breaches, 1 a breach, 2 incomplete eviden
 
 This is the first reporting slice of
 [5531](https://github.com/danswett/agent-bridge/issues/5531).
-Read-only collection, complete pagination/attempt provenance and a source of
-historical hosted-capacity attestations remain follow-up work; this command does
-not infer those facts or claim live qualification.
+[Read-only collection](ci-queue-collection.md) adds complete pagination and attempt
+provenance. Historical hosted-capacity attestations remain explicit caller-supplied
+evidence; neither mode infers them or claims live qualification.

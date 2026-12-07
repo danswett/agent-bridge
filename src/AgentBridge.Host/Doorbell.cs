@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Delivery;
 
 namespace AgentBridge.Host;
 
@@ -30,14 +31,19 @@ internal static class Doorbell
     }
 }
 
-internal enum DoorbellKeys { Submitted, Interrupted, Uncertain }
+internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 
 // The console side. SubmitOwnPrefix is PR #5527's proof: the same request's recorded typed text, its native write
 // evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
 internal interface IDoorbellComposer
 {
-    DoorbellKeys Type(string session, string text);
-    bool SubmitOwnPrefix(string session, string text);
+    // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
+    // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
+    // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
+    // claim and the typing slot.
+    DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
+    // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
+    bool SubmitOwnPrefix(string session, string text, Func<bool> enter);
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
@@ -49,39 +55,72 @@ internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
 internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty, bool? Unconsumed, DateTimeOffset Since);
 
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
-    Action<string> log)
+    Action<string> log, DeliveryGate gate)
 {
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
-    static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24);
+    static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24), SubmitProof = TimeSpan.FromSeconds(10);
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
 
-    // "rung", or the closed reason nothing was typed.
-    internal string Ring(DoorbellTarget target, long position)
+    // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
+    // #5968: the doorbell takes the session claim and the one typing slot that typed replies use, so no reply interleaves with it;
+    // either busy rings nothing. `still` is the fence before the ring record and at paste; `enter` runs before Enter.
+    internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null,
+        Func<IReadOnlySet<Guid>>? served = null, Func<bool>? enter = null)
+    {
+        var claim = Guid.NewGuid();
+        if (!gate.TryClaim(target.Session, claim)) { return "composer-busy"; }
+        if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "composer-busy"; }
+        // #5979: doubt that arises after TryTypeNow (this journal, or the shared gate's latch) fences paste and Enter for every
+        // caller, and a failed expiry or ring flush here latches the shared gate before it is released. #5984: checked last, after
+        // the lane's own fence (which can latch it), immediately before the key.
+        bool Sound() => !journal.Uncertain && !gate.Uncertain;
+        try { return RingHeld(target, position, manual, () => still?.Invoke() != false && Sound(), served, () => enter?.Invoke() != false && Sound()); }
+        finally { if (journal.Uncertain) { gate.MarkJournalUncertain(); } gate.DoneTyping(); gate.Release(target.Session, claim); }
+    }
+
+    string RingHeld(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual, Func<bool>? still, Func<IReadOnlySet<Guid>>? served, Func<bool> enter)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
         {
             var rings = journal.Rings(target.Session);
             if (journal.RingsDamaged || rings.Any(r => r.Pending)) { return "doorbell-parked"; }
+            if ((manual ?? served) is { } pages) { store.Expire(target.Session, pages, out var deferred); if (deferred) { return "expiry-deferred"; } }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
-            if (rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
-                time.GetUtcNow() < Due(target.Session, rings, last)) { return "doorbell-waiting"; }
+            if (manual is null && Waiting(target.Session, rings, out _)) { return "doorbell-waiting"; }
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
+            if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
             // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
             lastKey[id] = DateTimeOffset.MaxValue;
         }
-        try { if (composer.Type(target.Session, text) == DoorbellKeys.Submitted) { return "rung"; } }
+        var keys = DoorbellKeys.Uncertain;
+        try { if ((keys = composer.Type(target.Session, text, still ?? (() => true), enter)) == DoorbellKeys.Submitted) { submitted[id] = 0; return "rung"; } }
         finally { lastKey[id] = time.GetUtcNow(); }
+        if (keys == DoorbellKeys.NotTyped) // no key landed: retire (unless a target-ended check did), never park; never sighted, it holds no tag
+        { lock (store.SessionLock(target.Session)) { if (journal.Rings(target.Session).FirstOrDefault(r => r.Id == id) is { Pending: true } ring) { journal.CloseRing(target.Session, ring, "ring-retired", "not-typed"); } } return "not-current"; }
         // Parked: never re-typed and no timed key retry; only #5527's proof may press Enter for it, once.
         unsure[id] = 0;
         return "doorbell-parked";
+    }
+
+    // #5968: a pending ring whose Enter this process never confirmed (refused, thrown, or recovered after a restart) stays parked
+    // and observed until it settles or retires. So does a Submitted ring the CLI never took: the composer's word is not proof,
+    // so one still unsighted SubmitProof after its last key parks too. Null while its own keys are in flight or inside that window.
+    internal string? ParkedRing(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && lastKey.GetValueOrDefault(ring.Id) is var key &&
+                key != DateTimeOffset.MaxValue && (!submitted.ContainsKey(ring.Id) || time.GetUtcNow() - key >= SubmitProof) ? ring.Id : null;
+        }
     }
 
     // A consumed user message: it settles at most one ring and changes no message state.
@@ -91,7 +130,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         {
             var now = time.GetUtcNow();
             var ring = journal.Rings(target.Session).FirstOrDefault(r =>
-                (r.Pending || r.State == "ring-retired" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
+                (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
                 r.StartedAt == target.StartedAt && position > r.Position && Text(target.Session, r) == consumed);
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
@@ -114,17 +153,51 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
-            if (lane is { Ended: false, Idle: true } && unsure.TryRemove(ring.Id, out _))
+            // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
+            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id))
             {
-                var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                try { keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!); }
-                finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                var claim = Guid.NewGuid();
+                if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
+                if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "doorbell-parked"; }
+                try
+                {
+                    if (unsure.TryRemove(ring.Id, out _))
+                    {
+                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
+                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) { submitted[ring.Id] = 0; } }
+                        finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                    }
+                }
+                finally { gate.DoneTyping(); gate.Release(target.Session, claim); }
             }
             return "doorbell-parked";
         }
     }
 
     static string? Text(string session, DoorbellRing r) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session));
+
+    // A settled, unanswered ring still inside its backoff. Under the session lock.
+    bool Waiting(string session, DoorbellRing[] rings, out DateTimeOffset due)
+    {
+        due = default;
+        return rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(session, last) && time.GetUtcNow() < (due = Due(session, rings, last));
+    }
+
+    // #5979 F4: when the pump must look again though no event will say so: a Submitted ring's proof window closing (it parks
+    // unless sighted), or unread mail's re-ring falling due. Null when no such time is owed.
+    internal DateTimeOffset? WakeAt(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            var rings = journal.Rings(session);
+            if (rings.FirstOrDefault(r => r.Pending) is { } ring)
+            {
+                return submitted.ContainsKey(ring.Id) && lastKey.GetValueOrDefault(ring.Id) is var key && key != DateTimeOffset.MaxValue &&
+                    key + SubmitProof > time.GetUtcNow() ? key + SubmitProof : null;
+            }
+            return journal.Mailbox(session).Any(e => e.State == "mailboxed") && Waiting(session, rings, out var due) ? due : null;
+        }
+    }
 
     // Answered: a read committed after the ring and nothing unread remains in or before its range.
     bool Answered(string session, DoorbellRing ring)
@@ -150,7 +223,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     int? NextTag(DoorbellRing[] rings)
     {
         var now = time.GetUtcNow();
-        var held = rings.Where(r => r.State == "ring-retired" && now - r.Closed!.Value < LateSighting).Select(r => r.Tag).ToHashSet();
+        var held = rings.Where(r => r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting).Select(r => r.Tag).ToHashSet();
         var start = rings.Length == 0 ? 0 : rings[^1].Tag + 1;
         return Enumerable.Range(start, 100).Select(t => t % 100).Cast<int?>().FirstOrDefault(t => !held.Contains(t!.Value));
     }

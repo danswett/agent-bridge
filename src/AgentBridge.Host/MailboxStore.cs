@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk }
+internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk, Damaged }
 
 // Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
 internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60);
@@ -20,6 +20,8 @@ internal sealed partial class MailboxStore
     // DPAPI adds a header well under this to each blob, so the charged size bounds the stored size.
     const int BlobOverhead = 1024;
     static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    // A closed message is kept, and its expiry summarized, only inside the retention window.
+    internal DateTimeOffset RetainedSince => time.GetUtcNow() - Retention;
     static readonly Regex SessionId = new(@"\A[A-Za-z0-9-]{1,64}\z", RegexOptions.CultureInvariant);
     readonly DeliveryJournal journal;
     readonly Func<DeliveryQueueItem, bool> save;
@@ -46,7 +48,7 @@ internal sealed partial class MailboxStore
         indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
-        // blob and refuses admission instead). An uncertain journal cannot tell.
+        // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
         foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
         { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
         var entries = journal.Mailbox();
@@ -62,6 +64,9 @@ internal sealed partial class MailboxStore
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
+    internal string? Shared(DeliveryQueueItem item, string senderClass) { lock (store) { if (freeDisk() < caps.DiskFloor) { return "lowDisk"; }
+        var size = Charge(item); Trim(size); return Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
+
     // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
     internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)
     {
@@ -74,8 +79,10 @@ internal sealed partial class MailboxStore
         {
             var same = journal.SameOffer(item, senderClass);
             if (same == true) { return MailboxAdmission.Known; }
-            // Damaged history may retain payloads no intact entry counts, so the store total is unknown: full.
-            if (same == false && journal.MailboxDamaged) { log("mailbox offer refused: reason=storeFull damaged history"); return MailboxAdmission.StoreFull; }
+            // Damaged history names its own reason (#5895): a held UUID, or an agent or system offer to an
+            // unrepaired session. Owner words are admitted; the disk floor and caps still bound them.
+            if (same == false && journal.Quarantined(item, senderClass))
+            { log($"mailbox offer refused: reason=mailbox-damaged class={senderClass}"); return MailboxAdmission.Damaged; }
             if (same == false) { throw new InvalidDataException("Delivery UUID belongs to another offer."); }
             if (journal.Uncertain) { throw new InvalidOperationException("Delivery journal is uncertain; no mailbox admission."); }
             if (freeDisk() < caps.DiskFloor) { log("mailbox offer refused: reason=lowDisk"); return MailboxAdmission.LowDisk; }
