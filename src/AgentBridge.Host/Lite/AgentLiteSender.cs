@@ -199,11 +199,12 @@ public sealed class AgentLiteSender(
         try { envelope = LiteProfile.SealReceipt(from, new LiteTarget(peerId, sent.Session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign); }
         catch (EnvelopeException) { return Unknown("lookup: " + Malformed); }
 
-        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // The limit runs on the injected clock like the record expiry and the mode watcher, as in SendAsync.
+        using var timeout = new CancellationTokenSource(ackTimeout, time);
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         using var watching = new CancellationTokenSource();
         var switchedOff = false;
         var watcher = Task.Run(() => WatchModeAsync(flight, () => switchedOff = true, watching.Token));
-        flight.CancelAfter(ackTimeout);
         try
         {
             var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = "", killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point) }, flight.Token);

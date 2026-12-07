@@ -164,6 +164,28 @@ public partial class AgentLiteSenderTests
     }
 
     [Fact]
+    public async Task A_lookup_times_out_on_the_senders_clock_and_never_on_the_wall_clock()
+    {
+        using var r = new Rig(); LostAck(r);
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+        var (sender, request) = await Unconfirmed(r, time);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        r.Link.Reply = async (_, ct) =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return new LiteAck("receipt", "delivered", request, 0);
+        };
+        var lookup = sender.ReceiptAsync(Caller, request, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // The rig's 200 ms limit has long passed on the wall clock, but not on the sender's paused clock.
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        Assert.False(lookup.IsCompleted);
+        time.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.TimedOut, request), await lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
     public async Task A_lookup_acknowledgement_after_messaging_turns_off_does_not_confirm_delivery()
     {
         using var r = new Rig(); LostAck(r);
