@@ -29,7 +29,7 @@ public sealed record KeySend(string Text, SubmitKey Submit, int EnterDelayMs, in
         IReadOnlyList<ScreenRowCheck>? Checks = null)
         : this(Text, Enter ? SubmitKey.Enter : SubmitKey.None, EnterDelayMs, PauseAfterMs, Expect, Checks) { }
 
-    public bool Enter { get => Submit == SubmitKey.Enter; init => Submit = value ? SubmitKey.Enter : Submit == SubmitKey.Queue ? SubmitKey.Queue : SubmitKey.None; }
+    public bool Enter { get => Submit == SubmitKey.Enter; init => Submit = value ? SubmitKey.Enter : Submit == SubmitKey.Enter ? SubmitKey.None : Submit; }
 }
 
 // A row of the console's visible window, counted from its top, and its text.
@@ -48,6 +48,8 @@ public enum ScreenCheck
     BlankFrom,
     // The row, leading spaces aside, starts with none of Values.
     NotStartingWith,
+    // The row contains none of Values, ignoring case.
+    WithNoneIgnoreCase,
 }
 
 // What a row of the console's visible window must say. The injector worker makes the same
@@ -61,6 +63,7 @@ public sealed record ScreenRowCheck(int Row, ScreenCheck Kind, IReadOnlyList<str
         ScreenCheck.WithoutParts => !ScreenParts.Of(rows[Row]).Any(Values.Contains),
         ScreenCheck.WithAny => Values.Any(v => rows[Row].Contains(v, StringComparison.Ordinal)),
         ScreenCheck.WithNone => !Values.Any(v => rows[Row].Contains(v, StringComparison.Ordinal)),
+        ScreenCheck.WithNoneIgnoreCase => !Values.Any(v => rows[Row].Contains(v, StringComparison.OrdinalIgnoreCase)),
         _ => !Values.Any(v => rows[Row].TrimStart(' ').StartsWith(v, StringComparison.Ordinal)),
     };
 }
@@ -86,7 +89,7 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
 
     // What the worker reads on stdin: a header, then one line per send with the text as
     // base64 of its UTF-8, so nothing in it can be mistaken for the line format.
-    // Older workers must refuse Queue, not silently treat it as no submit.
+    // Older workers must refuse new submit keys, not silently treat them as no submit.
     public const string Header = SubmitKeys.Protocol;
 
     public string ToWorkerScript()
@@ -110,7 +113,7 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
             // then its values, one per line.
             foreach (var check in send.Checks ?? [])
             {
-                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', _ => '^' })
+                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', ScreenCheck.WithNoneIgnoreCase => '!', _ => '^' })
                     .Append(check.Row.ToString(CultureInfo.InvariantCulture))
                     .Append(' ').Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', check.Values))));
             }
@@ -134,7 +137,7 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
                 s.Text.EndsWith(' ') ? "space" : null,
             }.Where(k => k is not null))
             : $"{s.Text.Length} chars";
-        var submit = s.Submit switch { SubmitKey.Enter => " enter", SubmitKey.Queue => " queue", _ => "" };
+        var submit = s.Submit switch { SubmitKey.Enter => " enter", SubmitKey.Queue => " queue", SubmitKey.Tab => " tab", _ => "" };
         return $"{keys}{submit}{(s.Expect is { Count: > 0 } || s.Checks is { Count: > 0 } ? " (if the screen still shows it)" : "")}".Trim();
     }));
 

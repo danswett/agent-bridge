@@ -29,14 +29,15 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "launch.enabled", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
+        "agents.fleetRoleLaunch",
+        "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
-        "homeAssistant.enabled", "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
+        "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
         "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes",
-        "agentMessaging.remote", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "security.roster",
+        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "security.roster", "messageDelivery.mailbox",
     ];
 
     static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
@@ -61,6 +62,17 @@ public static class ConfigCommands
                 _ => Usage(error),
             };
         }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            error.WriteLine($"{path}: {e.Message}");
+            return 1;
+        }
+    }
+
+    internal static int SetAuditedHaConnection(string folder, bool enabled, TextWriter output, TextWriter error)
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        try { return Set(path, "homeAssistant.enabled", enabled ? "true" : "false", output, error, connectionControl: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
             error.WriteLine($"{path}: {e.Message}");
@@ -139,6 +151,7 @@ public static class ConfigCommands
 
     static int Remove(string path, string which, TextWriter output, TextWriter error)
     {
+        using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         if (root["launch"]?["workspaces"] is not JsonArray workspaces) { error.WriteLine("no workspace is approved"); return 1; }
         var full = Folders.Expand(which) ?? (Path.IsPathRooted(which) ? which : null);
@@ -163,16 +176,22 @@ public static class ConfigCommands
         return 0;
     }
 
-    static int Set(string path, string key, string? value, TextWriter output, TextWriter error)
+    static int Set(string path, string key, string? value, TextWriter output, TextWriter error, bool connectionControl = false)
     {
+        if (key == "homeAssistant.enabled" && !connectionControl)
+        {
+            error.WriteLine("Use agent-bridge-host ha off or agent-bridge-host ha on for the audited connection control.");
+            return 2;
+        }
         var parts = key.Split('.');
-        var known = Keys.Contains(key, StringComparer.Ordinal)
+        var known = connectionControl && key == "homeAssistant.enabled" || Keys.Contains(key, StringComparer.Ordinal)
             || (parts.Length == 4 && parts[0] == "launch" && parts[1] == "agents" && Delivery.Launch.Launchers.Find(parts[2]) is not null && AgentKeys.Contains(parts[3]));
         if (!known)
         {
             error.WriteLine($"'{key}' is not a setting. Settings: {string.Join(", ", Keys)}, launch.agents.<agency|copilot|claude|codex>.<{string.Join("|", AgentKeys)}>; workspaces are changed with agent-bridge-host workspace, and the Home Assistant token with agent-bridge-host ha token set");
             return 2;
         }
+        using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         var parent = root;
         foreach (var p in parts[..^1]) { parent = Object(parent, p); }

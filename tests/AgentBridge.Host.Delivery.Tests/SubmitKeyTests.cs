@@ -1,14 +1,41 @@
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Windows;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class SubmitKeyTests
 {
-    [Fact]
-    public void Compat_false_does_not_discard_Queue_and_explicit_None_removes_it()
+    [Theory]
+    [InlineData("Enter to confirm", false, false)]
+    [InlineData("eNtEr To CoNfIrM", false, true)]
+    [InlineData("ENTER TO CONFIRM", false, true)]
+    [InlineData("spinner changed", true, true)]
+    public void Dialog_checks_round_trip_through_the_worker_ignoring_case_without_changing_legacy_checks(string text, bool safe, bool legacySafe)
     {
-        var send = new KeySend("hello", SubmitKey.Queue, 0, 0);
-        Assert.Equal(SubmitKey.Queue, (send with { Enter = false }).Submit);
+        var check = new ScreenRowCheck(0, ScreenCheck.WithNoneIgnoreCase, ["Enter to confirm"]);
+        Assert.Equal(safe, check.Passes([text]));
+        Assert.False(check.Passes([]));
+        var plan = new KeyPlan([new("", SubmitKey.Enter, 0, 0, Checks: [check])]);
+        var worker = System.Reflection.Assembly.Load("agent-bridge-injector").GetType("AgentBridge.Injector.Program")!;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(plan.ToWorkerScript()));
+        var sends = Assert.IsAssignableFrom<System.Collections.IList>(worker.GetMethod("Read", flags)!.Invoke(null, [input]));
+        var send = Assert.Single(sends.Cast<object>());
+        var decoded = Assert.Single(Assert.IsType<List<(char Kind, int Row, string[] Values)>>(send.GetType().GetProperty("Checks")!.GetValue(send)));
+        Assert.Equal('!', decoded.Kind);
+        var passes = worker.GetMethod("Passes", flags)!;
+        Assert.Equal(safe, passes.Invoke(null, [new List<string> { text }, decoded.Kind, decoded.Row, decoded.Values]));
+        Assert.Equal(false, passes.Invoke(null, [new List<string>(), decoded.Kind, decoded.Row, decoded.Values]));
+        Assert.Equal(legacySafe, passes.Invoke(null, [new List<string> { text }, '-', decoded.Row, decoded.Values]));
+    }
+
+    [Theory]
+    [InlineData(SubmitKey.Queue)]
+    [InlineData(SubmitKey.Tab)]
+    public void Compat_false_preserves_native_enqueue_and_explicit_None_removes_it(SubmitKey key)
+    {
+        var send = new KeySend("hello", key, 0, 0);
+        Assert.Equal(key, (send with { Enter = false }).Submit);
         Assert.Equal(SubmitKey.None, (send with { Submit = SubmitKey.None }).Submit);
     }
 
@@ -26,6 +53,7 @@ public sealed class SubmitKeyTests
     [InlineData("0", SubmitKey.None)]
     [InlineData("1", SubmitKey.Enter)]
     [InlineData("2", SubmitKey.Queue)]
+    [InlineData("3", SubmitKey.Tab)]
     public void Worker_decodes_every_explicit_submit_without_treating_queue_as_none(string token, SubmitKey expected)
     {
         Assert.True(SubmitKeys.TryDecode(token, out var actual));
@@ -34,7 +62,7 @@ public sealed class SubmitKeyTests
 
     [Theory]
     [InlineData("-1")]
-    [InlineData("3")]
+    [InlineData("4")]
     [InlineData("01")]
     [InlineData("queue")]
     public void Unknown_worker_submit_is_refused_before_any_keys(string token) =>
@@ -65,6 +93,45 @@ public sealed class SubmitKeyTests
     }
 
     [Fact]
+    public void Codex_enqueue_is_a_real_Tab_key_with_no_Enter_or_control_chord()
+    {
+        var records = ConsoleKeyInput.Submit(SubmitKey.Tab);
+        Assert.Equal(new[] { 1, 0 }, records.Select(r => r.KeyDown));
+        Assert.All(records, r =>
+        {
+            Assert.Equal((ushort)0x09, r.VirtualKeyCode);
+            Assert.Equal('\t', r.UnicodeChar);
+            Assert.Equal(0u, r.ControlKeyState);
+        });
+        var plan = new KeyPlan([new("hello", SubmitKey.None, 0, 300), new("", SubmitKey.Tab, 0, 0)]);
+        Assert.Contains(" 3 0 0\n", plan.ToWorkerScript());
+        Assert.Equal("5 chars | tab", plan.Describe());
+        Assert.DoesNotContain(plan.Sends, s => s.Submit == SubmitKey.Enter);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, SubmitKey.Queue, "EscapeEscape")]
+    [InlineData(AgentKind.Codex, SubmitKey.Tab, "Unknown")]
+    [InlineData(AgentKind.Claude, null, "Escape")]
+    public void Documented_adapter_actions_never_activate_unverified_enqueue_or_inject_stop(AgentKind agent, SubmitKey? enqueue, string stop)
+    {
+        var input = QueueSubmitPolicy.Inputs[agent];
+        Assert.Equal(enqueue, input.Enqueue);
+        Assert.Equal(stop, input.Stop.ToString());
+        foreach (var kind in Enum.GetValues<DeliveryTerminalKind>().Append((DeliveryTerminalKind)99))
+        {
+            Assert.False(QueueSubmitPolicy.CanEnqueue(agent, kind));
+            Assert.Null(QueueSubmitPolicy.Select(agent, kind, false, true));
+            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(agent, kind, true, true));
+            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(agent, kind, false, true, urgent: true));
+        }
+        foreach (var key in new[] { input.Enqueue, input.Steer }.OfType<SubmitKey>())
+        {
+            Assert.DoesNotContain(ConsoleKeyInput.Submit(key), r => r.UnicodeChar == '\u0003' || r.VirtualKeyCode == 0x1B);
+        }
+    }
+
+    [Fact]
     public void Text_keeps_UTF16_pairs_and_Enter_retains_its_virtual_key()
     {
         var records = ConsoleKeyInput.Text("\uD83D\uDE80\r");
@@ -80,9 +147,9 @@ public sealed class SubmitKeyTests
     {
         foreach (var kind in Enum.GetValues<DeliveryTerminalKind>().Append((DeliveryTerminalKind)99))
         {
-            Assert.Null(QueueSubmitPolicy.Select(kind, false, true));
-            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(kind, true, true));
-            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(kind, false, true, urgent: true));
+            Assert.Null(QueueSubmitPolicy.Select(AgentKind.Copilot, kind, false, true));
+            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(AgentKind.Copilot, kind, true, true));
+            Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(AgentKind.Copilot, kind, false, true, urgent: true));
         }
     }
 
@@ -93,7 +160,10 @@ public sealed class SubmitKeyTests
     [InlineData(false, false)]
     public void Unknown_state_or_occupied_box_never_authorizes_even_urgent_keys(bool? idle, bool? empty)
     {
-        Assert.Null(QueueSubmitPolicy.Select(DeliveryTerminalKind.WindowsTerminal, idle, empty));
-        Assert.Null(QueueSubmitPolicy.Select(DeliveryTerminalKind.WindowsTerminal, idle, empty, urgent: true));
+        foreach (var agent in Enum.GetValues<AgentKind>().Append((AgentKind)99))
+        {
+            Assert.Null(QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.WindowsTerminal, idle, empty));
+            Assert.Null(QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.WindowsTerminal, idle, empty, urgent: true));
+        }
     }
 }

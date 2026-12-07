@@ -13,8 +13,9 @@ public static partial class LiteAgentSend
 {
     public const string Op = "agent.send";
     public const int MaxText = 4096;
+    public const long MaxSentAge = 86400, SentAtSkew = 120;
 
-    public static async Task<object?> HandleAsync(AgentCredentials? credentials, ILiteSender? sender, IProtocolChannel channel, JsonElement data, CancellationToken ct = default, bool? windows = null, Func<AgentAuditEntry, string?, bool>? appendAttempt = null)
+    public static async Task<object?> HandleAsync(AgentCredentials? credentials, ILiteSender? sender, IProtocolChannel channel, JsonElement data, CancellationToken ct = default, bool? windows = null, Func<AgentAuditEntry, string?, bool>? appendAttempt = null, TimeProvider? clock = null)
     {
         credentials?.CheckScriptOperation(channel, Op);
         if (credentials is null || !(windows ?? OperatingSystem.IsWindows()))
@@ -25,11 +26,21 @@ public static partial class LiteAgentSend
         {
             throw new InvalidOperationException("refused: agent.send is for an agent connection that has passed agent.hello");
         }
-        // Only the three fields are read, so a principal (or anything else) in the body is ignored.
+        // The connection alone supplies the principal; priority is a request, never authority.
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("refused: badRequest: agent.send needs machine, session and text"); }
         var machine = Field(data, "machine");
         var session = Field(data, "session");
         var text = Field(data, "text");
+        var priority = DeliveryPriorityRequest.Read(data);
+        // Each agent.send is a new sealed envelope (signed lifetime at most two minutes), so a tool that retries a busy send over
+        // minutes may pass the time of its FIRST request and keep it on every retry (#4435). Optional, additive, and only for ordering
+        // and display: Unix seconds, at most two minutes ahead and a day old, else ignored (the send goes as if none was given).
+        long? sentAt = null;
+        if (data.TryGetProperty("sentAt", out var sent) && sent.ValueKind == JsonValueKind.Number && sent.TryGetInt64(out var at))
+        {
+            var now = (clock ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
+            if (at <= now + SentAtSkew && at >= now - MaxSentAge) { sentAt = at; }
+        }
         if (machine is null || !Wire.IsDeviceId(machine)) { throw new ArgumentException(AgentLiteSender.MachineRefusal(machine, AgentLiteSender.BadMachine, "must be an exact device ID; names never route")); }
         if (session is null || !SessionPattern().IsMatch(session)) { throw new ArgumentException("refused: badSession: session is agent_bridge_ and 16 lowercase hex digits"); }
         if (text is null || text.Length == 0) { throw new ArgumentException("refused: badText: text is required"); }
@@ -46,7 +57,7 @@ public static partial class LiteAgentSend
         catch (Exception) { throw AuditUnavailable(); }
         if (!written) { throw AuditUnavailable(); }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");

@@ -1,0 +1,11 @@
+{"Order":100,"Args":[],"Code":2,"Text":"Expected release-notes render; use --help.","Usage":[
+  "  release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE",
+  "      Read gh's latest non-draft tag, compare subjects and commit fallback.",
+  "      Uses inherited GH_TOKEN/login; failed reads become null, never fatal.",
+  "  release-notes render --snapshot FILE --commit COMMIT --out FILE [--most N]",
+  "      Offline package Markdown, newest first; --most defaults to 15.",
+  "      JSON: required latestTag (string/null), compareSubjects (string array/null,",
+  "      oldest first); optional commitSubject (string/null). Null means unavailable.",
+  "      Fallbacks are reported as degraded; malformed input and I/O errors exit 2.",
+  ""
+]}

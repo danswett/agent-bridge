@@ -92,6 +92,20 @@ public sealed class UpdateService
     }
 
     public string HostVersion { get; }
+    internal MachineHealth RosterHealth(DateTimeOffset observedAt)
+    {
+        lock (gate)
+        {
+            var state = app is { IsOpen: true } ? reported : null;
+            var update = state is null ? null
+                : state.Phase is UpdatePhase.Downloading or UpdatePhase.Waiting or UpdatePhase.Installing ? "pending"
+                : state.Last?.Outcome == UpdateOutcome.Failed ? "failed"
+                : state.Available is not null ? "pending"
+                : state.CheckedAt is not null || state.Last?.Outcome is UpdateOutcome.Current or UpdateOutcome.Updated ? "current" : null;
+            return new(MachineHealth.IsVersion(HostVersion) ? new(HostVersion, observedAt) : null,
+                update is not null ? new(update, observedAt) : null);
+        }
+    }
     // Why this machine acts on nothing from another device now, or null: hello's readOnly.
     public Func<string?> ReadOnly { get; init; } = () => null;
     // The same, perhaps a moment old (SharedAgentHaBridgeProbe), for what hello offers only:
@@ -658,8 +672,8 @@ public sealed class UpdateService
             UpdateDeparture? late = null;
             var (departure, own, recorded) = parts.Manage.CommitUpdateNow(() =>
             {
-                // Just before committing, under the cap's lock: a turn, question or approval that
-                // came since, or a press past its 15 minutes, commits nothing and spends no slot.
+                // Under the cap's lock: an unconfirmed busy machine or an expired press commits
+                // nothing and spends no slot. Update anyway already covers all session churn.
                 if (Busy(parts).CoveredBy(press.Accept) is var after and not UpdateBusyView.Cover.Covered)
                 {
                     late = UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(after));

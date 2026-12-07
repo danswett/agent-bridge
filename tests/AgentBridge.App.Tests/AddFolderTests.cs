@@ -203,6 +203,20 @@ public sealed class AddFolderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unavailable_host_ends_an_open_confirmation_and_sends_nothing()
+    {
+        var add = Make();
+        await add.ChooseAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => !add.Available, "the host becoming unavailable");
+
+        await add.ApproveAsync();
+
+        Assert.Equal((AddFolderState.Refused, AddFolderTexts.Generic, null), (add.State, add.StatusText, add.PendingPath));
+        Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
+    }
+
+    [Fact]
     public async Task Approving_without_a_confirmation_or_twice_sends_one_request()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

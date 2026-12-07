@@ -15,7 +15,7 @@ namespace AgentBridge.Injector;
 // agent-ha-bridge's ConsoleInjector.Send has long delivered with. It reports on stdout,
 // one line each, flushed:
 //
-//   writing <n>[ enter|queue] before every write, so whoever started it knows
+//   writing <n>[ enter|queue|tab] before every write, so whoever started it knows
 //                         a key may have landed whatever happens next
 //   wrote <n>             send n is complete
 //   ok                    every send is complete
@@ -28,7 +28,8 @@ namespace AgentBridge.Injector;
 // "~<row>" shows none of the given parts (split at '·' and at runs of two or more spaces,
 // trimmed), "+<row>" contains one of the given texts, "-<row>" contains none of them, "_<row>"
 // is blank (ASCII spaces at most) and so is every row below it, "^<row>" starts, leading
-// spaces aside, with none of them. With --screen nothing is typed at all: it says "row <base64>" for each row
+// spaces aside, with none of them; "!<row>" contains none ignoring case. With --screen
+// nothing is typed at all: it says "row <base64>" for each row
 // of the visible window, top to bottom, then "ok". With --widen nothing is typed either: only
 // while <pid> is still the process created at <created> (a FILETIME), held open throughout,
 // else "fail process <code>", the console's screen buffer is made at least <columns> wide
@@ -108,7 +109,7 @@ internal static unsafe partial class Program
                 for (var k = 5; k < parts.Length; k += 2)
                 {
                     var value = Encoding.UTF8.GetString(Convert.FromBase64String(parts[k + 1]));
-                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
+                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
                     else { expect.Add((int.Parse(parts[k], NumberStyles.None, CultureInfo.InvariantCulture), value)); }
                 }
                 sends.Add(new KeySend(text, submit,
@@ -162,7 +163,7 @@ internal static unsafe partial class Program
                 // A separate keystroke after a pause: a burst of characters is a paste, and
                 // an Enter inside it would not submit.
                 if (send.EnterDelayMs > 0) { Thread.Sleep(send.EnterDelayMs); }
-                Say($"writing {index} {(send.Submit == SubmitKey.Queue ? "queue" : "enter")}");
+                Say($"writing {index} {send.Submit.ToString().ToLowerInvariant()}");
                 if (Write(input, ConsoleKeyInput.Submit(send.Submit)) is { } failed) { return failed; }
             }
         }
@@ -532,6 +533,7 @@ internal static unsafe partial class Program
         '~' => !Parts(rows[row]).Any(values.Contains),
         '+' => values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
         '-' => !values.Any(v => rows[row].Contains(v, StringComparison.Ordinal)),
+        '!' => !values.Any(v => rows[row].Contains(v, StringComparison.OrdinalIgnoreCase)),
         _ => !values.Any(v => rows[row].TrimStart(' ').StartsWith(v, StringComparison.Ordinal)),
     };
 

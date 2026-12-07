@@ -18,6 +18,13 @@ public sealed class UiHangWatchdogTests
         readonly object gate = new();
         readonly List<Action> pending = [];
         public bool Throws { get; set; }
+        public bool Refuses { get; set; }
+        public bool TryPost(Action action)
+        {
+            if (Refuses) { return false; }
+            Post(action);
+            return true;
+        }
         public void Post(Action action)
         {
             if (Throws) { throw new InvalidOperationException("the queue is closed"); }
@@ -57,8 +64,8 @@ public sealed class UiHangWatchdogTests
     readonly FakeDump dump = new();
     readonly List<string> said = [];
 
-    UiHangWatchdog Watchdog(IHangDumpWriter? writer = null, Func<bool>? debugger = null) =>
-        new(ui, writer ?? dump, time, said.Add, debuggerAttached: debugger ?? (() => false));
+    UiHangWatchdog Watchdog(IHangDumpWriter? writer = null, Func<bool>? debugger = null, Func<string>? uiState = null) =>
+        new(ui, writer ?? dump, time, said.Add, debuggerAttached: debugger ?? (() => false), uiState: uiState);
 
     // Beats a hung UI for this long, one beat at a time.
     void Hang(UiHangWatchdog watchdog, TimeSpan total)
@@ -189,6 +196,175 @@ public sealed class UiHangWatchdogTests
         var (id, name) = Assert.Single(threads);
         Assert.NotEqual(uiThread, id);
         Assert.Equal("UI hang watchdog", name);
+    }
+
+    // A logger that throws (a full disk, a closed file) must never escape a beat: on the background thread that is an unhandled exception, which ends the app.
+    [Fact]
+    public void A_logger_that_throws_never_escapes_a_beat_and_the_dump_is_still_taken()
+    {
+        var watchdog = new UiHangWatchdog(ui, dump, time, _ => throw new InvalidOperationException("the log is gone"), debuggerAttached: () => false);
+
+        Hang(watchdog, TimeSpan.FromMinutes(1));
+        ui.Run();                                   // it answers again: the recovery line throws too
+        watchdog.Tick();
+        ui.Run();
+        watchdog.Tick();
+
+        Assert.Equal(1, dump.Writes);
+        Assert.False(watchdog.Stopped);
+    }
+
+    [Fact]
+    public void A_logger_that_throws_does_not_end_the_watchdog_thread_or_crash_the_process()
+    {
+        var wrote = new ManualResetEventSlim();
+        var writer = new CallbackDump(() => wrote.Set());
+        using var watchdog = new UiHangWatchdog(ui, writer, TimeProvider.System, _ => throw new IOException("the log is gone"),
+            pingEvery: TimeSpan.FromMilliseconds(20), hangAfter: TimeSpan.FromMilliseconds(250), debuggerAttached: () => false);
+
+        watchdog.Start();
+        Assert.True(wrote.Wait(TimeSpan.FromSeconds(10)));
+        Thread.Sleep(200);                           // beats after the throwing line: still running, nothing unhandled
+
+        Assert.False(watchdog.Stopped);
+        watchdog.Dispose();
+        Assert.True(watchdog.Stopped);
+    }
+
+    // QueueDispatcher.Post ignored TryEnqueue's result: a queue that refuses the ping (the app is closing) looked like a hung UI thread.
+    [Fact]
+    public void A_dispatcher_that_refuses_the_ping_stops_the_watchdog_and_is_never_a_hang()
+    {
+        ui.Refuses = true;
+        var watchdog = Watchdog();
+
+        Hang(watchdog, TimeSpan.FromMinutes(5));
+
+        Assert.Equal(0, dump.Writes);
+        Assert.True(watchdog.Stopped);
+        Assert.Contains(said, line => line.Contains("refused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_dispatcher_that_starts_refusing_later_stops_it_the_same_way()
+    {
+        var watchdog = Watchdog();
+        watchdog.Tick();
+        ui.Run();                                    // the first ping is answered
+        ui.Refuses = true;
+        watchdog.Tick();
+
+        Hang(watchdog, TimeSpan.FromMinutes(2));
+
+        Assert.Equal(0, dump.Writes);
+        Assert.True(watchdog.Stopped);
+    }
+
+    // The stuck-UI snapshot: what the UI looked like at its last answered ping, written to the log at the freeze. It is read on the UI thread, by the ping
+    // itself, because the watchdog thread cannot touch the XAML; it must never stop the ping being answered.
+    [Fact]
+    public void The_ui_state_is_read_by_the_ping_on_the_ui_thread_never_by_the_watchdog_thread()
+    {
+        var readOn = new List<int>();
+        var watchdog = Watchdog(uiState: () => { readOn.Add(Environment.CurrentManagedThreadId); return "S"; });
+
+        watchdog.Tick();
+        Assert.Empty(readOn);                        // posting the ping reads nothing
+
+        ui.Run();                                    // the UI thread runs it (here, this thread stands in for it)
+
+        Assert.Single(readOn);
+    }
+
+    [Fact]
+    public void A_freeze_logs_the_last_ui_state_with_how_long_before_it_was_seen()
+    {
+        var watchdog = Watchdog(uiState: () => "popups: 1 (Flyout 'MenuFlyout'); focus: TextBox 'SearchBox'; pointer capture: none");
+        watchdog.Tick();
+        ui.Run();                                    // answered: the state is recorded
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.Equal(1, dump.Writes);
+        Assert.Contains(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("Flyout 'MenuFlyout'", StringComparison.Ordinal)
+            && line.Contains(" s before", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Recovery_during_dump_writing_cannot_replace_the_logged_pre_hang_state()
+    {
+        var state = "focus: Button 'BeforeHang'";
+        var loggedBeforeDump = false;
+        var writer = new CallbackDump(() =>
+        {
+            loggedBeforeDump = said.Any(line => line.Contains("last UI state", StringComparison.Ordinal));
+            time.Advance(Beat);
+            state = "focus: Button 'Recovered'";
+            ui.Run();
+        });
+        var watchdog = Watchdog(writer, uiState: () => state);
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(18));
+
+        Assert.True(loggedBeforeDump);
+        var snapshot = Assert.Single(said, line => line.Contains("last UI state", StringComparison.Ordinal));
+        Assert.Contains("BeforeHang", snapshot);
+        Assert.DoesNotContain("Recovered", snapshot);
+        Assert.Contains("21 s before", snapshot);
+    }
+
+    [Fact]
+    public void A_ui_state_reader_that_throws_never_stops_the_ping_being_answered_and_is_said_unavailable()
+    {
+        var watchdog = Watchdog(uiState: () => throw new InvalidOperationException("the tree is gone"));
+        for (var i = 0; i < 10; i++) { watchdog.Tick(); ui.Run(); time.Advance(Beat); }   // still answered: no hang
+        Assert.Equal(0, dump.Writes);
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.Equal(1, dump.Writes);
+        Assert.Contains(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("unavailable", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_freeze_before_any_ping_was_ever_answered_says_no_state_was_recorded()
+    {
+        var watchdog = Watchdog(uiState: () => "S");
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.Contains(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("none was recorded", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_skipped_or_failed_dump_still_logs_the_last_ui_state(bool skipped)
+    {
+        IHangDumpWriter writer = skipped ? new SkippingDump("not enough free disk") : new FakeDump(throws: true);
+        var watchdog = Watchdog(writer, uiState: () => "focus: Button 'SendButton'");
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.Contains(said, line => line.Contains("minidump was not written", StringComparison.Ordinal));
+        Assert.Single(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("SendButton", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Without_a_ui_state_reader_the_freeze_log_has_no_state_line()
+    {
+        var watchdog = Watchdog();
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.DoesNotContain(said, line => line.Contains("last UI state", StringComparison.Ordinal));
     }
 
     [Fact]
