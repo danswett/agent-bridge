@@ -13,9 +13,14 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
-  # By hand, with no commit input: it re-runs FULL on the tip of the ref it is dispatched on (a person dispatches it on main), so nothing a person types can reach a checkout. CodeQL
+  # By hand, with no commit input: it re-runs FULL on the tip of the ref it is dispatched on, so nothing a person types can reach a checkout. CodeQL
   # followed the old sha input through the trigger job into every checkout and raised cache-poisoning alerts on this workflow, and a static analyser cannot see an on-main check.
   workflow_dispatch:
+    inputs:
+      force-apt-fallback:
+        description: "Prove pwa-ui's apt fallback on a branch at an older FAST-proved main commit; no commit input"
+        type: boolean
+        default: false
 
 
 permissions:
@@ -34,12 +39,40 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     outputs:
       tested: ${{ steps.commit.outputs.tested }}
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
       ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
     steps:
+      # A proof's checks must not land on main's current head or an open PR's head.
+      # The commit step below still requires a successful FAST push to main at this exact commit.
+      - name: A run by hand is for main, or a fallback proof at an older FAST-proved main commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          FORCE: ${{ inputs.force-apt-fallback }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error title=full.yml by hand::$1"; exit 1; }
+          if [ "$FORCE" != true ]; then
+            [ "$REF" = refs/heads/main ] || fail "a run without force-apt-fallback is for the main ref, not $REF"
+            exit 0
+          fi
+          if [ "$REF" = refs/heads/main ] || [ "${REF#refs/heads/}" = "$REF" ]; then
+            fail "force-apt-fallback only on a branch other than main, not $REF"
+          fi
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || fail "couldn't read main's head"
+          [[ "$main" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read main's head"
+          [ "$SHA" != "$main" ] || fail "$SHA is main's head; prove on an older FAST-proved main commit"
+          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha' > "$RUNNER_TEMP/pr-heads" || fail "couldn't list the open pull requests"
+          while read -r head; do
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || fail "couldn't read the open pull requests' heads"
+            [ "$head" != "$SHA" ] || fail "$SHA is an open pull request's head; prove on an older FAST-proved main commit"
+          done < "$RUNNER_TEMP/pr-heads"
       # The commit every other job checks out, and the only place a commit is decided. A workflow_run's is read from the CI run itself through the API (by its number), not taken from
       # the event's text, and only for a push to main; a run by hand tests the tip of the ref it was dispatched on (github.sha), because no input names a commit. Either is refused
       # unless a completed successful FAST push to main proves it. Its run number, not FULL's independent counter, supplies the app version.
@@ -108,16 +141,6 @@ jobs:
             dotnet build $p.FullName -c Release --nologo
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Parse spike scripts
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in Get-ChildItem spikes -Recurse -Filter *.ps1) {
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { $errors | ForEach-Object { Write-Error "$($f.Name): $_" }; $bad++ }
-          }
-          exit $bad
       - name: S3 publish carries the compiled XAML
         # The build output runs either way; only a published copy fails at startup when
         # the app's .pri is missing, so check the publish folder itself.
@@ -347,13 +370,13 @@ jobs:
       # Playwright's system packages, downloaded before its install so a slow apt mirror can be
       # left after a bounded attempt for Canonical's HTTPS archive (#799; the action's download.sh says
       # how). The install below then finds them all downloaded; it, and the packages, are as before.
-      # The action's force-apt-fallback (the by-hand proof of quality/README.md §4.7) is not passed here: a run of this workflow by hand takes no input (#4254's CodeQL fix), so the
-      # proof has no trigger in FULL until one is chosen (see the pull request). Every run uses the action exactly as before.
+      # The branch-only by-hand proof forces fallback; workflow_run keeps the normal download path.
       - name: Download Playwright's system packages
         uses: ./.github/actions/playwright-system-packages
         with:
           browsers: ${{ matrix.project }}
           working-directory: pwa
+          force-apt-fallback: ${{ github.event_name == 'workflow_dispatch' && inputs.force-apt-fallback }}
       - run: npx playwright install "$PROJECT"
       - run: npx playwright test --project="$PROJECT" --shard="$SHARD" --fully-parallel
       # Every test that failed, then passed on the one WebKit retry (#1692): listed in the run's

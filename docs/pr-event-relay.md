@@ -10,8 +10,9 @@ the native Quality `wake-watch` that only reads GitHub and sends session message
 ## Problem
 Historically, builders and leads learned about their PRs by watching GitHub itself:
 per-session legacy wake watchers or ad hoc `gh` calls. About a dozen watchers on one shared account
-used up the 5,000 REST calls an hour on 11-05, and the GraphQL budget ran out another afternoon. Builders are now told not
-to poll at all, so they hear about a moved head, a red CI run or a merge only when a lead messages
+used up the 5,000 REST calls an hour on 11-05, and the GraphQL budget ran out another
+afternoon. Builders are now told not to poll at all, so they hear about a moved head,
+a red CI run or a merge only when a lead messages
 them. Leads are the bottleneck, and a lead going quiet (as tonight) leaves builders blind.
 Tonight's PR 2573 shows the cost: GitHub's "Update branch" moved its head to a commit nobody
 admitted, the PR merged, and its builder found out hours later, from Quality.

@@ -2,14 +2,18 @@ using System.Text;
 using System.Xml;
 using System.Xml.Linq;
 
+#if QUALITY_BOOTSTRAP
+namespace AgentBridge.QualityBootstrap;
+#else
 namespace AgentBridge.Quality;
+#endif
 
 static class NugetMirrorConfigCommand
 {
     internal const string Usage = """
-          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
+          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE | --source-env AGENT_BRIDGE_NUGET_SOURCE]
               Offline XML generation only: source text comes verbatim from stdin or a fixture
-              file, never an argument. Requires an owned, new output file; applies no settings.
+              file or the named environment variable, never a URL argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
         """;
@@ -19,10 +23,13 @@ static class NugetMirrorConfigCommand
         "5A2901D6ADA3D18260B9C6DFE2133C95D74B9EEF6AE0E5DC334C8454D1477DF4",
         "0E5F38F57DC1BCC806D8494F4F90FBCEDD988B46760709CBEEC6F4219AA6157D"];
 
+#if !QUALITY_BOOTSTRAP
     [QualityCommand("nuget-mirror-config", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+#endif
 
-    internal static int Run(IReadOnlyList<string> args, TextWriter output, TextReader? input = null)
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, TextReader? input = null,
+        Func<string, string?>? environment = null)
     {
         try
         {
@@ -35,7 +42,7 @@ static class NugetMirrorConfigCommand
             for (var i = 0; i < args.Count; i++)
             {
                 var name = args[i];
-                if (name is not ("--out" or "--mode" or "--source-file") ||
+                if (name is not ("--out" or "--mode" or "--source-file" or "--source-env") ||
                     i + 1 == args.Count || string.IsNullOrWhiteSpace(args[i + 1]) ||
                     args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !options.TryAdd(name, args[++i]))
@@ -46,8 +53,13 @@ static class NugetMirrorConfigCommand
             var mode = options.GetValueOrDefault("--mode") ?? "generic";
             if (mode is not ("generic" or "ab-ci"))
                 throw new ArgumentException();
-            var source = options.TryGetValue("--source-file", out var file)
-                ? File.ReadAllText(file) : (input ?? Console.In).ReadToEnd();
+            var fromEnvironment = options.TryGetValue("--source-env", out var variable);
+            if (fromEnvironment && (variable != "AGENT_BRIDGE_NUGET_SOURCE" || options.ContainsKey("--source-file")))
+                throw new ArgumentException();
+            Func<string, string?> readEnvironment = environment ?? Environment.GetEnvironmentVariable;
+            var source = fromEnvironment ? readEnvironment(variable!) ?? ""
+                : options.TryGetValue("--source-file", out var file) ? File.ReadAllText(file)
+                : (input ?? Console.In).ReadToEnd();
             XmlConvert.VerifyXmlChars(source);
             if (!Uri.TryCreate(source, UriKind.Absolute, out var uri))
                 throw new ArgumentException();
