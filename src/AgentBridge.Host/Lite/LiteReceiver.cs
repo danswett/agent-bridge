@@ -14,7 +14,9 @@ public sealed record LiteAck(
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("code"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Code,
     [property: JsonPropertyName("request")] string Request,
-    [property: JsonPropertyName("killEpoch")] long KillEpoch);
+    [property: JsonPropertyName("killEpoch")] long KillEpoch,
+    // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
+    [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null);
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
 public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
@@ -97,7 +99,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
         if (probe)
         {
-            if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Refuse(Rate, body.Request); }
+            if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
             return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
                 : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }
@@ -110,27 +112,30 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         switch (Replays.Add(key, out var generation, body.Principal.SenderId))
         {
             case ReplayStore.Result.Seen:
-                if (query is null) { return Refuse(Replay, body.Request); }
+                if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
-            case ReplayStore.Result.Full: return Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull);
+            case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
         long rateToken = 0;
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Refuse(Rate, body.Request)); }
+        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Stopped(Refuse(Rate, body.Request))); }
         LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
-        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
+        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
+        var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
-        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
-        var ack = result.Typed && result.Outcome is null or LiteKind.Delivered
+        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention)); }
+        var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
-            : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery);
+            : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
         // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
+        // Past the identity checks, every answer says when this host stopped lane delivery.
+        LiteAck Stopped(LiteAck ack) => ack with { Attention = (deliver as ILiteAttention)?.Attention };
         LiteAck Refuse(string code, string request = "", LiteRefusalCause? cause = null)
         {
             LiteRefusals.Log(log, target, request, cause ?? LiteRefusals.Cause(code));
