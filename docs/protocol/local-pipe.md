@@ -106,6 +106,21 @@ the connection closes:
 
 ## Who may manage the host
 
+`host.agents.fleetRoleLaunch` reads with exactly `{}` or sets with exactly
+`{ "value": { "enabled": bool, "livePerMachine": 1..60,
+"launchesPerCallerPerHour": 1..60, "leadRoles": ["Chief"] } }`.
+The result is `{ "value": <current policy> }`, read afresh from
+`agents.fleetRoleLaunch` in the receiving profile. Absent means off with caps 6/3
+and no lead roles; malformed configuration is refused, not reported as a default.
+All four fields are required for a write, with 1..16 unique valid role names.
+Only a freshly classified local App connection without any agent/script credential
+may set it. A local Agent connection with a live session read credential may read
+only; revoked credentials never become person authority. Person authorization
+is checked again immediately before writing. Scripts, the host CLI,
+unknown callers and remote channels are refused. Changes preserve other settings
+and log the local-app action. No UI, remote setting route or launch/end ingress
+is added; reading or setting this foundation grants no launch authority.
+
 `launches.status`: exactly `{ "request": "<guid>" }`; `launches.list`: optional
 `{ "since": <minutes> }` (default 15; integer 0-43200). Pipe-only reads, agents included;
 script-credential restrictions are unchanged. Result: one row or at most 128 rows with
@@ -175,6 +190,9 @@ host also asks *which* process each request comes from, op by op:
 | **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
 | **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `agent.adopt`, `agent.revoke`, `scripts.add`, `scripts.revoke`, and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
 | **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename` and `session.launch`; `load.get` (the four figures only); `host.status` and `host.subscribe`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
+
+The `host.agents.fleetRoleLaunch` read exception above also applies to a live
+session read credential; it never permits an agent to change settings.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
