@@ -348,6 +348,7 @@ public sealed partial class SettingsViewModel : Observable
     }
 
     public bool CanChangeFleetLaunchRule => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.FleetLaunchRule is "on" or "off";
+    internal Task FleetLaunchNamesSave { get; private set; } = Task.CompletedTask;
     public bool FleetLaunchNamesEnabled
     {
         get => (Status?.Settings.FleetLaunchRule ?? "on") == "on";
@@ -355,7 +356,7 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!CanChangeFleetLaunchRule || FleetLaunchNamesEnabled == value) { return; }
             var rule = value ? "on" : "off";
-            _ = RunAsync(async () =>
+            FleetLaunchNamesSave = RunAsync(async () =>
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }
