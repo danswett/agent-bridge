@@ -28,6 +28,11 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     public const int MaxPerAppend = 16;
     // The whole stored log: the library's own entry cap, in canonical form, bounded again by bytes.
     public const int MaxStoredBytes = 224 * 1024;
+    public const int MaxRemovalAncestors = 4;
+    public const int RemovalReserveBytes = Entry.MaxRemoveBytes + MaxRemovalAncestors * Entry.MaxBytes;
+    // The 78 KiB fixed-content budget expands to base64url plus escaped wrapper JSON in storage.
+    const int RemovalStoredReserveBytes = RemovalReserveBytes * 4 / 3 + 4 * 1024;
+    public const int MaxOrdinaryStoredBytes = MaxStoredBytes - RemovalStoredReserveBytes;
     const int Retries = 5;
 
     // Appends waiting on one account's lock, beyond the one running, are refused rather than queued.
@@ -232,24 +237,50 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         var aside = new List<(int Index, Entry Entry)>();
         foreach (var (index, entry) in parsed)
         {
+            // Replay only this entry's unstored ancestors. Other refused branches must not affect
+            // its heads, budgets or state, and a refused removal must not revoke anything in memory.
+            var missing = entry.Body.Prev.Select(h => Codec.Base64Url(h)).ToHashSet(StringComparer.Ordinal);
+            for (var a = aside.Count - 1; a >= 0; a--)
+            {
+                if (missing.Contains(Codec.Base64Url(aside[a].Entry.Hash)))
+                {
+                    missing.UnionWith(aside[a].Entry.Body.Prev.Select(h => Codec.Base64Url(h)));
+                }
+            }
+            var evidence = aside.Where(a => missing.Contains(Codec.Base64Url(a.Entry.Hash))).ToList();
+            verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
+            verifier.Offer(replay.Concat(evidence.Select(a => a.Entry)));
             var offered = verifier.Offer(entry)[0];
             var verdict = offered.Verdict.ToString().ToLowerInvariant();
             results[index] = new Result(Codec.Base64Url(offered.Hash), verdict, offered.Reason);
             if (offered.Verdict is Verdict.Accepted or Verdict.Quarantined)
             {
-                if (entry.Body.Op == EntryOp.Remove)
+                var removal = entry.Body.Op == EntryOp.Remove;
+                string? refusal = removal && evidence.Count > MaxRemovalAncestors ? "removal-ancestry" : null;
+                var additions = evidence.Select(a => a.Entry).Append(entry).ToList();
+                var next = new Stored(1, generation, kept.Concat(additions.Select(e => e.Canonical())).ToList(), stored?.Mode);
+                if (refusal is null && ((!removal && evidence.Count > 0) ||
+                    JsonSerializer.SerializeToUtf8Bytes(next, Json).Length > (removal ? MaxStoredBytes : MaxOrdinaryStoredBytes)))
                 {
-                    foreach (var (ai, ae) in aside.Where(a => verifier.Holds(a.Entry.Hash)).ToList())
-                    {
-                        kept.Add(ae.Canonical());
-                        results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence);
-                        aside.RemoveAll(a => a.Index == ai);
-                    }
+                    refusal = Invalid.Cap;
                 }
-                kept.Add(entry.Canonical());
+                if (refusal is not null)
+                {
+                    results[index] = results[index] with { Verdict = "refused", Reason = refusal };
+                    if (!removal && aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash))) { aside.Add((index, entry)); }
+                    continue;
+                }
+                foreach (var (ai, ae) in evidence)
+                {
+                    results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence);
+                    aside.RemoveAll(a => a.Index == ai);
+                }
+                kept = next.Entries;
+                replay.AddRange(additions);
                 changed = true;
             }
-            else if (offered.Verdict == Verdict.Refused && verifier.Graph.Find(entry.Hash) is not null)
+            else if (offered.Verdict == Verdict.Refused && entry.Body.Op != EntryOp.Remove &&
+                verifier.Graph.Find(entry.Hash) is not null && aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
             {
                 aside.Add((index, entry));
             }

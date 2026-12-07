@@ -238,7 +238,10 @@ public class DeviceRosterTests
     {
         var (w, store, roster, parent) = await FullOrdinaryLog();
         var before = (await roster.GetAsync(w.AccountId))!.Entries;
-        var entries = new List<string>();
+        var entries = new List<string>
+        {
+            Sized(w.Add("unrelated", "G", "Unrelated", "G"), parent, Entry.MaxBytes).Canonical(),
+        };
         for (var i = 0; i < ancestors; i++)
         {
             parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
@@ -249,13 +252,15 @@ public class DeviceRosterTests
         // An ordinary entry after the removal must not roll the revocation back.
         entries.Add(Sized(w.Add("late", "G", "Late", "G"), removal, Entry.MaxBytes).Canonical());
         var results = (await roster.AppendAsync(w.AccountId, entries))!;
-        Assert.All(results.Take(ancestors), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
-        Assert.Equal("accepted", results[ancestors].Verdict);
+        Assert.Equal("refused", results[0].Verdict);
+        Assert.Equal("cap", results[0].Reason);
+        Assert.All(results.Skip(1).Take(ancestors), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
+        Assert.Equal("accepted", results[ancestors + 1].Verdict);
         Assert.Equal("refused", results[^1].Verdict);
         Assert.Equal("cap", results[^1].Reason);
         var again = Make(w, store);
         var snapshot = (await again.GetAsync(w.AccountId))!;
-        Assert.Equal(before.Concat(entries.Take(ancestors + 1)), snapshot.Entries);
+        Assert.Equal(before.Concat(entries.Skip(1).Take(ancestors + 1)), snapshot.Entries);
         var stored = (await store.ReadAsync(store.Names.Single(), default))!;
         Assert.True(stored.Body.Length <= DeviceRoster.MaxStoredBytes);
         Assert.Equal("duplicate", Assert.Single((await again.AppendAsync(w.AccountId, [removal.Canonical()]))!).Verdict);
@@ -281,6 +286,22 @@ public class DeviceRosterTests
         Assert.Equal(before, (await Make(w, store).GetAsync(w.AccountId))!.Entries);
         var valid = Wire(w, "remove");
         Assert.Equal("accepted", Assert.Single((await roster.AppendAsync(w.AccountId, [valid]))!).Verdict);
+    }
+
+    [Fact]
+    public async Task A_removal_exceeding_the_hard_cap_does_not_roll_back_an_earlier_removal()
+    {
+        var (w, store, roster, parent) = await FullOrdinaryLog();
+        var first = Sized(w.Remove("first", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
+        var second = Sized(w.Remove("second", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
+        var results = (await roster.AppendAsync(w.AccountId, [first.Canonical(), second.Canonical()]))!;
+        Assert.Equal("accepted", results[0].Verdict);
+        Assert.Equal("refused", results[1].Verdict);
+        Assert.Equal("cap", results[1].Reason);
+        var again = Make(w, store);
+        Assert.Equal(first.Canonical(), (await again.GetAsync(w.AccountId))!.Entries[^1]);
+        Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
+        Assert.Equal(DeviceRoster.Admission.Removed, await again.AdmissionAsync(w.AccountId, w.Id("H")));
     }
 
     [Fact]
