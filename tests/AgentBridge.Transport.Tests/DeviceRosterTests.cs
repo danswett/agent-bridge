@@ -183,6 +183,106 @@ public class DeviceRosterTests
         Assert.Equal(["duplicate", "duplicate"], r!.Select(x => x.Verdict));
     }
 
+    static Entry Sized(Signed template, Entry parent, int size)
+    {
+        var json = System.Text.Json.Nodes.JsonNode.Parse(template.Body)!;
+        json["prev"] = RosterFixture.Hashes([parent.Hash]);
+        json["seq"] = parent.Body.Seq + 1;
+        var body = RosterFixture.Bytes(json);
+        for (var salt = 0; salt < 16; salt++)
+        for (var signatureSize = 68; signatureSize <= 72; signatureSize++)
+        {
+            var padded = body.Concat(Enumerable.Repeat((byte)' ', size - body.Length - signatureSize)).ToArray();
+            padded[body.Length + salt] = (byte)'\t';
+            var sig = template.Signer.Sign(Entry.SignedBy(padded));
+            if (padded.Length + sig.Length == size)
+            {
+                return Entry.Parse(System.Text.Encoding.UTF8.GetBytes(Entry.Canonical(padded, sig)));
+            }
+        }
+        throw new InvalidOperationException("Could not construct an exact-size signed entry");
+    }
+
+    static async Task<(World World, MemoryRosterStore Store, DeviceRoster Roster, Entry Parent)> FullOrdinaryLog()
+    {
+        var w = new World();
+        w.Genesis();
+        w.Add("+H", "G", "H", "G");
+        var store = new MemoryRosterStore();
+        var roster = Make(w, store);
+        await roster.AppendAsync(w.AccountId, [Wire(w, "G"), Wire(w, "+H")]);
+        var parent = w.Entry("+H");
+        for (var i = 0; i < 24; i++)
+        {
+            var template = w.Add($"fill{i}", "G", $"F{i}", "G", kind: "host");
+            var entry = Sized(template, parent, Entry.MaxBytes);
+            var result = Assert.Single((await roster.AppendAsync(w.AccountId, [entry.Canonical()]))!);
+            if (result.Verdict == "refused")
+            {
+                Assert.Equal("cap", result.Reason);
+                var stored = (await store.ReadAsync(store.Names.Single(), default))!;
+                Assert.InRange(stored.Body.Length, 105 * 1024, 116 * 1024);
+                return (w, store, roster, parent);
+            }
+            Assert.Equal("accepted", result.Verdict);
+            parent = entry;
+        }
+        throw new InvalidOperationException("Ordinary entries never reached their storage cap");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Removal_is_accepted_when_ordinary_entries_are_refused_with_cap(int ancestors)
+    {
+        var (w, store, roster, parent) = await FullOrdinaryLog();
+        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var entries = new List<string>();
+        for (var i = 0; i < ancestors; i++)
+        {
+            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
+            entries.Add(parent.Canonical());
+        }
+        var removal = Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
+        entries.Add(removal.Canonical());
+        // An ordinary entry after the removal must not roll the revocation back.
+        entries.Add(Sized(w.Add("late", "G", "Late", "G"), removal, Entry.MaxBytes).Canonical());
+        var results = (await roster.AppendAsync(w.AccountId, entries))!;
+        Assert.All(results.Take(ancestors), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
+        Assert.Equal("accepted", results[ancestors].Verdict);
+        Assert.Equal("refused", results[^1].Verdict);
+        Assert.Equal("cap", results[^1].Reason);
+        var again = Make(w, store);
+        var snapshot = (await again.GetAsync(w.AccountId))!;
+        Assert.Equal(before.Concat(entries.Take(ancestors + 1)), snapshot.Entries);
+        var stored = (await store.ReadAsync(store.Names.Single(), default))!;
+        Assert.True(stored.Body.Length <= DeviceRoster.MaxStoredBytes);
+        Assert.Equal("duplicate", Assert.Single((await again.AppendAsync(w.AccountId, [removal.Canonical()]))!).Verdict);
+        Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
+        Assert.Equal(DeviceRoster.Admission.Removed, await again.AdmissionAsync(w.AccountId, w.Id("H")));
+    }
+
+    [Fact]
+    public async Task Five_unstored_ancestors_are_refused_explicitly_without_spending_the_reserve()
+    {
+        var (w, store, roster, parent) = await FullOrdinaryLog();
+        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var entries = new List<string>();
+        for (var i = 0; i < 5; i++)
+        {
+            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
+            entries.Add(parent.Canonical());
+        }
+        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes).Canonical());
+        var results = (await roster.AppendAsync(w.AccountId, entries))!;
+        Assert.All(results, r => Assert.Equal("refused", r.Verdict));
+        Assert.Equal("removal-ancestry", results[^1].Reason);
+        Assert.Equal(before, (await Make(w, store).GetAsync(w.AccountId))!.Entries);
+        var valid = Wire(w, "remove");
+        Assert.Equal("accepted", Assert.Single((await roster.AppendAsync(w.AccountId, [valid]))!).Verdict);
+    }
+
     [Fact]
     public void A_stored_roster_needs_a_token_key_so_names_survive_a_restart()
     {
