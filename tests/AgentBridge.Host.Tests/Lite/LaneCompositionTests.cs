@@ -33,9 +33,9 @@ public sealed class LaneCompositionTests : IDisposable
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false) => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false, DeliveryGate? gate = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
+        () => kill, gate ?? new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
         recovery: recover ? _ => (() => true, () => false) : null);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
@@ -51,6 +51,43 @@ public sealed class LaneCompositionTests : IDisposable
             JsonSerializer.SerializeToElement(new { principal = "agent", hourly, minutes }), () => "person",
             new(new string('a', 32), "profile"), () => person));
         Assert.Empty(records);
+    }
+
+    // Audit item 5: with no pump the lane's own doubt names the stop, keeps its first time, and clears when the worker is proven gone.
+    [Fact]
+    public void Without_a_pump_a_worker_doubt_reports_delivery_stopped_since_it_began_until_the_worker_exits()
+    {
+        open = Memory;
+        var gate = new DeliveryGate(clock);
+        using var lane = Create(gate: gate);
+        Assert.Null(lane.DeliveryStopped);
+        var worker = new TaskCompletionSource();
+        gate.MarkWorkerUncertain(worker.Task);
+        var since = clock.GetUtcNow();
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
+        flag = false;
+        Assert.Null(lane.DeliveryStopped);
+        flag = true;
+        worker.SetResult();
+        Assert.Null(lane.DeliveryStopped);
+        gate.MarkWorkerUncertain(null);
+        Assert.Equal(("worker", clock.GetUtcNow()), lane.DeliveryStopped);
+    }
+
+    // The stop is stamped by the admission that met the doubt, not by a later health read.
+    [Fact]
+    public void An_offer_that_meets_lane_doubt_stamps_the_stop_time_before_any_health_read()
+    {
+        open = Memory;
+        var gate = new DeliveryGate(clock);
+        using var lane = Create(gate: gate);
+        gate.MarkWorkerUncertain(null);
+        var since = clock.GetUtcNow();
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(("worker", since), lane.DeliveryStopped);
     }
 
     [Fact]
