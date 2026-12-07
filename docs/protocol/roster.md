@@ -198,7 +198,9 @@ optional session `screenIdle` and `mainInputReady` booleans with the required
 accepted one complete, empty main input box outside shell or vim-normal mode.
 An absent reading is unknown; a reading without its time, a time without a reading,
 a non-boolean or another time format rejects the whole record. The host publishes
-only its lane's own reads that are at most 3 seconds old; a read whose reading
+only its lane's own reads that are at most 3 seconds old and still match the
+row's exact PID/start-time binding. A resumed or unbound process has unknown proof
+until its own screen is read. A read whose reading
 changed, or whose last wake is a second old, wakes the fixed 75 ms publication
 window, and no new screen reads are made for the roster. Readers treat proof more
 than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The

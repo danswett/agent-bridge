@@ -12,7 +12,7 @@ namespace AgentBridge.Host.Fleet;
 public sealed partial class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
-    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, RosterScreenProof?>? screen = null)
+    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -56,7 +56,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             var captured = CaptureFields(ordered.Select(e => e.Session), relaySupportsSessionRole, relaySupportsDisplayRole);
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
-            var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id) : null, StringComparer.Ordinal);
+            var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
                 {

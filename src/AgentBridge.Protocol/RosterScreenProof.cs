@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AgentBridge.Protocol;
 
@@ -15,6 +16,7 @@ public sealed record RosterScreenProof(bool? ScreenIdle, bool? MainInputReady, D
     public static IReadOnlyCollection<string> Members { get; } = Array.AsReadOnly(new[] { "screenIdle", "mainInputReady", "screenObservedAt" });
     const string Format = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
 
+    [JsonIgnore]
     public string Stamp => ObservedAt.UtcDateTime.ToString(Format, CultureInfo.InvariantCulture);
 
     // Proof read more than MaxAge away from the reader's clock, either way, is unknown.

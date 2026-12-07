@@ -1313,6 +1313,44 @@
       ],
       "refused": []
     },
+    "RosterScreenProof": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "idle-ready",
+          "json": {
+            "screenIdle": true,
+            "mainInputReady": true,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "busy-unknown-composer",
+          "json": {
+            "screenIdle": false,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "unknown-idle-draft",
+          "json": {
+            "mainInputReady": false,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-screenIdle",
+          "json": {
+            "screenIdle": "yes",
+            "mainInputReady": true,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "PendingMessage": {
       "direction": "host",
       "valid": [

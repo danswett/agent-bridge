@@ -58,7 +58,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public async Task A_screen_read_wakes_the_row_with_its_composer_proof_and_read_time_and_stale_or_absent_proof_reads_unknown()
     {
         var reading = ((bool?)true, (bool?)true);
-        var screens = new AgentBridge.Host.Lite.LaneScreens((_, _) => Task.FromResult(reading), clock);
+        var process = new SessionProcess(100, clock.GetUtcNow());
+        source.Binding = _ => process;
+        var screens = new AgentBridge.Host.Lite.LaneScreens((_, _) => Task.FromResult(reading), clock) { Process = source.ProcessOf };
         var observed = 0;
         screens.Observed += () => { observed++; publication.MetadataCommitted(); };
         publication = new(source, "machine", share: true, time: clock, screen: screens.Proof);

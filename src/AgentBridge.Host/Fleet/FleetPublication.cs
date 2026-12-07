@@ -26,7 +26,7 @@ public sealed class FleetPublication
         TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
         Func<string, SessionProcess?, string?>? sessionRole = null, Func<FleetLaunchOffer>? launchOffers = null,
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
-        Func<string, RosterScreenProof?>? screen = null)
+        Func<string, SessionProcess?, RosterScreenProof?>? screen = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;

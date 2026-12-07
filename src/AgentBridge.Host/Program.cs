@@ -866,7 +866,7 @@ async Task<int> ServeAsync(HostHandover handover)
             LaneDelivery = laneComposition?.DeliveryStopped is { } stop ? new(stop.Reason, stop.Since, now) : null,
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
-        screen: id => laneComposition?.Screens.Proof(id));
+        screen: (id, process) => laneComposition?.Screens.Proof(id, process));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;

@@ -22,8 +22,9 @@ internal sealed class LaneScreens
     readonly TimeSpan maxAge;
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
-    sealed record Snapshot(bool? Idle, bool? Empty, long At, long Signaled, DateTimeOffset Seen);
+    sealed record Snapshot(bool? Idle, bool? Empty, long At, long Signaled, DateTimeOffset Seen, SessionProcess? Process);
     internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
+    internal Func<string, SessionProcess?> Process { get; init; } = _ => null;
 
     public Func<string, string?> TargetFailure { get; init; } = _ => null;
     // Raised after a read whose reading changed, or whose last wake is a second old, so the fleet row keeps fresh proof.
@@ -59,7 +60,7 @@ internal sealed class LaneScreens
                 await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, TargetFailure = Failure };
+        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, Process = source.ProcessOf, TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
@@ -68,11 +69,13 @@ internal sealed class LaneScreens
     {
         var at = time.GetTimestamp();
         var seen = time.GetUtcNow();
+        var process = Process(session);
         (bool? Idle, bool? Empty) value;
         try { value = await read(session, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { value = (null, null); }
-        var stored = snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at, at, seen), (_, old) => old.At > at ? old
-            : new Snapshot(value.Idle, value.Empty, at, (old.Idle, old.Empty) == value && time.GetElapsedTime(old.Signaled, at) < ObservedEvery ? old.Signaled : at, seen));
+        if (Process(session) != process) { value = (null, null); }
+        var stored = snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at, at, seen, process), (_, old) => old.At > at ? old
+            : new Snapshot(value.Idle, value.Empty, at, old.Process == process && (old.Idle, old.Empty) == value && time.GetElapsedTime(old.Signaled, at) < ObservedEvery ? old.Signaled : at, seen, process));
         if (stored.At == at && stored.Signaled == at) { Observed?.Invoke(); }
     }
 
@@ -84,9 +87,10 @@ internal sealed class LaneScreens
     }
 
     // What Get answers, dated by the wall time its read began (kept, never redated by a later clock step); null when Get would answer unknown.
-    public RosterScreenProof? Proof(string session)
+    public RosterScreenProof? Proof(string session, SessionProcess? process)
     {
-        if (!snapshots.TryGetValue(session, out var snapshot) || snapshot is { Idle: null, Empty: null }) { return null; }
+        if (process is not { Id: > 0, StartedAt: not null } || !snapshots.TryGetValue(session, out var snapshot)
+            || snapshot.Process != process || Process(session) != process || snapshot is { Idle: null, Empty: null }) { return null; }
         var age = time.GetElapsedTime(snapshot.At);
         return age >= TimeSpan.Zero && age <= maxAge ? new(snapshot.Idle, snapshot.Empty, snapshot.Seen) : null;
     }
