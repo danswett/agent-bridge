@@ -12,6 +12,32 @@ public sealed class BusyQueueStoreTests
     static string Req() => Guid.NewGuid().ToString();
 
     [Fact]
+    public void Restart_forgets_a_queued_Claude_receipt_transcript_watch_and_session_slot()
+    {
+        var original = Store();
+        var request = Req();
+        Assert.Equal(BusyQueueStore.Begin.Started, original.TryBegin(request, "peer", "session"));
+        original.Track(request, "fake-transcript.jsonl", 42, "peer");
+        original.KeysWent(request, "peer");
+        original.Settle(request, BusyQueueStore.Queued, null, held: true, "peer");
+        var queued = Assert.IsType<BusyQueueStore.Record>(original.Get(request, "peer"));
+        Assert.Equal(BusyQueueStore.Queued, queued.State);
+        Assert.True(queued.Held);
+        Assert.Equal(("fake-transcript.jsonl", 42L), original.Tracking(request, "peer"));
+        Assert.NotNull(original.Holder("session"));
+
+        var restarted = Store();
+
+        Assert.Null(restarted.Get(request, "peer"));
+        Assert.Null(restarted.Holder("session"));
+        Assert.Equal(default, restarted.Tracking(request, "peer"));
+        Assert.False(restarted.SlotHeld("session"));
+        Assert.Equal(BusyQueueStore.Begin.Started, restarted.TryBegin(request, "peer", "session"));
+        Assert.Equal(default, restarted.Tracking(request, "peer"));
+        Assert.Equal(new BusyQueueStore.Holding(request, null, 0, "peer"), restarted.Holder("session"));
+    }
+
+    [Fact]
     public void One_relay_message_per_session_holds_the_slot_and_another_session_is_free()
     {
         var s = Store();
