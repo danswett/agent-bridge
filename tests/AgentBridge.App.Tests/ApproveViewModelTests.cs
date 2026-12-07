@@ -149,7 +149,11 @@ public sealed class ApproveViewModelTests
     [Fact]
     public void An_invalid_initial_name_cannot_be_signed_until_the_person_supplies_a_valid_name()
     {
-        foreach (var name in new[] { "bad\nname", "bad\u202Ename", "\uD800", new string('x', 65), "   " })
+        foreach (var name in new[]
+        {
+            "bad\nname", "bad\u202Ename", "\uD800", new string('x', 65), "   ",
+            "Phone\n", "\tOffice", "Office\r", "\u0085Phone", "Phone\u00A0", "\u2028Office", " \tOffice ",
+        })
         {
             var s = new Setup(name: name);
             Assert.Empty(s.Approve.Name);
@@ -168,7 +172,11 @@ public sealed class ApproveViewModelTests
     public void Edited_names_reject_hidden_or_invalid_Unicode_and_count_supplementary_scalars_once()
     {
         var s = new Setup();
-        foreach (var name in new[] { "bad\u202Ename", "bad\u200Bname", "\uD800", "\uDC00", "\u0301name" })
+        foreach (var name in new[]
+        {
+            "bad\u202Ename", "bad\u200Bname", "\uD800", "\uDC00", "\u0301name",
+            "\tOffice", "Phone\n", "Office\r", "\u0085Phone", "Phone\u00A0", "\u2028Office", " \tOffice ",
+        })
         {
             Assert.False(s.Approve.SetName(name));
             Assert.Equal("Kitchen laptop", s.Approve.Name);

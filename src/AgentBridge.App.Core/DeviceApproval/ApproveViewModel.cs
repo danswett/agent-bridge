@@ -70,7 +70,7 @@ public sealed class ApproveViewModel : Observable
     // Refuse unsafe names rather than silently changing the identity the person is approving.
     public bool SetName(string value)
     {
-        var trimmed = value.Trim();
+        var trimmed = value.Trim(' ');
         if (trimmed.Length == 0 || trimmed.EnumerateRunes().Count() > EntryBody.MaxNameScalars || trimmed.Any(char.IsControl) || HiddenText.HasHidden(trimmed)) { return false; }
         Name = trimmed;
         return true;

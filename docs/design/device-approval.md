@@ -1048,8 +1048,10 @@ the phone scans it (§4.3), and the person confirms on both.
 The source-only Windows approver view model escapes hidden characters, line breaks and tabs
 in the claimed name. It validates initial and edited names alike: an invalid Unicode,
 hidden/control-containing, empty or overlong name is not signed. Rather than silently
-renaming the device, it requires the person to supply a valid name. This is a conservative
-subset of the signing-name rules in §3.2; no screen or signing adapter is wired here.
+renaming the device, it requires the person to supply a valid name. Only ordinary spaces
+are trimmed at either end; boundary controls and hidden whitespace are rejected.
+This is a conservative subset of the signing-name rules in §3.2; no screen or signing
+adapter is wired here.
 Code-2 bindings are notified when the code is revealed or an observed expiry hides it.
 Ended, locked and approved attempts stay terminal; a signing callback cannot reenter
 approval, and an exception still propagates while releasing the in-flight guard.
