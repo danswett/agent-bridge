@@ -133,7 +133,10 @@ internal sealed class RelayMessageConnection(string account, string device,
         }
         try
         {
-            await binding.Socket.SendMessageControlAsync(control, ct);
+            try { await binding.Socket.SendMessageControlAsync(control, ct); }
+            // A socket lost or disposed mid-send fails the request with its typed close reason; the caller's cancellation still throws.
+            catch (Exception e) when (e is WebSocketException or IOException or ObjectDisposedException || e is OperationCanceledException && !ct.IsCancellationRequested)
+            { await DropAsync(RelayMessageClose.Disconnected, binding); }
             return await done.Task.WaitAsync(ct);
         }
         finally
@@ -168,7 +171,7 @@ internal sealed class RelayMessageConnection(string account, string device,
         var buffer = new byte[DurableMessageCapsule.MaxBytes];
         if (!Guid.TryParse(Text(frame, "request"), out var request) || request == Guid.Empty
             || !string.Equals(Text(frame, "host"), device, StringComparison.OrdinalIgnoreCase)
-            || Text(frame, "session") is not { Length: > 0 } session || Text(frame, "principal") is not { Length: > 0 } principal
+            || Text(frame, "session") is not { } session || !Named(session) || Text(frame, "principal") is not { } principal || !Named(principal)
             || Text(frame, "senderHost") is not { } sender || !Wire.IsDeviceId(sender)
             || capsule is null || capsule.Length > MaxEncodedCapsule || !Convert.TryFromBase64String(capsule, buffer, out var length))
         { return null; }
