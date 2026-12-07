@@ -6,7 +6,8 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null);
+// NothingSent is true only on an expects-reply refusal this host made before anything left it (#5910).
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -113,7 +114,10 @@ public static partial class LiteAgentSend
             else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
         }
         AppendTerminal(name);
-        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention);
+        // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
+        // as unconfirmed unless this host vouches that nothing left it.
+        bool? nothingSent = expects && outcome is { Kind: LiteKind.Refused, NothingSent: true } ? true : null;
+        return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent);
 
         void AppendTerminal(string terminal)
         {

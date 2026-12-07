@@ -450,6 +450,7 @@ public sealed class LiteAgentSendTests : IDisposable
             Assert.Equal(kind.ToString().ToLowerInvariant(), reply.Outcome);
             var written = Assert.Single(before);
             Assert.Equal(kept ? Guid.Parse(written) : null, reply.Correlation);
+            Assert.Equal(kind == LiteKind.Refused ? true : null, reply.NothingSent);
         }
         using var restarted = new AgentBridge.Host.Delivery.ReplyExpectations(root, TimeProvider.System);
         if (!kept) { Assert.Empty(restarted.All()); return; }
@@ -527,6 +528,7 @@ public sealed class LiteAgentSendTests : IDisposable
         using var markers = new ReplyMarkers(root, () => Account);
         var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
         Assert.Equal(("unconfirmed", code), (reply.Outcome, reply.Code));
+        Assert.Null(reply.NothingSent);
         Assert.Equal(Assert.Single(MarkersOnDisk()), reply.Correlation?.ToString("D"));
     }
 

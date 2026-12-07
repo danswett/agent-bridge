@@ -116,10 +116,12 @@ public static class SendCommands
                     (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
                 // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
                 if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
-                // refused/deliveryFailed can follow keys already typed: the host keeps any marker, so report it unconfirmed, not refused.
-                if (expects && response is { Outcome: "refused", Code: LiteReceiver.DeliveryFailed })
+                // A receiver refusal (deliveryFailed, or busy/notReplyTarget after MayHaveBeenSent) can follow keys already typed,
+                // and an older host reports it as plain refused with no marker. Only a host that vouches nothingSent is believed;
+                // any other refusal is unconfirmed (exit 2, do not resend), keeping its code.
+                if (expects && response is { Outcome: "refused", NothingSent: not true })
                 {
-                    error.WriteLine($"send: unconfirmed; do not resend; {LiteReceiver.DeliveryFailed}");
+                    error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                     return response with { Outcome = "unconfirmed" };
                 }
                 return response;

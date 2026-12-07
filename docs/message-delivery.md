@@ -64,9 +64,12 @@ error keeps it. `expectsReply` must be a
 JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
 A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
 code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
-`refused`/`deliveryFailed` from an older host also reports `unconfirmed`. Any
-other possibly sent reply without a correlation
-also reports `unconfirmed`, so an older host never silently drops the marker.
+A refusal the sending host made before anything left it carries
+`nothingSent: true` and stays `refused` (exit 1). An older host ignores
+`expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
+reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
+`notReplyTarget`) as `unconfirmed`, keeping its code. Any other possibly sent
+reply without a correlation also reports `unconfirmed`.
 Limits: the host checks only that the full id names the routed node, and a
 marker binds the account signed in when it is written, even if a sign-in
 switch lands mid-send. Delivery attribution and Observe wiring come later.
