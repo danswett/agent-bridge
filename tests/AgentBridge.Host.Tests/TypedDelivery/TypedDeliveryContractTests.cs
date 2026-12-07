@@ -13,11 +13,13 @@ public sealed class TypedDeliveryContractTests
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
         ComposerFault.ForeignParagraph, ComposerFault.UnreadableScreen];
 
-    // Cases main fails today (no resume for Claude/Codex handoffs, none for a Copilot Enter that was written but not taken, and a
-    // dim suggestion read as a draft). They assert only the floor main meets; items 3/4 move each to Meets as it is fixed.
+    // Cases main fails today (no resume for Claude/Codex handoffs, none for a Copilot Enter that was written but not taken, a
+    // dim suggestion read as a draft, and Copilot sends the agent recorded that still end unconfirmed behind a parked lane: a
+    // stale receipt and a stuck park). They assert only the floor main meets; items 3/4 move each to Meets as it is fixed.
     static readonly (AgentKind, ComposerFault)[] Red =
     [
-        (AgentKind.Copilot, ComposerFault.EnterSwallowed),
+        (AgentKind.Copilot, ComposerFault.EnterSwallowed), (AgentKind.Copilot, ComposerFault.ScreenChangePartway),
+        (AgentKind.Copilot, ComposerFault.UnreadableScreen), (AgentKind.Copilot, ComposerFault.PickerOpen),
         (AgentKind.Claude, ComposerFault.EnterSwallowed), (AgentKind.Claude, ComposerFault.ScreenChangePartway),
         (AgentKind.Claude, ComposerFault.ForeignParagraph), (AgentKind.Claude, ComposerFault.UnreadableScreen),
         (AgentKind.Claude, ComposerFault.DimSuggestion),
@@ -45,16 +47,23 @@ public sealed class TypedDeliveryContractTests
     {
         var end = await DeliverAsync(agent, fault);
         end.AssertFloor();
-        // A dim suggestion is the agent's own hint, not a draft: the item must be delivered, not deferred for ever.
-        Assert.True(fault == ComposerFault.DimSuggestion ? end.Recorded : end.Recorded || end.NothingTyped || end.Parked, end.ToString());
+        Assert.True(end.MeetsContract, end.ToString());
     }
 
+    // Red cases still run their floor, and fail loudly once a fix makes them meet the full contract, so the fix must move
+    // the case to Meets (where a later regression is caught) instead of leaving it asserting only the floor.
     [Theory]
     [MemberData(nameof(RedOnMain))]
     [Trait("Contract", "RedOnMain")]
-    public async Task Red_on_main_a_typed_delivery_is_at_least_never_silently_lost(AgentKind agent, ComposerFault fault) =>
-        (await DeliverAsync(agent, fault)).AssertFloor();
+    public async Task Red_on_main_a_typed_delivery_is_at_least_never_silently_lost(AgentKind agent, ComposerFault fault)
+    {
+        var end = await DeliverAsync(agent, fault);
+        end.AssertFloor();
+        Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
+    }
 
+    // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
+    // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
         bool Noticed, bool ForeignSubmitted, string Box, string Results)
     {
@@ -66,6 +75,15 @@ public sealed class TypedDeliveryContractTests
             Assert.True(State != DeliveryOfferState.Delivered || Recorded, ToString());
             Assert.True(Recorded || NothingTyped || State == DeliveryOfferState.Unconfirmed && (Parked || Noticed), ToString());
         }
+
+        bool Delivered => Recorded && State == DeliveryOfferState.Delivered && !Parked;
+
+        // With no fault (and for a dim suggestion, the agent's own hint and not a draft) a healthy composer must deliver
+        // within the safe point: staying queued with nothing typed is the original #4791 stall, not a pass. A send the
+        // agent recorded must not still read unconfirmed behind a parked lane, which tells the person to clear a box
+        // that is already empty and holds the lane for nothing.
+        public bool MeetsContract => Fault is ComposerFault.None or ComposerFault.DimSuggestion ? Delivered
+            : Recorded ? !(State == DeliveryOfferState.Unconfirmed && Parked) : NothingTyped || Parked;
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault)
@@ -89,6 +107,8 @@ public sealed class TypedDeliveryContractTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             notices.Add, fixture.Time)
         { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true, Adapter = _ => agent };
+        // As Program wires it (through LaneComposition): the public session shows the lane's deferral and parked error.
+        source.QueueDeferral = scheduler.ReadDeferral;
         var sender = new DeliverySender("agent", Owner: false);
         var request = Guid.NewGuid();
         var results = new List<string>();
@@ -104,11 +124,13 @@ public sealed class TypedDeliveryContractTests
         await Pass();
         console.Settle();
         if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        await source.RefreshAsync();
+        var shown = source.Get(id);
         var state = scheduler.Query(request, id, sender).State;
         return new(agent, fault, state,
             Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(Body) && !console.Box.Contains(Body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
-            Parked: scheduler.CanResume(id) || scheduler.ReadDeferral(id)?.LaneError is not null,
+            Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results));

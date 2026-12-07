@@ -25,7 +25,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     public void Settle() => working = picker = unreadable = false;
 
-    // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them.
+    // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them. Claude's dim
+    // suggestion is drawn as plain text because ConsoleScreen carries no cell attributes, so the worker cannot tell it from
+    // typed words today; DimSuggestion can only move to Meets once the worker returns attributes and this draws it dim.
     string[] Rows()
     {
         var lines = Box.Split('\n');
@@ -50,23 +52,31 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
     }
 
+    // As the worker reports a window it cannot read: a screen with no rows and the reason, never an exception.
     public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
-        unreadable ? throw new IOException("the console screen could not be read") : Task.FromResult(new ConsoleScreen([.. Rows().Select(Worker.Read)], null));
+        Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6)) : new ConsoleScreen([.. Rows().Select(Worker.Read)], null));
 
-    // As the worker: Proceed, then each send's Expect and Checks against the screen as it is at that send.
+    // As the worker: Proceed, then each send's Expect and Checks against the screen as it is at that send. A send held to
+    // the screen reads the window first, so one that no longer reads fails there (Injector Send/Window, "fail output"):
+    // nothing typed if it is the first to write, else the keys before it stay and nothing after goes.
     public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
     {
         if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, stop)); }
-        if (unreadable) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)); }
         var evidence = new WorkerInjector.ReplyWriteEvidence(plan);
+        var wrote = false;
         for (var i = 0; i < plan.Sends.Count; i++)
         {
             var send = plan.Sends[i];
             var rows = Rows();
+            if (unreadable && ((send.Expect ?? []).Count > 0 || (send.Checks ?? []).Count > 0))
+            {
+                return Task.FromResult(wrote ? evidence.Apply(new(InjectionStatus.Interrupted, "the injector failed while typing (output error 6)"))
+                    : new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.Explain("output", 6)));
+            }
             if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || Worker.Read(rows[r.Row]) != Worker.Read(r.Text))
                 || (send.Checks ?? []).Any(c => !c.Passes(rows)))
             {
-                return Task.FromResult(i == 0 ? new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)
+                return Task.FromResult(!wrote ? new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)
                     : evidence.Apply(new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway)));
             }
             if (send.Text.Length > 0)
@@ -74,14 +84,16 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                 evidence.Read($"writing {i}");
                 Box += send.Text;
                 HostTyped += send.Text;
+                wrote = true;
                 evidence.Read($"wrote {i}");
                 AfterText(send.Text);
             }
             if (send.Submit != SubmitKey.None)
             {
                 evidence.Read($"writing {i} {send.Submit.ToString().ToLowerInvariant()}");
+                wrote = true;
                 evidence.Read($"wrote {i}");
-                Submit();
+                Submit(send.Submit);
             }
         }
         return Task.FromResult(evidence.Apply(new(InjectionStatus.Typed, "")));
@@ -101,10 +113,16 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         armed = false;
     }
 
-    void Submit()
+    void Submit(SubmitKey key)
     {
-        // An open picker takes Enter as "select"; a swallowed Enter leaves the box as it was. Neither records anything.
-        if (picker) { picker = false; return; }
+        // An open picker takes Enter or Tab as "select": the highlighted item replaces what was typed from the '#', so the
+        // box no longer holds the host's words and nothing is recorded. A swallowed Enter leaves the box as it was.
+        if (picker && key is SubmitKey.Enter or SubmitKey.Tab)
+        {
+            picker = false;
+            Box = Box[..Box.LastIndexOf('#')] + "#5301 ";
+            return;
+        }
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
         if (Box.Length == 0) { return; }
         Recorded.Add(Box);
