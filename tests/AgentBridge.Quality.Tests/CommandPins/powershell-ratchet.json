@@ -1,0 +1,8 @@
+{"Order":100,"Args":["--unknown"],"Code":2,"Text":"powershell-ratchet: expected [--base REF] [--repo DIR]; use --help.","Usage":[
+  "  powershell-ratchet [--base REF] [--repo DIR]",
+  "      Check indexed .ps1 paths against quality/powershell-ceiling.txt.",
+  "      Stage deletions and lower the one-line ceiling in the same change.",
+  "      The ceiling cannot exceed the merge-base limit (default: origin/main).",
+  "      Reads local git/files only; never fetches, writes or changes required checks.",
+  "      Exit 0 = valid, 1 = ratchet/input evidence failure, 2 = invalid arguments."
+]}
