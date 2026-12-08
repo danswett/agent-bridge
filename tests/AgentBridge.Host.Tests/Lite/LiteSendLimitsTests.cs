@@ -54,6 +54,18 @@ public sealed class LiteSendLimitsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_senderRate_refusal_echoes_the_callers_request_id()
+    {
+        var limited = new LiteSendLimits(inner, store, () => now);
+        var caller = Caller("sess-1");
+        var request = Guid.NewGuid().ToString("D");
+        var send = To("agent_bridge_0123456789abcdef") with { Request = request };
+        for (var i = 0; i < 6; i++) { await limited.SendAsync(caller, send, default); }
+        var refused = await limited.SendAsync(caller, send, default);
+        Assert.Equal(("senderRate", request), (refused.Code, refused.Request));
+    }
+
+    [Fact]
     public async Task Busy_refusals_count_as_attempts()
     {
         inner.Next = new(LiteKind.Refused, "busy", Guid.NewGuid().ToString("D"));
