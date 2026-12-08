@@ -42,9 +42,9 @@ public class RedMinutesCommandTests
         Assert.Contains("20 min  first red 12345678  cause: (name it)  https://example.test/1234567890", text);
     }
 
-    static string Page(object[] runs, string etag = "\"v1\"") =>
+    static string Page(object[] runs, string etag = "\"v1\"", int? total = null) =>
         $"HTTP/2 200 OK\r\nETag: {etag}\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n" +
-        JsonSerializer.Serialize(new { workflow_runs = runs });
+        JsonSerializer.Serialize(new { total_count = total ?? runs.Length, workflow_runs = runs });
 
     [Fact]
     public void Repository_pages_are_cached_conditionally_until_a_pre_window_success()
@@ -64,9 +64,9 @@ public class RedMinutesCommandTests
                     return "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n";
                 }
                 Assert.Contains("ci.yml/runs?branch=main&event=push&per_page=100&page=", path);
-                return second ? Page([Run("success", "2026-11-08T07:00:00Z")], "\"p2\"") :
+                return second ? Page([Run("success", "2026-11-08T07:00:00Z")], "\"p2\"", 101) :
                     Page(Enumerable.Repeat(Run("cancelled", "2026-11-09T07:30:00Z"), 99)
-                        .Prepend(Run("failure", "2026-11-09T07:00:00Z")).ToArray());
+                        .Prepend(Run("failure", "2026-11-09T07:00:00Z")).ToArray(), total: 101);
             }
             using var first = new StringWriter();
             Assert.Equal(0, RedMinutesCommand.Run(args, first, Read));
@@ -85,6 +85,8 @@ public class RedMinutesCommandTests
     [InlineData("HTTP/2 304 Not Modified\r\n\r\n")]
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{}")]
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{")]
+    [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{\"workflow_runs\":[]}")]
+    [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{\"total_count\":-1,\"workflow_runs\":[]}")]
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 499\r\n\r\n{\"workflow_runs\":[]}")]
     public void Failed_or_incomplete_pages_never_become_a_healthy_report_or_cache(string response)
     {
@@ -97,6 +99,71 @@ public class RedMinutesCommandTests
             Assert.DoesNotContain("red_minutes", output.ToString());
             Assert.DoesNotContain("secret-invalid", output.ToString());
             Assert.False(File.Exists(cache));
+        }
+        finally { File.Delete(cache); }
+    }
+
+    [Theory]
+    [InlineData(false, 101)]
+    [InlineData(true, 101)]
+    [InlineData(true, 100)]
+    public void Incomplete_or_inconsistent_pagination_never_becomes_a_healthy_report(bool secondPage, int secondTotal)
+    {
+        var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var output = new StringWriter();
+            var calls = 0;
+            Assert.Equal(2, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
+                output, (_, _) => secondPage && ++calls == 1
+                    ? Page(Enumerable.Repeat(Run("failure", Now), 100).ToArray(), total: 101) : Page([], total: secondTotal)));
+            Assert.DoesNotContain("red_minutes", output.ToString());
+            Assert.False(File.Exists(cache));
+        }
+        finally { File.Delete(cache); }
+    }
+
+    [Theory]
+    [InlineData(100, 1)]
+    [InlineData(600, 6)]
+    [InlineData(1000, 1)]
+    public void Complete_history_or_a_pre_window_success_stops_without_an_extra_read(int total, int expectedCalls)
+    {
+        var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var output = new StringWriter();
+            var calls = 0;
+            Assert.Equal(0, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
+                output, (_, _) => { calls++; return Page(Enumerable.Repeat(Run("failure", Now), 99)
+                    .Prepend(Run("success", total == 1000 ? "2026-11-08T07:00:00Z" : Now)).ToArray(), total: total); }));
+            Assert.Equal(expectedCalls, calls);
+        }
+        finally { File.Delete(cache); }
+    }
+
+    [Theory]
+    [InlineData("{\"conclusion\":\"failure\"}")]
+    [InlineData("{\"conclusion\":42}")]
+    [InlineData("{\"conclusion\":\"success\",\"updated_at\":\"secret-invalid\"}")]
+    [InlineData("{\"conclusion\":\"failure\",\"updated_at\":\"2026-11-09T07:00:00Z\",\"head_sha\":42}")]
+    public void Rejected_records_preserve_the_valid_cache_for_subsequent_304_responses(string record)
+    {
+        var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
+        try
+        {
+            string[] args = ["--repository", "owner/repo", "--now", Now, "--cache-file", cache];
+            using var output = new StringWriter();
+            Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) => Page([Run("failure", "2026-11-09T07:00:00Z")])));
+            var saved = File.ReadAllText(cache);
+            output.GetStringBuilder().Clear();
+            Assert.Equal(2, RedMinutesCommand.Run(args, output, (_, _) => Page([JsonSerializer.Deserialize<JsonElement>(record)])));
+            Assert.DoesNotContain("red_minutes", output.ToString());
+            Assert.Equal(saved, File.ReadAllText(cache));
+            output.GetStringBuilder().Clear();
+            Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) =>
+                "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n"));
+            Assert.Equal(60, Number(JsonSerializer.Deserialize<JsonElement>(output.ToString()), "red_minutes"));
         }
         finally { File.Delete(cache); }
     }
@@ -132,7 +199,7 @@ public class RedMinutesCommandTests
         var calls = 0;
         using var output = new StringWriter();
         Assert.Equal(2, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
-            output, (_, _) => { calls++; return Page(Enumerable.Repeat(Run("failure", Now), 100).ToArray()); }));
+            output, (_, _) => { calls++; return Page(Enumerable.Repeat(Run("failure", Now), 100).ToArray(), total: 601); }));
         Assert.Equal(6, calls);
         Assert.False(File.Exists(cache));
         Assert.DoesNotContain("red_minutes", output.ToString());

@@ -66,9 +66,10 @@ static class RedMinutesCommand
             if (!int.TryParse(Need("--hours"), NumberStyles.Integer, Inv, out var hours) || hours <= 0 ||
                 hours > (now - DateTimeOffset.MinValue).TotalHours)
                 throw new ArgumentException("--hours must be positive and within the clock range.");
+            Action? saveCache = null;
             using var snapshot = JsonDocument.Parse(online
                 ? ReadRuns(repository!, hours, now, options.GetValueOrDefault("--cache-file") ??
-                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read ?? ((path, etag) => GhCli.Instance.RestHeaders(path, etag, TimeSpan.FromSeconds(30))))
+                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read ?? ((path, etag) => GhCli.Instance.RestHeaders(path, etag, TimeSpan.FromSeconds(30))), out saveCache)
                 : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
             var runs = root.ValueKind switch
@@ -88,6 +89,7 @@ static class RedMinutesCommand
                     throw new FormatException("Finished red/success runs require updated_at.");
                 done.Add((Clock(at), conclusion, Text(run, "head_sha"), Text(run, "html_url")));
             }
+            saveCache?.Invoke();
             var spells = GetSpells(done, now);
             var start = now.AddHours(-hours);
             var hourly = new double[hours];
@@ -164,13 +166,14 @@ static class RedMinutesCommand
 
     sealed record Cached(string? etag, string body);
 
-    static string ReadRuns(string repository, int hours, DateTimeOffset now, string cacheFile, Func<string, string?, string> read)
+    static string ReadRuns(string repository, int hours, DateTimeOffset now, string cacheFile, Func<string, string?, string> read, out Action saveCache)
     {
         var cache = File.Exists(cacheFile)
             ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
                 throw new FormatException("Invalid run cache.")
             : [];
         var runs = new List<JsonElement>();
+        int? expectedTotal = null;
         for (var page = 1; page <= 6; page++)
         {
             var path = $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page={page}";
@@ -192,14 +195,21 @@ static class RedMinutesCommand
             }
             else throw new InvalidOperationException("Run page unavailable.");
             using var document = JsonDocument.Parse(body);
-            if (!document.RootElement.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
-                throw new FormatException("Run page requires workflow_runs.");
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("total_count", out var count) ||
+                !count.TryGetInt32(out var total) || total < 0 ||
+                !root.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
+                throw new FormatException("Run page requires total_count and workflow_runs.");
+            expectedTotal ??= total;
             var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
             runs.AddRange(got);
-            if (got.Length < 100 || got.Any(r => Text(r, "conclusion") == "success" &&
+            if (total != expectedTotal || got.Length > 100 || runs.Count > total ||
+                (got.Length < 100 && runs.Count < total))
+                throw new InvalidOperationException("Run pagination is incomplete or inconsistent.");
+            if (runs.Count == total || got.Any(r => Text(r, "conclusion") == "success" &&
                 r.TryGetProperty("updated_at", out var at) && Clock(at) < now.AddHours(-hours)))
             {
-                File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
+                saveCache = () => File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
                 return JsonSerializer.Serialize(runs);
             }
         }
