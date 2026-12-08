@@ -2,8 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Mcp;
 
@@ -191,38 +191,31 @@ public static class McpTools
 
     // #5882: a message to a session on one of this person's machines, this one or another, through the local host's agent.send. The host
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
-    // host's, passed on unchanged. A lost answer may have been delivered, so it is unconfirmed, never resent.
-    public static async Task<JsonObject> SendAsync(IMcpCalls host, string machine, string session, string text, CancellationToken ct = default)
+    // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
+    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string session, string text, CancellationToken ct = default,
+        string priority = "normal", string? reason = null, bool expectsReply = false)
     {
-        var answer = new JsonObject { ["machine"] = machine, ["session_id"] = session };
-        JsonObject? reply;
-        try { reply = Node(await host.CallAsync(LiteAgentSend.Op, new { machine, session, text }, SendTimeout, ct))?.AsObject(); }
-        catch (McpToolException e)
-        {
-            // Only the host's "refused: ..." words mean nothing was sent. Its terminal-audit failure says the message may have been sent, and
-            // other host words or a lost answer prove nothing either way: those are unconfirmed, so the caller never resends. The code is
-            // checked first because a refusal can echo caller text (badMachine quotes the machine value), so the words alone prove nothing.
-            var code = RefusalCode.Match(e.Message) is { Success: true } m ? m.Groups[1].Value : null;
-            var maybeSent = code == "auditUnwritable" && e.Message.Contains("may have been sent", StringComparison.Ordinal);
-            var refused = e.Kind == McpFailure.Error || (e.Kind == McpFailure.Refused && e.Message.StartsWith("refused:", StringComparison.Ordinal) && !maybeSent);
-            answer["outcome"] = refused ? "refused" : "unconfirmed";
-            if (code is not null) { answer["code"] = code; }
-            answer["reason"] = e.Message;
-            return answer;
-        }
-        answer["outcome"] = reply?["outcome"]?.DeepClone();
-        foreach (var key in new[] { "code", "request", "attention" })
-        {
-            if (reply?[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0) { answer[key] = s; }
-        }
+        var byId = machine is null || expectsReply || session.Length != 29;
+        using var error = new StringWriter();
+        var result = await SendCommands.ExecuteAsync(new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+            "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
+        var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
+        answer["machine"] = machine;
+        answer["session_id"] = session;
+        answer["exit_code"] = result.Exit;
+        if (error.GetStringBuilder().Length > 0) { answer["reason"] = error.ToString().TrimEnd(); }
         return answer;
+
+        async Task<JsonElement> CallAsync(string op, object? data)
+        {
+            try { return await host.CallAsync(op, data, SendTimeout, ct); }
+            // McpHost wraps wire refusals; restore their type for the shared fleet.find retry and fresh-target fences.
+            catch (McpToolException e) when (e.Kind == McpFailure.Refused) { throw new AgentBridge.Local.HostErrorException(e.Message); }
+        }
     }
 
     // The host may wait up to 30 s for its signing key's file lock and then 10 s for the far host's acknowledgement (AgentLiteSender).
     static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(45);
-    // agent.send refuses a bad request as "refused: <code>: ..." (docs/protocol/local-pipe.md); any other wording carries no code.
-    static readonly Regex RefusalCode = new(@"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant);
-
     public static async Task<JsonObject> LaunchOptionsAsync(IMcpCalls host, CancellationToken ct = default) =>
         Node(await host.CallAsync("launch.options", new { }, ct: ct))?.AsObject() ?? [];
 
