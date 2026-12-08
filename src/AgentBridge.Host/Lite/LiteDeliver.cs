@@ -41,6 +41,10 @@ public sealed class LiteDeliver(
     internal DeliveryDispatchPump? Pump { get; init; }
     // claudeBusyQueue (docs/message-delivery.md, #3828): read afresh per send; null or throwing means off.
     internal Func<bool>? ClaudeBusyQueue { get; init; }
+    // #6176 P1: true unless the target is positively an allow-all launch (Ask, or unknown launch evidence). The legacy path then
+    // needs an empty Claude box at preflight and in the typing slot, so a person's draft is never sent with a relayed message.
+    // Null means never; a throw means strict.
+    internal Func<string, bool>? EmptyComposerOnly { get; init; }
     // Memory-only status of busy-Claude sends and the depth cap; used only with ClaudeBusyQueue on.
     internal BusyQueueStore? BusyStore { get; init; }
     // Watches held sends for the prompt Claude takes, up to the 120 s watch; null means no active watch (a taken prompt is still found when the slot is next checked).
@@ -181,7 +185,8 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var composer = await ComposerAsync(session, pid, busyQueue, ct);
+        var emptyBox = busyQueue || EmptyOnly(id);
+        var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
             // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
@@ -223,7 +228,7 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
-        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
@@ -438,19 +443,25 @@ public sealed class LiteDeliver(
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
+    bool EmptyOnly(string id)
+    {
+        try { return EmptyComposerOnly?.Invoke(id) == true; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return true; }
+    }
+
     bool WithinRate(string target) => (Lane?.TypingRate ?? Composition?.TypingRate ?? typingRate).Allows(target, spend: true);
 
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
     // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
-    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
+    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool busyQueue, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
             if (screen.Rows is not { } rows) { return (null, null); }
             if (session.Agent == AgentKind.Claude)
-            { return (Ready(session, strictClaude), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
             var read = SubmitGuard.ReadCopilot(rows);
             return read.Readings(session);
         }

@@ -618,7 +618,10 @@ Permission mode does not decide receipt (#6159): an `ask` launch receives under 
 (the exact-id grant above, or `agentMessaging.allowAllLaunchedTargets`, on when absent since
 #5884 with messaging explicitly on) and guards as an allow-all launch, including queued
 dispatch/recovery. The forced-ask gate (`forcedAskUnproven`) governs only answering protected
-prompts, not message receipt.
+prompts, not message receipt. An `ask` launch never has a person's draft sent with a message
+(#6176): even without a lane, an `ask` Claude target (or one whose launch mode is momentarily
+unknown) needs a strictly empty composer at preflight and again in the typing slot (`RequireEmptyBox`), else `composerNotEmpty` with no keys; allow-all
+legacy behavior is unchanged.
 
 Each evaluated gate also logs its name, decision and refusal reason with the target and request id,
 never message text. An allowed gate ends evaluation; otherwise every refusal is recorded.
