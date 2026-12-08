@@ -403,6 +403,39 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Fleet_wait_confirms_only_the_grant_receipt_not_a_launched_request_without_process_evidence(bool confirmed)
+    {
+        using var key = P256KeyPair.Generate();
+        var session = Guid.NewGuid().ToString("D");
+        var started = DateTimeOffset.UtcNow;
+        var source = new FleetPublisherTests.Source { Binding = id => confirmed && id == session ? new(123, started) : null };
+        source.Sessions.Add(FleetPublisherTests.NewSession(4) with { Id = session });
+        launcher.RegisteredSession = session;
+        var (pipe, grant, _) = Granted(key, grantOnly: true, source: source);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var watches = 0;
+        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-", "--wait"], folder, output, error,
+            "fixture", async (op, data) =>
+            {
+                if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
+                if (op == LaunchWatch.Op) { watches++; }
+                return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
+            }, new StringReader(GrantBody(grant).GetRawText()));
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.Equal(confirmed ? 0 : 7, exit);
+        Assert.Equal(confirmed, result.RootElement.GetProperty("registered").GetBoolean());
+        Assert.Equal(!confirmed, result.RootElement.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(confirmed ? "started" : "pending", result.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(confirmed ? 0 : 1, watches);
+        Assert.Equal("launched", pipe.Launch.Status(pipe.Credentials.Of(pipe.Channel)!, StatusBody()).State);
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]

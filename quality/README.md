@@ -65,9 +65,9 @@ order, or null); `commitSubject` is an optional string or null. Use null explici
 unavailable sources. Empty/unavailable compares fall back to the commit subject, then
 `Built from COMMIT.`, with a visible `degraded` diagnostic. Invalid input/I/O exits 2.
 Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
-platform trailing newline. This additive command does not read GitHub or change
-`build/release-notes.ps1`, packaging callers, publishing or retirement status.
-`release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE` adds read-only `gh` gathering (inherited `GH_TOKEN`/login), preserving null/unavailable and empty results for render; failed reads degrade, snapshot I/O fails with exit 2, and the script/workflow cutover remains deferred.
+platform trailing newline. The renderer does not read GitHub.
+`release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE` adds read-only `gh` gathering (inherited `GH_TOKEN`/login), preserving null/unavailable and empty results for render; failed reads degrade and snapshot I/O fails with exit 2.
+`app-full.yml` and `ci.yml` build the Quality tool before gathering to `out/app/notes.snapshot.json` and rendering `out/app/notes.md`, checking both exits before packaging. The signing job builds the notes tool before Azure sign-in, never rebuilding the app. Publishing/signing admission is unchanged. `build/release-notes.ps1` remains for fake-read byte-parity and release-publisher regression fixtures; source removal is a separate cut.
 
 ### Native Pages rollback fence
 
@@ -1602,15 +1602,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
-The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 --receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
-The existing PowerShell publisher and CI script tests remain until the separate
-caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
+The PowerShell publisher and its script tests are retired. CI's `post-receipt`
+suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
+throwaway key; it never publishes receipts or reads an authorized host's key.
 
 ### The silent-revert guard (#4465)
 
