@@ -9,14 +9,14 @@ namespace AgentBridge.AgentEnvelope;
 // a durable message claim, independent of any serializer. Five roster-framed parts: the
 // admission-v2 domain, the eight-part Binding frame, the nine-part Principal frame, DataSha256 and
 // Action. Each field has one ASCII spelling and a bound; anything else is a fixed refusal, never
-// bytes for a partial claim. Computed SenderId is not signed. Admission still signs v1 until its
-// own slice selects this.
+// bytes for a partial claim. Computed SenderId is not signed. DurableMessageAdmission signs and
+// verifies exactly this frame when the sender selects SigningVersion.
 public static class DurableMessageClaimBytes
 {
     public const int SigningVersion = 2;
     public const string AdmissionDomain = "agent-bridge durable message admission v2";
     // The largest frame the field bounds allow once SenderPrincipal is derived from Machine/Session.
-    public const int MaxFrameBytes = 1360;
+    public const int MaxFrameBytes = 1362;
 
     public static byte[] Encode(DurableMessageClaim claim)
     {
@@ -26,8 +26,8 @@ public static class DurableMessageClaimBytes
             A(AdmissionDomain),
             Framing.F(A(b.Account), A(b.SenderHost), A(b.SenderPrincipal), A(b.TargetHost),
                 A(b.TargetSession), A(b.TargetInstance), A(b.Request.ToString("D")), A("1")),
-            Framing.F(A(p.Machine), A(p.Add), A(p.Session), A(p.Instance), A(p.Credential),
-                A(p.Agent), A(p.Launcher), A(p.Kind), [0]),
+            Framing.F(A(p.Machine), A(p.Add), A(p.Session), A(p.Instance), Optional(p.Credential),
+                A(p.Agent), Optional(p.Launcher), A(p.Kind), [0]),
             A(claim.DataSha256), A(claim.Action));
         return frame.Length <= MaxFrameBytes ? frame : throw new CapsuleException("size");
     }
@@ -45,7 +45,7 @@ public static class DurableMessageClaimBytes
         if (p[8] is not [0]) { throw new CapsuleException("principal"); }
         var claim = new DurableMessageClaim(
             new(T(b[0]), T(b[1]), T(b[2]), T(b[3]), T(b[4]), T(b[5]), request, 1),
-            new(T(p[0]), T(p[1]), T(p[2]), T(p[3]), T(p[4]), T(p[5]), T(p[6]), T(p[7]), Identity: null),
+            new(T(p[0]), T(p[1]), T(p[2]), T(p[3]), Optional(p[4]), T(p[5]), Optional(p[6]), T(p[7]), Identity: null),
             T(top[3]), T(top[4]));
         Check(claim);
         return claim;
@@ -59,7 +59,8 @@ public static class DurableMessageClaimBytes
         { throw new CapsuleException("binding"); }
         var p = claim.Principal ?? throw new CapsuleException("principal");
         if (p.Machine != b.SenderHost || !Base64(p.Add, 32) || !Text(p.Session, 128) || !Base64(p.Instance, 12) ||
-            !Base64(p.Credential, 16) || !Text(p.Agent, 64) || !Text(p.Launcher, 64) || p.Kind != "agent" ||
+            (!string.IsNullOrEmpty(p.Credential) && !Base64(p.Credential, 16)) || !Text(p.Agent, 64) ||
+            (!string.IsNullOrEmpty(p.Launcher) && !Text(p.Launcher, 64)) || p.Kind != "agent" ||
             p.Identity is not null || b.SenderPrincipal != $"agent:{p.Machine}/{p.Session}")
         { throw new CapsuleException("principal"); }
         if (!Base64(claim.DataSha256, 32)) { throw new CapsuleException("body-hash"); }
@@ -94,6 +95,15 @@ public static class DurableMessageClaimBytes
         text?.Length == (bytes * 4 + 2) / 3 && Codec.TryBase64Url(text, out var decoded) && decoded.Length == bytes;
 
     static byte[] A(string text) => Encoding.ASCII.GetBytes(text);
+
+    static byte[] Optional(string? text) => text is null ? [0] : [1, .. A(text)];
+
+    static string Optional(byte[] part) => part switch
+    {
+        [0] => null!,
+        [1, .. var value] => T(value),
+        _ => throw new CapsuleException("principal"),
+    };
 
     // Byte-for-character, so a non-ASCII byte becomes a character Text refuses rather than a
     // replacement character.
