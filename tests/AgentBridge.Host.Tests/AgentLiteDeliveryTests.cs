@@ -407,15 +407,18 @@ public sealed class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
-    public async Task An_ask_launch_without_isolation_proof_never_types_a_message(AgentKind agent)
+    public async Task An_ask_launch_receives_through_the_launched_grant_without_forced_ask_proof(AgentKind agent)
     {
         const string text = "private body not permitted in gate audits";
         var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox };
         f.Launch(LaunchProtocol.Ask);
-        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], f, f, f, f.Log.Add, f.Clock);
-        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text), text, default));
-        Assert.Empty(f.Typed);
-        Assert.Contains(f.Log, line => line.Contains("forcedAskUnproven", StringComparison.Ordinal));
+        var settings = new AgentMessagingSettings { Remote = f.Remote, AllowAllLaunchedTargets = true };
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(f.Launches, () => settings)], f, f, f, f.Log.Add, f.Clock);
+        Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(Envelope(text), text, default));
+        Assert.Single(f.Typed);
+        settings = settings with { AllowAllLaunchedTargets = false };
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text, Guid.NewGuid().ToString()), text, default));
+        Assert.Single(f.Typed);
         Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
     }
 
@@ -1883,7 +1886,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { AllowAllTargets = true }; f.Launch(LaunchProtocol.AllowAll);
         const string text = "private message excluded from gate audits";
         Assert.False((await Send(f, text)).Typed);
-        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the allow-all session is not a live launch here with an enabled grant", StringComparison.Ordinal));
+        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the session is not a live launch here with an enabled grant", StringComparison.Ordinal));
         f.AllowAllTargetSessions = [Target];
         Assert.True((await Send(f, text)).Typed);
         Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: allowed", StringComparison.Ordinal));

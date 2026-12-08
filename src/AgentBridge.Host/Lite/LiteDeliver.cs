@@ -347,7 +347,7 @@ public sealed class LiteDeliver(
         },
     };
 
-    // Any gate allowing is enough (forced-ask OR allowlisted); one that throws allows nothing.
+    // Any gate allowing is enough; one that throws allows nothing.
     async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
         foreach (var gate in gates)

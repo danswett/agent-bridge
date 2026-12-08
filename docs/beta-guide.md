@@ -180,10 +180,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    update its parent CLI or existing MCP server. Never echo, save or copy the token.
    Prefer a fresh app launch for MCP verification. Adoption grants no receiving/launch authority.
 
-   Default **Ask permission** launches currently lack the isolation proof required to receive
-   lite text and refuse as `notReplyTarget`. An **Allow all** host launch receives by default
+   Default **Ask permission** and **Allow all** host launches both receive lite text by default
    once messaging is explicitly on (a fresh install seeds `"scope": "same-person"`), because
-   `allowAllLaunchedTargets` is on when absent (#5884). To admit only exact sessions instead,
+   `allowAllLaunchedTargets` is on when absent (#5884, #6159). To admit only exact sessions instead,
    merge this into the receiving PC's `%LOCALAPPDATA%\AgentBridge\default\config.json`:
 
    ```json
@@ -199,7 +198,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    Replace the placeholder with the actual session ID; do not replace unrelated settings.
    `allowAllTargets` is false and the list empty by default. Without the explicit `false`,
-   every live Allow-all session this host launched receives without a list. Neither path admits hand-started
+   every live Ask or Allow-all session this host launched receives without a list. Neither path admits hand-started
    or adopted sessions, changes CLI trust, or overrides off/kill. Remove the ID or turn its switch off to withdraw it.
 
    In its original credential-bearing session, an agent can run the installed host's
@@ -330,25 +329,23 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
    `list_agent_sessions`, then check `read_agent_session`. `fleet list` supplies node/device
    metadata, not full UUIDs; never reconstruct a UUID from a node. These MCP checks prove
    only local reads.
-3. **One test message, only with deliberate receiver opt-in:** default Ask B cannot receive
-   lite text today. If you do not want Allow all, mark this check **blocked by missing
-   forced-Ask proof**. Otherwise launch a **new B2** explicitly with **Allow all** and a
-   no-tools READY prompt, using Copilot or Claude Code, not Codex.
-   Obtain B2's full UUID from `id` in the receiving PC's local MCP `list_agent_sessions`;
-   use A's `fleet list --json` only to verify B2's node and device ID. At the receiving PC,
-   add only B2's actual full UUID to the narrow receiving allowlist above. This does not
-   change Ask-launched B's permissions.
+3. **One test message, only with deliberate receiver opt-in:** an Ask-launched B receives lite
+   text like an Allow-all one (#6159), so use the existing B; no new launch is needed.
+   Obtain B's full UUID from `id` in the receiving PC's local MCP `list_agent_sessions`;
+   use A's `fleet list --json` only to verify B's node and device ID. At the receiving PC,
+   add only B's actual full UUID to the narrow receiving allowlist above. This does not
+   change B's permissions.
    In A's credential-bearing shell, set `$bridge` as above, then run:
 
    ```powershell
-   & $bridge send --session-id '<B2 UUID>' --machine '<device ID>' --text 'SG beta check 7421: reply RECEIVED-7421; do not use tools.'
+   & $bridge send --session-id '<B UUID>' --machine '<device ID>' --text 'SG beta check 7421: reply RECEIVED-7421; do not use tools.'
    ```
 
-   Confirm that exact line and fresh `RECEIVED-7421` reply in B2's PC session; delivery status
-   alone is not the whole check. If queued/unconfirmed, inspect B2, never resend.
-4. **Phone ending:** choose B2's **End session** (B's if you skipped receiving), confirm if
+   Confirm that exact line and fresh `RECEIVED-7421` reply in B's PC session; delivery status
+   alone is not the whole check. If queued/unconfirmed, inspect B, never resend.
+4. **Phone ending:** choose B's **End session**, confirm if
    asked, and verify that exact session exits while A and the host remain online.
-   Remove B2's allowlist entry; end the unused B personally too if you created B2.
+   Remove B's allowlist entry.
    Do not use MCP end on these person-started sessions; that route must refuse them.
 5. **Record the limits:** this does not confirm grant-based agent launch/end or remote MCP
    messaging. **Owner/setup follow-up needed:** beta acceptance of relay-sign-in/local-read
