@@ -1,0 +1,48 @@
+{
+  "records": {},
+  "knownDifferences": [],
+  "machine": "fixture-machine",
+  "now": "2026-11-17T20:00:00Z",
+  "record": {
+    "v": 1, "machine": "fixture-machine", "epoch": "0123456789abcdef", "seq": 1,
+    "at": "2026-11-17T20:00:00Z", "truncated": false,
+    "sessions": [
+      { "id": "aaaaaaaaaaaaaaaa", "node": "agent_bridge_aaaaaaaaaaaaaaaa", "state": "working", "since": "2026-11-17T19:00:00Z" },
+      { "id": "bbbbbbbbbbbbbbbb", "node": "agent_bridge_bbbbbbbbbbbbbbbb", "state": "idle", "since": "2026-11-17T19:30:00Z" }
+    ]
+  },
+  "validation": [
+    { "name": "missing-start" },
+    { "name": "valid-start", "session": { "startedAt": "2026-11-17T18:00:00Z" } },
+    { "name": "leap-day-start", "session": { "startedAt": "2024-02-29T23:59:59Z" } },
+    { "name": "offset-start", "session": { "startedAt": "2026-11-17T18:00:00+00:00" }, "error": "bad-record" },
+    { "name": "fractional-start", "session": { "startedAt": "2026-11-17T18:00:00.001Z" }, "error": "bad-record" },
+    { "name": "lowercase-zone", "session": { "startedAt": "2026-11-17T18:00:00z" }, "error": "bad-record" },
+    { "name": "invalid-calendar", "session": { "startedAt": "2026-02-29T18:00:00Z" }, "error": "bad-record" },
+    { "name": "malformed-start", "session": { "startedAt": "2026-11-17" }, "error": "bad-record" },
+    { "name": "null-start", "session": { "startedAt": null }, "error": "bad-record" },
+    { "name": "number-start", "session": { "startedAt": 42 }, "error": "bad-record" },
+    { "name": "count-relative-total", "record": { "truncated": true, "total": 3 } },
+    { "name": "empty-truncated-total", "record": { "sessions": [], "truncated": true, "total": 1 } },
+    { "name": "total-equals-published", "record": { "truncated": true, "total": 2 }, "error": "bad-record" },
+    { "name": "total-below-published", "record": { "truncated": true, "total": 1 }, "error": "bad-record" },
+    { "name": "total-without-truncation", "record": { "total": 3 }, "error": "bad-record" },
+    { "name": "fractional-total", "record": { "truncated": true, "total": 3.5 }, "error": "bad-record" },
+    { "name": "string-total", "record": { "truncated": true, "total": "3" }, "error": "bad-record" },
+    { "name": "oversize-total", "record": { "truncated": true, "total": 2147483648 }, "error": "bad-record" }
+  ],
+  "lifetime": [
+    { "name": "ended-by-omission", "sessions": [
+      { "id": "bbbbbbbbbbbbbbbb", "node": "agent_bridge_bbbbbbbbbbbbbbbb", "state": "idle", "since": "2026-11-17T19:30:00Z" }
+    ] },
+    { "name": "empty-publication", "sessions": [] }
+  ],
+  "expiry": [
+    { "name": "expired-complete", "seconds": 61, "reads": { "truncated": false } },
+    { "name": "expired-truncated", "record": { "truncated": true, "total": 3 }, "seconds": 61, "reads": { "truncated": true } }
+  ],
+  "stream": {
+    "generation": "fedcba9876543210", "revision": 10,
+    "known": [{ "machine": "fixture-machine", "name": "Fixture host", "online": false, "lastSeen": "2026-11-17T20:00:00Z" }]
+  }
+}

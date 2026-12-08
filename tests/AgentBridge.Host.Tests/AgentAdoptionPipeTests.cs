@@ -108,6 +108,135 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         Assert.Null(store.Claim(new ProcessAncestry([new PeerProcess(Environment.ProcessId, Started, "fixture")], true)).Token);
     }
 
+    [Fact]
+    public async Task Repeating_the_app_opt_in_preserves_the_original_pending_window()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await MatchDiscoveredProcessToPipe();
+        callers.Kind = CallerKind.App;
+        await using var app = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        var request = new AgentAdoptRequest { Session = Session };
+        var first = await app.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request);
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        Assert.Equal(first, await app.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request));
+        Assert.Equal(0, store.Count);
+        clock.Advance(TimeSpan.FromMinutes(AgentProtocol.AdoptionMinutes - 1));
+        Assert.Null(store.Claim(Ancestry()).Token);
+    }
+
+    [Theory]
+    [InlineData(CallerKind.App, false)]
+    [InlineData(CallerKind.HostCli, false)]
+    [InlineData(CallerKind.App, true)]
+    public async Task An_expired_opt_in_can_be_opened_again_by_a_person(CallerKind kind, bool claimed)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await MatchDiscoveredProcessToPipe();
+        callers.Kind = kind;
+        await using var person = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        var request = new AgentAdoptRequest { Session = Session };
+        var first = await person.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request);
+        if (claimed) { Assert.NotNull(store.Claim(Ancestry()).Token); }
+        clock.Advance(claimed ? TimeSpan.FromDays(AgentCredentials.DefaultDays) : TimeSpan.FromMinutes(AgentProtocol.AdoptionMinutes));
+
+        var next = await person.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request);
+
+        Assert.True(next.ExpiresAt > first.ExpiresAt);
+        Assert.Equal(clock.GetUtcNow().AddMinutes(AgentProtocol.AdoptionMinutes), next.ExpiresAt);
+        Assert.NotNull(store.Claim(Ancestry()).Token);
+    }
+
+    [Fact]
+    public async Task Explicit_person_CLI_readoption_still_replaces_a_claimed_credential()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await MatchDiscoveredProcessToPipe();
+        callers.Kind = CallerKind.HostCli;
+        await using var person = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        var request = new AgentAdoptRequest { Session = Session };
+        await person.CallAsync(AgentProtocol.Adopt, request);
+        var old = store.Claim(Ancestry()).Token!;
+
+        await person.CallAsync(AgentProtocol.Adopt, request);
+
+        Assert.Null(store.Check(old, Ancestry()).Accepted);
+        Assert.NotNull(store.Claim(Ancestry()).Token);
+    }
+
+    [Fact]
+    public async Task Repeating_the_app_opt_in_keeps_the_claimed_credential_and_connection()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await MatchDiscoveredProcessToPipe();
+        callers.Kind = CallerKind.App;
+        await using var app = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        var request = new AgentAdoptRequest { Session = Session };
+        await app.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request);
+        var claim = store.Claim(Ancestry());
+        await using var agent = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        await agent.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = claim.Token! });
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        var repeated = await app.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, request);
+
+        Assert.Equal(claim.Credential!.ExpiresAt, repeated.ExpiresAt);
+        Assert.NotNull(store.Check(claim.Token, Ancestry()).Accepted);
+        Assert.Null(store.Claim(Ancestry()).Token);
+        Assert.Equal(1, store.Count);
+        Assert.NotNull(await agent.CallAsync<AgentRenewResult>(AgentProtocol.Renew));
+    }
+
+    [Theory]
+    [InlineData(CallerKind.App, AgentProtocol.Adopt, false)]
+    [InlineData(CallerKind.HostCli, AgentProtocol.Adopt, true)]
+    [InlineData(CallerKind.App, AgentProtocol.Revoke, true)]
+    [InlineData(CallerKind.HostCli, AgentProtocol.Revoke, false)]
+    public async Task A_credentialed_connection_never_becomes_a_person_even_after_revocation(CallerKind kind, string op, bool revoked)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        callers.Kind = kind;
+        var token = store.Mint("source-session", "launch1", Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        store.Adopt(Session, Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        await using var agent = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        await agent.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+        if (revoked) { store.Revoke("source-session", "fixture"); }
+
+        var error = await Assert.ThrowsAsync<HostErrorException>(() =>
+            agent.CallAsync(op, new AgentAdoptRequest { Session = Session }));
+
+        Assert.Contains("for the person at this machine", error.Message);
+        Assert.True(callers.Fresh);
+        Assert.NotNull(store.Claim(Ancestry()).Token);
+    }
+
+    [Fact]
+    public async Task An_app_opt_in_reports_the_named_store_failure_instead_of_success()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        callers.Kind = CallerKind.App;
+        store.Mint(Session, AgentCredentials.AdoptedLaunch, Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        Directory.CreateDirectory(Path.Combine(root, AgentCredentials.FileName + ".tmp"));
+        store.Revoke(Session, "fixture");
+        Assert.NotNull(store.Problem);
+        await using var app = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+
+        var error = await Assert.ThrowsAsync<HostErrorException>(() =>
+            app.CallAsync(AgentProtocol.Adopt, new AgentAdoptRequest { Session = Session }));
+
+        Assert.Equal("refused: the credential store is unavailable", error.Message);
+        Assert.Null(store.Claim(Ancestry()).Token);
+    }
+
+    static ProcessAncestry Ancestry() => new([new PeerProcess(Environment.ProcessId, Started, "fixture")], true);
+
+    async Task MatchDiscoveredProcessToPipe()
+    {
+        fixture.CopilotSession(Session, Environment.ProcessId, lockWrite: Started);
+        fixture.Processes.Run(AgentKind.Copilot, Environment.ProcessId, startedAt: Started);
+        await source.RefreshAsync();
+    }
+
     [Theory]
     [InlineData(CallerKind.Agent, AgentProtocol.Adopt)]
     [InlineData(CallerKind.Other, AgentProtocol.Adopt)]

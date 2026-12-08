@@ -511,7 +511,25 @@ public sealed record EarlyRequest(string Op, object? Data = null);
 // is only ever kept for the id it hashes to. Shared by an owner's hubs across relay connections.
 public sealed class KnownResponders
 {
-    public sealed record Responder(byte[] Static, IReadOnlyList<string> Early);
+    public sealed record Responder(byte[] Static, IReadOnlyList<string> Early)
+    {
+        readonly byte[] staticKey = Static.ToArray();
+        readonly IReadOnlyList<string> early = SnapshotEarly(Early);
+
+        public byte[] Static
+        {
+            get => staticKey.ToArray();
+            init => staticKey = value.ToArray();
+        }
+
+        public IReadOnlyList<string> Early
+        {
+            get => early;
+            init => early = SnapshotEarly(value);
+        }
+
+        static IReadOnlyList<string> SnapshotEarly(IReadOnlyList<string> operations) => Array.AsReadOnly(operations.ToArray());
+    }
 
     readonly ConcurrentDictionary<string, Responder> peers = new();
 
@@ -519,8 +537,9 @@ public sealed class KnownResponders
 
     public void Learn(string peerId, byte[] staticKey, IReadOnlyList<string> early)
     {
-        if (Wire.DeviceId(staticKey) != peerId) { throw new PeerMismatchException(); }
-        peers[peerId] = new Responder(staticKey, early);
+        var responder = new Responder(staticKey, early);
+        if (Wire.DeviceId(responder.Static) != peerId) { throw new PeerMismatchException(); }
+        peers[peerId] = responder;
     }
 
     public void Forget(string peerId) => peers.TryRemove(peerId, out _);

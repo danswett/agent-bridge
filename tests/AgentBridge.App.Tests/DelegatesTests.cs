@@ -95,7 +95,8 @@ public sealed class DelegatesTests : IAsyncLifetime
     void Select(string id) => ui.Post(() => main.Selected = main.Sessions.Single(c => c.Id == id));
     T Read<T>(Func<PaneLayoutViewModel, T> read) => TestUi.Read(() => read(layout));
     void Resize(double width) => ui.Post(() => layout.Width = width);
-    IReadOnlyList<JsonElement> Gets() => host.Sent(Ops.SessionGet);
+    // The session inspector also reads its queue; only agent requests fetch delegate details.
+    IReadOnlyList<JsonElement> Gets() => host.Sent(Ops.SessionGet).Where(data => data.TryGetProperty("agent", out _)).ToArray();
 
     [Fact]
     public void A_strip_item_reads_a_name_with_commas_aloud_as_one_name_not_as_facts_of_its_own()
@@ -340,8 +341,9 @@ public sealed class DelegatesTests : IAsyncLifetime
     {
         using var fetching = new ManualResetEventSlim();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(Ops.SessionGet, async _ =>
+        host.OnAsync(Ops.SessionGet, async data =>
         {
+            if (!data.TryGetProperty("agent", out _)) { return host.Sessions[0]; }
             fetching.Set();
             await FakeHost.Until(release.Task);
             return Delegating().Subagents![1] with { Model = "gpt-6-sol" };
@@ -572,8 +574,9 @@ public sealed class DelegatesTests : IAsyncLifetime
     {
         using var fetched = new ManualResetEventSlim();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(Ops.SessionGet, async _ =>
+        host.OnAsync(Ops.SessionGet, async data =>
         {
+            if (!data.TryGetProperty("agent", out _)) { return host.Sessions[0]; }
             fetched.Set();
             await FakeHost.Until(release.Task);
             return Delegating().Subagents![1] with { Task = "The old task.", Response = "Run full test suite: everything it said." };

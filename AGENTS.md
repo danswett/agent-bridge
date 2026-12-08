@@ -40,6 +40,7 @@ Several agent sessions often work here at once.
   ```
 - Stage only the files you changed. Never `git add -A` and never `git stash`. Never touch a branch or worktree you did not create.
 - Never put the owner's name or email in a git identity or any command (no `git -c user.email` or `user.name`, no `--author`). Git identity is already configured on the host: use a plain `git commit`. A personal identity in a command trips a hidden privacy prompt that stalls the session.
+- Follow the [build conventions](docs/contributor-workflow.md#build-conventions): native first, plain main-merge carries, no latched retries, exact-head fix packets.
 - Remove a worktree you created, by name, once its PR is merged (`git worktree remove`, without `--force`). Never sweep a shared worktree root.
 - Agent commits end with the trailers `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` and `Copilot-Session: <your session id>`.
 

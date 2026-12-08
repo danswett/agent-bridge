@@ -18,10 +18,30 @@ secret and reads the runner inventory. It is its own hosted job with no checkout
 and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
 revoke, so it must never share a job with PR code. Only the shard list leaves the job.
 
+`RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
+four-step hosted job and its inherited workflow environment are pinned, including
+credential admission, read-only token scope, bounded fail-open inventory and shards-only
+output. Changes to the pool job or workflow environment deliberately update the reviewed
+policy contract too; comments, mapping order and step display names
+are not part of it. Mutation cases reject extra code, privileges, key references outside
+the pool job, weakened admission and capacity/fallback changes. This is a regression
+guard, not live runner or credential qualification.
+
+The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
+and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
+disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+credential, token or inventory steps, without receiving a token or exporting new job outputs.
+
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
 than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
+
+GitHub lists at most 100 runners per page, so the check reads every page
+([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
+when every page reports the same `total_count` and the runners read add up to it. A failed,
+malformed or missing page selects hosted instead of a partial count. A complete zero-runner
+inventory reports known zero counts and `no eligible runners`, not unavailable inventory.
 
 This is admission from a snapshot, not an atomic runner lease: another run or a runner going offline
 after the check can still cause a queue. GitHub cannot change a queued job's `runs-on`; reruns keep it
@@ -32,3 +52,126 @@ To take a runner out of rotation, the owner/SRE removes its `ab-ci` label with
 `DELETE /repos/danswett/agent-bridge/actions/runners/{runner_id}/labels/ab-ci`.
 Both the capacity check and job labels require it. Keep the pool labels disjoint
 when returning a runner. No machine is hardcoded; the inventory is GitHub's.
+
+## Owner enablement and rollback checklist
+
+This is a manual checklist for
+[the enablement slice](https://github.com/danswett/agent-bridge/issues/5534),
+not automation or permission to change infrastructure. Reading or merging it
+changes no runner, secret or variable. Only the owner and separately authorized
+SRE perform the configuration steps; builders do not provision credentials,
+change permissions or activate pools. No live enablement or qualification is
+claimed here.
+
+1. **Record the baseline before any change.** The owner records the current
+   repository-variable values of `AB_CI_RUNNER_POOLS`, `AB_CI_SELF_HOSTED` and
+   `AB_CI_PR_SHARDS`, including unset values, plus runner pool-label membership.
+   Record the intended reservation, responsible SRE/CI owner and rollback
+   decision in the operational record with a Pacific-time timestamp. Record
+   secret presence and approved App/installation identity, never key or token
+   values. If pools are already enabled, treat changes as a separate approved
+   reconfiguration, not a first enablement.
+
+2. **Label the pools under the owner's authorization.** SRE assigns
+   `ab-ci-main` to the reserved main runners and `ab-ci-pr` to the PR runners.
+   Every participating runner must also have `self-hosted`, `windows`, `x64`
+   and `ab-ci`; no runner may carry both pool labels. Verify the complete
+   inventory, not just its first page. Only online, idle, fully labelled
+   runners count as currently eligible; registration alone proves no capacity.
+   Leave unrelated runners and their labels unchanged.
+
+3. **Provision the repository secret through SRE's approved route.** SRE adds
+   `AB_CI_AUTOMATION_APP_PRIVATE_KEY` for automation App 6005029 and verifies
+   that its installation covers this repository with administration read.
+   Do not retrieve, print, copy into a worktree or send its key/token in a
+   report. Preserve the isolated hosted `runner-pool` job described above:
+   its token must never enter a checkout or a job that executes PR code.
+   Missing secret or denied inventory access means not ready, not permission
+   to widen access or bypass a refusal.
+
+4. **Have the owner enable only the approved switch.** After the label and
+   credential checks, the owner sets repository variable `AB_CI_RUNNER_POOLS`
+   to the exact value `true`. Self-hosted admission also requires
+   `AB_CI_SELF_HOSTED=true`; do not silently enable it. Preserve the approved
+   `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
+   shards 3-4 to the PR pool. Forks, draft PRs and the other hosted jobs stay
+   hosted. A missing prerequisite stops activation pending owner/SRE action.
+
+5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
+   main product push and, if PR shards are enabled, a same-repository,
+   non-draft PR product run. Inspect the `Runner pool:` summary, selected
+   shards and actual job labels: main uses `ab-ci-main`, PR shards 3-4 use
+   `ab-ci-pr`, and excess or unavailable capacity selects hosted Windows.
+   `unknown` inventory is not zero or passing capacity evidence. Record any
+   fallback reason; do not force a push or rerun merely to manufacture proof.
+   A snapshot is not a lease and cannot guarantee that a job starts at once.
+
+6. **Measure three continuous days after enablement.** The CI owner records
+   the window's offset-qualified start/end clocks and complete run/job
+   evidence, including pagination and attempt provenance, under the approved
+   read budget; builders do not poll. Use saved snapshots with the
+   [offline queue-window report](#offline-queue-window-report).
+   Hosted-capacity attestations must independently cover the relevant wait
+   intervals; runner counts or missing observations cannot stand in for them.
+   The [read-only collector](ci-queue-collection.md) supplies paginated run/job
+   evidence and attempt provenance; historical hosted-capacity attestations
+   remain caller-supplied. Neither mode infers them or claims live qualification.
+
+7. **Record the qualification decision.** Main queue p95 must be strictly
+   below two minutes, and no measured PR Windows leg may wait more than ten
+   minutes while compatible hosted Windows capacity is idle. Keep the window,
+   report and supporting evidence with the owner's decision. A breach fails
+   qualification; incomplete evidence is unknown, never a pass. Misrouting,
+   overlapping labels or persistent unavailable inventory also require
+   owner/SRE investigation and an explicit retain-or-rollback decision.
+
+8. **Roll back through the owner, then verify new routing.** The owner sets
+   `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
+   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
+   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
+   crowded main, the owner explicitly decides whether to disable
+   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   operation is needed, the owner separately authorizes setting
+   `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
+   labels and the secret unchanged unless separately authorized. Existing
+   queued jobs and reruns retain their original `runs-on`; the switch does
+   not move or cancel them. The CI owner verifies the next ordinary qualifying
+   run, records the rollback time/reason and resets the three-day window for
+   any separately approved re-enablement.
+
+## Offline queue-window report
+
+`agent-bridge-quality ci-queue --snapshot FILE` reports the reservation's queue
+targets from saved evidence, with no GitHub calls, writes, runner or workflow changes.
+The snapshot is an object with offset-qualified ISO8601 `from` and `until` clocks,
+`workflow_runs`, its `total_count`, and optional `hosted_capacity` arrays. Select runs created in the
+half-open window `[from, until)`, with `path` equal to `ci.yml` or
+`.github/workflows/ci.yml`: main `push` runs and `pull_request` runs only.
+Each run needs a positive unique `id`, `event`, `head_branch`, `path`, `created_at`
+and its complete `jobs` array with `jobs_total_count`. Counts must be nonnegative
+integers; list/count mismatches are incomplete, never a passing sample.
+Each job has `name`, `labels`, `created_at`,
+`started_at` and optional `conclusion`; explicitly skipped/cancelled jobs are excluded.
+Missing jobs, labels or Windows queue clocks remain unknown, not zero waits.
+
+Windows legs have a `windows` or `windows-*` label (case-insensitive), including
+self-hosted Windows. Queue wait is job creation to start, not run creation to start:
+dependency execution is not runner queue time. Main p95 is the unrounded
+nearest-rank percentile of each measured main run's longest Windows-leg wait.
+The report also prints the longest PR Windows wait and each measured PR leg.
+Main p95 >=2 minutes breaches; PR waits must be strictly >10 minutes to breach.
+
+Capacity entries have `from`, `until` and `idle` (boolean or null), and cannot overlap.
+They attest compatible **hosted Windows** capacity for that entire interval, not
+idle self-hosted inventory or an inferred account limit. Any positive-duration idle
+overlap with a >10-minute PR wait flags it; a shared endpoint alone does not.
+Busy intervals must cover the entire wait to prove no idle-capacity breach;
+gaps/null evidence remain unknown. Check every long wait, not just the longest.
+Exit 0 means complete evidence without breaches, 1 a breach, 2 incomplete evidence
+(with JSON diagnostics) or malformed/unreadable input (stderr, no partial JSON).
+
+This is the first reporting slice of
+[5531](https://github.com/danswett/agent-bridge/issues/5531).
+[Read-only collection](ci-queue-collection.md) adds complete pagination and attempt
+provenance. Historical hosted-capacity attestations remain explicit caller-supplied
+evidence; neither mode infers them or claims live qualification.

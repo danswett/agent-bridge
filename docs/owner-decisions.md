@@ -3,6 +3,29 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 3, 2026
+
+**22:45 PT (ask_user to Chief S29): native-launcher answers Q1-Q5.**
+The [owner's recorded answers](https://github.com/danswett/agent-bridge/issues/5292#issuecomment-7403826121)
+resolve section 8 of the
+[native-launcher design](https://github.com/danswett/agent-bridge/pull/5313):
+
+- **Q1:** after a host restart, re-queue launch records that never started,
+  with a full recheck.
+- **Q2:** the host stops a process it started that never showed ready or
+  registered by the deadline, only when no question is pending.
+- **Q3:** claimed launches ship only once the relay's atomic reservation
+  lands; there is no interim single-host mode.
+- **Q4:** the launch grant that started a session with `--end-when-idle`
+  also authorizes ending it, as in design section 4.6.
+- **Q5:** the queue deadline is 10 minutes and the per-host queue limit is
+  32 launches, both settings within the existing caps.
+
+The same record says S4, S5 and S13 are unblocked and records the owner's
+99.999% reliability target for roster, messaging and launches/ends.
+These are decisions and a target, not implementation, rollout, launch/end
+permission or measured reliability evidence.
+
 ## Dec 2, 2026
 
 **17:01 PT (as relayed by Chief S25): negotiated roster cap raise.**
@@ -41,6 +64,47 @@ assignment; no original owner comment link supplied. This entry records the
 decisions, not a deployed endpoint, completed consent/coverage or enabled rollout.
 
 ## Dec 1, 2026
+
+**21:35 PT (as recorded on the role-permission issue): role-level fleet launch and end.**
+The [owner decision](https://github.com/danswett/agent-bridge/issues/5054)
+replaces per-process fleet-launch grants with standing lead-role permission.
+The old workflow needed about 20 documents (four leads across five machines);
+successors and restarts invalidated the process bindings. The person turns on
+"Leads may launch and end builders and reviewers on fleet VMs" once in the app
+or PWA; it is default-off. The person sets maximum concurrent agent-launched
+sessions per receiving machine and launches per hour per caller.
+
+Every receiving machine checks the caller's authenticated recorded launch role
+(`coordinatorRole`), same-account fleet-device membership and caps. The initial
+decision permits builder/reviewer targets only, with lead launch person-only.
+Successors inherit permission by role, without reissued process grants. Every
+launch/end is audited under the caller principal and chain and shown in the
+app and roster. One app/phone switch revokes the permission fleet-wide.
+Answering questions, trust decisions and permission changes remain person-only.
+
+The [21:40 PT amendment](https://github.com/danswett/agent-bridge/issues/5054#issuecomment-7336050434)
+supersedes the initial person-only lead-launch restriction for successors:
+the request names an ended, unreachable or handing-over predecessor. Any
+admitted lead may launch a Chief successor; the Chief or the outgoing holder
+may launch other lead successors. The successor inherits role permission and
+is audited with predecessor lineage. New lead classes, cap raises, permission
+enable/disable, answers and trust remain person-only; the kill switch also
+stops successor launches.
+
+The [21:45 PT correction](https://github.com/danswett/agent-bridge/issues/5054#issuecomment-7336111834)
+replaces "one holder per role" with role classes containing multiple stable
+seats: one live holder and one pending successor per seat, not per class.
+Successors name the predecessor and seat and inherit lanes, open-PR custody
+and launch permission, not a process credential. Person-set ratios and
+total-seat caps govern opening/closing seats; every admitted lead seat holder
+is subject to per-caller/per-machine limits. Class/seat routing resolves from
+the authoritative roster, not display names.
+
+These entries record decisions, not available launch/end or succession,
+enabled settings, fleet-wide revocation proof or runtime grant removal.
+The [role plan](design/fleet-launch-by-role.md) owns implementation and
+[grant retirement](design/fleet-grants.md#retirement-when-role-permission-is-live)
+waits for tested replacement admission. Existing runtime checks remain binding.
 
 **18:46 PT (as relayed by Chief S24): single real-time session authority.**
 The [owner requirement recorded on the roster epic](https://github.com/danswett/agent-bridge/issues/5040#issuecomment-7333195312)

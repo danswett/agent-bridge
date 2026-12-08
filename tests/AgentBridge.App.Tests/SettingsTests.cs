@@ -2137,29 +2137,46 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task The_fleet_name_toggle_saves_through_the_host_and_refreshes_without_a_restart_or_status_event()
     {
         host.Status = host.Status with { Settings = new HostSettingsView(true, FleetLaunchRule: "on") };
+        var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnAsync(HostOps.Settings, async data =>
         {
-            await FakeHost.Until(release.Task);
+            saveStarted.TrySetResult();
+            await release.Task;
             host.Status = host.Status with { Settings = host.Status.Settings with { FleetLaunchRule = data.GetProperty("fleetLaunchRule").GetString() } };
             return new SettingsResult(host.Status.Settings, RestartRequired: false);
         });
         await ConnectedWith(host.Status);
-        await Wait.UntilAsync(() => settings.CanChangeFleetLaunchRule, "the fleet name control");
+        Assert.True(settings.CanChangeFleetLaunchRule);
         Assert.True(settings.FleetLaunchNamesEnabled);
         var disabled = false;
         settings.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(SettingsViewModel.CanChangeFleetLaunchRule)) { disabled |= !settings.CanChangeFleetLaunchRule; } };
 
-        settings.FleetLaunchNamesEnabled = false;
-        await Wait.UntilAsync(() => host.Sent(HostOps.Settings).Count == 1, "the fleet name save");
-        Assert.True(disabled);
-        Assert.False(settings.CanChangeFleetLaunchRule);
-        Assert.Equal("off", host.Sent(HostOps.Settings)[0].GetProperty("fleetLaunchRule").GetString());
-        release.SetResult();
+        try
+        {
+            settings.FleetLaunchNamesEnabled = false;
+            await saveStarted.Task.WaitAsync(FakeHost.Patience * Wait.Watchdog);
+            Assert.True(disabled);
+            Assert.True(settings.Busy);
+            Assert.False(settings.FleetLaunchNamesSave.IsCompleted);
+            Assert.False(settings.CanChangeFleetLaunchRule);
+            Assert.True(settings.FleetLaunchNamesEnabled);
+            Assert.Equal("off", Assert.Single(host.Sent(HostOps.Settings)).GetProperty("fleetLaunchRule").GetString());
+        }
+        finally { release.TrySetResult(); }
 
-        await Wait.UntilAsync(() => !settings.Busy && !settings.FleetLaunchNamesEnabled, "the saved rule read back");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.False(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
         settings.FleetLaunchNamesEnabled = true;
-        await Wait.UntilAsync(() => !settings.Busy && settings.FleetLaunchNamesEnabled, "the rule turned back on");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.True(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
+        Assert.Equal(2, host.Sent(HostOps.Settings).Count);
         Assert.Equal("on", host.Sent(HostOps.Settings)[1].GetProperty("fleetLaunchRule").GetString());
         Assert.False(settings.RestartRequired);
         Assert.Empty(host.Sent(HostOps.Restart));

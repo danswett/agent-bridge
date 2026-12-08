@@ -8,6 +8,33 @@ The contract below is historical design and a reference for existing enforcement
 not the new issuance workflow. Until replacement admission is wired and tested,
 old host/wire checks remain binding; this notice authorizes no bypass or rollout.
 
+## Retirement when role permission is live
+
+Per-process fleet grants are retired once role permission is live for the
+affected native lead launch/end path, not when a policy foundation or this
+documentation merges. The [dated decision](../owner-decisions.md#dec-1-2026)
+records the December 1 21:35 PT change and its 21:40/21:45 successor-seat
+amendments; the [role plan](fleet-launch-by-role.md) owns the replacement.
+This is the documentation slice of
+[5589](https://github.com/danswett/agent-bridge/issues/5589), not runtime cutover.
+
+Before retiring an affected grant gate, verify every local/CLI/remote ingress
+and its callers reaches authenticated role admission with durable caps,
+replay fencing, attributed effect audit and dispatch-time policy checks.
+End retains exact process identity and the existing stop safety gates.
+An unavailable replacement refuses before dispatch; never fall back to an
+unchecked no-grant path. After dispatch, an uncertain launch/end outcome
+remains unconfirmed, retaining the durable intent/reservation and forbidding
+automatic retry: the action may already have happened. Tested admission and
+separately authorized deployment are prerequisites, not outcomes claimed here.
+
+Do not delete shared grant storage, issuance/revocation, wire contracts or
+adapters still used by non-native or other grant callers. Preserve their
+audited state, revocations, reservations and existing enforcement until
+their own caller migration is verified. Role-accounting compatibility with
+first-grant audit rotation remains required while those paths coexist.
+This document changes no caller, enabled policy, host setup or grant state.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
@@ -45,8 +72,10 @@ superseding the person-signed command first proposed for #3566); no cutoff is in
   The record holds a UUID request, reason `automatic-first-grant`, the grant id, time, each stream's length,
   SHA-256 and `TailHash` tail, and an HMAC under this host's device key. The issue result prints one notice line.
 - Verify: a genesis is only ever a stream's first, newline-terminated record and its MAC and reason verify; a
-  retired file still present must match its length and SHA-256. A missing one is accepted: grants never read
-  retired history. Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
+  retired file still present must match its length and SHA-256. After rotation completion, a missing one is accepted:
+  grants never read retired history. Pending completion requires the sealed launch history, including when its
+  genesis is already written, to preserve the latest [role-accounting digest](fleet-launch-by-role.md#first-grant-accounting-rebind-prerequisite).
+  Grants need both streams bound to one genesis, plus the existing adopted, retained, chain and
   sequence checks; otherwise a profile with no grant history is `RotationRequired` ("rotation-required") and any
   other is AuditIncomplete. A second rotation is refused.
 - Crash safety: `audit/rotation.pending` journals the MACed record first; the next issue, or any audit write,
@@ -92,9 +121,12 @@ Reuse these mechanisms, not parallel launchers or stopping code:
 This contract supersedes the older AP1 design's unconditional prohibition on
 agent stop only for the explicit granted path. It does not silently expand AP1
 launch permissions or implement the role-identity design. The
-[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpauses display-role metadata,
-canonical successor-stable role-ID/presentation binding and role-addressed routing;
-holder authority, grants and autonomous succession remain paused.
+[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpaused display-role metadata,
+canonical successor-stable role-ID/presentation binding and role-addressed routing,
+while holder authority, grants and autonomous succession were then paused.
+The later 21:35/21:40/21:45 decisions supersede that pause only for the scoped
+standing lead-role permission and fenced seat succession in the role plan.
+They do not enable runtime admission or authorize new generic grants.
 
 ## Grant shape
 

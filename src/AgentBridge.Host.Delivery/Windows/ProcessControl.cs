@@ -101,6 +101,7 @@ public sealed class WindowsProcessControl : IProcessControl
     {
         public DateTimeOffset StartedAt => created;
         public int Id => id;
+        public bool RootExited => WaitForSingleObject(handle, 0) == WaitObject0;
 
         public async Task<bool> WaitForExitAsync(TimeSpan timeout)
         {

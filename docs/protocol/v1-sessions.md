@@ -108,6 +108,7 @@ with the wrong type):
 | `ResumableSession` | `id`, `launcher` | |
 | `RestoreSession`, `RestoreRunSession` | `id` | |
 | `LaunchDefaults`, `LaunchedWith` | | `permissions` |
+| `LaunchRequest`, `LaunchedWith` | | `mcpProfiles` (whole) |
 | `LaunchedTransfer` | `from` | |
 | `TrustQuestion` | | `id`, `agent`, `kind`, `folder`, `root`, `rootNote`, `warning`, `answerable` |
 | `SignedCommand` ([v1-transfer.md](v1-transfer.md)) | | `body`, `by`, `mac` |
@@ -261,6 +262,17 @@ This changes only the host-owned fleet-name setting, not `Session.title`.
 See [local-pipe.md](local-pipe.md#person-set-fleet-names-sessionrename-1777) for the exact CLI
 commands, ASCII filter, storage and remaining #1777 work. No registry name is published by this slice.
 
+### `session.title`
+
+`{ "id": "<listed session id>", "title": "<display title>" }` sets a host-held display title;
+empty/blank clears it. Result: `{ "id", "displayTitle" }` (`displayTitle: null` when cleared).
+The local app or person-invoked host CLI may call it, with fresh caller classification,
+as may a relay device with a current person pin. Agents, MCP children and script principals cannot.
+After a durable save in `session-titles.json` beside `fleet-names.json`, `updatedAt` advances and
+normal session upserts/patches reach every subscriber; `sessions.list` includes it after reconnect
+or host restart. It is never read from agent files or published to the fleet registry:
+the fleet name and the display title are separate.
+
 ### `hello`
 
 Request `data`: `{}`, or `{ "changes": true }` to be told when what hello says changes (below). Result:
@@ -321,9 +333,10 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
+| `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
-| `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. Nothing acts on a `clear` in this cut; the host takes it from slice 3b. |
+| `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. The host acts on a `clear` only through the relay, as the guarded clear of #804. |
 | `push` | `push.subscribe`, `push.unsubscribe`, `push.list`: Web Push notifications of questions, finished turns and sessions that need sign-in ([Notifications](#notifications)). Left out by a host whose `push.enabled` is off ([host-config.md](../host-config.md)): it then fails `push.subscribe` saying it doesn't send notifications, removes nothing on `push.unsubscribe` and lists no devices |
 | `usage` | `usage.get`, `usage.subscribe`: how much of each agent's allowance is gone ([v1-usage.md](v1-usage.md)) |
 | `usage.shared` | `usage.get` and `usage.subscribe` take `{ "shared": true }` and add the readings this host keeps from the account's other machines, each with `readBy` ([v1-usage.md](v1-usage.md#shared-readings)). Without asking, a client gets the host's own report as before |
@@ -1137,14 +1150,15 @@ adds optional `cleared: { text, marks, truncated }`: text that a clear attempt m
 have deleted, escaped with host-only `[start, length]` marks in UTF-16 units.
 It is returned even if the reply is later refused, and is never logged. This cut
 refuses before keys unless the complete single-row draft fits 500 escaped characters;
-it therefore always returns `truncated: false`. Lossless host-only composer evidence
-is mandatory: display-normalized screen text alone cannot authorize deletion.
-Replay requires the original sender, session and still-current host authority callbacks;
-foreign replay receives no escrow or progress. There is no wire confirmation field,
-production clear producer or capability in this cut. Signed person relay confirmation,
-policy and PWA/app presentation follow separately; existing clients are unchanged.
+it therefore always returns `truncated: false`. The wired signed relay path uses the
+screen-derived draft described in [host replies](../host-replies.md#clear-and-send-is-wired-804-slice-3b),
+accepting loss of outer ASCII spaces only; the foundation's host-only path requires lossless evidence.
+Replay binds the original sender, session, signed wire request and person-pin generation, not
+per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
+foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
+are wired; PWA/app presentation follows separately.
 
-A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` always `false` in this cut (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
+A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
 `attachments: [{ "id": "<client attachment UUID>", "ref": "@<staged absolute path>" }]`
 binds each attachment to exactly the reference token in the recorded prompt, in the
@@ -1597,6 +1611,9 @@ A credentialed agent on one host sends a signed own-agent envelope to another ho
 same account. Request `data`: `{ "envelope": "<base64url>", "text": "…", "killEpoch": 0 }`;
 the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 characters. Result:
 `{ "status": "delivered" | "refused", "code": "…", "request": "<uuid>", "killEpoch": 0 }`.
+A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
+to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that exact form, with `yyyy-MM-ddTHH:mm:ssZ`,
+and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |
@@ -2105,13 +2122,14 @@ is for disposable evaluation, not production service enrollment.
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
 | `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
+| `displayTitle` | string? | Person-set host-held display text, 1 to 120 UTF-16 code units; spaces allowed, otherwise no `Invisible.Is` characters. Invalid/non-string reads as absent. Clients show `displayTitle ?? title`; `title` is unchanged. Clearing removes the override. No transfer/resume carry or notification-text change in this slice |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |
 | `model` | string? | The model used for the latest turn, e.g. `claude-opus-5.5` |
 | `effort` | string? | The agent's own effort option id for the running session (as in `v1-launch.md` `efforts`), when the host knows it: at most 64 characters, plain text. Absent rather than empty or too long; older hosts send none, and older clients ignore it (#1327). Absent means unknown, never a guess; a host with nothing to report leaves it out, and a patch changing only `effort` is a normal `session.patch` |
 | `context` | string? | The agent's own context option id (as in `v1-launch.md` `contexts`, e.g. `1000000` or `long_context`), under the same rules as `effort`. Clients show it in Details after Model; a bare number is left out of the row, and a size such as `1M` reads `1M tokens` |
-| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` | `waiting` exactly when `question` is present, unless `ending`. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. A client that does not know `ending` reads it as `idle` |
+| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. `errored` overlays a lane error only without other attention or questions, including unreadable or nonempty composers without ownership proof; its `attention.code` is `lane-parked` and `attention.reason` is the closed `queueDeferral.laneError`. Delivery guards retain the underlying state. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
 | `statusSince` | time | When `status` last changed |
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
@@ -2128,7 +2146,7 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
-| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives an empty observation while backlog remains, until drain. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 
@@ -2477,6 +2495,7 @@ to be the owner's answer. The next known assistant cycle reestablishes attributi
 | `turn` | string? | **New (#292).** The id of the latest turn, which `userMessage`, `reasoning`, `currentTool` and `question` belong to: the same id [`session.history`](v1-history.md#live-turns-and-history) gives it, so a client merging live activity with history pages draws it once. Absent before the first prompt, when the host could not read where the latest turn began, and after a record that may have started a turn but could not be read, until the next readable prompt. Never trimmed by the session budget |
 | `responseTurn` | string? | **New (#292).** The id of the turn the main agent's own latest reply (`own.response`, else `response`) was written in: `turn` once the latest turn has replied, an earlier turn's until then, so a client never draws the last turn's reply under a new prompt ([v1-history.md](v1-history.md#live-turns-and-history)). Absent with no such reply or when its turn is not known. Never trimmed |
 | `responseId` | string? | Optional (#2667, #3649), Copilot and unambiguous Claude/Codex replies: the latest main reply's `session.history` response-part id (record hash plus part index). Different ids retain successive replies within one turn; the same id updates one streaming slot. Stored parts replace that slot by id, without duplicating it. A Claude reply whose text grew across a thinking block, a tool or a notice (one message) keeps its first part's id. Absent with no known reply or ambiguous identity, such as the first message of a window that opens mid-turn ([rules](v1-history.md#live-turns-and-history)); unidentified Codex records and older hosts keep the legacy single-live-reply fallback, which updates only an id-less last part: a reply with no id after an identified one starts a new part on the client and never rewrites that one (#3649). Older clients ignore this field and keep reading `response`/`own.response` unchanged |
+| `responseRef` | string? | Optional (#4245; #2667, #3649), Claude: an opaque token derived from the latest main reply's message identity, so a host restart or bounded reread inside a composite gives the same ref even when its first record is outside the window. Without a message identity, it is derived from the record alone, independent of tool/question deduplication and history-part indices. Its form is a 16-character base64url hash (only `A-Z a-z 0-9 - _`), or, when neither identity is available, a random 32-character hex token that is not stable across a host restart (the same reply could then show twice, never be lost). A client treats it as opaque and compares it for equality only. It is equal only across updates of one reply (one that grew across a thinking block, a tool or a notice keeps its first ref) and different for the next reply, **whether or not `responseId` is present**: the host cannot always say which history part a reply is (an unreadable record, a skipped head, the first message of a window that opens mid-turn) and then sends no `responseId`. A client with no `responseId` uses it only to tell a new reply (a new live part) from an update of the last one (that part, in place); it reads nothing else in it and never infers a boundary from the text (#2667). Equality only. An id always wins. A client that sees no `responseRef` (an older host, or an agent that does not send one) keeps the legacy single-live-reply fallback exactly as described for `responseId`; older clients ignore the field |
 | `turnCount` | number? | User prompts whose turn has finished: the prompts sent, less one while a turn is still in progress (`working` or `waiting`). Not the agent's own model rounds: Copilot writes `assistant.turn_end` after every round of tool calls, and those are not counted |
 | `compactions` | number? | Context compactions so far |
 | `background` | Background? | Work the session started that is still running after its own turn. Absent when there is none |

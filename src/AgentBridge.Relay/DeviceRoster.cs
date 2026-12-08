@@ -321,6 +321,26 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         }
     }
 
+    internal async Task<bool> HostsApprovedAsync(string accountId, string sender, string target, CancellationToken ct)
+    {
+        if (store is null) { return false; }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(o.Roster.StoreTimeout);
+        try
+        {
+            if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { V: 1, Mode: Enforce } s) { return false; }
+            var verifier = Replay(accountId, s);
+            bool Host(string id) => verifier.Serving.TryGetValue(id, out var add) && !verifier.SignerKeyCollides(add)
+                && verifier.State.Device(id)?.Kind == RosterKinds.Host;
+            return Host(sender) && Host(target);
+        }
+        catch (Exception e) when (e is RosterFormatException or JsonException or InvalidOperationException)
+        {
+            log.LogWarning("Relay message admission refused: invalid-roster");
+            return false;
+        }
+    }
+
     // Moves the account to enforce, one way, when the asker is an active person device. False if not, there is no roster, or the
     // store cannot be written.
     public async Task<bool> EnforceAsync(string accountId, string deviceId)

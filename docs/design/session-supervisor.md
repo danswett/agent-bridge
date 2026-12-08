@@ -43,6 +43,9 @@ Until a native off-host observer exists, retain the interim offline check.
 
 Host-local state is keyed by profile, host run, full session ID and launch
 incarnation, with PID/start-time identity retained by the existing stop path.
+The reaper rejects an all-zero session GUID as unknown identity. An all-zero
+entry in its protected-ID or recorded-stop list makes that evidence unreadable
+and keeps every local session; it is not an empty or nonmatching reservation.
 A bounded private journal stores state episodes, action intents and outcomes;
 it contains no credentials, prompt bodies, transcripts or display names used
 as identity. Use the existing authenticated ownership record, or keep ownership
@@ -118,6 +121,43 @@ authorized caller names an exact session and bounded notice through the existing
 audited delivery boundary. It adds no CI policy, repository credentials, arming
 or merge capability to the engine. Repo-side orchestration may use that same
 interface; its CI-loop design follows the reaper slices and is not specified here.
+
+### Stale-policy evaluator (second policy slice)
+
+`Host/Supervision/StaleSessionPolicy` is a pure evaluator, not activation.
+It delegates all six state names, identity/currentness validation and state age
+to `SessionHealthState.Reduce`; it does not classify raw session display fields.
+The caller supplies the prior immutable health state, exact identity and verified
+observation. The constructor accepts a threshold from one second to one day.
+Only current state with a known age can propose an action: an aged Agent-error
+proposes a native probe; an aged Unresponsive state, already backed by explicit
+bounded-probe exhaustion, proposes a stale mark and a lead notice. Other states
+propose nothing. Unknown, stale, held, incomplete or conflicting mid-turn facts
+block planning, even when the last verified state was Unresponsive.
+
+The result contains the reducer's health/age projection and a proposed next action.
+Evaluation neither probes nor notifies: there are no effect callbacks, session
+mutations, timers, tasks, credentials or runtime callers. Repeated evaluation is
+not dispatch or durable deduplication. A future executor must revalidate current
+evidence, protection and authenticated ownership, persist/reconcile bounded
+episode intents and use the separately authorized generic action boundary.
+After a source restart or clock rollback, the reducer can retain a null state age
+until the state changes; planning stays blocked. The wiring slice must reconcile
+that evidence discontinuity rather than supply a fabricated age.
+
+**Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
+session reaper passes each cycle's verified health facts through the shared dry-run
+planner at a 15-minute threshold on its own cadence, and records the proposed intents
+in its receipt. It performs no probe, mark, notice or end. Until a verified native
+health producer supplies the exact launch and host-run identity, cycles record a
+`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+a cycle without a written receipt discards the prior states, reconciling the
+discontinuity rather than carrying an age across it.
+
+**Runtime execution remains outside this slice:** there is no verified native fact
+producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
+the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
+borrowed credential or HA fallback.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
@@ -201,6 +241,14 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
    independent timers or executors. Test unknown evidence as KEEP before effects.
+   The first cut, `SessionEvidenceGatherer`, is evidence only and not wired or
+   activated: one shared interval and one shared per-tick deadline read every
+   listed session, publish an immutable snapshot through `SessionHealthState`, and
+   leave failed, empty or overrunning reads Unknown. A read still running from an
+   earlier tick is counted as pending, never stacked; it takes no action. Each read
+   has its own cancellation source, and an overrun or caller cancellation reaches
+   each through an independent `CancelAsync`, so a blocking callback cannot hold
+   another read, the tick or the caller.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

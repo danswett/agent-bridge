@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Groups, GroupNameError } from '../../js/groups.js';
 import { SessionOrder, orderKey } from '../../js/session-order.js';
+import { fitOrder } from '../../js/order-writer.js';
+import { parseOrder } from '../../js/order-record.js';
 
 const KEY = 'agent-bridge.app.order';
 class MemoryStorage {
@@ -102,4 +104,18 @@ test('corrupt and missing storage stay empty without a write until an explicit e
     const id = order.createGroup(groups.validateName(' Leads '));
     assert.deepEqual(new SessionOrder({ storage }).groups, [{ id, name: 'Leads' }]);
   }
+});
+
+test('a locally deleted group retains its deletion day after reload and expires in writer output', () => {
+  const storage = new MemoryStorage();
+  const order = new SessionOrder({ storage, now: () => 69 * 86400000 + 123 });
+  const id = order.createGroup('Work');
+  order.deleteGroup(id);
+  assert.equal(JSON.parse(storage.raw).groupRecords.groups[id].day, 69);
+  const reloaded = new SessionOrder({ storage, now: () => 100 * 86400000 });
+  reloaded.setSort('machine');
+  const state = JSON.parse(storage.raw).groupRecords;
+  assert.equal(state.groups[id].day, 69);
+  assert.deepEqual(parseOrder(fitOrder(state, { nowDay: 100 }).text).x.g, {});
+  assert.equal(state.groups[id].day, 69);
 });

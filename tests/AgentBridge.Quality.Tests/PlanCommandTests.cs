@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -67,7 +68,24 @@ public sealed class PlanCommandTests : GitRepoTestBase
     public Task Edge_modes_preserve_platform_fallback_lists_append_escaping_rename_and_fast_ring(string variant) =>
         Check("pull_request", "docs/protocol/contract.md", variant == "rename", "", variant == "fast" ? "fast" : "", false, variant);
 
-    async Task Check(string eventName, string changed, bool whole, string another, string ringOverride, bool earlier, string variant = "")
+    [Theory]
+    [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "fast")]
+    [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "")]
+    [InlineData("pull_request", "docs/nested/guide.md", false, "")]
+    [InlineData("pull_request", "quality/merge-rule.yml", true, "")]
+    [InlineData("push", "tests/Example.Tests/Test.cs", false, "")]
+    [InlineData("push", "quality/merge-rule.yml", true, "")]
+    [InlineData("unknown-base", "quality/merge-rule.yml", true, "")]
+    [InlineData("workflow_dispatch", "quality/merge-rule.yml", true, "")]
+    public Task Every_native_workflow_branch_preserves_the_legacy_outputs_and_summary(
+        string eventName, string changed, bool whole, string ringOverride) =>
+        Check(eventName, changed, whole, "", ringOverride, false, workflow: true);
+
+    [Fact]
+    public Task A_failed_native_planner_fails_the_workflow_step_without_outputs() =>
+        Check("push", "quality/merge-rule.yml", true, "", "", false, "failed-native", workflow: true);
+
+    async Task Check(string eventName, string changed, bool whole, string another, string ringOverride, bool earlier, string variant = "", bool workflow = false)
     {
         var source = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var catalog = variant == "arm-only" ? CatalogYaml.Replace("platforms: [linux-x64, win-x64, win-arm64]", "platforms: [win-arm64]", StringComparison.Ordinal)
@@ -117,7 +135,45 @@ public sealed class PlanCommandTests : GitRepoTestBase
         await process.WaitForExitAsync();
         Assert.True(process.ExitCode == 0, (await stderr) + (await stdout));
         using var output = new StringWriter();
-        if (variant == "append")
+        if (workflow)
+        {
+            var yaml = new YamlStream();
+            yaml.Load(new StringReader(File.ReadAllText(Path.Combine(source, ".github", "workflows", "ci.yml"))));
+            var plan = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])["plan"];
+            var select = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
+                .Single(step => step.Children.TryGetValue("id", out var id) && id.ToString() == "select");
+            var run = select["run"].ToString();
+            Assert.DoesNotContain("quality/plan.ps1", run, StringComparison.Ordinal);
+            var child = new ProcessStartInfo("pwsh") { WorkingDirectory = Repo, RedirectStandardOutput = true, RedirectStandardError = true };
+            var command = (variant == "failed-native" ? "function global:dotnet { $global:LASTEXITCODE = 7 }; " : "")
+                + "& ([scriptblock]::Create($env:CI_PLAN_TEST_RUN))";
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", command })
+                child.ArgumentList.Add(arg);
+            child.Environment["CI_PLAN_TEST_RUN"] = run;
+            child.Environment["JOBS"] = ((YamlMappingNode)select["env"])["JOBS"].ToString();
+            child.Environment["EVENT"] = eventName == "unknown-base" ? "push" : eventName;
+            child.Environment["DRAFT"] = ringOverride == "fast" ? "true" : "false";
+            child.Environment["WHOLE_RING"] = whole ? "true" : "false";
+            child.Environment["BASE"] = baseRef;
+            child.Environment["BASE_KNOWN"] = eventName == "unknown-base" ? "false" : "true";
+            child.Environment["GITHUB_OUTPUT"] = actual;
+            child.Environment["GITHUB_STEP_SUMMARY"] = actualSummary;
+            using var running = Process.Start(child)!;
+            var childOut = running.StandardOutput.ReadToEndAsync();
+            var childError = running.StandardError.ReadToEndAsync();
+            await running.WaitForExitAsync();
+            var diagnostics = (await childError) + (await childOut);
+            if (variant == "failed-native")
+            {
+                Assert.NotEqual(0, running.ExitCode);
+                Assert.Contains("The native plan failed (exit 7)", diagnostics, StringComparison.Ordinal);
+                Assert.False(File.Exists(actual));
+                Assert.False(File.Exists(actualSummary));
+                return;
+            }
+            Assert.True(running.ExitCode == 0, diagnostics);
+        }
+        else if (variant == "append")
         {
             var child = new ProcessStartInfo("dotnet") { WorkingDirectory = Repo, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var arg in new[] { Path.Combine(Repo, tool, "agent-bridge-quality.dll") }.Concat(native)) child.ArgumentList.Add(arg);

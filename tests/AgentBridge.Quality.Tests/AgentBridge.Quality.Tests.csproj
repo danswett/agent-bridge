@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\AgentBridge.FakeGit\AgentBridge.FakeGit.csproj" />
     <ProjectReference Include="..\..\tools\AgentBridge.Quality\AgentBridge.Quality.csproj" />
+    <ProjectReference Include="..\..\tools\AgentBridge.QualityBootstrap\AgentBridge.QualityBootstrap.csproj" />
   </ItemGroup>
 
 </Project>

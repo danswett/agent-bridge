@@ -16,6 +16,39 @@ public sealed partial class FleetPublisherTests
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true), InlineData(true, true)]
+    public async Task Lane_errors_are_closed_and_negotiated_not_idle(bool admitted, bool fieldObservedAt)
+    {
+        source.Sessions = [NewSession(1) with { Status = SessionStatus.Errored,
+            QueueDeferral = new("composerNotEmpty", time.GetUtcNow(), time.GetUtcNow(), 0, false) { LaneError = "foreign-draft" } }];
+        var publication = new FleetPublication(source, "machine", share: true, time: time);
+        await publication.PollAsync(Put, relaySupportsLaneErrors: admitted, relaySupportsFieldObservedAt: fieldObservedAt);
+        var item = Published(sent[^1])[0];
+        Assert.Equal(admitted ? "errored" : "waiting", item.GetProperty("state").GetString());
+        Assert.Equal(admitted, item.TryGetProperty("error", out var error));
+        Assert.Equal(fieldObservedAt, RosterFieldObservedAt.Read(item) is not null);
+        if (admitted) { Assert.True(LaneErrors.Valid(error)); Assert.NotNull(SessionEvidence.Read(item)); }
+        Assert.False(LaneErrors.Valid(JsonSerializer.SerializeToElement(new { kind = "not-responding", code = "lane-parked", reason = "prompt text" })));
+    }
+    [Theory]
+    [InlineData(0, 16384)]
+    [InlineData(65536, 65536)]
+    [InlineData(98304, 98304)]
+    [InlineData(int.MaxValue, 98304)]
+    public async Task Publication_uses_this_connections_budget_and_downgrades_on_reconnect(int advertised, int budget)
+    {
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
+        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
+        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+    }
+
     [Theory]
     [InlineData("{}", true, false)]
     [InlineData("{\"fleet\":{\"share\":false}}", false, false)]

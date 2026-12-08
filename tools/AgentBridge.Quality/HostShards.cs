@@ -7,7 +7,7 @@ static class HostShards
 {
     const string Usage = """
           host-shards --shard N [--of M] [--weights FILE] [--repo DIR]
-              The legacy host-class weights split (M defaults to 3): one filter line, empty
+              The legacy host-class weights split (M is 1..64, defaults to 3): one filter line, empty
               for M=1. Unlisted classes run in the last shard; suffix collisions stay together.
               FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.
 
@@ -36,6 +36,7 @@ static class HostShards
         var shard = int.Parse(options.GetValueOrDefault("shard") ??
             throw new ArgumentException("host-shards needs --shard."), CultureInfo.InvariantCulture);
         var of = int.Parse(options.GetValueOrDefault("of") ?? "3", CultureInfo.InvariantCulture);
+        if (of > 64) { throw new ArgumentException("Shard count must be 1..64."); }
         if (of < 1 || shard < 1 || shard > of) { throw new ArgumentException($"Shard must be 1..{of}."); }
         if (of == 1) { output.WriteLine(""); return 0; }
         var path = options.GetValueOrDefault("weights") ?? Path.Combine(

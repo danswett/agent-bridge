@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using AgentBridge.Relay;
 using AgentBridge.Roster;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -15,7 +16,8 @@ public class RelayTargetKeyStoreTests
     readonly Store store = new();
     readonly Signed host;
     string Host => world.Id("H");
-    static RelayTargetKeyStore Keys(IRosterStore storage) => new(storage, NullLogger<RelayTargetKeyStore>.Instance);
+    static RelayTargetKeyStore Keys(IRosterStore storage, TimeProvider? clock = null) =>
+        new(storage, NullLogger<RelayTargetKeyStore>.Instance, clock);
 
     public RelayTargetKeyStoreTests()
     {
@@ -220,14 +222,77 @@ public class RelayTargetKeyStoreTests
         Assert.Equal(1, store.Inner.Writes);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Pending_storage_ends_on_deadline_or_caller_cancellation(bool write, bool callerCancellation)
+    {
+        var clock = new FakeTimeProvider();
+        var read = new TaskCompletionSource<StoredRoster?>();
+        var written = new TaskCompletionSource<string?>();
+        if (write) { store.PendingWrite = written.Task; }
+        else { store.PendingRead = read.Task; }
+        using var cts = new CancellationTokenSource();
+        var keys = Keys(store, clock);
+        var operation = keys.PublishAsync("7", Host, roster, Record(), cts.Token);
+        if (callerCancellation) { cts.Cancel(); }
+        else { clock.Advance(TimeSpan.FromSeconds(5)); }
+        Task Check() => callerCancellation
+            ? Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(1)))
+            : Code("unavailable", () => operation.WaitAsync(TimeSpan.FromSeconds(1)));
+        try { await Check(); }
+        finally
+        {
+            read.SetResult(null); written.SetResult(null);
+            await Check();
+        }
+        Assert.Equal(write ? 1 : 0, store.WriteAttempts);
+        Assert.Equal(0, store.Inner.Writes);
+        store.PendingRead = null; store.PendingWrite = null;
+        Assert.Equal(1, (await keys.PublishAsync("7", Host, roster, Record())).KeyVersion);
+        Assert.Equal(1, (await keys.LookupAsync("7", Host, roster)).KeyVersion);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancellation_during_synchronous_publication_does_not_return_success(bool callerCancellation)
+    {
+        var clock = new FakeTimeProvider();
+        using var cts = new CancellationTokenSource();
+        store.OnWrite = () =>
+        {
+            if (callerCancellation) { cts.Cancel(); }
+            else { clock.Advance(TimeSpan.FromSeconds(5)); }
+        };
+        var operation = Keys(store, clock).PublishAsync("7", Host, roster, Record(), cts.Token);
+        if (callerCancellation) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation); }
+        else { await Code("unavailable", () => operation); }
+        // Cancellation cannot retract a completed write; a retry must recover its binding.
+        Assert.Equal(1, store.Inner.Writes);
+        store.OnWrite = null;
+        Assert.Equal(1, (await Keys(store).PublishAsync("7", Host, roster, Record())).KeyVersion);
+        Assert.Equal(1, store.Inner.Writes);
+    }
+
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
         public Func<string, CancellationToken, Task<string?>>? Conflict;
+        public Task<StoredRoster?>? PendingRead;
+        public Task<string?>? PendingWrite;
+        public Action? OnWrite;
+        public int WriteAttempts;
         public bool Fail, AlwaysConflict;
-        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Inner.ReadAsync(name, ct);
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) =>
+            PendingRead ?? Inner.ReadAsync(name, ct);
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
+            WriteAttempts++;
+            OnWrite?.Invoke();
+            if (PendingWrite is { } pending) { return await pending; }
             if (Fail) { throw new IOException("private storage path"); }
             if (Conflict is { } conflict) { Conflict = null; await conflict(name, ct); }
             return AlwaysConflict ? null : await Inner.WriteAsync(name, body, etag, ct);

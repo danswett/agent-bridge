@@ -159,6 +159,23 @@ public sealed class HostConnection : IAsyncDisposable
     public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
         CallAsync(op, data, timeout, knownHost: false, onlyTo: null, out _, ct);
 
+    public async Task<FleetNameDuplicateStatus> RenameSessionAsync(string id, string name)
+    {
+        var result = await CallAsync("session.rename", new { id, name }, TimeSpan.FromSeconds(15));
+        if (result.ValueKind != JsonValueKind.Object
+            || !result.TryGetProperty("id", out var savedId) || savedId.ValueKind != JsonValueKind.String || savedId.GetString() != id
+            || !result.TryGetProperty("name", out var savedName) || savedName.ValueKind != JsonValueKind.String || savedName.GetString() != name)
+        { throw new JsonException("the host returned no matching saved label"); }
+        var status = result.TryGetProperty("duplicateStatus", out var duplicate) && duplicate.ValueKind == JsonValueKind.String
+            ? duplicate.GetString() : null;
+        return status switch
+        {
+            "present" => FleetNameDuplicateStatus.Present,
+            "absent" => FleetNameDuplicateStatus.Absent,
+            _ => FleetNameDuplicateStatus.Unknown,
+        };
+    }
+
     // The same, saying which host process it went to (instance), read with the connection it
     // goes on. knownHost: send nothing until that process is known, for an op that must never
     // reach a restarted host a second time. onlyTo: send only to that process, else throw

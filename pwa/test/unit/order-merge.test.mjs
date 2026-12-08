@@ -87,6 +87,16 @@ test('a tombstone beats a value at an equal counter and tag', () => {
   assert.equal(mergeRegisters(tomb(2, '01'), reg({ key: 'k' }, 2, '01')).tombstone, true);
 });
 
+test('a dated tombstone survives an identical legacy copy and rejects conflicting days', () => {
+  const legacy = tomb(2, '01'), dated = { ...legacy, day: 69 };
+  assert.deepEqual(mergeRegisters(legacy, dated), dated);
+  assert.deepEqual(mergeRegisters(dated, legacy), dated);
+  for (const [a, b] of [[dated, { ...dated, day: 70 }], [{ ...dated, day: 70 }, dated]]) {
+    assert.throws(() => mergeRegisters(a, b), { name: 'TypeError', message: 'Conflicting tombstone metadata' });
+  }
+  assert.deepEqual(mergeRegisters(dated, { ...dated, counter: 3, day: 70 }), { ...dated, counter: 3, day: 70 });
+});
+
 test('a group rename and a delete: the later one wins, either way round', () => {
   const base = { groups: { g: reg('Work', 1, '01') }, membership: { r1: reg('g', 1, '01') } };
   const rename = order({ groups: { g: reg('Office', 3, '02') } });

@@ -29,6 +29,7 @@ public sealed class ShardPlannerTests
     [InlineData(3, 139)]
     [InlineData(4, 345)]
     [InlineData(8, 40)]
+    [InlineData(64, 2)]
     public void Every_class_lands_in_exactly_one_shard(int shards, int count)
     {
         var classes = Classes(count, seed: count * 31 + shards);
@@ -37,6 +38,14 @@ public sealed class ShardPlannerTests
 
         Assert.Equal(shards, plan.Shards.Count);
         Assert.Equal(classes.Order(StringComparer.Ordinal), Flatten(plan).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void The_planner_refuses_more_than_64_shards_before_allocating_bins()
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => ShardPlanner.Plan(["OnlyTests"], NoWeights, 65));
+
+        Assert.Equal("shards", error.ParamName);
     }
 
     [Fact]

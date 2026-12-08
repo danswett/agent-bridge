@@ -78,4 +78,15 @@ public sealed class AgentReplyChunkTests
 
         Assert.Single(reply.Sends);
     }
+
+    [Fact]
+    public void A_codex_native_queue_plan_submits_Tab_not_Enter_and_never_submits_an_image_path()
+    {
+        var plan = AgentReply.Codex("next turn", [@"C:\image.png"])!;
+        var keys = plan.Sends.Select(s => AgentReply.Key(s, null, SubmitKey.Tab)).ToArray();
+        Assert.Equal(SubmitKey.None, keys[0].Submit);
+        Assert.Equal(SubmitKey.Tab, keys[1].Submit);
+        Assert.DoesNotContain(keys, k => k.Enter);
+        Assert.True(keys[1].EnterDelayMs > 0);
+    }
 }

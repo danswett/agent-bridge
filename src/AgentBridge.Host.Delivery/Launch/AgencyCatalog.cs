@@ -11,20 +11,27 @@ namespace AgentBridge.Host.Delivery.Launch;
 public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = null, Action<string>? log = null)
 {
     readonly TimeProvider time = time ?? TimeProvider.System;
-    readonly SemaphoreSlim gate = new(1, 1);
+    // A resume scan must not hold launch.options' profile lookup behind its 20 s wait.
+    readonly SemaphoreSlim profilesGate = new(1, 1), sessionsGate = new(1, 1);
+    static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(20);
     readonly Action<string> log = log ?? (_ => { });
-    // The last scan that worked, and whether a background scan is running or must run again.
+    // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
+    long nextScan, publishedScan;
     bool scanning, again;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
     // When a scan was last waited for with a list to answer with after it.
     (string Exe, DateTimeOffset At)? asked;
 
+    // Safety probes must use the final launch scope, never the cached ambient catalogue.
+    public Task<CommandResult> ProbeAsync(string agency, IReadOnlyList<string> arguments, string directory, CancellationToken ct) =>
+        runner.RunAsync(agency, arguments, directory, TimeSpan.FromSeconds(20), ct);
+
     // Every profile Agency lists, or null when it could not be asked. Kept 10 minutes.
     public async Task<IReadOnlyList<string>?> ProfilesAsync(string agency, CancellationToken ct = default)
     {
-        await gate.WaitAsync(ct);
+        await profilesGate.WaitAsync(ct);
         try
         {
             if (profiles is { } p && p.Exe == agency && time.GetUtcNow() - p.At < TimeSpan.FromMinutes(10)) { return p.Names; }
@@ -38,7 +45,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             profiles = (agency, names is null ? time.GetUtcNow() - TimeSpan.FromMinutes(9) : time.GetUtcNow(), names);
             return names;
         }
-        finally { gate.Release(); }
+        finally { profilesGate.Release(); }
     }
 
     // Agency's resumable sessions (`agency hub list-local-sessions --json`, can_resume only):
@@ -48,16 +55,16 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // worked, and then the next ask scans again. Which of these are running is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
-        await gate.WaitAsync(ct);
+        await sessionsGate.WaitAsync(ct);
         try
         {
             if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
-            if (await ScanAsync(agency, ct) is { } found) { lock (scanLock) { scanned = (agency, found); } }
+            await ScanAsync(agency, ct);
             if (Held(agency) is not { } entries) { return []; }
             asked = (agency, time.GetUtcNow());
             return entries;
         }
-        finally { gate.Release(); }
+        finally { sessionsGate.Release(); }
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -95,10 +102,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             {
                 try
                 {
-                    if (await ScanAsync(agency, CancellationToken.None) is { } found)
-                    {
-                        lock (scanLock) { scanned = (agency, found); }
-                    }
+                    await ScanAsync(agency, CancellationToken.None);
                 }
                 catch (Exception e) { log($"launch.options: sessions scan failed: {e.GetType().Name}"); }
                 lock (scanLock)
@@ -111,17 +115,34 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         });
     }
 
-    // One `hub list-local-sessions` run, or null when it timed out or failed, so that a good list
-    // already held is kept. Counts and milliseconds only in the log.
-    async Task<IReadOnlyList<ResumeEntry>?> ScanAsync(string agency, CancellationToken ct)
+    // Both scan paths publish here: a slower earlier scan must not resurrect dropped sessions.
+    // Failed scans keep the last good list. Counts and milliseconds only in the log.
+    async Task ScanAsync(string agency, CancellationToken ct)
     {
+        var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
-        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], TimeSpan.FromSeconds(20), ct);
+        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], ScanTimeout, ct);
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
-        var ok = r.Ran && !r.TimedOut && r.ExitCode == 0;
-        var entries = ok ? ParseSessions(r.Output) : null;
-        log($"launch.options: sessions scan {(ok ? $"found {entries!.Count}" : r.TimedOut ? "timed out" : "failed")} in {ms} ms (limit 20000 ms)");
-        return entries;
+        IReadOnlyList<ResumeEntry>? entries = null;
+        var failure = r.TimedOut ? "timed out" : "failed";
+        if (r.Ran && !r.TimedOut && r.ExitCode == 0)
+        {
+            try { entries = ParseSessions(r.Output); }
+            catch (JsonException) { failure = "returned invalid data"; }
+        }
+        var cached = r.TimedOut ? $"cached {Held(agency)?.Count.ToString(CultureInfo.InvariantCulture) ?? "unknown"} sessions, " : "";
+        log($"launch.options: sessions scan {(entries is not null ? $"found {entries.Count}" : failure)} in {ms} ms ({cached}limit {ScanTimeout.TotalMilliseconds:0} ms)");
+        if (entries is not null)
+        {
+            lock (scanLock)
+            {
+                if (scan > publishedScan)
+                {
+                    scanned = (agency, entries);
+                    publishedScan = scan;
+                }
+            }
+        }
     }
 
     // A "Profiles:" heading, then one indented name a line; anything with a colon is not a name
@@ -149,24 +170,23 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     {
         // Agency prints a banner and a log path before the payload.
         var start = output.IndexOf('{');
-        if (start < 0) { return []; }
-        try
+        if (start < 0) { throw new JsonException("Agency session payload is missing."); }
+        using var doc = JsonDocument.Parse(output[start..]);
+        var list = new List<ResumeEntry>();
+        if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("sessions", out var items) || items.ValueKind != JsonValueKind.Array)
         {
-            using var doc = JsonDocument.Parse(output[start..]);
-            var list = new List<ResumeEntry>();
-            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("sessions", out var items) || items.ValueKind != JsonValueKind.Array) { return []; }
-            foreach (var item in items.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object) { continue; }
-                if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { continue; }
-                var id = Str(item, "session_id");
-                if (id is null || !Guid.TryParseExact(id, "D", out _)) { continue; }
-                DateTimeOffset? updated = Str(item, "updated_at") is { } u && DateTimeOffset.TryParse(u, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
-                list.Add(new ResumeEntry(id.ToLowerInvariant(), AgentKind.Copilot, "agency", Str(item, "summary") ?? "", Str(item, "folder"), updated));
-            }
-            return list;
+            throw new JsonException("Agency session list is missing or invalid.");
         }
-        catch (JsonException) { return []; }
+        foreach (var item in items.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) { continue; }
+            if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { continue; }
+            var id = Str(item, "session_id");
+            if (id is null || !Guid.TryParseExact(id, "D", out _)) { continue; }
+            DateTimeOffset? updated = Str(item, "updated_at") is { } u && DateTimeOffset.TryParse(u, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
+            list.Add(new ResumeEntry(id.ToLowerInvariant(), AgentKind.Copilot, "agency", Str(item, "summary") ?? "", Str(item, "folder"), updated));
+        }
+        return list;
     }
 
     static string? Str(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

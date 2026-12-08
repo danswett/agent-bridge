@@ -1,0 +1,9 @@
+{"Order":100,"Args":[],"Code":2,"Text":"HOLD","Usage":[
+  "  end-check --repository OWNER/REPO --folder PATH",
+  "      Before an agent ends a session an agent started (#2741): reads the folder's branch",
+  "      and its upstream branch name with git, then asks GitHub in one GraphQL read for open",
+  "      pull requests whose head branch has either name, from any fork. Exit 0 when there are",
+  "      none (a detached HEAD owns no branch); exit 1 when one is open or git or GitHub",
+  "      cannot answer, so the session is not ended; exit 2/HOLD on invalid arguments.",
+  ""
+]}

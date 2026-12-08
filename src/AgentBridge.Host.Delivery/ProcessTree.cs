@@ -10,6 +10,7 @@ internal sealed class ProcessTree(IHeldProcess root, Func<Dictionary<int, int>> 
     bool captured, complete = true;
     public int Id => root.Id;
     public DateTimeOffset StartedAt => root.StartedAt;
+    public bool RootExited => root.RootExited;
     public string? Terminate() => root.Terminate();
     public ProcessTreeTermination CaptureTree()
     {

@@ -252,10 +252,13 @@ public sealed class NotWindowsFactAttribute : FactAttribute
     }
 }
 
-public sealed class TpmFactAttribute : FactAttribute
+public class TpmFactAttribute : FactAttribute
 {
-    public TpmFactAttribute()
+    public TpmFactAttribute() : this(() => OperatingSystem.IsWindows() && TpmP256.IsAvailable(out _)) { }
+
+    internal TpmFactAttribute(Func<bool> available, string why = "this machine has no TPM that can hold a P-256 key (GitHub's runners have none)")
     {
-        if (!OperatingSystem.IsWindows() || !TpmP256.IsAvailable(out _)) { Skip = "this machine has no TPM that can hold a P-256 key (GitHub's runners have none)"; }
+        try { if (!available()) { Skip = why; } }
+        catch (DeviceKeyNotReadyException e) { Skip = e.Message; }
     }
 }

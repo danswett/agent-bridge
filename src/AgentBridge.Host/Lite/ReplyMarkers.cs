@@ -1,0 +1,37 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+
+namespace AgentBridge.Host.Lite;
+
+// S12b (#5658): agent.send --expects-reply writes the S12a reply marker before delivery. The store opens on first use so a damaged
+// or locked marker file refuses that send instead of stopping the host.
+public sealed class ReplyMarkers(string profileFolder, Func<string?> account, TimeProvider? time = null) : IDisposable
+{
+    readonly Lock gate = new();
+    ReplyExpectations? store;
+
+    internal Guid Expect(AgentCredential caller, string machine, string addressee)
+    {
+        if (account() is not { Length: > 0 } bound)
+        {
+            throw new InvalidOperationException("refused: replyUnbound: this host has no signed-in account to bind a reply marker to; nothing was sent");
+        }
+        try { return Open().Expect(bound, caller.Session, new SessionProcess(caller.RootPid, caller.RootStartUtc), machine, addressee).Correlation; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or System.Text.Json.JsonException)
+        {
+            throw new InvalidOperationException("refused: replyMarkerUnwritable: the reply marker could not be written; nothing was sent", e);
+        }
+    }
+
+    internal bool NotSent(Guid correlation) => Open().NotSent(correlation);
+
+    ReplyExpectations Open()
+    {
+        lock (gate) { return store ??= new ReplyExpectations(profileFolder, time ?? TimeProvider.System); }
+    }
+
+    public void Dispose()
+    {
+        lock (gate) { store?.Dispose(); }
+    }
+}

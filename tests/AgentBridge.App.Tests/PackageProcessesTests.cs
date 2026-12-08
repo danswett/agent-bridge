@@ -9,6 +9,26 @@ public sealed class PackageProcessesTests
         { StartedAt = DateTimeOffset.UnixEpoch };
 
     [Theory]
+    [InlineData("conhost")]
+    [InlineData("cmd")]
+    [InlineData("pwsh")]
+    [InlineData("node")]
+    [InlineData("copilot")]
+    [InlineData("claude")]
+    [InlineData("git")]
+    public void Agent_processes_are_not_other_package_profiles_even_with_an_image_or_argument_inside_current(string name)
+    {
+        var agent = Process(700, name, "--profile work");
+        var outside = Path.Combine(Path.GetTempPath(), "system", name + ".exe");
+
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [agent]));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null,
+            [agent with { Image = outside, CommandLine = $"\"{outside}\" --cwd \"{Path.Combine(Root, "work")}\" --profile work" }]));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null,
+            [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
+    }
+
+    [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]
     [InlineData(true, null)]

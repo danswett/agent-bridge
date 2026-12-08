@@ -18,7 +18,8 @@ public sealed class RelayKeyException(string code) : Exception("Relay target key
 // Inert: the caller supplies the authenticated account/host and its current trusted roster.
 // The caller must serialize roster mutation against each complete asynchronous operation.
 // The record cannot approve a host, replace roster trust, or change a sealed capsule.
-public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetKeyStore> log)
+public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetKeyStore> log,
+    TimeProvider? clock = null)
 {
     public static byte[] SigningBytes(RelayTargetKey record)
     {
@@ -125,10 +126,13 @@ public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetK
     {
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock ?? TimeProvider.System);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
             timeout.Token.ThrowIfCancellationRequested();
-            return await operation(timeout.Token);
+            // A storage provider need not observe cancellation; do not let it hold the caller.
+            var result = await operation(timeout.Token).WaitAsync(timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            return result;
         }
         catch (RelayKeyException e) { log.LogWarning("Relay target key refused: {Code}", e.Code); throw; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or InvalidDataException or JsonException or

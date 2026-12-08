@@ -35,6 +35,20 @@ public partial class AgentLiteSenderTests
     }
 
     [Fact]
+    public async Task A_lookup_preserves_the_callers_request_id_and_the_uncertainty_of_a_lost_acknowledgement()
+    {
+        using var r = new Rig(); LostAck(r);
+        var sender = r.Sender();
+        var request = Guid.NewGuid().ToString("D");
+        var outcome = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+
+        Assert.Equal(LiteKind.Unconfirmed, outcome.Kind);
+        Assert.Equal(request, outcome.Request);
+        Assert.False(outcome.NothingSent);
+        Assert.Equal(new LiteReceiptReply("delivered", null, request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
+    [Fact]
     public async Task A_lookup_after_a_lost_acknowledgement_says_what_the_receiver_did_and_types_nothing_more()
     {
         using var r = new Rig(); LostAck(r);

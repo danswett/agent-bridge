@@ -26,11 +26,17 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         service = MakeService();
     }
 
-    SessionService MakeService() => new(source, new MachineInfo("host", "Fixture", "windows", "0.1.0"))
+    SessionService MakeService()
     {
-        FleetNames = new AgentBridge.Host.Fleet.FleetNames(fixture.Root),
-        Time = fixture.Time,
-    };
+        var titles = new SessionTitles(fixture.Root);
+        source.DisplayTitle = titles.Get;
+        return new(source, new MachineInfo("host", "Fixture", "windows", "0.1.0"))
+        {
+            SessionTitles = titles,
+            FleetNames = new AgentBridge.Host.Fleet.FleetNames(fixture.Root),
+            Time = fixture.Time,
+        };
+    }
 
     async Task<JsonElement> CallAsync(object data)
     {
@@ -195,6 +201,17 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         public bool IsOpen => true;
         public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Closed => Closing.Task;
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+        readonly System.Threading.Channels.Channel<Session> sessions = System.Threading.Channels.Channel.CreateUnbounded<Session>();
+        public async Task ReadSession(string? title)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var session = await sessions.Reader.ReadAsync(timeout.Token);
+            Assert.Equal(title, session.DisplayTitle);
+        }
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default)
+        {
+            if (data is Session session) { sessions.Writer.TryWrite(session); }
+            return Task.FromResult(0L);
+        }
     }
 }

@@ -1,9 +1,16 @@
 # Message delivery: envelope, lanes and journal (#2568)
-Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
+
+Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter, judged on a fresh screen and live state, logging `lane recovered`; the original UUID is journaled delivered only once the transcript records its words, which every later lane pass reads without keys, even behind a person's draft or after an empty box freed the lane (a released lane is watched for 5 minutes, as long as the host's late watch), until another prompt, session end or an unreadable transcript (#6110). A recovery look at a box still drawing the start of the owned words keeps them for the next safe point, and each refused look logs `lane resume <request> refused=<why>`. A busy look no longer waits on an interrupted prefix, where a person could type after it and submit both (#6199): when the session is not idle but the footer shows no generating turn (idle, background-wait or stop-agents) and a fresh box draws exactly the owned prefix, on one row or soft-wrapped as the CLI wraps it (each break a dropped space where the next word did not fit, or a full row cut mid-word), the host sends one fenced Ctrl+End, Ctrl+U, which deletes the whole unbroken line however it wraps (never Enter or Esc; same authority, question, uncertain-worker and footer checks up to the key), logs `lane resume <request> removed <n> owned characters`, and stays parked until the next look reads the empty box and frees the lane; the words are never typed again and their UUID stays unconfirmed. An active turn, a box with a hard newline or any row that is not the CLI's own wrap of the owned words, a box at its row cap, or a window under 80 columns whose turn or background-wait footer hides the shell and vim labels gets no key and waits; a clear refused before any key reached the console keeps the prefix owned for the next look, while one that may have sent keys gives it up; anything a person added parks `foreign-draft` untouched. Doorbell rings (#6191) are short, park `composer-unverified` on their own path, are never re-typed and get at most one Enter on their own exact prefix; they do not yet use this removal. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. A send whose keys went but whose outcome is not delivered parks the lane even with no handoff proof (journal reason `typed-unconfirmed`, wire reason `composer-unverified`); it never types again, and only a positively empty composer read more than the 3 s screen age after the park unparks it. Until then its receipt reads `unconfirmed: typed-unconfirmed since <time>`. A send that proves no key went does not park. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Typed backlog expiry, topic supersede and the summary line shipped in [#6158](https://github.com/danswett/agent-bridge/issues/6158) (Hygiene, below).
+
+**One owner-approved extra Enter (Copilot, MSGREL-4A).** OWNER DECISION 2026-12-06 15:1x PT: "the host may press ONE more Enter on its OWN fully typed text ONLY when the composer holds EXACTLY its reserved words, after a transcript re-check, claimed once per attempt." It applies only to a whole Copilot handoff whose words and Enter were all written (count and fingerprint) but whose prompt was never recorded while the session stayed idle (a busy session queues it and clears the box); the lane parks `composer-unverified`. At its next safe point the host presses one fenced Enter only when all hold: the transcript still holds its pre-handoff boundary (same file and bytes) at exactly that length, measured on the opened stream, at every recovery step (including its first, keyless read for the record), at every confirmation-wait poll and every late-watch look and again just before the key (any advance, shrink, replacement, creation-time change, sighting of the record or read error relinquishes for good, even if the file is later put back); a fresh complete safe main box draws exactly the reserved words on one row (only the glyph and one padding space dropped; a hard newline, changed or leading whitespace, a wrapped or multi-row box, words ending in whitespace, or an unreadable box fail closed without keys); the session is idle with no question or uncertain worker and sender authority is current; and the attempt's one claim is unused. The claim is spent before the key, `lane recovered` is logged, and the original UUID stays unconfirmed unless the transcript records the words (#6110). A trailing space a person adds draws as nothing and cannot be told apart: OWNER DECISION 2026-12-06 17:36 PT accepts this residual, and any visible edit still blocks the Enter. **Claude and Codex (MSGREL-4B)** get the same one Enter under the same transcript, claim, idle and authority fences, once the whole handoff's words were proven in the box just before its Enter went: the fresh box must be the input box alone on screen with one drawn input row reading exactly the prompt glyph (Claude `>`/`❯`, Codex `›`), one padding space and the reserved words, and the turn/dialog checks of the handoff itself still pass; an empty box releases the lane, other words park `foreign-draft`, and anything else parks `composer-unverified` without keys. On both paths the last fence runs inside the injector worker's attach (#5993): once attached, the worker asks the host before the Enter, and the host re-checks authority, uncertain workers, idleness and the transcript boundary there; any failure, refusal or lost answer ends the worker with no key. For Claude and Codex, once that Enter went the host watches the transcript from the handoff's own boundary, as the send's confirmation does; if the agent records the words, the parked sends are journaled delivered and the lane unparks (#4791 item 4), else it stays parked until a positively empty box.
+Status, 2026-12-03 PT: Phase 1 S1-S6 include production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` is on when absent, for fresh and upgraded hosts alike ([#6160](https://github.com/danswett/agent-bridge/issues/6160), see host-config.md); a person's explicit `false` stays off. Native queue qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 
-With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
-`reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
+With the flag on, authorized Copilot, Claude and Codex sends with a verified process binding are held in the **host's** protected queue as `queued`.
+The Fleet messenger, `slipgates-fleet/tools/reply-session.ps1`, returns exit 6:
+accepted, not yet delivered; never resend or fall back to Home Assistant.
+This is not the historical HA-only `agent-bridge/tools/agents/reply-session.ps1`;
+the two helpers' exit codes are not interchangeable.
 The host waits for a positively idle session or the guarded Copilot
 [background-only wait](protocol/agent-lite.md#copilot-background-only-wait), with a positively empty safe main input box,
 then makes one fenced, journaled batch handoff. The exception requires no question, positive background counts and
@@ -25,9 +32,87 @@ expires the snapshot and restarts that timer. No draft is cleared or overwritten
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
+Claude and unqualified Codex normal sends wait for positive idle and a strictly empty
+composer; the legacy Claude busy-queue switch cannot move them onto its mid-turn path.
+Positive idle also needs the screen's handoff checks: a stale Idle status over an
+interrupt/stop footer defers as `busy` before any reservation; a dialog hides the composer,
+so readiness reads unknown and delivery still waits.
+They share FIFO batching, journal reservation, authority/process-generation fences and
+draft deferrals. Handoff text is reserved before keys and confirms only by its exact
+new transcript prompt. Host handoffs never retry Enter, except the one owner-approved Enter above for Copilot, Claude and Codex handoffs; uncertainty never replays keys.
+The prepared Codex native path selects Tab, never Enter, and waits for the matching
+taken UserMessage, not a key-write success or an invented queued receipt. It remains
+unreachable until exact adapter/terminal qualification is supplied; there is no new
+Verified capability or live-CLI evidence. Urgent keeps Enter steering, not stop keys.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
+
+## Native expected-reply foundation (S12a; https://github.com/danswett/agent-bridge/issues/5292)
+`ReplyExpectations` is an unwired durable engine, not completed S12 or an idle-reaper
+permission. It records a fresh correlation, account, full local sender session,
+AP1 PID/start incarnation and addressee device/full session before returning.
+The private profile snapshot is flushed and atomically replaced; one live store
+owns it. Damaged state fails closed; failed writes retain the previous live state.
+Queued, held and unknown evidence never clear a marker, including across restart.
+Clearance requires verified delivery and a later Working observation attributed
+to that exact request and incarnation, or a separately authorized person stop.
+No expiry, eviction, routing, grants or session termination are introduced.
+S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
+`send --session-id <id> --expects-reply` has the host write the marker
+before delivery and print its `correlation`. Only an agent session caller with
+a full session id and live incarnation may ask; the CLI sends the addressee's full
+session id, taking it from the checked `fleet.find` row when given a node id, and
+refuses with `badSessionId` before sending when no full id names the routed node.
+Off, undeliverable or a refusal the sending host made before anything left it
+withdraws the fresh marker. Any receiver refusal (`deliveryFailed`, or `busy`
+or `notReplyTarget` when keys may have been typed), any other outcome or an
+error keeps it. `expectsReply` must be a
+JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
+A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
+code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+A refusal the sending host made before anything left it carries
+`nothingSent: true` and stays `refused` (exit 1). An older host ignores
+`expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
+reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
+`notReplyTarget`) as `unconfirmed`, keeping its code. Any other possibly sent
+reply without a correlation also reports `unconfirmed`.
+Limits: the host checks only that the full id names the routed node, and a
+marker binds the account signed in when it is written, even if a sign-in
+switch lands mid-send. Delivery attribution and Observe wiring come later.
+`HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
+https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
+An incomplete process binding returns unknown (`null`), not a false clear signal.
+R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
+like priority, checked against verified sender and persisted local AP1 PID/start;
+it is not signed data. S12a does not change the signed envelope or ship the flags.
+
+## Ruling deadline planning (part of https://github.com/danswett/agent-bridge/issues/5316)
+
+`RulingDeadlines` is an unwired, side-effect-free 15-minute planner over an existing
+`ReplyMarker`, with an injected clock. It returns the original question, its fixed
+deadline, a named current-owner route and, at expiry, a Chief escalation record
+keyed by the question correlation and deadline. Re-evaluation does not restart
+the clock. An attributable answer at or before the deadline prevents escalation;
+a later answer retains the expiration record and its ask-to-answer duration.
+The record describes a deadline crossing, not an attempted or delivered message.
+
+The caller must supply authenticated, fresh current-holder and Chief routes,
+including a verified successor when the original owner ended or handed over.
+Each route carries the device, full session and exact process incarnation;
+unknown PID/start bindings refuse a plan rather than routing by a short node.
+Routing changes preserve the original question's attribution and deadline.
+Missing/incomplete routes or nonchronological evidence refuse the plan. This
+planner neither verifies holder authority nor sends, clears or persists markers;
+`ReplyExpectations` remains their sole producer/store. A caller must retain the
+answer event and plan if it needs history after the marker clears.
+
+Production composition, the `awaitingAnswer` roster projection, authenticated
+successor resolution, explicit decision-by acknowledgements, durable escalation
+delivery/deduplication, the 30-minute owner card and KPI publication remain later
+slices. No automatic escalation, live routing, end-when-idle hold or completion
+of the issue's acceptance drill is claimed by this foundation.
 
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
 A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
@@ -60,6 +145,9 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
+Normalized blank and command-prefixed
+new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
+Authenticated restored blank/command bodies are journal-dropped before authority lookup or FIFO admission.
 Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
@@ -94,8 +182,24 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
+Before reservation, the visible composer further bounds the batch: the framed text must fit the Copilot CLI's visible input lines, max(3, (viewport height - 4) / 2) rows of the box's inner width but never more than the viewport height - 3 rows shown,
+word-wrapped as the CLI wraps (a space ends each line, a word that does not fit moves down, wide characters take two cells) (#6110); sizing never removes a still-fitting stale member.
+A head larger than a readable visible composer is refused once, before reservation or typing, as
+`tooLargeToVerify` (#5875), and later items drain; an unreadable box never refuses and keeps it pending.
+Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
+sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
+Nothing is pasted into a known undersized box.
+After pasting, the whole complete composer is read again and held, with its current
+footer and mode, to the separately fenced Enter; while it passes every check and shows only the start of the words it is read again every 50 ms for up to 2 s, as Copilot draws a paste over several frames (#6110). A fresh narrow window rejects a working
+footer; an idle-required handoff retains its no-turn guard unless the background-only wait
+above was positively verified and remains so through Enter. Each fence snapshots shared
+settings once while checking every member's authority and revocation.
+Delivered requires the recorded prompt to retain the exact framed text and every separator,
+without trimming or whitespace collapsing.
+
 Verified-attributed Lite offers batch only with the same complete verified principal,
 framing every member's joined body once for host-only exact-prompt attribution.
+After composer sizing trims a batch, that frame and attribution contain only the reserved prefix.
 They never batch with recovered payloads lacking that verified principal; those
 retain their original journal-envelope presentation without promoted attribution.
 
@@ -158,6 +262,18 @@ lookup and same-id retries return distinct `expired-retention`, never unknown or
 proof of non-delivery; never resend with a new id. There is no timer or GC thread.
 Tombstones still consume document/entry capacity. Compaction, scalable account
 storage, production policy, durable admission and runtime wiring remain deferred.
+An inert `RelayMessageReceiptHandler` answers `message-receipt` using the authenticated
+account, sender device/principal and explicit target host/request. Other senders see
+byte-identical `not-found` responses to unknown requests; owners see retained states,
+including `failed` with reason `expired`, or `expired-retention` tombstones, distinct
+from unknown and storage `unavailable`. Results echo the target host and request id
+for mailbox correlation. Dispatch, CLI and the legacy replay lookup remain unchanged.
+The supported stored states are only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention`. Session-delivery and non-expiry failure reads are deferred
+with their writers and schema support; records using those states return
+`unavailable`. Admission refusals such as `queue-bound` are not stored receipts.
+There are no stored `Reason` or `ReceiptExpiresAt` fields: the only returned failure
+reason is `expired`, and retention uses `TerminalAt` plus configured duration.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
@@ -168,15 +284,23 @@ is a separate unwired, pure agent-message profile; it does not call the lite val
 Callers supply the binding used to open the capsule, its claim/body/evidence, and a
 trusted current snapshot (account, both device approvals, kill switches, exact target
 incarnation, applicable unexpired/unrevoked grant and roster-bound sender keys).
-The hostSign signs `Framing.F` of the ASCII label `agent-bridge durable message admission v1`
-and default UTF-8 JSON of `DurableMessageClaim`, in declaration order. The existing
+Callers pass the sender's explicit signing version; only claim-signing v2 admits and
+any other value refuses as `signing-version` before parsing, so nothing falls back to v1.
+The hostSign signs exactly the canonical v2 frame from `DurableMessageClaimBytes.Encode`
+([durable-message-claim-bytes.md](design/durable-message-claim-bytes.md)); the codec's own
+fixed refusals pass through. A v1 signature or proof never admits. The existing
+v2 frame signs explicit Credential/Launcher presence: null is distinct from empty.
+`DurableMessageEligibility.Admit` also takes the explicit v2 selector and admits
+normal live sessions without those launch fields or a grant; the legacy
+`DurableMessageAdmission.Admit` still requires both fields and its current grant.
+No launch metadata is synthesized. The existing
 `Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
-with SHA-256 of those framed bytes as salt/nonce. HKDF info is `Framing.F` of
-`agent-bridge durable message device proof v1`, account, sender-host and target-host
+with SHA-256 of that frame as salt/nonce. HKDF info is `Framing.F` of
+`agent-bridge durable message device proof v2`, account, sender-host and target-host
 UTF-8 bytes: relay-connect challenges cannot mint this proof. The MAC also binds
 the account. Strict low-S P-256 signatures and SHA-256 bind the
 principal, request, exact target, action and body. These are not lite envelopes.
-Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
+Fixed `CapsuleException.Code` refusals are `signing-version`, `binding`, `principal`, `action`, `signature`,
 `device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
 and `grant`; no refusal returns an admitted message. Device-key agreement failures
 (including an unavailable provider) refuse as `device-proof`. The result carries only a
@@ -216,13 +340,13 @@ wiring remain deferred; no capability is advertised.
 - **12:27:** the recorded decision says "The role-ID design is approved (12:27)." Person-signed assignments and per-successor approval are detailed in [#3334](https://github.com/danswett/agent-bridge/pull/3334) and [role-ids.md](design/role-ids.md).
 **Nov 21, 2026, 17:05 PT:** the owner re-approved ID-first addressing, per Chief S9 relay to Engineering R6 / brief 313; not yet recorded on main's owner-decisions.md at this edit. This is relayed provenance, not a direct owner quote. Role-ID code remains paused (Nov 19, 17:58 PT); this doc claims no built role routing.
 ## Phase 1 path: owner decisions, Nov 22, 2026, 14:13 and 14:14 PT
-Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling remains a separate owner act.
-- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
+Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). At 14:14 PT the owner directed enabling `laneDelivery` on the fleet once S1-S6 landed through the Quality gates, without S8 acceptance; the decision is permission, not evidence of a live flag setting. Since [#5883](https://github.com/danswett/agent-bridge/issues/5883) a fresh install turns it on.
+- **Flag:** `agentMessaging.laneDelivery`, on when absent since [#6160](https://github.com/danswett/agent-bridge/issues/6160), so fresh and upgraded hosts match; a person's explicit `false` stays off. `serve` still seeds it on, create-only, for a fresh install's default profile (#5883). Read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
 - **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
 - **Agent urgent:** the [owner's urgent addition](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024) supersedes the original Phase 1 exclusion: the CLI/pipe now request urgency against a person-issued capped capability; absent authority demotes to normal.
-- **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling is a separate act; the default stays off in code. Load and stress tests still never run on live machines.
+- **No S8:** the disposable-VM acceptance slice is dropped. The owner's 14:14 PT direction above authorizes fleet enablement once S1-S6 land through their Quality gates, without another enabling decision. A fresh install turns it on (#5883), and since #6160 an absent key reads on everywhere; an explicit `false` stays off. Load and stress tests still never run on live machines.
 - **Priority, Option A:** authority lives in memory per host run. The journal is audit and subtract only. A restart voids every capability and the person re-issues it. Slice 3a is respun to this after #3721 lands.
-- **Journal cannot open:** with the flag on, delivery refuses and fails closed. There is no legacy typing fallback for a lane target (Copilot). A Claude target is not on the lane and keeps its own busy-queue typing path behind `claudeBusyQueue` (owner option 2, see "Busy sends to Claude" below); the lane does not replace it.
+- **Journal cannot open:** with the flag on, Copilot, Claude and Codex delivery refuses and fails closed. There is no legacy typing fallback. The separate legacy `claudeBusyQueue` path applies only with the lane off.
 ## Inactive qualification source (A-ii-1)
 The source-only producer remains unwired: no launch, reply, submit planner, hooks
 verification or API invokes it. The later authorized controller/SRE control entry
@@ -244,7 +368,15 @@ The older design below does not authorize an idle-Enter fallback or capability t
 The host-only grant kernel accepts one approval id once, bound to exact SHA,
 disposable VM/run/host identities, the complete `QueueTarget` snapshot and the
 exact `QueueQualification` challenge nonce, for at most 60 minutes. Only trusted
-owner approval or SRE may issue; only SRE CLI on that disposable run may consume by CAS.
+owner approval or SRE may issue for a disposable run. A trusted non-personal Fleet
+host additionally requires person approval (`OwnerApproval`) to issue; SRE CLI alone
+cannot issue a Fleet grant. The existing nonempty host device GUID names exactly
+one host, and the complete target snapshot names exactly one scratch session.
+Unknown, personal and unrecognized host kinds refuse. The journal retains the
+approved host kind with the binding; changing either cannot reuse that approval.
+The host-owned trust adapter captures access, host kind and binding as one coherent
+immutable snapshot; issuance authorizes and journals that same snapshot, never a later kind read.
+Only SRE CLI on the approved disposable or Fleet run may consume by CAS.
 Every target field and binding id must be present and well formed, or issue refuses. A nonce is
 issued once: any journaled grant holding it, in any state and after restart, refuses a new approval id.
 Consume and current-grant checks require that same target and nonce; a second consume or any
@@ -356,7 +488,13 @@ The source-only [relay P2 follow-up](https://github.com/danswett/agent-bridge/is
 adds an optional explicit `Revoked` predicate: `Current=false` alone never drops.
 Only positive incarnation (PID/start stamp), account change or explicit revocation
 evidence permits a flushed `dropped: revoked authority` and notice before progress
-past the stale item. Missing evidence stays pending. Authenticated node-history
+past the stale item. A false authority fence alone stays pending. Independently,
+an absent live session or positively ended bound process whose PID matches the committed session
+settles never-handed-off items as `dropped` with the named outcome `targetEnded`.
+Missing or mismatched process bindings remain pending even after a completed, stable discovery pass;
+a failed tracker update can leave the committed session and process binding inconsistent.
+Discovery-held or changing evidence, an in-progress `Ending` status, and an unknown
+or unreadable live screen are not proof of an ended target. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.
 State stays node-bound injector evidence; protected cross-node recoverable payloads remain held.
 The dispatcher must not hold ReplyService's shared claim/typing slot across its callback.
@@ -366,7 +504,13 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
-Removing a session cancels its timers and drops its pending state.
+While stopped, the host publishes `laneDelivery` health and `fleet list --json` shows the machine attention
+`lane delivery stopped: <journal|worker|pump-exception> since <t>` (a failed journal write that throws is `journal`);
+receipts from that host carry the same `attention`. It clears when delivery resumes ([roster.md](protocol/roster.md#session-registry-each-machines-sessions)).
+Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
+pending items. Their authenticated status and same-UUID sender result retain the cause;
+no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
+`targetEnded` or `screenUnreadable`, never infer end-of-session from screen text.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
 The composition checks its owning pump before new admission: a stopped/faulted
 pump refuses a new UUID without an enqueue or journal write, even if its journal
@@ -374,10 +518,10 @@ has not opened yet. A stopped enabled lane never falls through to legacy typing.
 An already built lane keeps authenticated same-UUID queries' original sender/target/body
 binding and outcome; a cold stopped lane does not open the journal to read history.
 Pump shutdown is not evidence that an earlier message was refused.
-The laneDelivery flag stays default off; the later urgent CLI path adds person-capped agent urgency, not cross-node queued acceptance.
-Phase 1 S4 wires LiteDeliver to the lane through LaneComposition only for Copilot targets with laneDelivery on.
-With the flag off, Copilot uses legacy typing with the same guarded background-only exception.
-Claude keeps its separate legacy path (a Claude lane comes later).
+The laneDelivery flag is on when absent (#6160) and on for a fresh install (#5883); the later urgent CLI path adds person-capped agent urgency, not cross-node queued acceptance.
+LiteDeliver uses LaneComposition for Copilot, Claude and Codex targets with laneDelivery on.
+With the flag off, Copilot keeps its guarded legacy background-only exception,
+Claude keeps its separate legacy path, and Codex Lite remains refused.
 An offer goes through composition.Offer, whose Offered event wakes the pump; there is no separate Wake call. With the flag on and
 the journal refused, a send is refused busy and never falls back to legacy typing. The host builds one composition and one
 pump. Phase 1 S6 stops it: BeginStop runs once a planned stop holds the delivery fence, or a restart commits, and never before,
@@ -429,12 +573,14 @@ the agent works"); [Codex source](https://github.com/openai/codex/blob/main/code
 Ctrl+C is never an input action: it drops Copilot's queue and can terminate Codex.
 The stop column is descriptive, not an executable plan. Enqueue never appends Enter.
 
-The current lane remains Copilot-only and uses L1's shared composer/idle verdict at
+The current lane supports Copilot, Claude and Codex with the shared composer/idle verdict at
 admission and final fences. Unknown capability holds normal working sessions in the host,
 then sends Enter only when safely ready; urgent stays guarded Enter steer, not interrupt.
-Codex Lite admission stays refused pending approved Azure qualification and its fenced
-delivery/queued-confirmation integration. Claude's separate opt-in legacy `claudeBusyQueue`
-retains its documented tool-boundary semantics; it is not this strict native-queue path.
+Codex native enqueue stays refused pending approved Azure qualification; host-held
+delivery uses the fenced idle handoff. Claude's opt-in legacy `claudeBusyQueue`
+retains tool-boundary semantics only with laneDelivery off.
+Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
+Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
@@ -513,8 +659,15 @@ is a journal fact: Query keeps it after handoff, beside any delivery reason. Own
 Nothing calls this yet: no wiring or activation.
 No scheduler wiring, issuing UI, registered adapter, second scheduler or activation exists in 3a.
 Canonical Fleet flags remain [#651](https://github.com/danswett/slipgates-fleet/issues/651), owned by Fleet Quality.
-- **Hygiene:** `-Topic` replaces an unsent item from the same principal and topic, in its queue place.
-  TTL: fyi 30 min, normal 4 h, urgent none. Each delivery carries a summary line (`q=3 Quality 2, SRE 1`).
+- **Hygiene (#6158, shipped):** `send --topic <word>` (pipe and wire field `topic`, 1-64 of `A-Za-z0-9._:-`) replaces an
+  unsent queued item from the same sender, principal and topic, in its queue place; the old one is journaled `dropped`
+  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer drops every older unsent one. Queued agent items expire on the next dispatch pass, even at a busy target: fyi after 30 min, normal after 4 h
+  (`dropped` `ttl`); urgent, owner and system words never expire or merge. Each is told as a drop notice. The next typed
+  principal handoff after any drop carries one host-written summary in its provenance line (`q=1 Quality 0 expired 126,
+  SRE 1 expired 64`: items still waiting, then per sender label waiting/expired/replaced, with `-<4 hex>` added when two senders share a label; at most 96 characters), only if
+  read composer geometry (Copilot, Claude or Codex box) proves the widest frame with it still fits; a Claude or Codex fit only trims the batch and gates the summary, never refuses the head; otherwise, or if no key went, the counts wait for a later handoff. Known limits:
+  topics are unsigned (like priority) and only reach the same sender's own items; a restored item keeps no topic; an
+  envelope-framed (non-principal) handoff shows no summary.
 ## Guarantees, each with its hosted-CI test (fakes for console, clock and transcript)
 Slice 1 is split at the owner-approved 14:49 PT Nov 21 cap: envelope/HA identity, then the
 `DeliveryJournal` writer. It is not yet wired to delivery or acknowledgement paths (slice 2).
@@ -522,6 +675,12 @@ The writer leaves `seq` null until supplied by the later reservation; it never r
 Its in-memory handoffs provide the parser verifier; restart classification/replay is slice 2.
 The file is `delivery.jsonl`, with a CurrentUser DPAPI-protected `delivery.key` in the same folder.
 A key that cannot be read is never replaced; a post-handoff write failure retains uncertainty.
+If `delivery.key` is missing beside a nonempty `delivery.jsonl`, opening refuses with
+`reason=missingKey`, preserving the journal without generating a replacement key.
+An empty journal may initialize a new key. Drops require a matching durable enqueue
+or demotion and no historical handoff. Legacy terminal records cannot transition back
+to typing, uncertainty or delivery; delivered may only advance to acknowledged.
+Authenticated terminal outcomes keep their existing idempotent first-outcome behavior.
 1. **Identity and journal.** Every delivery has `from`, `id`, `at`, and a `seq` once reserved. The journal is JSON lines beside the host diagnostics journal: metadata (including sender/target IDs), length and an HMAC-SHA256 under a
    DPAPI-protected host key, never text. `enqueued` (flushed before any ack), `handoff` (pre-key
    reservation), `typed` (post-key: injector result, box check, time), `delivered` (verified header in a user
@@ -580,6 +739,11 @@ uses `Submit` explicitly. Compatibility `Enter=false` preserves Queue; removing 
 | 3b | Host-only Offer/Query capacity-before-consumption, final-slot priority checks and truthful demotion; Fleet flags #651 separate | <=400 | after 3a lands on main |
 | 4 | Topic, TTL, summary line, confirmation by id, gap detector, bounded retry; over 250: 4b takes confirmation and retry | ~200 | after 3 |
 ## Busy sends to Claude: let Claude Code queue (Part of #2568; proposed, owner decision pending)
+**Legacy scope only (`laneDelivery` off):** this historical proposal, its option-2
+coexistence ruling and qualification cases below predate the strict host-held path.
+They do not govern lane-enabled Claude: that path always holds normal sends until
+idle, uses the lane journal, and ignores `claudeBusyQueue`. No qualification or
+activation is granted by retaining this history.
 Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged and does not arm it. Goal: stop refusing a working Claude on the default transport, so a busy refusal no longer needs the HA fallback. Phase 1 lane delivery stays Copilot-only and its journal, scheduler and slices are untouched; this is the Lite/`AgentAsync` typing path Claude uses, and **it stays Claude's path with `laneDelivery` on** (owner option 2, #3901): the lane does not replace it. **Rule: the `claudeBusyQueue` flag stays OFF until all of these have landed: slice C (#3865), D2a (#3869), D2b (#3876, #3926, #3952, #3968, #3973 and #3977: the store, the watcher, the derived slot, the arm keeper and the session-end release described below; #3926 holds a slot that nothing clears until #3952 and #3968 land with it, so those three merge together or in that order) slice E with its exit-6 caller fixes (slipgates-fleet #1148), and the option-2 slice (#3901), because the fleet will run with `laneDelivery` on; arming is then a separate owner act, after the SRE qualification in [busy-claude-queue-qualification.md](design/busy-claude-queue-qualification.md) passes.** Register it in the fleet flag registry ([#651](https://github.com/danswett/slipgates-fleet/issues/651)). Line numbers below are for `LiteDeliver.cs` and `ReplyService.cs` on main 269b9a1 and must be re-checked before a slice cites them.
 **Today.** `LiteDeliver` refuses a working Claude unless the flag is on: `Ready(s, busyQueue)` (LiteDeliver.cs:214) is `Question is null && (Status==Idle || busyQueue && Status==Working)`, and the request sets `RequireIdle = !busyQueue` (:133); `AgentAsync` rechecks (ReplyService.cs:715, :749). Lite also checks the composer (:116) and the rate limit. HA (`HaReplies.cs:26`) sets no `RequireIdle`, so it types into a working Claude. `ReplyMode {Steer,Queue}` is read by nothing; `QueueSubmit` (ctrl+q) is Copilot-only.
 ### Verified versus assumed
@@ -588,7 +752,7 @@ Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged 
 ### Owner change (the rule, for approval)
 For a Claude target on the default transport, a **busy** session (`Working`, no pending `Question`) is not refused: Lite sends with `RequireIdle=false`, the relay types once and Claude Code queues it. Copilot, Codex, the urgent lane and the lane journal are unchanged. Flag `agentMessaging.claudeBusyQueue`, default off, own-account only, ANDed with `liteKill.On`, read afresh, fail closed. Kept: rate limit, pending `Question` refusal, unknown status refusal, `StillCurrent` fence before the first key, `KeysGoing`, and `KeySend.Expect` (the keys are held to the box's rows as read).
 ### Composer guard: owner decision (a), Nov 22, 2026 PT
-Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3828#issuecomment-7094450173)) and relayed by Engineering R9; not yet in owner-decisions.md. Keep the `composerNotEmpty` guard, type past Claude's suggested-prompt placeholder, refuse if unsure, never type over a real draft. **Recognition is UNPROVEN:** the repo records that a screen read cannot tell Claude's suggestion from typed words (LiteDeliver.cs ~237, ReplyService.cs ~765, host-replies.md line 277), and today's Claude check refuses only a box starting with `/` or `!`. So the rule is: refuse unless the box is positively empty or shows exactly the known hint (`ClaudeComposer.QueuedHint`, `Press up to edit queued messages`). Slice C (#3865) implements this and proves that hint text from a real screen before the flag can be armed; until then busy sends to a non-empty box are refused.
+Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3828#issuecomment-7094450173)) and relayed by Engineering R9; not yet in owner-decisions.md. Keep the `composerNotEmpty` guard, type past Claude's suggested-prompt placeholder, refuse if unsure, never type over a real draft. **Recognition is UNPROVEN:** the repo records that a screen read cannot tell Claude's suggestion from typed words (LiteDeliver.cs ~237, ReplyService.cs ~765, host-replies.md line 277), and today's Claude check refuses only a box starting with `/` or `!`. So the rule is: refuse unless the box is positively empty or shows exactly the known hint (`ClaudeComposer.QueuedHint`, `Press up to edit queued messages`). Slice C (#3865) implements this and proves that hint text from a real screen before the flag can be armed; until then busy sends to a non-empty box are refused. Sessions the host launches avoid the placeholder entirely: launches set `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` ([host-launch.md](host-launch.md#remote-launch-route)); a Claude session the host did not start can still show one.
 **A labeled top rule ([#4791](https://github.com/danswett/agent-bridge/issues/4791); the cause is a hypothesis, not reproduced):** a Claude box under a top rule that carries a short label is found, and is typed into only while empty or showing that hint, **with the flag off too**; otherwise `composerNotEmpty`, no keys. The exact shape is in [host-replies.md](host-replies.md#claude-code-and-codex).
 ### Risks
 1. **Duplicate or ambiguous handoff.** Claude is not on the lane, so there is no `handoff` journal. After any key goes, an unknown result is never resent by the relay or `reply-session.ps1`, and never falls back to HA. A retry is allowed only for a refusal, which means nothing was typed ([reply-deduplication.md](design/reply-deduplication.md); [agent-lite.md](protocol/agent-lite.md)).
@@ -608,6 +772,7 @@ Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3
 - **Mapping to the sender:** Accepted is `queued` (exit 6 in `reply-session.ps1`), Delivered is `delivered`, Unconfirmed is `unconfirmed`. **Gaps to fix:** (a) slice D2a: `LiteDeliver.cs:148` returns `Typed=true` for both Delivered and Unconfirmed, so a sender cannot tell them apart; it must carry `LiteKind.Queued`/`Unconfirmed`/`Delivered`. (b) slice D2b (#3876, behind the flag): for a busy Claude send the replier reports `Delivered` as soon as the `enqueue` row is seen, which is Accepted, not consumption; Lite must ack it `queued`, never `delivered`.
 - **Not sent:** refused before any key (question, fence, rate limit, composer, `queueHeld`, `statusFull`). Safe to resend later. The one HA fallback applies only to a `busy` or `notReplyTarget` refusal, which means nothing was typed: `ReplyResult.KeyDisposition.NoKeysSent` is the planned proof ([reply-deduplication.md](design/reply-deduplication.md), cut 3) and is not built yet, so until it is a Lite `busy` or `notReplyTarget` refusal is itself the proof, because Lite refuses before any key goes; once it exists the fallback requires it. Never after Accepted or Unconfirmed, and never for `queueHeld` or `statusFull`.
 - **Coexistence with `laneDelivery`, settled (owner option 2, relayed by Engineering R9, recorded by Quality on #3866; not yet in owner-decisions.md):** Claude keeps the busy-queue typing path even with `agentMessaging.laneDelivery` on. The lane serves Copilot; it does not replace the Claude path. Before this, Lite refused every non-Copilot target while the lane was on (the gate at LiteDeliver.cs:96), so the flag did nothing then. Slice #3901 (merged) changed that gate: with `claudeBusyQueue` on, a Claude target skips the lane gate and lane block and is typed on the legacy path (its legacy text, guards and replier; Claude's words are not normalised by the lane journal). With the flag off a Claude is still refused `notReplyTarget` while the lane is on, as before. Copilot, Codex, the lane, its journal and scheduler are unchanged.
+- **Incomplete history on admission:** without a currently held record, transcript-derived admission requires a readable, complete transcript of at most 4 MiB. An unreadable transcript, an unterminated last row or any larger transcript leaves the slot held/unknown and refuses `queueHeld` with no keys, even before the first relay send on a live host, after a host restart, or when the tail shows consumption or the current process is newer. A missing transcript remains admissible. The consumption/process-restart release rules above require complete history for this admission check; missing earlier rows are never proof the queue is empty. This is a conservative availability limit, not proof of an outstanding relay prompt.
 ### Tests (RED first)
 Busy Claude types once and is Accepted; a Copilot actively generating a turn still refuses (only the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait) is admitted); question, draft and ambiguous screen refuse with no key; flag off keeps Busy; busy-to-idle flip is not `Unconfirmed`; a keys-went send with no row in the 60 s confirm window is `Unconfirmed` (`noRow`); Accepted not consumed at 120 s is reported `unconfirmed` (`watchEnded`) and stays held; a simulated host restart forgets the record, the lookup answers `unknown` and never Delivered, and nothing is typed again; after a host restart a relay-framed unconsumed `enqueue` in the transcript still holds the slot and a second send is refused `queueHeld`; rows older than the current Claude process do not hold it; Claude restart or session end ends the report and frees the slot; a `remove` row does not free the slot; the held slot survives the 120 s report; a second send while a message is held is refused `queueHeld` with no keys, is not retried by `reply-session.ps1`, and never falls back to HA; a full store is refused `statusFull`; a prompt taken after the 120 s report moves the record from `unconfirmed` to `delivered`; a prompt taken after 600 s is still attributed to the agent (the arm is kept fresh while held); a prompt taken after a host restart is shown as the person's while its text keeps the sender line; a send confirmed at 12 s reaches a 10 s sender as `unconfirmed` and the store says `queued`; a held record outlives the 150 s window until it clears; `enqueue` then `remove` is not Delivered; an unknown result is never resent; an Expect race (the box changes after Lite's read, before the keys) types nothing; with `laneDelivery` on, a busy Claude with the flag on is typed on the legacy path and the lane records nothing, with the flag off it is still refused `notReplyTarget`, Copilot stays on the lane, and Claude's typed words equal the no-lane path.
 ### Rollback

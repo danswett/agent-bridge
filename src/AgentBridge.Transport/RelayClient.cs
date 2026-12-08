@@ -52,7 +52,7 @@ public sealed class RelayRefusedException(WebSocketCloseStatus? status, string? 
 
 // One device's connection to the relay: sign in to it, prove the device key, then send
 // and receive opaque frames addressed by device id.
-public sealed class RelayClient : IAsyncDisposable
+public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 {
     readonly ClientWebSocket ws;
     readonly SemaphoreSlim sendLock = new(1, 1);
@@ -77,6 +77,8 @@ public sealed class RelayClient : IAsyncDisposable
     public long BlobMaxBytes { get; private set; }
     // The largest feedback bundle (stored bytes) the relay takes, or 0 when it takes none.
     public long FeedbackMaxBytes { get; private set; }
+    // The signed-record budget this connection's relay negotiated in ready; 16 KiB from one that did not.
+    public int RegistryRecordMaxBytes { get; private set; } = RegistryStreamProtocol.LegacyMaxRecordBytes;
     // What the relay advertised in this connection's ready; empty from an older relay. A new
     // connection reads it afresh, so a reconnect to an older relay never keeps a capability.
     public IReadOnlySet<string> Capabilities { get; private set; } = new HashSet<string>();
@@ -327,6 +329,7 @@ public sealed class RelayClient : IAsyncDisposable
             c.AccountId = early ? ready.GetProperty("account").GetString()! : challenge.GetProperty("account").GetString()!;
             c.Login = ready.GetProperty("login").GetString() ?? "";
             c.Capabilities = ReadCapabilities(ready);
+            c.RegistryRecordMaxBytes = RegistryStreamProtocol.RecordBudget(ready);
             if (ready.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.Object && fb.TryGetProperty("max", out var fmax) && fmax.TryGetInt64(out var fm)) { c.FeedbackMaxBytes = Math.Max(0, fm); }
             // Absent from a relay without a blob store, and from one that predates it.
             if (ready.TryGetProperty("blobs", out var blobs) && blobs.ValueKind == JsonValueKind.Object && blobs.TryGetProperty("max", out var max) && max.TryGetInt64(out var m)) { c.BlobMaxBytes = Math.Max(0, m); }
@@ -423,6 +426,12 @@ public sealed class RelayClient : IAsyncDisposable
 
     // Test use: control frames this client has no case for, such as the session registry's.
     internal event Action<JsonElement>? Unhandled;
+
+    // Store-and-forward replies for RelayMessageConnection (X0), which sends only message-* controls.
+    event Action<JsonElement>? messageControl;
+    event Action<JsonElement>? IRelayMessageSocket.MessageControl { add => messageControl += value; remove => messageControl -= value; }
+    // Relaxed escaping keeps base64 '+' one byte, so a full capsule stays within Wire.MaxFrame.
+    Task IRelayMessageSocket.SendMessageControlAsync(object control, CancellationToken ct) => SendTextAsync(control, ct, RegistryJson);
 
     // Test use: send raw bytes the relay must refuse.
     internal async Task SendRawAsync(byte[] data, WebSocketMessageType type)
@@ -528,6 +537,7 @@ public sealed class RelayClient : IAsyncDisposable
                             registryStream.ApplyChanged(j);
                             Unhandled?.Invoke(j.Clone());
                             break;
+                        case "message-result" or "message-deliver": messageControl?.Invoke(j.Clone()); break;
                         default: Unhandled?.Invoke(j.Clone()); break;
                     }
                 }

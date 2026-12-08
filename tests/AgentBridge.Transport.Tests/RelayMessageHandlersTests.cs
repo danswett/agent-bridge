@@ -216,6 +216,100 @@ public class RelayMessageHandlersTests
         Assert.True(worker.IsCompletedSuccessfully);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Pending_approval_is_bounded_and_later_reconciliation_recovers(bool beforeOffer)
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var host = new Peer(Host);
+        var handler = Handler(store, host, clock); await Subscribe(handler);
+        var request = Guid.NewGuid(); await Put(Handler(store, new Peer(Sender)), request);
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0; var reads = store.Reads;
+        host.OnApproval = () =>
+        {
+            if (++checks != (beforeOffer ? 2 : 1)) { return Task.CompletedTask; }
+            attempted.SetResult(); return pending.Task;
+        };
+        var tick = handler.ReconcileAsync();
+        try
+        {
+            await attempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(tick.IsCompleted); Assert.Empty(host.Deliveries);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await tick.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(host.ApprovalToken.IsCancellationRequested);
+            Assert.Empty(host.Deliveries);
+            if (!beforeOffer) { Assert.Equal(reads, store.Reads); }
+            host.OnApproval = null;
+            await handler.ReconcileAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(request, Assert.Single(host.Deliveries).GetProperty("request").GetGuid());
+        }
+        finally { pending.TrySetResult(true); await tick.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Cancellation_ends_pending_approval_without_delivery_or_a_later_revival(
+        bool beforeOffer, bool disconnect)
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var host = new Peer(Host);
+        var handler = Handler(store, host, clock); await Subscribe(handler);
+        await Put(Handler(store, new Peer(Sender)), Guid.NewGuid());
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        host.OnApproval = () =>
+        {
+            if (++checks != (beforeOffer ? 2 : 1)) { return Task.CompletedTask; }
+            attempted.SetResult(); return pending.Task;
+        };
+        using var lifetime = new CancellationTokenSource();
+        var worker = handler.RunAsync(lifetime.Token);
+        using var releaseDisconnect = new ManualResetEventSlim();
+        // Pause between the inner reconciliation link and the outer worker link.
+        using var pauseDisconnect = host.Disconnected.Register(() => releaseDisconnect.Wait(TimeSpan.FromSeconds(5)));
+        Task? cancellation = null;
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await attempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (disconnect) { cancellation = Task.Run(() => host.Lifetime.Cancel()); } else { lifetime.Cancel(); }
+            await worker.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(worker.IsCompletedSuccessfully); Assert.Empty(host.Deliveries);
+            pending.SetResult();
+            await worker;
+            Assert.Empty(host.Deliveries);
+        }
+        finally
+        {
+            releaseDisconnect.Set();
+            if (cancellation is not null) { await cancellation; }
+            lifetime.Cancel(); pending.TrySetResult();
+            await worker.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task Cancellation_during_a_synchronous_offer_approval_never_hands_off_the_capsule()
+    {
+        var store = new Store(); var host = new Peer(Host); var handler = Handler(store, host);
+        await Subscribe(handler); await Put(Handler(store, new Peer(Sender)), Guid.NewGuid());
+        using var lifetime = new CancellationTokenSource();
+        var checks = 0;
+        host.OnApproval = () =>
+        {
+            if (++checks == 2) { lifetime.Cancel(); }
+            return Task.CompletedTask;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => handler.ReconcileAsync(lifetime.Token));
+        Assert.Empty(host.Deliveries);
+    }
+
     [Fact]
     public async Task Unexpected_approval_failure_still_faults_the_periodic_worker()
     {
@@ -263,11 +357,12 @@ public class RelayMessageHandlersTests
         public bool Approved = true;
         public readonly CancellationTokenSource Lifetime = new();
         public CancellationToken Disconnected => Lifetime.Token;
+        public CancellationToken ApprovalToken;
         public readonly List<JsonElement> Replies = [], Deliveries = [];
         public readonly TaskCompletionSource Offered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Func<Task>? OnSend, OnApproval;
         public async Task<bool> ApprovedAsync(CancellationToken ct)
-        { if (OnApproval is not null) { await OnApproval(); } return Approved; }
+        { ApprovalToken = ct; if (OnApproval is not null) { await OnApproval(); } return Approved; }
         public async Task SendAsync(object control, CancellationToken ct)
         {
             if (OnSend is not null) { await OnSend(); }

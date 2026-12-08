@@ -13,6 +13,27 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+**Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
+each visible Sessions row requests one queue snapshot and shows a count badge only
+when the host reports an available queue with a positive count. A row first shown
+before its remote snapshot is confirmed waits for confirmation; a visible row gets
+one fresh read after reconnecting, while hidden rows wait until shown. **Queue** appears
+beside Details and Tools in the inspector, or as a session tab in narrower windows.
+Opening it or changing its selected session reads `session.get` with `include: "queue"`
+again; no queue polling or push subscription is added. Ordinary session updates
+do not erase the separately fetched snapshot. Disconnection, a replaced connection
+or a failed read clears it; missing queue metadata means an older, unsupported host,
+not an empty queue.
+
+The read-only view lists the unverified sender display, queued time in the viewer's
+local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
+Deliver-now, promote and discard await host operations; backlog colours await
+[#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -50,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
@@ -87,16 +108,40 @@ less of what the app was handling than a full dump (a stack can still hold the v
 says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, and a freeze that goes on is dumped once. Everything the watchdog does, the beats
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
-again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
+again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and every element holding a pointer capture, by type and `x:Name` only
+(never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+Capture holders are searched for in the window's and the open popups' visual trees, since a holder is often neither focused nor a popup root (a pane divider
+being dragged); the search stops after 4,096 elements (or 64 holders) and then says how many it searched, so an incomplete answer never reads as "none".
+The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
+escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
-the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
-slice; recovery UI and the existing feedback submission remain separate work.
+the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
+the detection time, stalled duration and most recent 40 diagnostic log lines in the owned run marker,
+once per freeze. The in-memory log snapshot is redacted before bounding each line to 2048 characters;
+it needs no disk read and never waits on the disk log's write lock. Failed disk logging still leaves
+the memory snapshot available. A failed marker write is logged by exception type and does not prevent
+the dump. These diagnostic lines and dumps remain local, excluded from feedback. If the run then ends uncleanly, the next start's
+recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No production caller, recovery consent/send UI or ordinary feedback activation is added;
-the Windows app still collects and sends nothing from its feedback dialog.
+New crash markers retain the outer exception's typed HResult for the structured preview
+and encrypted report. Legacy markers without that field report null; diagnostic text
+is never parsed to recover an HResult.
+After an unclean previous run, the real app offers the existing feedback dialog once
+the window is ready and brought to the foreground (a background start stays hidden).
+It waits while the configured sender's relay is not ready or another popup is open;
+if the dialog cannot open, the offer stays pending for the next ready foreground check.
+The recovery review starts expanded and shows the exact structured report; optional
+notes, screenshots and session turns are hidden. Send is an explicit press, never automatic;
+Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
+The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
+the prompt explains this and offers Close only, without collecting other feedback sources.
+Raw diagnostic text and machine/session identifiers remain excluded; production feedback
+recipient provisioning remains separate work.
+Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
 
@@ -120,6 +165,12 @@ the restore undone (#3811). They also run once, at low priority,
 after the layout event rather than in it, because setting the panel's scroll mode or the scroll offset there starts the next
 layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
 #3716's anchoring, not yet a proven fix).
+
+Flowing labels and button rows measure children only during measure, never during
+arrange. Wrapped text can desire less width than it was offered; measuring it again
+at that narrower arranged width can invalidate its parent's measure on every pass
+and produce a layout cycle (#3782). A real width change still remeasures wrapped
+children, while arrange places their already-measured sizes.
 
 Scrolling upward releases the conversation's end pin and resumes drawing undrawn cached
 turns even while the pointer remains over the conversation. Older drawing still waits for
@@ -146,6 +197,10 @@ After a saved approval, use **Restart** under **Host on this machine** when safe
 reload launch choices; approval does not restart the host or existing sessions for you.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -486,6 +541,28 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 
 ### Updates: Velopack, one version for app and host
 
+**Session survival boundary** ([restart-survival issue](https://github.com/danswett/agent-bridge/issues/5314)):
+the app's planned `HostManager.StopAsync` uses the host pipe, then may end its
+recorded launcher PID and profile logon task after a bounded wait. Fake-process
+tests pin those requests and targets, not the OS effects on job descendants.
+The existing Windows session-job release test pins breakaway permission and
+absence of kill-on-close; it is a real-process test, not a fake restart proof.
+A fresh `SessionSource.StartAsync` discovers live sessions before returning.
+Fake Copilot, Claude and Codex process bindings reappear with the same session
+and fleet node ids; incomplete discovery retains already discovered rows, but
+a new host does not blindly restore remembered roster rows.
+
+`PackageProcesses.Others` only refuses conflicting package profiles; it does
+not select processes to terminate. Agent images/arguments inside `current`
+do not make them another profile. `PackageHandoff` passes package/root arguments
+to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
+the external updater's termination scope or explain an incident.
+The [message-delivery contract](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)
+also distinguishes recovered durable lane payloads (fresh authority required)
+from memory-only busy-Claude receipts, watches and slots. Forgetting the latter
+does not prove loss of a prompt already held by Claude; no replay is authorized.
+These fake-only pins are not installed-host/update qualification.
+
 **Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
 `UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
 respawn. Its adapter must track the actual apply operation, including delegated workers,
@@ -677,6 +754,12 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+  The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
+  PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
+  It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
+  non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
+  It neither loads nor executes code nor validates signatures or release admission.
+  Existing PowerShell packaging callers remain unchanged.
 * **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
   what installs unasked, Install between turns and the host's version heal, goes only inside
   the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
@@ -917,9 +1000,16 @@ controls consume that same contract; this extraction does not disable or remove 
     a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
-    Each scan has its own two-minute deadline, independent of the two-minute release wait
-    (checks back off to ten seconds). A scan started within that wait may finish afterwards.
-    An unreadable/changing holder list is unknown, never permission to install. A SYSTEM service
+    Confirmed holders retain the two-minute release wait (checks back off to ten seconds).
+    An inconclusive scan (unknown, unreadable or timed out) is retried at most twice per check:
+    the first scan has its existing 120-second deadline, retries have five seconds each,
+    and retries wait one second. Each retry group is bounded to 132 seconds of scan and retry time,
+    using the injected clock. A check begun within the confirmed-holder release wait may finish
+    afterwards, by no more than one retry group. Without a confirmed holder after those attempts, log the inconclusive
+    result and continue with the normal host stop and install, not a file-holder refusal.
+    An inconclusive result invalidates any earlier cached clear scan, so the next gate cannot
+    reuse it even when the locked-file set is unchanged. The fresh gates before stop and handoff still run. A previously
+    confirmed holder remains blocking until a completed clear scan releases it. A SYSTEM service
     is named even when its image is unreadable; refusals include process/service name and PID,
     never the absolute image path. Verify a confirmed external holder's association with one installation file
     before naming that relative path ([holder diagnostics](https://github.com/danswett/agent-bridge/issues/2858));
@@ -927,12 +1017,12 @@ controls consume that same contract; this extraction does not disable or remove 
     releases between queries or changes creation time is unknown, never a guessed filename; holders
     already confirmed in the same check stay named beside it.
     Match PID plus creation time throughout. Include non-executable resources such as `.pri`
-    files, not only DLLs and executables. A scan timeout names Restart Manager and 120 s, never
-    claiming a confirmed holder. Quit and the two-minute deadline stop a scan between Restart Manager
+    files, not only DLLs and executables. A scan timeout names Restart Manager and its deadline, never
+    claiming a confirmed holder. Quit and each scan's deadline stop it between Restart Manager
     calls, so it neither bisects further nor names a file (unknown); a call already in flight
     finishes on its own thread holding the scan, so scans never overlap. The first start after an
     update that did not take names holders within the same two-minute budget.
-    Waiting carries no Installing credit; timeout
+    Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
@@ -1165,7 +1255,7 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
   minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
@@ -1206,10 +1296,27 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
-* **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
-  first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
-  -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
-  `NotesMarkdown` for an installed copy to show after it updates.
+  The additive `agent-bridge-quality app-asset-name` query resolves `channel --runtime win-x64`
+  (or `--channel win`), `name --channel win --type Full --version 0.1.600`, and
+  `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
+  Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
+  and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Package versions require nonempty dot-separated prerelease/build identifiers, preserved
+  as supplied.
+  Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
+  (exit 2) for invalid input. The command self-registers before global catalog option parsing;
+  no app project, assembly, catalog, PowerShell, rename or network is needed. Existing
+  PowerShell callers and packaging/publishing behavior remain unchanged.
+  The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
+  --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
+  case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
+  refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
+  without activating callers or retiring `build/app-channels.ps1`.
+* **Release notes:** `agent-bridge-quality release-notes gather` and `render` produce notes
+  from commits since the latest release, newest first (GitHub's compare API; the commit alone
+  when that cannot be read), and `pack-app.ps1 -ReleaseNotes` packs them
+  (`vpk pack --releaseNotes`), so they are in the feed's `NotesMarkdown` for an installed copy
+  to show after it updates.
   The public GitHub release additionally carries GitHub-generated change notes: merged PRs,
   contributors and the full changelog, without the package notes' 15-commit cap.
   `publish-prerelease.ps1` generates these under its publish lock, comparing the previous
@@ -1256,7 +1363,8 @@ connector's Install button on a machine the dashboard drives.
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
-  host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
+  host it published with the native `host-build-identity` command and stops on reader failure
+  or if it is not the build asked for; the
   app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
@@ -1277,9 +1385,10 @@ connector's Install button on a machine the dashboard drives.
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
-  This is a build-flavor marker, not signing or publisher verification; existing
-  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
-  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
+  This is a build-flavor marker, not signing or publisher verification.
+  `pack-app.ps1` runs the native reader through the .NET 10 SDK, building the Quality
+  tool if needed; `publish-prerelease.ps1` and the retained script fixtures still use
+  `build/host-identity.ps1`. Neither reader loads or executes the host.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1358,7 +1467,7 @@ so a green run publishes its own commit without waiting for the train.
     not count either, so the train waits for a later run that covers it. A run with no record relied on nothing;
   - its commit follows the latest release's commit;
   - its run number, the version's last part, is above every published version;
-  - the **packages and the SBOMs** of both architectures (x64 and Arm64) are all there, unexpired (that commit's FULL run builds them and keeps them 30 days), under the FAST run's number (never FULL's own run number); the version is read from their names. The FULL run is the one for that commit's head_sha, started by a push or a workflow_run on main: a run found any other way, or by branch, does not count.
+  - the **packages, the SBOMs and the installer inputs** of both architectures (x64 and Arm64; the train's verify downloads the inputs) are all there, unexpired (that commit's FULL run keeps the packages and SBOMs 30 days but the installer inputs only **7**, so a commit is publishable for 7 days after its FULL run: **the train must run within 7 days**, and a commit whose input has expired is skipped, never published without it), under the FAST run's number (never FULL's own run number); the version is read from their names. The FULL run is the one for that commit's head_sha, started by a push or a workflow_run on main: a run found any other way, or by branch, does not count.
 
   One that fails a rule is skipped for the next newest. If the first one found is already
   released, nothing is published and the run does nothing, so an hourly run with nothing new is
@@ -1372,6 +1481,26 @@ so a green run publishes its own commit without waiting for the train.
   train and `ci.yml`'s `publish` job can run side by side without publishing twice. Neither
   stands aside for a later app change any more (#4104): the train is to publish the newest verified
   commit, and a later change is the next verified commit's to publish.
+* **Verify before publishing (design).** A `verify` job per architecture is to download the chosen FULL run's
+  release files and installer input, never rebuild them, and use `Assert-AppInstallerInput`
+  ([installer input](../build/app-installer-input.ps1)) to refuse missing, foreign or altered bytes before installing.
+  It is to install per user and self-test the installed app, as `ci.yml`'s `app-installer` does.
+  `publish` is to require both architectures' artifact checks and x64's installed self-test; a failure there
+  publishes nothing. **Arm64's installed-app self-test runs and reports, but does not gate**, under the policy
+  above; its package's presence, hash and manifest remain hard checks. The planned `alert` job is to fail the
+  train run with the chosen commit and CI run named. A red run is the alert; no separate notification is implemented.
+  These train jobs are not on main yet.
+* **CDN refresh after publishing (design).** A `purge` job is to follow a successful train `publish` on main,
+  using the existing `release-purge` environment's `CF_PURGE_TOKEN` (Cache Purge on the zone only) and `CF_ZONE_ID`.
+  It is to purge the relay's `per_page=10` and `per_page=100` list URLs by URL, re-fetch for up to a minute,
+  and fail the run visibly if either lacks the published tag in a fresh copy. It must never unpublish.
+  Today [release-feed-deploy.yml](../.github/workflows/release-feed-deploy.yml) purges and checks freshness
+  after a Worker deployment, not after each release; the train's published-tag check is not implemented.
+* **Dry run (design).** A planned `workflow_dispatch` `dry_run` input is to pick the commit and verify both
+  architectures under the same gates as a real train run, then stop without publishing, a Beta manifest or a purge.
+  A `dry-run-report` job is to summarize what would publish and fail when verification would block publication.
+  Neither input nor job exists on main. Before removing `ci.yml`'s `publish`, prove a green train dry run
+  and then a real train release; CI still owns publishing today.
 * **Signing (design).** The train is to have no sign step. While `APP_SIGNING` is unset it is to publish unsigned,
   as `ci.yml` does. When `APP_SIGNING` is anything but unset or `false` (`true` in any case, spaces ignored, or a value it does not know) it is to refuse and fail the run, never publishing
   unsigned, until it gains the sign step (the selector's `Assert-TrainMayPublish` already does this).
@@ -1387,12 +1516,19 @@ downloaded `Setup.exe` then meets SmartScreen and, where it is on, Smart App Con
 
 **How it signs.** In a job of its own, `sign`, which runs only for the commit `main` is at, after
 every check has passed (`publish-gate`), and with signing on. Signing is kept out of the jobs
-that build and run the source: the `app` jobs publish, pack and self-test unsigned, with no
+that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
 OIDC token and no Azure session, and with signing on each uploads its publish folder as it
-published it, before anything runs the app from it. The `sign` job builds and runs nothing from
-the source: it downloads both folders and packs each with `build/pack-app.ps1 -PackOnly`, which
-reads the folder it is given, checks its files, host build and architecture, and packs it,
-publishing nothing. There, `azure/login` signs in to Azure with the run's OIDC token: no secret,
+published it, before anything runs the app from it. The `sign` job downloads both folders,
+builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
+metadata checks, and runs its native
+`release-notes gather` and `release-notes render` commands before Azure sign-in. This is
+source build and execution inside the signing job, which already has `id-token: write` and
+the `signing` environment; being before sign-in does not remove that job-level authority.
+The app and host are never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
+downloaded folders, checks their files, host build and architecture, and packs them,
+publishing nothing. Its native metadata reader uses `dotnet run`, which can rebuild the Quality
+tool but never loads or executes the host. After notes generation, `azure/login` signs in to
+Azure with the run's OIDC token: no secret,
 password or certificate is stored anywhere, and the signing key never leaves Artifact Signing's
 HSM. `build/app-signing.ps1` writes the `metadata.json` (endpoint, account and certificate
 profile, and only the Azure CLI credential allowed), and `pack-app.ps1 -AzureTrustedSignFile`
@@ -1468,10 +1604,14 @@ arriving after a restart. The app needs no restart-on-failure and nothing more t
 Explorer's startup list, so a `Run` entry is enough for it. Either can be turned off in
 Settings, and stays off. Closing the window keeps the app in the notification area; its
 menu opens the window, quits it (which leaves the host running), or offers Send feedback
-(#738). Send feedback, there and at the top of Settings, opens one dialog saying feedback
-isn't available in the Windows app yet, with only Close: nothing is collected or sent, and
-there is no plaintext fallback until the encrypted upload lands. The self-test opens it from
-both (the tray's choice through `TrayIcon.Run`, from a hidden window).
+(#738). Send feedback, there and at the top of Settings, opens the same review/send dialog:
+a note, optional PNG screenshot, expandable "What's included" with exact redacted payload,
+and an off-by-default session-turns choice naming the selected session. It says "encrypted
+on this device, processed automatically"; nothing uploads until Send. Failed offers manual
+Try again where permitted; Sent, TooLarge and Refused remain visible. Without a recipient
+key or accepting relay it shows "Sending feedback isn't available right now" and Close only,
+gathering nothing. Close cancels and clears the draft; no plaintext fallback or offline queue.
+The self-test opens it from Settings and the tray (`TrayIcon.Run`, from a hidden window).
 
 An elevated app (for example one started by an elevated installer) never starts the host
 directly: the host would be elevated too, unable to type into ordinary consoles and

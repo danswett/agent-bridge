@@ -82,15 +82,74 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
+value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
+starts. The host types replies and lane messages into that box, and a screen read returns a
+suggestion as words, with no faint mark to tell it from a draft, so a suggestion held delivery
+as `composerNotEmpty`
+([Claude Code docs](https://code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off)).
+The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
+did not start keeps the person's own setting.
+
+## Home Assistant launch busy holder
+
+The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
+(10 minutes by default, longer than the normal 60-second registration answer).
+On its first launch pass at or after that age it releases a stuck turn exactly once.
+A normal completion gets one pass of publication grace; failed control refresh or
+outcome-note publication cannot hold the gate forever. A late completion retains its own outcome but cannot
+release a newer holder or overwrite that holder's Starting note.
+Unsettled dispatched requests stay tracked independently of busy ownership, including
+completions awaiting note publication. Pausing and resuming the same connector preserves
+their pending outcomes; a fresh connector still marks abandoned requests unconfirmed.
+Each busy refusal and each expiry writes one `host.log` line naming the holding request
+id, agent, configured folder label and monotonic age in seconds; no prompt, credentials,
+full working directory or session text is added.
+
+This releases only the connector's busy turn: it does not cancel or retry the underlying
+launch, prove it failed, answer a trust question, or change the launcher's start lock.
+Existing busy answers, press ordering and launch-request deduplication are unchanged.
+`LaunchStartQueue` remains unwired; its waiter `queue-timeout` is not changed here.
+Fleet launches still pass through the HA launch route; its retirement is tracked in
+[HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
+
 ## Terminal process isolation
 
 For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
 
 Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+Fake-process launch-flow coverage pins all three routes' pre-start production command planner
+to the dedicated conhost command. Separate planner tests pin visibility and exact native and
+npm/batch client commands for both visibility settings. Neither test runs the Windows process
+creation path or qualifies live process isolation.
 The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
-Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback.
 Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
-Session jobs/resource caps, show-window controls and hidden-console injection qualification remain [separate work](https://github.com/danswett/agent-bridge/issues/5047).
+
+The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
+empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
+Closing the console or terminating its bootstrap kills all members, including detached
+descendants. The existing guarded `session.stop` still targets the agent process alone.
+The session-long bootstrap runs from a content-addressed runtime copy under the user's
+local `AgentBridge/session-console` cache, outside the installed package. The app updater
+neither holds nor ends this copy; existing package-process guards are not bypassed.
+Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
+loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
+The job and its accounting live only in that machine's bootstrap: a host restart leaves
+it running; losing the machine ends it. No machine is a fleet-wide state owner.
+Membership is atomic at process creation, with no breakaway. Per-machine
+`launch.sessionCaps` accepts `cpuPercent` (0-100) and `memoryMiB` (0-2147483647);
+0/omitted means no cap, the default until measured. CPU is a job-wide hard cap and
+memory is the job's total committed-memory limit. Invalid settings turn launching off.
+Settings apply at host startup; no setting is changed automatically. A failed bootstrap
+closes only its own console, never falls back to Windows Terminal
+([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
+Show-window controls and hidden-console injection qualification remain separate work.
+Daemons keep the job/console alive after the agent exits. Until whole-job stop/Show window ships,
+a person must close the console or end its bootstrap at the machine; hidden leftovers require the latter.
+Fixtures cover caps validation, bootstrap publication and simulated handoff, not native job membership,
+limit enforcement or descendant teardown; those still need bounded Windows qualification.
+An unavailable console runtime refuses launch with host-installation repair guidance, not prompt-shortening advice.
 
 ## Fleet launch provenance
 
@@ -124,7 +183,14 @@ Work is never ended over: the host reads git in the session's folder, once per r
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
 or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
-makes no GitHub call, so a caller that must not end such a session checks it first (follow-up for program C).
+makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
+--folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
+requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
+An open one, or git or GitHub that cannot answer, exits 1, and the caller does not send `fleet.end`.
+`OWNER/REPO` must be the pull request's base repository, not a contributor's fork, and `PATH` must be
+the target session's associated checkout. This helper checks only its current and upstream branch names,
+not other local branches or all work owned by a session. Callers must establish that association and
+account for any other owned branches before treating this preflight as the issue's complete open-PR safeguard.
 
 What the check does not count, by design: files git is told to hide are the repository's own decision about what
 is work, so `.git/info/exclude`, `core.excludesFile` and `.gitignore` matches, and files marked `assume-unchanged` or
@@ -156,19 +222,24 @@ Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 
 `launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
 that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
 answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
-no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
-profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
-Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
+no `resumablePending` and starts no scan. Profile lookup has a separate turn from session scans
+(#4711), so even a resume waiting on a slow scan cannot delay a pre-check's cached or fresh profile
+lookup. Agency is still asked for profiles when the copy is old; this change does not bound that
+separate lookup or the resume folder checks. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
-a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
-the last good list. A resume, a restore and handing a session to another machine wait for a scan
-(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
-list held then, the one `launch.options` answers with (#4104). That is the result of the working
-scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
-result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
-host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
-id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
+background scan at a time, and an event during one asks for one more after it. A scan that times
+out or fails keeps the last good list. A resume, a restore and handing a session to another machine
+wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
+validated against the list held then, the one `launch.options` answers with (#4104).
+Background scans can overlap scans that resumes wait for. The held list is from the successful
+scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
+newer successful result. Agency Copilot candidates are ranked by the later of Agency's `updated_at`
+and the local `events.jsonl` last-write time, read anew even when the catalog is cached: a long-lived
+session's transcript activity need not update its workspace metadata. With `launch.resumeCount` 0
+there is no resume picker list, but a person's explicit session id, like a resume the host runs itself
+(a restore, `fleet.resume`, the deaf-session resume), is looked up beyond that limit and waits for a
+scan. A hand-over still requires its session on the list. While no
 scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
 scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
 resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
@@ -176,13 +247,17 @@ by-id lookup does not wait, though it can start a background scan). Sessions see
 started here and still starting, are left out whichever list is used. While scans fail, the held
 list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
 the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
-read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
-its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
-lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
-are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
-so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
+read keeps the last good list; a valid empty list replaces it, so removed sessions leave the cache
+after a successful refresh. A launch that resumes nothing builds no resume list at all (no scan of
+its own, no transcript reads, no resume folder checks). While no scan has worked, each queued resume
+that waits for a scan runs its own, at most about 20 s of scanning for each; profile lookups and
+pre-checks do not join that queue, regardless of the cached session count.
+Each `launch.options` call logs one line of phase times
 (launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
-milliseconds): counts and milliseconds only.
+milliseconds): counts and milliseconds only. A timeout explicitly says `sessions scan timed out`
+and names the 20000 ms limit and cached session count (`unknown` before a successful scan), not
+an offline host. The cached count is not a claim about how many sessions the timed-out command
+would have returned. No launcher script, host setting or scan limit is changed by this native fix.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -389,8 +464,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
-   launcher installed; a resume on the resume list (built only for a resume, above; the session of a
-   resume the host runs itself is also looked up by its id, past `launch.resumeCount`), its
+   launcher installed; a resume on the resume list (built only for a resume, above), or a person's
+   explicit id or host-run resume found by id past `launch.resumeCount`, its
    launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
    profile, model, effort and context among those offered, the machine's default for each left
    out; permissions (`refused`, naming what is offered).
@@ -441,8 +516,9 @@ be slow on a loaded machine (its 60 s budget bounds only the resume folder check
 therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
 while it asks again in the background (#1527). The kept copy is only for display: the host checks a
 launch's agent, workspace and settings against what it offers then, so a stale choice of those is
-refused there, never launched. A resume is checked against the host's resume list, which can itself
-be old while Agency's scans fail (above).
+refused there, never launched. A person's resume is found in the host's resume list or looked up by
+id in the held catalog or local store, still checked for an approved folder and a non-live session.
+The catalog can itself be old while Agency's scans fail (above).
 
 ## Isolation
 
@@ -724,8 +800,8 @@ Prompts and attachment names are never logged, only their length and count.
 
 ## Fleet script launch grant
 
-A person at the machine may run `agent-bridge-host scripts grant-fleet <name>` or
-`scripts revoke-fleet <name>` (optionally `--profile <name>`); agents and script connections cannot.
+A person at the machine ticks or unticks it in the app (Settings > Script credentials, "Allow launching"); the host command
+line no longer does (`scripts grant-fleet` exits 4). Agents and script connections cannot.
 The separate `launch:fleet` grant is off for each newly minted credential.
 Dispatch also needs the owner's route switch, `agents.fleetLaunch.enabled` (off by default), and is bounded by the fleet caps (see "Fleet launch caps" below);
 enabling a credential's grant alone does not enable dispatch.

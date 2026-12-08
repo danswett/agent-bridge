@@ -84,7 +84,8 @@ public static class SessionReaperPolicy
     }
 
     // A whole session id in either letter case; Same compares two the same way, so a listed id matches however it was typed.
-    static bool IsId(string? value) => FleetSessionId.IsCanonical(value?.ToLowerInvariant());
+    static bool IsId(string? value) => FleetSessionId.IsCanonical(value?.ToLowerInvariant())
+        && value != Guid.Empty.ToString("D");
 
     static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 

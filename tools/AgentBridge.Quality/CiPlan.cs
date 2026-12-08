@@ -469,6 +469,9 @@ static partial class CiPlan
         if (runsOn is null)
             return null;
         var label = Normalize(runsOn);
+        // The pinned hybrid adds only Windows pools; its fallback retains the matrix's OSes.
+        if (label == Normalize(RunnerRouting.ProductHybrid))
+            label = "${{ matrix.os }}";
         var labels = new List<string>();
         var fromMatrix = MatrixValue().Match(label);
         if (!fromMatrix.Success)

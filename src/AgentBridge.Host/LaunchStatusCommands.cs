@@ -7,6 +7,7 @@ namespace AgentBridge.Host;
 public static class LaunchStatusCommands
 {
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
+        args.ElementAtOrDefault(1) == "watch" ? AgentDoorCommands.RunAsync(args, root, output, error) :
         RunAsync(args, root, output, error, async (endpoint, op, data) =>
         {
             await using var channel = await LocalClient.ConnectAsync(endpoint);
@@ -58,7 +59,8 @@ public static class LaunchStatusCommands
             else { foreach (var r in rows) { output.WriteLine($"{r.Request} {r.Outcome} session={r.Session ?? "-"} permissions={r.Permissions ?? "-"} registered={r.Registered.ToString().ToLowerInvariant()} time={r.Time:o}"); } }
             return list ? 0 : rows[0].Outcome switch { "started" when rows[0].Registered => 0, "unknown" => 3, "failed" or "refused" => 5, _ => 7 };
         }
-        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException)
+        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException
+            or InvalidOperationException or FormatException or ArgumentNullException)
         { error.WriteLine($"launches unavailable: stage={stage} reason={e.GetType().Name}: {e.Message}"); return 6; }
     }
 }

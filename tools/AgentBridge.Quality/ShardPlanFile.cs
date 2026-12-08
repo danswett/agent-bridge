@@ -24,7 +24,8 @@ internal sealed record ShardChoice(ShardRun Run, string? Filter = null)
 /// <b>remainder</b> and runs everything not listed, by a negated filter, so a class that is new, renamed or found by no scan lands there and is never
 /// dropped, with no discovery step. Small projects are listed whole in a shard; a project listed nowhere runs whole in the remainder.
 /// What the file must keep true, checked when it is read: no class in two lists (nor two classes whose terms match each other's tests, which would run
-/// twice), and every filter under <see cref="MostFilterCharacters"/> so the command line stays far from Windows' 32 K limit.
+/// twice), every filter under <see cref="MostFilterCharacters"/> so the command line stays far from Windows' 32 K limit,
+/// and 1 to <see cref="ShardPlanner.MostShards"/> shards, bounded before allocating per-shard lists.
 /// </summary>
 internal sealed class ShardPlanFile
 {
@@ -50,8 +51,8 @@ internal sealed class ShardPlanFile
         using (document)
         {
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("shards", out var count) || count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out var shards) || shards < 1)
-                throw new ArgumentException("The shard plan needs \"shards\": a whole number of at least 1.", nameof(json));
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("shards", out var count) || count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out var shards) || shards < 1 || shards > ShardPlanner.MostShards)
+                throw new ArgumentException($"The shard plan needs \"shards\": a whole number from 1 to {ShardPlanner.MostShards}.", nameof(json));
             var plan = new ShardPlanFile(shards);
             foreach (var property in root.EnumerateObject())
             {

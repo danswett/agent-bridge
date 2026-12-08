@@ -26,12 +26,14 @@ import { readQuestion } from '../../js/protocol.js';
 
 const EMPTY = new Uint8Array(0);
 
-export async function startFixtureHost({ base, name = 'fixture-host', sessions = [], answering = true, replying = answering, usage = null, signingIn = false }) {
+export async function startFixtureHost({ base, name = 'fixture-host', sessions = [], answering = true, replying = answering, usage = null, signingIn = false, account = null, connectTimeoutMs = 0 }) {
   const key = await P256KeyPair.generate();
   const deviceId = await deviceIdOf(key.public);
-  const account = await (await startDeviceFlow(base)).wait();
+  account ??= await (await startDeviceFlow(base)).wait();
   const relay = new Relay({ base, key, deviceId, name, kind: 'host' });
-  await relay.connect(account.token);
+  const deadline = connectTimeoutMs > 0 ? setTimeout(() => relay.close(4000, 'fixture connection timeout'), connectTimeoutMs) : null;
+  try { await relay.connect(account.token); }
+  finally { if (deadline) { clearTimeout(deadline); } }
 
   const state = new Map(sessions.map((s) => [s.id, s]));
   const channels = new Map();

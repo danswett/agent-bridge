@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { seal, open, chainFields, RecordSealError } from '../../js/record-seal.js';
 import { parseOrder } from '../../js/order-record.js';
-import { generateMarkerVectors, writeOrderRecordVectors } from './order-record-vector-helpers.mjs';
+import { generateMarkerVectors, generateWriterVectors, writeOrderRecordVectors } from './order-record-vector-helpers.mjs';
 
 const path = new URL('../../../docs/protocol/vectors/order-records.json', import.meta.url);
 const source = readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
@@ -67,9 +67,9 @@ test('the committed sealed vectors match an independent oracle; rewriting is opt
   assert.deepEqual(vectors.sealed, generated);
 });
 
-test('one regeneration replaces both stale sections and preserves the order fixture bytes', () => {
+test('one regeneration replaces stale sections and preserves the order fixture bytes', () => {
   const generated = buildVectors();
-  const orderPrefix = (text) => text.slice(0, text.search(/\r?\n "(?:sealed|marker)": /));
+  const orderPrefix = (text) => text.slice(0, text.search(/\r?\n "(?:sealed|marker|writer)": /));
   const folder = mkdtempSync(join(tmpdir(), 'order-record-vectors-'));
   const file = pathToFileURL(join(folder, 'order-records.json'));
   try {
@@ -82,6 +82,7 @@ test('one regeneration replaces both stale sections and preserves the order fixt
       const sections = JSON.parse(updated);
       assert.deepEqual(sections.sealed, generated);
       assert.deepEqual(sections.marker, generateMarkerVectors());
+      assert.deepEqual(sections.writer, generateWriterVectors());
     }
   } finally {
     rmSync(folder, { recursive: true, force: true });

@@ -25,6 +25,32 @@ public class DurableMessageCapsuleTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(70)]
+    [InlineData(102)]
+    [InlineData(114)]
+    [InlineData(134)]
+    public void Opening_uses_the_validated_capsule_when_caller_storage_changes_during_key_agreement(int offset)
+    {
+        using var target = P256KeyPair.Generate(); var binding = Binding(target);
+        var capsule = DurableMessageCapsule.Seal("hello"u8, binding, target.Public);
+        var original = capsule.ToArray();
+        var agreements = 0;
+        using var provider = P256KeyPair.FromAgreement(target.Public.ToArray(), peer =>
+        {
+            agreements++;
+            capsule[offset] ^= 1;
+            return target.Dh(peer);
+        });
+
+        Assert.Equal("hello"u8.ToArray(), DurableMessageCapsule.Open(capsule, binding, provider));
+        Assert.Equal(1, agreements);
+        Assert.NotEqual(original, capsule);
+    }
+
+    [Theory]
     [InlineData("account")]
     [InlineData("sender-host")]
     [InlineData("principal")]

@@ -40,6 +40,7 @@ public sealed class LocalChannel : IClientChannel
     public Exception? CloseReason => closeReason;
     // Where a reply that could not be sent is said (the server's log); null on a client's own end.
     internal Action<string>? Log { get; set; }
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
     public ChannelReader<ChannelEvent> Events => events.Reader;
 
     internal LocalChannel(Stream stream, string peerId, string peerName, string peerKind,
@@ -67,6 +68,8 @@ public sealed class LocalChannel : IClientChannel
     public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
     {
         ThrowIfClosed();
+        var watch = op == LaunchWatch.Op && timeout is null
+            ? LaunchWatch.Read(JsonSerializer.SerializeToElement(data, json)).Deadline : (DateTimeOffset?)null;
         var id = Interlocked.Increment(ref nextRequest);
         var tcs = new TaskCompletionSource<(JsonElement, long)>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[id] = tcs;
@@ -79,7 +82,14 @@ public sealed class LocalChannel : IClientChannel
             // stream, while its own write is still completing: that write then fails though the host served the request and its answer is in.
             // The answer is the outcome; a failure with no answer in is the call's own, as ever.
             catch (Exception e) when (e is IOException or ObjectDisposedException && tcs.Task.IsCompletedSuccessfully) { }
-            return await tcs.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), ct);
+            if (watch is { } deadline)
+            {
+                var now = Time.GetUtcNow();
+                if (deadline < now) { deadline = now; }
+                return await LaunchWatch.UntilAsync(tcs.Task, deadline > DateTimeOffset.MaxValue - LaunchWatch.ReplyMargin
+                    ? DateTimeOffset.MaxValue : deadline + LaunchWatch.ReplyMargin, Time, ct);
+            }
+            return await tcs.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), Time, ct);
         }
         finally
         {

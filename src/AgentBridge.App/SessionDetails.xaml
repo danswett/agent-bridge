@@ -67,6 +67,22 @@
                        AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.Window.StatusTone), Mode=OneWay}" />
         </StackPanel>
 
+        <StackPanel Spacing="8" Visibility="{x:Bind local:Ui.Some(Card.FleetName), Mode=OneWay, FallbackValue=Collapsed}">
+            <TextBlock Text="{x:Bind Card.FleetName.Disclosure, Mode=OneWay}" TextWrapping="Wrap"
+                       Style="{StaticResource AbTypeMeta}" AutomationProperties.AutomationId="FleetNameDisclosure" />
+            <TextBox Header="Public fleet label" MaxLength="64" Text="{x:Bind Card.FleetName.Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                     IsEnabled="{x:Bind Card.FleetName.CanSave, Mode=OneWay, FallbackValue=False}"
+                     AutomationProperties.AutomationId="FleetNameInput" />
+            <Button Content="Save label" Click="OnSaveFleetName"
+                    IsEnabled="{x:Bind Card.FleetName.CanSave, Mode=OneWay, FallbackValue=False}"
+                    AutomationProperties.AutomationId="SaveFleetName" />
+            <TextBlock Text="{x:Bind Card.FleetName.StatusText, Mode=OneWay}" TextWrapping="Wrap"
+                       Foreground="{x:Bind local:Ui.ToneBrush(Card.FleetName.StatusTone), Mode=OneWay}"
+                       Style="{StaticResource AbTypeMeta}" AutomationProperties.AutomationId="FleetNameStatus"
+                       local:ReceiptMarkView.Announcement="{x:Bind Card.FleetName.StatusText, Mode=OneWay}"
+                       AutomationProperties.LiveSetting="Polite" />
+        </StackPanel>
+
         <!-- End session: here on desktop (§6.2), with the host's two-press rule. -->
         <StackPanel Spacing="4" Visibility="{x:Bind local:Ui.Some(Card.End), Mode=OneWay, FallbackValue=Collapsed}">
             <StackPanel Orientation="Horizontal" Spacing="8">

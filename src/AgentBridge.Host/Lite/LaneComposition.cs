@@ -25,6 +25,7 @@ internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, 
 internal sealed class LaneComposition : IDisposable
 {
     readonly Func<AgentMessagingSettings> settings;
+    readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
     readonly Func<bool> modeOn;
     readonly DeliveryGate gate;
     readonly ISessionReplier replier;
@@ -34,6 +35,7 @@ internal sealed class LaneComposition : IDisposable
     readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
     readonly Func<DeliveryQueueStore> openQueue;
     readonly object sync = new();
+    readonly object stopSync = new();
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
@@ -42,6 +44,8 @@ internal sealed class LaneComposition : IDisposable
     bool disposed;
     DeliveryLaneScheduler? scheduler;
     Func<bool>? pumpAccepting;
+    Func<(string Reason, DateTimeOffset Since)?>? pumpStopped;
+    (string Reason, DateTimeOffset Since)? laneStopped;
     string? refusal;
     int draining;
 
@@ -61,13 +65,15 @@ internal sealed class LaneComposition : IDisposable
         this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
-        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
+        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
         // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
         this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
 
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
+    // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
+    internal Func<DeliveryJournal, MailboxDelivery>? OpenMailbox { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -81,12 +87,61 @@ internal sealed class LaneComposition : IDisposable
 
     public bool Enabled()
     {
-        try { return modeOn() && settings().LaneDelivery; }
+        try { return modeOn() && ReadSettings().LaneDelivery; }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
-    internal void ObservePump(Func<bool> accepting) { lock (sync) { pumpAccepting = accepting; } }
+    internal AgentMessagingSettings ReadSettings() => fenceSettings.Value?.Value ?? settings();
+
+    IDisposable BeginSettingsFence()
+    {
+        var before = fenceSettings.Value;
+        fenceSettings.Value = new(settings);
+        return new SettingsFence(() => fenceSettings.Value = before);
+    }
+
+    sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
+
+    // agentMessaging.copilotBusyQueue (#6154) holds for every key choice and send under a fence; a setting that cannot be read is off.
+    bool CopilotBusyQueue() { try { return ReadSettings().CopilotBusyQueue; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } }
+
+    IDisposable BeginFence()
+    { var settings = BeginSettingsFence(); var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return new SettingsFence(() => { busy.Dispose(); settings.Dispose(); }); }
+
+    Func<ReplyRequest, CancellationToken, Task<ReplyResult>> WithBusyQueue(Func<ReplyRequest, CancellationToken, Task<ReplyResult>> dispatch) =>
+        async (r, c) => { using var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return await dispatch(r, c); };
+
+    internal void ObservePump(Func<bool> accepting, Func<(string Reason, DateTimeOffset Since)?>? stopped = null)
+    { lock (sync) { pumpAccepting = accepting; pumpStopped = stopped; } }
     internal bool Accepting { get { lock (sync) { return pumpAccepting?.Invoke() != false; } } }
+
+    // Audit item 5: why and since when this host stopped lane delivery, or null while it delivers (or the lane is off).
+    // The pump's stop is sticky for the host run; without a pump the lane's own doubt clears when it clears.
+    internal (string Reason, DateTimeOffset Since)? DeliveryStopped
+    {
+        get
+        {
+            if (!Enabled()) { return null; }
+            Func<(string, DateTimeOffset)?>? pump;
+            lock (sync) { pump = pumpStopped; }
+            // A journal failure after a worker stop is the stickier cause; keep the first stop time.
+            if (pump?.Invoke() is { } stop) { return stop.Item1 == "worker" && JournalUncertain ? ("journal", stop.Item2) : stop; }
+            NoteStop();
+            lock (sync) { return laneStopped; }
+        }
+    }
+
+    internal DateTimeOffset? StoppedSince { get { lock (sync) { return laneStopped?.Since; } } }
+
+    // Stamps the stop when an admission or journal write raises the doubt, not when health is next read; the first time is kept.
+    // stopSync is outermost (never taken under sync, a scheduler or the gate) so concurrent notes cannot write a stale read.
+    void NoteStop()
+    {
+        lock (stopSync) { var reason = Uncertain ? UncertainReason : null; lock (sync) { laneStopped = reason is null ? null : (reason, laneStopped?.Since ?? Time.GetUtcNow()); } }
+    }
+
+    // A scheduler's own doubt is raised with the gate's journal or worker doubt, so these two name every cause.
+    internal string UncertainReason => gate.HasUncertainWorker && !JournalUncertain ? "worker" : "journal";
 
     public LaneResolution Resolve()
     {
@@ -106,7 +161,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = OpenMailbox?.Invoke(journal) };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -130,7 +185,7 @@ internal sealed class LaneComposition : IDisposable
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
         string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -146,15 +201,29 @@ internal sealed class LaneComposition : IDisposable
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
+        // #6154: a per-offer dispatch types outside the lane's own dispatch, so it carries the busy-queue setting too.
+        var gated = dispatch is null ? null : WithBusyQueue(dispatch);
+        DeliveryOfferStatus status;
+        try
+        {
+            status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
+                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit);
+        }
+        finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
 
+    // NoteStop reads the scheduler, whose admission takes sync; call it only after sync is released.
     internal object ChangePriority(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
+    {
+        try { return ChangePriorityLocked(op, data, account, receiver, person); }
+        finally { NoteStop(); }
+    }
+
+    object ChangePriorityLocked(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
     {
         lock (sync)
         {
@@ -212,6 +281,7 @@ internal sealed class LaneComposition : IDisposable
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+    internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
 
     internal QueueDeferral? ReadDeferral(string session)
     {
@@ -224,7 +294,7 @@ internal sealed class LaneComposition : IDisposable
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
-    public bool Uncertain => JournalUncertain || Built?.Uncertain == true;
+    public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 

@@ -21,6 +21,9 @@ internal sealed class LaneScreens
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
     sealed record Snapshot(bool? Idle, bool? Empty, long At);
+    internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
+
+    public Func<string, string?> TargetFailure { get; init; } = _ => null;
 
     public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
     {
@@ -29,15 +32,30 @@ internal sealed class LaneScreens
         this.maxAge = maxAge ?? MaxAge;
     }
 
-    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null)
+    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null,
+        Func<SessionProcess, bool>? processEnded = null)
     {
         var diagnostics = new SubmitDeferralLog(time, log ?? (_ => { }));
+        string? Failure(string session)
+        {
+            if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return null; }
+            var revision = source.Revision;
+            var found = source.GetForDelivery(session);
+            var process = source.ProcessOf(session);
+            // A failed tracker update can leave the committed PID and binding inconsistent even after a stable pass.
+            var cause = found is null ? "targetEnded" :
+                process is not { Id: > 0 } || found.ProcessId != process.Id ? null :
+                process.StartedAt is not null && processEnded?.Invoke(process) == true ? "targetEnded" : null;
+            // GuardForm can lag Tracker.Discovered even without a Revision change; only a completed stable pass is evidence.
+            return source.Held is null && source.Revision == revision && source.StopSafetyGeneration == generation ? cause : null;
+        }
         return new(async (session, cancellation) =>
         {
-            var value = await ReadAsync(source, injector, session, cancellation);
+            var value = Failure(session) is { } cause ? (Idle: (bool?)null, Empty: (bool?)null, Footer: cause) :
+                await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time);
+        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
@@ -65,14 +83,13 @@ internal sealed class LaneScreens
         try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
-        var read = SubmitGuard.ReadCopilot(rows);
-        var readings = read.Readings(found);
-        return (readings.Idle, readings.Empty, read.Footer);
+        var readings = Map(found, rows);
+        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? SubmitGuard.ReadCopilot(rows).Footer : "unknown");
     }
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
-        return SubmitGuard.ReadCopilot(rows).Readings(session);
+        return SubmitGuard.Read(session, rows);
     }
 }

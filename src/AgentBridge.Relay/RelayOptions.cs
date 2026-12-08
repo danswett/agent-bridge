@@ -76,9 +76,20 @@ public sealed class RelayOptions
     // Hourly request counts and latency per route group (HourlyStats.cs), kept in the roster's store.
     public StatsOptions Stats { get; set; } = new();
     public PublicFleetOptions PublicFleet { get; set; } = new();
+    public RelayMessageOptions Messages { get; set; } = new();
 
     // Test hooks. Tap observes every forwarded payload; Route lets a test play a hostile
     // relay that redirects or forges routing.
     public Action<string, string, byte[]>? Tap { get; set; }
     public Func<string, string, (string From, string To)>? Route { get; set; }
+}
+
+public sealed class RelayMessageOptions
+{
+    public bool Enabled { get; set; }
+    public string? AccountUrl { get; set; }
+    public string Container { get; set; } = "messages";
+    public string? ManagedIdentityClientId { get; set; }
+    // Test only: shared conditional storage without Azure or a listening relay.
+    public IRosterStore? Store { get; set; }
 }

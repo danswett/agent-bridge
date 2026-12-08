@@ -3,6 +3,7 @@ using AgentBridge.AcceptRelay;
 using AgentBridge.Relay;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 
 // accept-relay serve [--port <n>]: the product relay beside an auto-approving fake GitHub, both
 // on 127.0.0.1, for the clean-install acceptance script (#736). It holds no real secret: the
@@ -23,11 +24,17 @@ var relay = RelayApp.Build([], o =>
     o.GitHubClientId = FakeGitHub.ClientId;
     o.GitHubClientSecret = FakeGitHub.ClientSecret;
     o.TokenKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+    // The acceptance process must not inherit production stores or telemetry.
+    o.Blobs = new(); o.Feedback = new(); o.Roster = new(); o.Stats = new();
+    o.Messages = new(); o.PublicFleet = new(); o.VapidPrivateKey = null;
+    o.ApplicationInsightsConnectionString = "";
 }, b =>
 {
     // Loopback only, by construction: the address is not configurable.
     b.WebHost.UseUrls($"http://127.0.0.1:{port}");
     b.Logging.ClearProviders();
+    b.Services.AddHttpClient("release-hints")
+        .ConfigurePrimaryHttpMessageHandler(() => new FakeReleaseHints());
 });
 await relay.StartAsync();
 var relayUrl = relay.Urls.First().TrimEnd('/');

@@ -4,7 +4,7 @@
 #
 #   pwsh build/pack-app.ps1 -Version 0.2.0            # out/app/publish and out/app/releases
 #   pwsh build/pack-app.ps1 -Version 0.2.0 -NoPack    # the folder only
-#   pwsh build/pack-app.ps1 -Version 0.2.0 -PackOnly  # packs the folder already there, building nothing
+#   pwsh build/pack-app.ps1 -Version 0.2.0 -PackOnly  # packs the folder already there, without rebuilding the app
 #   pwsh build/pack-app.ps1 -Version 0.2.0 -DeltaFrom https://github.com/danswett/agent-bridge
 #                                                     # and a delta from the latest release
 #   pwsh build/pack-app.ps1 -Version 0.2.0 -Runtime win-arm64
@@ -27,8 +27,9 @@ param(
     [switch]$Release,
     [switch]$NoPack,
     # Packs the publish folder already in -Out (an app job's, downloaded) rather than publishing
-    # one: CI's signing job, which holds the signing identity and so builds and runs nothing from
-    # the source. The folder gets the same checks a fresh one does, which only read its files.
+    # one: CI's signing job, which holds the signing identity and does not rebuild or self-test
+    # the app. The native Quality reader may build; it never loads or runs the host being checked.
+    # The folder gets the same checks a fresh one does, which only read its files.
     [switch]$PackOnly,
     # A GitHub repository whose latest release (pre-releases included) the new package gets a
     # delta from. Each full package is about 100 MB; a delta is what an installed copy downloads.
@@ -42,7 +43,7 @@ param(
     # what it packed against the publisher's Artifact Signing identity EKU, and fails if any is not.
     [switch]$RequireSignature,
     [string]$SignerEku,
-    # Markdown the package carries as its release notes (build/release-notes.ps1): what an
+    # Markdown the package carries as its release notes (native release-notes gather/render): what an
     # installed copy's toast says changed after it updates.
     [string]$ReleaseNotes
 )
@@ -110,7 +111,8 @@ $foreign = foreach ($exe in $required -like '*.exe') {
 if ($foreign) { throw "not built for $($target.Machine): $($foreign -join ', ')" }
 # The build identity decides whether the host's Home Assistant connector may write to a real
 # Home Assistant (G6). It must be what was asked for, whatever the build cache held.
-$identity = & (Join-Path $PSScriptRoot 'host-identity.ps1') (Join-Path $publish 'agent-bridge-host.dll')
+$identity = & dotnet run --project (Join-Path $root 'tools/AgentBridge.Quality') -c Release --no-launch-profile --verbosity quiet -- host-build-identity --path (Join-Path $publish 'agent-bridge-host.dll')
+if ($LASTEXITCODE) { throw 'cannot read the host build identity' }
 $wanted = if ($Release) { 'release' } else { 'dev' }
 if ($identity -ne $wanted) { throw "the host was built as a $identity build, not a $wanted build" }
 $null = Get-AppNotices -Publish $publish -Version $Version -Runtime $Runtime

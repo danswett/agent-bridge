@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -184,6 +185,35 @@ public class RelayMessageComposerTests
         using var cts = new CancellationTokenSource(); cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => composer.ComposeAsync(
             "7", binding.TargetHost, roster, binding, Body, original: first, ct: cts.Token));
+    }
+
+    [Fact]
+    public async Task Cancellation_while_reading_retry_input_never_returns_the_retained_composition()
+    {
+        await Publish();
+        var first = await Compose();
+        var capsule = first.Capsule;
+        var reads = store.Reads;
+        using var cts = new CancellationTokenSource();
+        using var memory = new CallbackMemory(Body, cts.Cancel);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => composer.ComposeAsync(
+            "7", binding.TargetHost, roster, binding, memory.Input, original: first, ct: cts.Token));
+
+        Assert.True(cts.IsCancellationRequested);
+        Assert.Equal(reads, store.Reads);
+        Assert.Same(first, await Compose(original: first));
+        Assert.Equal(capsule, first.Capsule);
+        Assert.Equal(reads, store.Reads);
+    }
+
+    sealed class CallbackMemory(byte[] bytes, Action onRead) : MemoryManager<byte>
+    {
+        public ReadOnlyMemory<byte> Input => CreateMemory(bytes.Length);
+        public override Span<byte> GetSpan() { onRead(); return bytes; }
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
     }
 
     sealed class Store : IRosterStore

@@ -141,7 +141,7 @@ public sealed class InstallationScanTimeoutTests
     }
 
     [Fact]
-    public async Task A_rescan_timing_out_does_not_report_the_previous_holder_as_the_cause()
+    public async Task A_rescan_timing_out_does_not_release_a_previously_confirmed_holder()
     {
         var clock = new FakeTimeProvider();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -156,10 +156,46 @@ public sealed class InstallationScanTimeoutTests
         {
             await InstallReleaseWaitTests.FinishAsync(wait, () => true, clock);
             var failure = new UpdateBlockedException(Assert.IsType<string>(await wait)).Message;
-            Assert.Contains("timed out", failure, StringComparison.Ordinal);
-            Assert.DoesNotContain("earlier holder", failure, StringComparison.Ordinal);
-            Assert.DoesNotContain(UpdateBlockedException.Prefix, failure, StringComparison.Ordinal);
+            Assert.Contains("earlier holder", failure, StringComparison.Ordinal);
+            Assert.Contains(UpdateBlockedException.Prefix, failure, StringComparison.Ordinal);
         }
         finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Three_stuck_scans_end_after_132_seconds_of_fake_time_without_confirming_a_holder()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var entered = System.Threading.Channels.Channel.CreateUnbounded<CancellationToken>();
+        var scans = 0;
+        using var cancel = new CancellationTokenSource();
+        var check = new InstallationFiles.Budget(clock).ProbeForInstallAsync(token =>
+        {
+            Interlocked.Increment(ref scans);
+            Assert.True(entered.Writer.TryWrite(token));
+            Assert.True(token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)), "scan was not canceled");
+            return InstallationFiles.Unknown;
+        }, cancel.Token);
+        var finish = clock.FinishAsync(check);
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var token = await entered.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                clock.Advance(attempt == 0 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                Assert.True(token.IsCancellationRequested);
+            }
+            await finish;
+        }
+        finally
+        {
+            await cancel.CancelAsync();
+            try { await finish; }
+            catch (OperationCanceledException) { }
+        }
+
+        Assert.Null(await check);
+        Assert.Equal(3, scans);
+        Assert.Equal(TimeSpan.FromSeconds(132), clock.GetUtcNow() - Make.T0);
     }
 }

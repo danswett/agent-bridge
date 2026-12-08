@@ -25,6 +25,7 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
     public const int LabelMaxBytes = 64;
 
     public bool Schedule => From == UserMessageFrom.Schedule;
+    public bool HasText => Text.Length > 0;
     public bool Unverified { get; init; }
     public string Label => string.Join(" · ", Facts);
 
@@ -35,16 +36,26 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
 
     // The prompt of a turn in the stored conversation, drawn as the live one is (#1611); the
     // session's driver isn't known of an earlier turn, so no "by".
-    public static PromptOrigin? OfHistory(HistoryPrompt? prompt, bool allowLegacy = true) => prompt is { Text.Length: > 0 }
-        ? Build(prompt.From ?? UserMessageFrom.Person, prompt.Text, prompt.Label, null, false, allowLegacy && prompt.From is null && prompt.Label is null)
+    public static PromptOrigin? OfHistory(HistoryPrompt? prompt, bool allowLegacy = true, TurnKind? kind = null) => prompt is { Text.Length: > 0 } || kind is TurnKind.Notification or TurnKind.Scheduled
+        ? Build(FromOf(prompt?.From, kind), prompt?.Text ?? "", prompt?.Label, null, false,
+            allowLegacy && prompt?.From is null && prompt?.Label is null && kind is not (TurnKind.Notification or TurnKind.Scheduled), kind)
         : null;
 
     public static PromptOrigin? Of(Session s, bool repeat = false)
     {
         var a = s.Activity;
         var by = s.Driver == DriverKind.Agent ? s.DriverPrincipal : null;
-        return string.IsNullOrEmpty(a.UserMessage) ? null : Build(a.UserMessageFrom ?? UserMessageFrom.Person, a.UserMessage, a.UserMessageLabel, by, repeat, a.UserMessageFrom is null && a.UserMessageLabel is null && a.Kind is not (TurnKind.Notification or TurnKind.Scheduled));
+        return string.IsNullOrEmpty(a.UserMessage) && a.Kind is not (TurnKind.Notification or TurnKind.Scheduled) ? null
+            : Build(FromOf(a.UserMessageFrom, a.Kind), a.UserMessage ?? "", a.UserMessageLabel, by, repeat,
+                a.UserMessageFrom is null && a.UserMessageLabel is null && a.Kind is not (TurnKind.Notification or TurnKind.Scheduled), a.Kind);
     }
+
+    internal static UserMessageFrom FromOf(UserMessageFrom? from, TurnKind? kind) => from ?? kind switch
+    {
+        TurnKind.Notification => UserMessageFrom.Notification,
+        TurnKind.Scheduled => UserMessageFrom.Schedule,
+        _ => UserMessageFrom.Person,
+    };
 
     // The line the host types ahead of another agent's message (LiteDeliver.Frame):
     //   [Slipgates · from an agent on DESK · session s-9 · request r-1 · not typed by your user] words
@@ -68,7 +79,7 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
         return (Fact($"{(session.Length == 0 ? "an agent" : session)} on {machine}"), m.Groups[3].Value);
     }
 
-    static PromptOrigin? Build(UserMessageFrom from, string message, string? label, string? driver, bool repeat, bool legacy)
+    static PromptOrigin? Build(UserMessageFrom from, string message, string? label, string? driver, bool repeat, bool legacy, TurnKind? kind)
     {
         var relay = from == UserMessageFrom.Agent || legacy ? Relay(message) : null;
         if (legacy && relay is { } hint)
@@ -86,10 +97,13 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
         {
             case UserMessageFrom.Schedule:
                 var name = ScheduleName(label);
-                var facts = new List<string> { "Scheduled prompt" };
+                var scheduled = kind == TurnKind.Scheduled ? "Scheduled" : "Scheduled prompt";
+                var facts = new List<string> { scheduled };
                 if (name is not null) { facts.Add(name); }
                 if (repeat) { facts.Add("same as last time"); }
-                return new(from, facts, null, DelegateLabel.Aloud(name is null ? "Scheduled prompt" : $"Scheduled prompt {name.TrimStart('#')}"), repeat, text, preview);
+                return new(from, facts, null, DelegateLabel.Aloud(name is null ? scheduled : $"{scheduled} {name.TrimStart('#')}"), repeat, text, preview);
+            case UserMessageFrom.Notification:
+                return new(from, ["Notification"], null, "Notification", false, text, preview);
             case UserMessageFrom.Agent:
                 var by = driver is not null && Fact(driver, 128) is { Length: > 0 } p ? p : null;
                 var sender = Fact(label);
@@ -162,7 +176,7 @@ public sealed class PromptMemory
     public Seen Observe(Session s)
     {
         var a = s.Activity;
-        var from = a.UserMessageFrom ?? UserMessageFrom.Person;
+        var from = PromptOrigin.FromOf(a.UserMessageFrom, a.Kind);
         var text = a.UserMessage;
         var running = s.Status is SessionStatus.Working or SessionStatus.Waiting;
         int? count = a.TurnCount is >= 0 and int c ? c : null;

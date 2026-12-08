@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Lite;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -43,6 +46,277 @@ public sealed class AgentLiteKillTests : IDisposable
     LiteKill Host(string folder) => new(folder);
 
     static JsonElement Epoch(long n) => JsonDocument.Parse($"{{\"epoch\":{n}}}").RootElement;
+
+    sealed class ExchangeClock() : FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000))
+    {
+        public Action? Reading;
+        public override DateTimeOffset GetUtcNow()
+        {
+            var action = Reading;
+            Reading = null;
+            action?.Invoke();
+            return base.GetUtcNow();
+        }
+    }
+
+    sealed class RecordingContext : SynchronizationContext
+    {
+        public int Posts;
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            Interlocked.Increment(ref Posts);
+            ThreadPool.QueueUserWorkItem(_ => callback(state));
+        }
+    }
+
+    sealed class FakeHost(string folder, byte id) : ILiteLink, ILiteDeliver, IDisposable
+    {
+        readonly byte[] staticKey = Enumerable.Repeat(id, 32).ToArray();
+        readonly ECDsa signing = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        public readonly ExchangeClock Clock = new();
+        public readonly List<string> Log = [];
+        public readonly string Folder = folder;
+        public LiteKill Mode { get; private set; } = null!;
+        public FakeHost Peer = null!;
+        public Action? BeforeReceive, BeforeAck;
+        public Func<LiteChannel, LiteChannel> Channel = c => c;
+        public Func<Task>? Delivering;
+        public int Deliveries;
+        public JsonElement LastMessage;
+        public LiteAck? LastAck;
+        public Task<LiteAck>? Receiving;
+        public string Self => Wire.DeviceId(staticKey);
+        public string Account => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        public IReadOnlyList<PresenceEntry> Presence => [new(Peer.Self, "peer", "host", Clock.GetUtcNow())];
+        public LiteReceiver Receiver { get; private set; } = null!;
+        public void Start()
+        {
+            Mode = new(Folder, Log.Add, Clock);
+            Receiver = new(Mode, this, Clock, Log.Add);
+        }
+        public Task<LiteOutcome> Send()
+        {
+            var q = signing.ExportParameters(false).Q;
+            var sender = new AgentLiteSender(Mode, this, _ => true,
+                () => (new EcdsaEnvelopeSigner(signing), [0x04, .. q.X!, .. q.Y!]), staticKey, Clock,
+                TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+            return sender.SendAsync(AgentCredential.Script("fixture", Self, "exchange", Clock.GetUtcNow()),
+                new(Peer.Self, "target", "hello"), default);
+        }
+        public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+        {
+            LastMessage = JsonSerializer.SerializeToElement(request);
+            BeforeReceive?.Invoke();
+            Receiving = Peer.Receiver.ReceiveAsync(Channel(new(Self, "host", staticKey, peerId, account, true)), LastMessage, ct);
+            LastAck = await Receiving.WaitAsync(ct);
+            BeforeAck?.Invoke();
+            return LastAck;
+        }
+        public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        {
+            Deliveries++;
+            if (Delivering is not null) { await Delivering(); }
+            return new(true, null);
+        }
+        public void Dispose() => signing.Dispose();
+    }
+
+    (FakeHost A, FakeHost B) Exchange()
+    {
+        var a = new FakeHost(NewHost("a"), 1);
+        var b = new FakeHost(NewHost("b"), 2);
+        a.Peer = b; b.Peer = a;
+        a.Start(); b.Start();
+        return (a, b);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_message_teaches_a_higher_epoch_even_to_an_already_off_host(bool alreadyOff)
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        if (alreadyOff) { b.Mode.TurnOff("fixture"); }
+        var epoch = a.Mode.Kill();
+        TurnOn(a.Folder);
+        var result = await a.Send();
+        Assert.Equal(epoch, a.LastMessage.GetProperty("killEpoch").GetInt64());
+        Assert.Equal(epoch, b.Mode.KillEpoch);
+        Assert.Equal(epoch, new LiteKill(b.Folder, time: b.Clock).KillEpoch);
+        Assert.False(b.Mode.On);
+        Assert.Equal(0, b.Deliveries);
+        Assert.Equal((LiteKind.Refused, "off"), (result.Kind, result.Code));
+        Assert.True(a.Mode.On);
+    }
+
+    [Fact]
+    public async Task An_off_peers_ack_kills_the_sender_before_interpreting_its_empty_request_id()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        var epoch = b.Mode.Kill();
+        var result = await a.Send();
+        Assert.Equal(epoch, a.LastAck!.KillEpoch);
+        Assert.Equal(epoch, new LiteKill(a.Folder, time: a.Clock).KillEpoch);
+        Assert.False(a.Mode.On);
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+        Assert.Equal(LiteKind.Off, (await a.Send()).Kind);
+        Assert.Equal(0, b.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_lower_ack_epoch_never_reenables_or_overwrites_a_newer_local_kill()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        b.Mode.Kill();
+        a.Clock.Advance(TimeSpan.FromSeconds(1));
+        var epoch = a.Mode.Kill();
+        TurnOn(a.Folder);
+        a.BeforeAck = () =>
+        {
+            a.LastAck = a.LastAck! with { KillEpoch = epoch - 1 };
+            a.Mode.TurnOff("fixture");
+        };
+        var result = await a.Send();
+        Assert.True(a.LastAck!.KillEpoch < epoch);
+        Assert.False(a.Mode.On);
+        Assert.Equal(epoch, a.Mode.KillEpoch);
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+    }
+
+    [Theory]
+    [InlineData("phone")]
+    [InlineData("absent")]
+    [InlineData("account")]
+    [InlineData("key")]
+    public async Task An_untrusted_message_cannot_spread_a_kill_and_is_logged_even_while_off(string invalid)
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        a.Mode.Kill(); TurnOn(a.Folder);
+        b.Mode.TurnOff("fixture");
+        a.Channel = c => invalid switch
+        {
+            "phone" => c with { PeerKind = "phone" },
+            "absent" => c with { InPresence = false },
+            "account" => c with { Account = "" },
+            _ => c with { PeerStatic = Key },
+        };
+        await a.Send();
+        Assert.Equal(0, b.Mode.KillEpoch);
+        Assert.False(b.Mode.On);
+        Assert.Contains(b.Log, l => l.EndsWith("cause=Trust", StringComparison.Ordinal));
+        Assert.Equal(0, b.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_kill_before_verification_refuses_off_without_a_delivery()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        a.BeforeReceive = () => b.Clock.Reading = () => b.Mode.Kill();
+        await a.Send();
+        Assert.Equal(("refused", "off"), (a.LastAck!.Status, a.LastAck.Code));
+        Assert.Equal(0, b.Deliveries);
+        Assert.Equal(0, b.Receiver.Replays.Count);
+    }
+
+    [Fact]
+    public async Task A_verified_delivery_finishes_but_its_waiting_sender_gets_a_named_kill_outcome()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        b.Delivering = () => { b.Mode.Kill(); return Task.CompletedTask; };
+        var result = await a.Send();
+        Assert.Equal("delivered", a.LastAck!.Status);
+        Assert.Equal(1, b.Deliveries);
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+        Assert.False(a.Mode.On);
+    }
+
+    [Fact]
+    public async Task A_local_kill_while_waiting_uses_fake_time_and_does_not_drop_the_verified_delivery()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.Delivering = async () => { entered.SetResult(); await finish.Task; };
+        var previous = SynchronizationContext.Current;
+        var context = new RecordingContext();
+        a.BeforeReceive = () => SynchronizationContext.SetSynchronizationContext(previous);
+        Task<LiteOutcome> send;
+        try { SynchronizationContext.SetSynchronizationContext(context); send = a.Send(); }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            a.Mode.Kill();
+            a.Clock.Advance(TimeSpan.FromMinutes(1));
+            var result = await send.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+            Assert.Equal(0, context.Posts);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            Assert.Equal("delivered", (await a.Receiving!).Status);
+            await send.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Equal(1, b.Deliveries);
+    }
+
+    [Theory]
+    [InlineData("offline")]
+    [InlineData("timeout")]
+    [InlineData("cancelled")]
+    [InlineData("channel")]
+    public async Task A_waiting_sender_reports_off_even_when_the_link_fails_before_the_watch_tick(string failure)
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        a.BeforeReceive = () =>
+        {
+            a.Mode.TurnOff("fixture");
+            throw failure switch
+            {
+                "offline" => new LitePeerOfflineException("fixture"),
+                "timeout" => new TimeoutException(),
+                "cancelled" => new OperationCanceledException(),
+                _ => new IOException(),
+            };
+        };
+        var result = await a.Send();
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+        Assert.Equal(0, b.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_waiting_senders_ack_deadline_uses_the_same_fake_clock()
+    {
+        var (a, b) = Exchange();
+        using var source = a; using var target = b;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.Delivering = async () => { entered.SetResult(); await finish.Task; };
+        var send = a.Send();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            a.Clock.Advance(TimeSpan.FromMinutes(2));
+            var result = await send.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.TimedOut), (result.Kind, result.Code));
+            Assert.True(a.Mode.On);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            Assert.Equal("delivered", (await a.Receiving!).Status);
+            await send.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
 
     [Fact]
     public void Kill_turns_the_mode_off_with_no_restart()

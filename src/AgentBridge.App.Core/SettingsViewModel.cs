@@ -95,6 +95,10 @@ public sealed partial class SettingsViewModel : Observable
         clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
+        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_PROFILE_ROOT"] = manager.Layout.DataRoot,
+        }), manager.Layout);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
@@ -137,6 +141,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Settings > Script credentials (see ScriptCredentialsModel); the page reads it, the host decides.
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
+    // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
+    public SendHistoryModel SendHistory { get; }
 
     public string HostState => host.State switch
     {
@@ -345,6 +351,7 @@ public sealed partial class SettingsViewModel : Observable
     }
 
     public bool CanChangeFleetLaunchRule => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.FleetLaunchRule is "on" or "off";
+    internal Task FleetLaunchNamesSave { get; private set; } = Task.CompletedTask;
     public bool FleetLaunchNamesEnabled
     {
         get => (Status?.Settings.FleetLaunchRule ?? "on") == "on";
@@ -352,7 +359,7 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!CanChangeFleetLaunchRule || FleetLaunchNamesEnabled == value) { return; }
             var rule = value ? "on" : "off";
-            _ = RunAsync(async () =>
+            FleetLaunchNamesSave = RunAsync(async () =>
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }

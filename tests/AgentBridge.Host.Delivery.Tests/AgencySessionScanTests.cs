@@ -1,0 +1,211 @@
+using System.Text.Json;
+using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Delivery.Launch;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class AgencySessionScanTests
+{
+    const string Session = "44444444-4444-4444-8444-444444444444";
+    const string Valid = $$"""
+        Agency banner
+        {"sessions":[{"session_id":"{{Session}}","can_resume":true,"summary":"Ship it","folder":"C:\\repos\\app"}]}
+        """;
+
+    public static TheoryData<string> InvalidScans => new()
+    {
+        "Agency could not read private-session-data",
+        """{"sessions":["private-session-data" """,
+        """{"error":"private-session-data"}""",
+        """{"sessions":null,"private":"private-session-data"}""",
+        """{"sessions":{},"private":"private-session-data"}""",
+        "[]",
+    };
+
+    sealed class Runner(params string[] outputs) : ICommandRunner
+    {
+        readonly Queue<string> outputs = new(outputs);
+        public int Calls { get; private set; }
+
+        public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            return Task.FromResult(new CommandResult(true, false, 0, outputs.Dequeue()));
+        }
+    }
+
+    sealed class RefreshRunner : ICommandRunner
+    {
+        int calls;
+        public readonly TaskCompletionSource NextScan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<CommandResult> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            var call = Interlocked.Increment(ref calls);
+            if (call <= 2) { return Task.FromResult(new CommandResult(true, false, 0, call == 1 ? Valid : "invalid")); }
+            NextScan.TrySetResult();
+            return Release.Task;
+        }
+    }
+
+    sealed class HeldScanRunner : ICommandRunner
+    {
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<CommandResult> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? InitialSessions;
+        public int Scans, ProfileCalls;
+        public TimeSpan ScanTimeout;
+
+        public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            if (arguments[0] == "config")
+            {
+                ProfileCalls++;
+                return Task.FromResult(new CommandResult(true, false, 0, "Profiles:\n  work\n"));
+            }
+            ScanTimeout = timeout;
+            if (++Scans == 1 && InitialSessions is { } initial) { return Task.FromResult(new CommandResult(true, false, 0, initial)); }
+            Reached.TrySetResult();
+            return Release.Task;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Profile_lookup_never_queues_behind_a_resume_scan_with_29_cached_sessions(bool cachedProfiles)
+    {
+        var sessions = Enumerable.Range(1, 29).Select(i => new
+        {
+            session_id = $"{i:D8}-4444-4444-8444-444444444444", can_resume = true,
+        });
+        var runner = new HeldScanRunner { InitialSessions = JsonSerializer.Serialize(new { sessions }) };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
+        var held = await catalog.SessionsAsync("agency");
+        Assert.Equal(29, held.Count);
+        if (cachedProfiles) { Assert.Equal(["work"], await catalog.ProfilesAsync("agency")); }
+        time.Advance(TimeSpan.FromMinutes(1));
+        var scan = catalog.SessionsAsync("agency");
+        await runner.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var profiles = catalog.ProfilesAsync("agency");
+        try
+        {
+            Assert.True(profiles.IsCompletedSuccessfully, "Profiles must not wait for the session scan.");
+            Assert.Equal(["work"], await profiles);
+            Assert.Equal(held, catalog.CachedSessions("agency").Entries);
+            Assert.False(scan.IsCompleted);
+            Assert.Equal(1, runner.ProfileCalls);
+        }
+        finally
+        {
+            runner.Release.TrySetResult(new CommandResult(true, true, -1, ""));
+            await scan.WaitAsync(TimeSpan.FromSeconds(10));
+            await profiles.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "unknown")]
+    [InlineData(true, "1")]
+    public async Task A_scan_timeout_names_the_limit_and_cached_count_without_claiming_the_host_is_offline(bool cached, string count)
+    {
+        var runner = new HeldScanRunner { InitialSessions = cached ? Valid : null };
+        var time = new FakeTimeProvider();
+        var logs = new List<string>();
+        var catalog = new AgencyCatalog(runner, time, logs.Add);
+        if (cached) { await catalog.SessionsAsync("agency"); time.Advance(TimeSpan.FromMinutes(1)); }
+        var scan = catalog.SessionsAsync("agency");
+        await runner.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        time.Advance(TimeSpan.FromSeconds(20));
+        runner.Release.SetResult(new CommandResult(true, true, -1, "private-session-data"));
+
+        var entries = await scan.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(cached ? 1 : 0, entries.Count);
+        Assert.Equal(TimeSpan.FromSeconds(20), runner.ScanTimeout);
+        Assert.Equal($"launch.options: sessions scan timed out in 20000 ms (cached {count} sessions, limit 20000 ms)", logs[^1]);
+        Assert.DoesNotContain(logs, line => line.Contains("private-session-data", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidScans))]
+    public async Task An_invalid_successful_scan_keeps_the_last_good_sessions_and_logs_no_payload(string invalid)
+    {
+        var runner = new Runner(Valid, invalid);
+        var time = new FakeTimeProvider();
+        var logs = new List<string>();
+        var catalog = new AgencyCatalog(runner, time, logs.Add);
+        var held = await catalog.SessionsAsync("agency");
+        time.Advance(TimeSpan.FromSeconds(61));
+
+        Assert.Equal(held, await catalog.SessionsAsync("agency"));
+        Assert.Equal(held, catalog.CachedSessions("agency").Entries);
+        Assert.Equal(2, runner.Calls);
+        Assert.StartsWith("launch.options: sessions scan returned invalid data in ", logs[^1]);
+        Assert.DoesNotContain(logs, line => line.Contains("private-session-data", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidScans))]
+    public async Task An_invalid_first_scan_does_not_cache_empty_success_and_the_next_resume_scans_again(string invalid)
+    {
+        var runner = new Runner(invalid, Valid);
+        var catalog = new AgencyCatalog(runner, new FakeTimeProvider());
+
+        Assert.Empty(await catalog.SessionsAsync("agency"));
+        Assert.Equal(Session, Assert.Single(await catalog.SessionsAsync("agency")).Id);
+        Assert.Equal(2, runner.Calls);
+    }
+
+    [Fact]
+    public async Task A_valid_empty_list_replaces_held_sessions_and_is_cached_as_success()
+    {
+        var runner = new Runner(Valid, """
+            Agency banner
+            {"sessions":[]}
+            """);
+        var time = new FakeTimeProvider();
+        var logs = new List<string>();
+        var catalog = new AgencyCatalog(runner, time, logs.Add);
+        Assert.Single(await catalog.SessionsAsync("agency"));
+        time.Advance(TimeSpan.FromSeconds(61));
+
+        Assert.Empty(await catalog.SessionsAsync("agency"));
+        Assert.Empty(await catalog.SessionsAsync("agency"));
+        Assert.True(catalog.CachedSessions("agency").Ready);
+        Assert.Equal(2, runner.Calls);
+        Assert.StartsWith("launch.options: sessions scan found 0 in ", logs[^1]);
+    }
+
+    [Fact]
+    public async Task An_invalid_background_refresh_keeps_the_last_good_list()
+    {
+        var runner = new RefreshRunner();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        AgencyCatalog? catalog = null;
+        catalog = new AgencyCatalog(runner, new FakeTimeProvider(), _ =>
+        {
+            var scan = Interlocked.Increment(ref scans);
+            // The next runner entry proves the previous refresh finished publishing.
+            if (scan == 2) { catalog!.Refresh("agency"); }
+            if (scan == 3) { finished.TrySetResult(); }
+        });
+        var held = await catalog.SessionsAsync("agency");
+        catalog.Refresh("agency");
+        try
+        {
+            await runner.NextScan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var cached = catalog.CachedSessions("agency");
+            Assert.True(cached.Ready);
+            Assert.Equal(held, cached.Entries);
+        }
+        finally
+        {
+            runner.Release.TrySetResult(new CommandResult(true, false, 1, ""));
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+}

@@ -42,16 +42,49 @@ They do not replace the person `stop <session> [--confirm <token>]` verb, which 
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
-## Request ids
+For an Error or Not responding session, recovery requires both a person-issued
+grant and the host's exact-process launch record (fleet origin or explicit persisted
+agent origin). Credential depth alone is not origin evidence: a person resuming a session
+without a record keeps conservative depth one but cannot recover it as agent-started.
+Resumes preserve only proven origin; older non-fleet records without that evidence refuse.
+The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
+then terminates its safely bound members and waits at most 5 seconds. Exit also requires
+a successful rescan with no newly discovered descendants or possible orphans. Without
+launch-time containment, any other process with a new or unreadable creation time
+prevents proof, even if unrelated; normal Windows hosts commonly cannot prove `ended`.
+Unproven exit is audited
+`unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
+across reconciliation and host restarts, released only after proven tree exit in that
+operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Recovery also persists an exact-target hold for reservations not yet bound to a process;
+late registration or commit cannot let root-only reconciliation release their live quota.
+Without held-handle exit proof, losing the root from discovery during the graceful wait
+or final tree check remains unconfirmed and never authorizes termination after a failed fence.
+Grant, provenance,
+process identity, exclusions and question/trust protections are rechecked before
+termination. Healthy working sessions still require a person; this adds no confirm
+token and never recovers a person-started session. A held handle proving the root
+exited permits child cleanup after discovery removes it, but only after rechecking
+the original identity, grant, provenance, workspace, exclusions and safety fences.
+Once the recovery intent is durable, any later denial is unconfirmed and retains
+the holds, even if a final fence suppresses all typing. Holds may then persist
+without a process action; they are not rolled back because an earlier uncertain
+recovery may already depend on them.
 
-The dormant recovery foundation records positive agent-launch origin separately
-from credential depth, including across restart and proven-origin resume. Its
-durable tree holds and held-process-tree helpers are preparation only: no end
-path invokes them, and existing end behavior is unchanged. Recovery for errored
-or hung sessions in https://github.com/danswett/agent-bridge/issues/5137 remains
-unshipped until the separately reviewed activation slice.
-Newer or unreadable unrelated processes in a captured system-wide snapshot can
-prevent proof of tree exit indefinitely; unresolved holds must then persist.
+Errored sessions with error/not-responding attention and locally lane-parked idle
+or working sessions use this same recovery gate. Stop reads include the live local
+lane error without replacing discovered questions or changing delivery eligibility;
+clearing that error fences further recovery immediately. Roster `errored` and
+`parked` states remain discoverable, but roster state alone never authorizes an end.
+Recovery never types `/exit` into a parked lane; it uses the safely bound tree path
+instead. A lane error arriving at the injector fence suppresses typing and leaves
+the operation unconfirmed with its recovery holds retained.
+The same injector fence also refuses an ordinary idle end if a lane error appears
+after its initial safety read; it does not submit that draft or escalate to recovery.
+If the typing wait times out instead, the pre-termination check refuses that lane
+error too, so an ordinary end never terminates a parked lane.
+
+## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
   Required; a missing or non-UUID value exits 2.
@@ -72,6 +105,20 @@ prevent proof of tree exit indefinitely; unresolved holds must then persist.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. Input must be UTF-8, with an optional BOM that is not prompt text.
+Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
+
+`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is only
+stored on the host's request record; nothing ends a session yet (S13 in
+[native-launcher.md section 7](native-launcher.md#7-slice-plan)). With display role
+`lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
+also exits 2.
 
 ```json
 {
@@ -113,6 +160,29 @@ emits a structured `bad-argument` refusal (exit 2) without contacting the host.
   `session` is resolved **only among sessions launched under the same `grant`** (the
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
+
+## Batch end payload contract (preparatory)
+
+[Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),
+under [native batch end](https://github.com/danswett/agent-bridge/issues/5511):
+`FleetEndBatchRequest` strictly reads `{"sessions":["<id>", "..."]}`.
+There must be 1 to 200 targets in order, each a nonzero canonical lowercase UUID
+or nonzero 16-lowercase-hex short identity accepted by the single-end CLI.
+Duplicates, full/short aliases and colliding short prefixes refuse with a clear
+reason. Unknown, duplicate or wrong-case properties and non-string IDs refuse.
+The immutable parsed request owns its target snapshot.
+
+Each `FleetEndBatchResult` strictly carries `session`, `outcome` and, only for
+`refused`, a required `reason`: a 1-64-character lowercase kebab-case code.
+The only outcomes are `ended`, `already-ended`, `refused` and `unproved`.
+Uncertainty is never converted to proof; malformed or unknown results refuse
+parsing. A collection may mix all four states without hiding a refused target.
+
+This slice adds no CLI, pipe operation, authentication envelope, routing,
+execution or retry behavior. The existing single-end command and wrapper mapping
+below remain unchanged until the later batch slices wire the contract. Those
+slices must apply the same idle/protection, provenance, grant, audit and kill
+checks separately to every target; parsing grants no authority or confirmation.
 
 ## Output shapes
 

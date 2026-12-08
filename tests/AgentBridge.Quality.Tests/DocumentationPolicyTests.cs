@@ -3,6 +3,22 @@ namespace AgentBridge.Quality.Tests;
 public class DocumentationPolicyTests
 {
     [Fact]
+    public void Beta_guide_names_the_message_tool_and_distinguishes_pending_setup_and_queue_controls()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var guide = File.ReadAllText(Path.Combine(root, "docs", "beta-guide.md"));
+
+        Assert.Contains("`send_to_agent_session`", guide, StringComparison.Ordinal);
+        Assert.Contains("https://github.com/danswett/agent-bridge/pull/5429", guide, StringComparison.Ordinal);
+        Assert.Contains("not shipped here", guide, StringComparison.Ordinal);
+        Assert.Contains("no queue-clear control yet", guide, StringComparison.Ordinal);
+        Assert.Contains("MCP `read_inbox` is not exposed yet", guide, StringComparison.Ordinal);
+        Assert.DoesNotContain("it currently refuses `unavailable`", guide, StringComparison.Ordinal);
+        Assert.DoesNotContain("copilot mcp add", guide, StringComparison.Ordinal);
+        Assert.DoesNotContain("claude mcp add", guide, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Tester_guide_is_reachable_from_the_repository_docs_index()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);

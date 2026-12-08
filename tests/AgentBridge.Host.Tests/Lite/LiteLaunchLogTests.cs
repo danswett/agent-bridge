@@ -31,12 +31,27 @@ public sealed class LiteLaunchLogTests : IDisposable
         AllowAllLaunchedTargets = true
     };
 
-    [Fact]
-    public async Task A_restart_keeps_a_host_launched_forced_ask_target_with_exact_process_ticks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ask_launch_record_is_not_proof_of_forced_ask_isolation_even_after_restart(bool restart)
     {
-        Launch(Open());
-        Assert.True((await new ForcedAskGate(Open()).CheckAsync(null!, Id)).Allowed);
+        var launches = Open(); Launch(launches);
+        if (restart) { launches = Open(); }
+        Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(Id));
+        var refused = await new ForcedAskGate(launches).CheckAsync(null!, Id);
+        Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), refused);
         Assert.Single(Directory.GetFiles(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_production_target_fence_never_promotes_an_ask_record_into_isolation_proof(bool restart)
+    {
+        var launches = Open(); Launch(launches);
+        if (restart) { launches = Open(); }
+        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(Id)());
     }
 
     [Theory]
@@ -104,15 +119,47 @@ public sealed class LiteLaunchLogTests : IDisposable
     }
 
     [Theory]
+    [InlineData("""{"remote":"own-account"}""")]
+    [InlineData("""{"scope":"same-person"}""")]
+    public void The_switch_defaults_on_once_messaging_is_explicitly_on(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        Assert.True(AgentMessagingSettings.Read(doc.RootElement).Settings.AllowAllLaunchedTargets);
+    }
+
+    [Theory]
     [InlineData("{}")]
     [InlineData("""{"allowAllLaunchedTargets":true}""")]
     [InlineData("""{"remote":"off","allowAllLaunchedTargets":true}""")]
+    [InlineData("""{"scope":"off"}""")]
+    [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":false}""")]
+    [InlineData("""{"scope":"same-person","allowAllLaunchedTargets":false}""")]
     [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":"yes"}""")]
     [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":null}""")]
-    public void The_new_setting_defaults_off_and_invalid_or_disabled_settings_never_open_it(string json)
+    public void The_switch_stays_off_without_an_explicit_on_and_an_explicit_false_or_invalid_value_never_opens_it(string json)
     {
         using var doc = JsonDocument.Parse(json);
         Assert.False(AgentMessagingSettings.Read(doc.RootElement).Settings.AllowAllLaunchedTargets);
+    }
+
+    // #5884: a fresh install seeds scope same-person and nothing else, so a session this host launched receives with no hand-set grant.
+    [Fact]
+    public async Task A_launched_session_receives_by_default_while_hand_started_ask_or_killed_targets_do_not()
+    {
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agentMessaging.scope", "same-person"], root, TextWriter.Null, TextWriter.Null));
+        var launches = Open(); Launch(launches, LaunchProtocol.AllowAll);
+        var gate = new AllowlistedAllTargetsGate(launches, () => HostSettings.CurrentAgentMessaging(root));
+        Assert.True((await gate.CheckAsync(null!, Id)).Allowed);
+        Assert.True(LiteComposition.TargetFence(launches, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
+        Assert.False((await gate.CheckAsync(null!, "22222222-2222-2222-2222-222222222222")).Allowed);
+
+        var ask = Open(); Launch(ask);
+        Assert.False(LiteComposition.TargetFence(ask, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
+
+        Launch(launches, LaunchProtocol.AllowAll);
+        Assert.True((await gate.CheckAsync(null!, Id)).Allowed);
+        new LiteKill(root).Kill();
+        Assert.False((await gate.CheckAsync(null!, Id)).Allowed);
     }
 
     [Fact]

@@ -204,6 +204,18 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // Route refusal keeps any fleet marker; mixed history never grants fleet authority.
+    public bool HasFleetLaunchProvenance(string session)
+    {
+        lock (gate)
+        {
+            Check();
+            Unfinished(session);
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)
+                && (o.Grant == "fleet" || o.Role is not null || SessionRoles.Known(o.SessionRole) is not null));
+        }
+    }
+
     // The one role every record of this session carries; none when there is no record, no role, or two roles.
     public string? RoleOf(string session)
     {

@@ -25,6 +25,29 @@ public sealed class ShardWeightsTests : IDisposable
         [.. Enumerable.Range(0, classes).SelectMany(c => Enumerable.Range(0, 3).Select(t => ($"{project}.Class{c:D3}Tests", $"T{t}", each * (c % 5 + 1) / 3)))];
 
     [Fact]
+    public void The_generator_refuses_more_than_64_shards_before_allocating_loads()
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => ShardWeights.Generate([], 65, 60));
+
+        Assert.Equal("shards", error.ParamName);
+    }
+
+    [Fact]
+    public void The_generator_accepts_64_shards_and_preserves_exactly_once_coverage()
+    {
+        Dictionary<string, Dictionary<string, double>> weights = new()
+        {
+            ["P"] = new() { ["OnlyTests"] = 100 },
+        };
+
+        var plan = ShardPlanFile.Parse(ShardWeights.Generate(weights, 64, 60));
+
+        Assert.Equal(64, plan.Shards);
+        Assert.Single(plan.RunningShards("P", "OnlyTests.Test"));
+        Assert.Equal(new[] { 64 }, plan.RunningShards("P", "NewTests.Test"));
+    }
+
+    [Fact]
     public void A_classs_seconds_are_the_sum_of_its_tests_per_project()
     {
         Trx("A.Tests", ("A.OneTests", "x", 1.5), ("A.OneTests", "y", 2.0), ("A.TwoTests", "z", 4.0));

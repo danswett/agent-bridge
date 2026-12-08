@@ -99,12 +99,12 @@ sealed class FakeHost : IAsyncDisposable
 
     // The same, for a test that also notes what the host had seen when it was asked (the probe holds so far, say): `asked` runs as the
     // request arrives, before the answer is built, and the stop still waits for the answer to have gone.
-    public void StopsWhenAsked(Action<JsonElement> asked) => On(HostOps.Stop, data =>
+    public void StopsWhenAsked(Action<JsonElement> asked, Action? stopped = null) => On(HostOps.Stop, data =>
     {
         asked(data);
         return new ChannelReply(new { stopping = true }, ch =>
         {
-            _ = Task.Run(StopAsync);
+            _ = Task.Run(async () => { await StopAsync(); stopped?.Invoke(); });
             return Task.CompletedTask;
         }, RunsIfUnsent: true);
     });
