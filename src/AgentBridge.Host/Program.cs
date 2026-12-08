@@ -1578,7 +1578,7 @@ static string HostVersion()
 // else was built from a working copy, and says so beside its version, because the version
 // only moves when a release is cut: two hosts days apart in features would read the same.
 static bool IsDevBuild() =>
-    !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
+    AgentBridge.Host.Fleet.FleetHostBuild.LocalDev;
 
 static void Log(string message) => HostLog.Write(message);
 

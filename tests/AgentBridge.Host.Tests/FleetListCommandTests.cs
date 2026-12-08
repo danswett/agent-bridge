@@ -119,19 +119,21 @@ public sealed class FleetListCommandTests
 
     [Theory, Trait("Category", "Network")]
     [InlineData("0.1.10000.0", true)]
+    [InlineData("0.1.10000.0", true, true, true)]
+    [InlineData("0.1.10000.0", true, false, true)]
     [InlineData(null, true)]
     [InlineData("", true)]
     [InlineData("invalid", true)]
     [InlineData(42, true)]
     [InlineData("999999999999.0.0", true)]
     [InlineData(null, false)]
-    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter(object? version, bool json)
+    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter(object? version, bool json, bool sourceDev = false, bool releaseCli = false)
     {
         using var f = new Fixture();
         Directory.CreateDirectory(Path.Combine(f.Root, "default"));
         using var output = new StringWriter(); using var error = new StringWriter();
         var known = version is "0.1.10000.0";
-        var machine = new Dictionary<string, object> { ["id"] = A };
+        var machine = new Dictionary<string, object> { ["id"] = A, ["dev"] = sourceDev };
         if (version is not null) { machine["hostVersion"] = version; }
         await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "default")), (_, op, _) =>
             Task.FromResult<object?>(op switch
@@ -142,21 +144,23 @@ public sealed class FleetListCommandTests
                 _ => new { }
             }));
         Assert.Equal(0, await FleetListCommands.RunAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"], f.Root, output, error,
-            endpoint => LocalClient.ConnectAsync(endpoint), "fixture-token"));
-        var minimum = known ? "0.1.10000.0" : AgentBridge.Host.Fleet.FleetHostBuild.LocalVersion;
+            endpoint => LocalClient.ConnectAsync(endpoint), "fixture-token", localMinimum: releaseCli ? "0.1.0" : null));
+        var dev = sourceDev || !releaseCli && AgentBridge.Host.Fleet.FleetHostBuild.LocalDev;
+        var minimum = dev ? "unknown" : known ? "0.1.10000.0" : AgentBridge.Host.Fleet.FleetHostBuild.LocalVersion;
         if (json)
         {
             using var row = JsonDocument.Parse(output.ToString());
-            Assert.Equal(known ? "outdated" : "compatible", row.RootElement.GetProperty("buildStatus").GetString());
+            Assert.Equal(dev ? "unknown" : known ? "outdated" : "compatible", row.RootElement.GetProperty("buildStatus").GetString());
             Assert.Equal(minimum, row.RootElement.GetProperty("minimumHostVersion").GetString());
         }
         else { Assert.Contains("minimum=" + minimum, output.ToString()); Assert.Contains(B, output.ToString()); }
-        if (known) { Assert.Empty(error.ToString()); }
-        else { Assert.Contains("source host build unknown", error.ToString()); Assert.Contains(minimum, error.ToString()); }
+        if (dev) { Assert.Contains("release build baseline unknown", error.ToString()); }
+        else if (known) { Assert.Empty(error.ToString()); }
+        if (!known) { Assert.Contains("source host build unknown", error.ToString()); Assert.Contains(minimum, error.ToString()); }
     }
 
-    [Fact]
-    public async Task Listing_marks_old_current_and_unknown_host_builds_in_text_and_json()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Listing_marks_old_current_and_unknown_host_builds_in_text_and_json(bool dev)
     {
         foreach (var json in new[] { false, true })
         {
@@ -173,30 +177,32 @@ public sealed class FleetListCommandTests
             var code = await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
                 output, error, "fixture-token", (op, _) => Task.FromResult(op switch
                 {
-                    "hello" => Json(new { machine = new { hostVersion = "0.1.10000.0" } }),
+                    "hello" => Json(new { machine = new { hostVersion = "0.1.10000.0", dev } }),
                     "fleet.list" => Page([], [Row(A, "0.1.9999.0"), Row(B, "0.1.10000.0"), Row(new string('c', 32), null)]),
                     _ => Json(new { })
-                }));
-            Assert.Equal(0, code); Assert.Empty(error.ToString());
+                }), localMinimum: "0.1.0");
+            Assert.Equal(0, code);
+            if (dev) { Assert.Contains("release build baseline unknown", error.ToString()); }
+            else { Assert.Empty(error.ToString()); }
             if (json)
             {
                 var rows = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line)).ToArray();
                 try
                 {
-                    Assert.Equal("outdated", rows[0].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal(dev ? "unknown" : "outdated", rows[0].RootElement.GetProperty("buildStatus").GetString());
                     Assert.Equal("0.1.9999.0", rows[0].RootElement.GetProperty("hostVersion").GetString());
-                    Assert.Equal("0.1.10000.0", rows[0].RootElement.GetProperty("minimumHostVersion").GetString());
-                    Assert.Equal("compatible", rows[1].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal(dev ? "unknown" : "0.1.10000.0", rows[0].RootElement.GetProperty("minimumHostVersion").GetString());
+                    Assert.Equal(dev ? "unknown" : "compatible", rows[1].RootElement.GetProperty("buildStatus").GetString());
                     Assert.Equal("unknown", rows[2].RootElement.GetProperty("buildStatus").GetString());
                 }
                 finally { foreach (var row in rows) { row.Dispose(); } }
             }
             else
             {
-                Assert.Contains("0.1.9999.0\toutdated", output.ToString());
-                Assert.Contains("0.1.10000.0\tcompatible", output.ToString());
+                Assert.Contains("0.1.9999.0\t" + (dev ? "unknown" : "outdated"), output.ToString());
+                Assert.Contains("0.1.10000.0\t" + (dev ? "unknown" : "compatible"), output.ToString());
                 Assert.Contains("unknown\tunknown", output.ToString());
-                Assert.Contains("minimum=0.1.10000.0", output.ToString());
+                Assert.Contains("minimum=" + (dev ? "unknown" : "0.1.10000.0"), output.ToString());
             }
         }
     }

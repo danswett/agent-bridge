@@ -19,7 +19,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
 {
     public const string Op = "fleet.placement";
     public IScopedFleetRoster? BuildRoster { get; init; }
-    internal string MinimumHostVersion { get; init; } = FleetHostBuild.LocalVersion;
+    internal string MinimumHostVersion { get; init; } = FleetHostBuild.LocalMinimum;
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly AgentLimits probes = new(), attempts = new(readsPerOriginPerMinute: 6);
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);

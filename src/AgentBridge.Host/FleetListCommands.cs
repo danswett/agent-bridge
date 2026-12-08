@@ -16,7 +16,7 @@ public static partial class FleetListCommands
         RunAsync(args, root, output, error, connect, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"));
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        Func<LocalEndpoint, Task<LocalChannel>>? connect, string? token)
+        Func<LocalEndpoint, Task<LocalChannel>>? connect, string? token, string? localMinimum = null)
     {
         var rest = args.ToList();
         var p = -1;
@@ -37,27 +37,30 @@ public static partial class FleetListCommands
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
             return await ExecuteAsync(rest, output, error, token,
-                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync(), ProtocolJson.Options) : await channel.CallAsync(op, data));
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync(), ProtocolJson.Options) : await channel.CallAsync(op, data), localMinimum);
         }
         catch (Exception e) when (SessionsFindCommands.Failure(e))
         { return SessionsFindCommands.Report("connect", e, rest.Contains("--json"), output, error, "fleet list"); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>> request)
+        string? token, Func<string, object?, Task<JsonElement>> request, string? localMinimum = null)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return 2; }
         var stage = Ops.Hello;
         try
         {
             var hello = await request(Ops.Hello, null);
-            var minimum = FleetHostBuild.LocalVersion;
+            var minimum = localMinimum ?? FleetHostBuild.LocalMinimum;
             if (hello.TryGetProperty("machine", out var host))
             {
                 var sourceVersion = host.TryGetProperty("hostVersion", out var version) && version.ValueKind == JsonValueKind.String
                     ? version.GetString()! : "";
-                if (FleetHostBuild.Numeric(sourceVersion) is not null) { minimum = FleetHostBuild.Minimum(sourceVersion); }
+                if (host.TryGetProperty("dev", out var dev) && dev.ValueKind == JsonValueKind.True) { minimum = "unknown"; }
+                else if (FleetHostBuild.Numeric(sourceVersion) is not null)
+                { minimum = minimum == "unknown" ? minimum : FleetHostBuild.Minimum(sourceVersion, minimum); }
                 else { error.WriteLine($"fleet list: source host build unknown; minimum={minimum} (CLI baseline)"); }
+                if (minimum == "unknown") { error.WriteLine("fleet list: release build baseline unknown (development source host or CLI); minimum=unknown"); }
             }
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }

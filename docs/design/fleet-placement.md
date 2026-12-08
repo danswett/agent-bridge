@@ -60,29 +60,22 @@ refusal never triggers another candidate or HA fallback.
 ## Host build compatibility
 
 For [old-host detection](https://github.com/danswett/agent-bridge/issues/5899),
-`fleet list` shows each host's existing `health.hostVersion`, the minimum build,
-and `compatible`, `outdated` or `unknown` in text and JSON. The connected source
-host's build or the CLI's own build, whichever is newer, is the conservative
-minimum for its verb set; automatic placement uses its own executing build.
-If the source hello omits its build or supplies an unreadable one, listing uses
-the CLI baseline and warns on stderr that the source host build is unknown.
-Release versions compare numerically, treating
-three-component versions as revision zero and ignoring build metadata; a
-prerelease is below the corresponding stable release. Development builds keep
-their development version and do not establish release-feature parity.
+`fleet list` shows `health.hostVersion`, `minimumHostVersion` and `compatible`,
+`outdated` or `unknown` in text and JSON. The newer source-host/CLI release is the
+minimum; placement uses its executing release. A CLI/host without release metadata,
+or source `hello.machine.dev`, cannot establish release-feature parity: minimum and
+compatibility are `unknown`, with explicit warnings and observed versions retained.
+An unreadable source version falls back to the CLI baseline with a stderr warning.
+Release ordering normalizes three components to revision zero, ignores build
+metadata and ranks prereleases below the corresponding stable release.
 
-Automatic placement reads the current account-scoped registry before probing
-and again before dispatch. A remote host with a fresh, verified build below the
-minimum is skipped before its placement verb is called; the selected host's build
-is rechecked after its final placement probe, and becoming outdated refuses
-without replacement. The source host's executing
-build is known directly. Missing, stale or unverifiable build evidence is
-explicitly `unknown`, with a warning, not invented compatibility or authority.
-Warnings name the exact host ID, observed version (or `unknown`) and minimum in
-the host log; `placementReason` retains one bounded warning, including on an early
-probe refusal or timeout. A registry that is
-not ready or is publishing an update also warns that remote builds are unknown;
-account, connection, membership and kill-switch refusals are never downgraded.
-Existing grants, trust, capacity, freshness
-and uncertainty gates still apply. No roster, probe or launch wire fields change;
-this does not update or restart any live host.
+Placement reads the account-scoped registry before probing and dispatch, skipping
+fresh verified remote builds below the minimum before calling their placement verb.
+It rechecks the selected host after the final probe; becoming outdated refuses
+without replacement. The source executing build is known directly. Missing, stale
+or unverifiable evidence warns as `unknown`, not compatibility or authority.
+Logs name the exact host, observed version and minimum; `placementReason` retains
+one bounded warning even on early probe refusal/timeout. Unready/publishing registries
+also warn; account, connection, membership and kill-switch refusals never downgrade.
+Existing grants, trust, capacity, freshness and uncertainty gates remain. No wire
+fields change; this does not update or restart a live host.

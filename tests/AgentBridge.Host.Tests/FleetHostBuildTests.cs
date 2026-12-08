@@ -29,7 +29,9 @@ public sealed class FleetHostBuildTests
     [InlineData("off", false, false)]
     [InlineData("0.1.9999.0", true, true)]
     [InlineData("0.1.10000.0", false, false)]
-    public async Task Placement_skips_old_builds_and_rechecks_the_selected_host_build(string? version, bool stale, bool peerSelected)
+    [InlineData("0.1.9999.0", false, true, true)]
+    [InlineData("0.1.0", false, true, true)]
+    public async Task Placement_skips_old_builds_and_rechecks_the_selected_host_build(string? version, bool stale, bool peerSelected, bool dev = false)
     {
         using var f = new Fixture();
         var now = DateTimeOffset.UtcNow;
@@ -39,7 +41,8 @@ public sealed class FleetHostBuildTests
         var link = new Link();
         var roster = new Roster(version, stale, now, downgrade: version == Minimum && !peerSelected);
         var authorityRefusal = version is "account-changed" or "off";
-        var unknown = stale || version is null or "unavailable" or "publishing";
+        var minimum = dev ? "unknown" : Minimum;
+        var unknown = dev || stale || version is null or "unavailable" or "publishing";
         var sends = new List<string>();
         var logs = new List<string>();
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
@@ -50,7 +53,7 @@ public sealed class FleetHostBuildTests
                 return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed),
                     null, false, null, null, "unconfirmed"));
             }, log: logs.Add)
-        { BuildRoster = roster, MinimumHostVersion = Minimum };
+        { BuildRoster = roster, MinimumHostVersion = dev ? FleetHostBuild.Minimum("0.1.0", localDev: true) : Minimum };
         var receipt = await adapter.RunAsync(caller, input);
         if (authorityRefusal)
         {
@@ -63,9 +66,9 @@ public sealed class FleetHostBuildTests
         else { Assert.Equal(peerSelected ? Peer : Self, Assert.Single(sends)); }
         if (!authorityRefusal && (!peerSelected || unknown))
         {
-            var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(Minimum));
+            var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(minimum));
             Assert.Contains(unknown ? "unknown" : roster.Downgrade ? "0.1.9999.0" : version!, warning);
-            Assert.Contains(Minimum, receipt.PlacementReason);
+            Assert.Contains(minimum, receipt.PlacementReason);
         }
         Assert.True(Assert.Single(LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!.All()).Finished);
         Assert.Equal(authorityRefusal ? 0 : roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);

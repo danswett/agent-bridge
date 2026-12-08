@@ -8,7 +8,11 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
     internal static string LocalVersion => typeof(SessionService).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
 
-    internal static string Minimum(string hostVersion) => Minimum(hostVersion, LocalVersion);
+    internal static bool LocalDev => !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
+    internal static string LocalMinimum => Minimum(LocalVersion);
+    internal static string Minimum(string hostVersion, bool? localDev = null) =>
+        (localDev ?? LocalDev) ? "unknown" : Minimum(hostVersion, LocalVersion);
 
     internal static string Minimum(string hostVersion, string localVersion)
     {
@@ -20,8 +24,9 @@ internal sealed record FleetHostBuild(string? HostVersion, string MinimumHostVer
 
     internal static FleetHostBuild Read(MachineHealth? health, string minimum, DateTimeOffset now)
     {
-        if (Numeric(minimum) is not { } required) { throw new InvalidDataException("invalid minimum host build"); }
         var observed = health?.Fresh(now)?.HostVersion?.Value;
+        if (minimum == "unknown") { return new(observed, minimum, "unknown"); }
+        if (Numeric(minimum) is not { } required) { throw new InvalidDataException("invalid minimum host build"); }
         if (observed is null || Numeric(observed) is not { } version) { return new(null, minimum, "unknown"); }
         var old = version < required || version == required && Prerelease(observed) && !Prerelease(minimum);
         return new(observed, minimum, old ? "outdated" : "compatible");
