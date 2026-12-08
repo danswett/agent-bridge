@@ -14,6 +14,8 @@ internal sealed partial class DeliveryLaneScheduler
         Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
+    // Items an in-progress dispatch admitted; a topic supersede never replaces one of them.
+    readonly HashSet<(string, string)> inFlight = [];
     readonly HashSet<Guid> recoverable = [];
     readonly HashSet<Guid> damageRefused = [];
     // Refused payloads whose delete failed (say, a sharing violation): every dispatch pass retries them.
@@ -36,7 +38,8 @@ internal sealed partial class DeliveryLaneScheduler
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
         var id = request.ToString("D");
-        lock (sync)
+        List<LaneNotice> notices = [];
+        try { lock (sync)
         {
             if (journal.Find(request) is { } prior)
             {
@@ -128,9 +131,11 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
+            if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
-        }
+        } }
+        finally { foreach (var n in notices) { notice(n); } }
     }
 
     public string? BoundTarget(Guid request, DeliverySender sender)
@@ -248,6 +253,10 @@ internal sealed partial class DeliveryLaneScheduler
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
+        // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
+        List<LaneNotice> expired = [];
+        try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
+        finally { foreach (var n in expired) { notice(n); } }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
@@ -269,7 +278,7 @@ internal sealed partial class DeliveryLaneScheduler
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
+        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent; (string, string)[] admitted;
         List<LaneNotice> notices = [];
         try
         {
@@ -322,11 +331,15 @@ internal sealed partial class DeliveryLaneScheduler
                 batch = BatchFor(session, head);
                 if (batch.Length == 0) { return LaneResult.Waiting; }
                 item = head; submit = key; dispatching.Add(session);
+                admitted = batch.Select(member => (session, member.Header.Id)).ToArray(); inFlight.UnionWith(admitted);
             }
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
         var tooLarge = false;
+        string? summary = null;
+        KeyValuePair<(string Session, string From), (int Ttl, int Replaced)>[]? counted = null;
+        Func<string, bool>? geometry = null;
         bool Current()
         {
             lock (sync)
@@ -366,6 +379,8 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     foreach (var member in handedOff) { RemoveItem(session, member.Header.Id); }
                 }
+                if (authority.Principal is { } principal && Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) is { } built)
+                { (summary, counted) = built; }
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
                     ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
             }
@@ -377,11 +392,13 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, HandoffText = Handoff,
-                LimitHandoff = fits => { lock (sync) { batch = BatchFor(session, item, batch, fits, checkAuthority: false);
+                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
+                LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
+                    // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
+                    inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
                     var fit = fits?.Invoke(Typed(authority.Principal, item, [item])) ?? false;
                     // Unreadable geometry is not proof the text is too large: keep waiting.
-                    tooLarge = !fit && fits is not null;
+                    tooLarge = !fit && fits is not null && agent == AgentKind.Copilot;
                     return fit; } } }, cancellation);
             if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
@@ -389,6 +406,7 @@ internal sealed partial class DeliveryLaneScheduler
             var typedUnconfirmed = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
             lock (sync)
             {
+                if (counted is not null && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent) { Retire(counted); }
                 foreach (var member in handedOff)
                 {
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
@@ -426,11 +444,16 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally
         {
+            List<LaneNotice> merged = [];
             lock (sync)
             {
-                dispatching.Remove(session);
+                dispatching.Remove(session); inFlight.ExceptWith(admitted);
                 if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+                // Members still queued (trimmed, or no handoff) yield to a newer offer; a failed drop write never masks the result.
+                try { if (!uncertain) foreach (var (_, id) in admitted) { Reconcile(session, id, merged); } }
+                catch (Exception x) when (uncertain || x is MailboxDamagedException) { }
             }
+            foreach (var n in merged) { notice(n); }
         }
 
         // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
