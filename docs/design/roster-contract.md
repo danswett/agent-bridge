@@ -556,7 +556,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|
 | 1 | Schema/observations and versioned privacy projection (this contract accepted) | Per-field stamps, unknown/gated semantics; migrate owner/PR/machine-name C/P gates without breaking legacy readers. |
-| 2 | View/shard/manifest protocol vectors (1) | V.scope/generation/revision/complete/page, oversized groups split losslessly; arbitrary page count. |
+| 2 | [View/shard/manifest protocol vectors](../protocol/roster-views.md) (1) | V.scope/generation/revision/complete/page, oversized groups split losslessly; arbitrary page count. |
 | 3 | Relay shard admission/store (2) | Strict allow-list, signed ordering, cross-account isolation and rejection tests. |
 | 4 | Relay stream page deltas/resync (3) | Contiguous same-revision coverage, gap/disconnect/reconnect vectors. |
 | 5 | Host lossless shard publisher (3) | Remove Take(64)/drop-to-fit; ended removal; idle never evicted by cap. |
