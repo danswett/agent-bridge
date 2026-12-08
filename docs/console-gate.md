@@ -49,7 +49,7 @@ A collapsed payload, lost prefix, scroll or ambiguous layout fails closed. Empti
 own verdict, including Codex's footer, not trimmed content. Each check returns only a fixed
 diagnostic and row count, never screen rows, box text, or provider error messages.
 `SendAsync` rereads the certified empty composer before pasting, then rereads the complete pasted
-text before a separate submit, allowing complete visible Claude/Codex pastes up to the viewport.
+text before a separate submit, allowing complete visible Claude/Codex pastes up to the viewport, including Codex's status-only footer.
 Each worker write pins the composer; Copilot footer/mode checks allow spinner animation, while changed drafts,
 dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
 A complete paste may wrap and contain dialog-like words; dialogs outside it and incomplete pastes still refuse without submitting or clearing it.

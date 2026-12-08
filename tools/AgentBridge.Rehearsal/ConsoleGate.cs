@@ -178,7 +178,7 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         {
             AgentKind.Copilot => CopilotBox(),
             AgentKind.Claude => ClaudeComposer.Find(rows, maxInputRows: reserved is null ? null : rows.Count, reserved: reserved),
-            AgentKind.Codex => CodexComposer.Find(rows) ?? (reserved is null ? null : CodexComposer.Find(rows, maxRowsBelow: rows.Count, reserved: reserved)),
+            AgentKind.Codex => CodexComposer.Find(rows, maxRowsBelow: reserved is null ? null : rows.Count) ?? (reserved is null ? null : CodexComposer.Find(rows, maxRowsBelow: rows.Count, reserved: reserved)),
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");

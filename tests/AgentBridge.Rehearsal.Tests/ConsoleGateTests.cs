@@ -339,9 +339,14 @@ public class ConsoleGateTests
     [Theory]
     [InlineData(AgentKind.Claude)]
     [InlineData(AgentKind.Codex)]
-    public async Task A_complete_visible_twenty_row_paste_can_be_submitted(AgentKind agent)
+    [InlineData(AgentKind.Codex, false)]
+    public async Task A_complete_visible_twenty_row_paste_can_be_submitted(AgentKind agent, bool fullFooter = true)
     {
-        var console = new FakeConsole { Render = (_, text) => Screen(agent, text is null ? "" : string.Join('\n', Enumerable.Repeat("hello", 20))) };
+        var console = new FakeConsole { Render = (_, text) =>
+        {
+            var rows = Screen(agent, text is null ? "" : string.Join('\n', Enumerable.Repeat("hello", 20)));
+            return text is null || fullFooter ? rows : rows[..^1];
+        } };
         Assert.Equal(InjectionStatus.Typed, (await new GateSession(agent, 42, console).SendAsync(string.Concat(Enumerable.Repeat("hello", 20)))).Status);
         Assert.Contains(42, console.Submitted);
     }
