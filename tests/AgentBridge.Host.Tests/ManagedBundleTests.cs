@@ -50,18 +50,26 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Preparation_failure_leaves_the_active_selection_unchanged(bool invalidData)
+    [InlineData("io")]
+    [InlineData("output")]
+    [InlineData("error")]
+    [InlineData("publication")]
+    public async Task Failed_preparation_or_publication_preserves_the_active_selection(string failure)
     {
         WriteManifest(First);
         Assert.Equal(0, await Pin());
         var before = File.ReadAllBytes(Path.Combine(Install, "current.json"));
         WriteManifest(Second);
-        Assert.Equal(1, await Pin((_, _, _, _) => throw (invalidData
-            ? new InvalidDataException("fake preparation failure") : new IOException("fake preparation failure"))));
+        if (failure == "publication") { DurableFile.BeforeCommit.Value = _ => throw new IOException("fake preparation failure"); }
+        var failed = failure == "publication" ? Task.CompletedTask : Task.FromException(failure == "io"
+            ? new IOException("fake preparation failure") : new InvalidDataException("fake preparation failure"));
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        Assert.Equal(1, await Pin(failure == "publication" ? null : async (_, _, _, _) =>
+            await ManagedBundleCommands.Drain(failure == "error" ? Task.CompletedTask : failed,
+                failure == "error" ? failed : pending, pending).WaitAsync(TimeSpan.FromSeconds(10))));
         Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
         Assert.Contains("fake preparation failure", error.ToString());
+        if (failure == "publication") { Assert.Equal(2, Directory.GetDirectories(Path.Combine(Install, "versions")).Length); }
     }
 
     [Fact]
@@ -79,19 +87,6 @@ public sealed class ManagedBundleTests : IDisposable
         Assert.Equal(First, current.RootElement.GetProperty("current").GetProperty("commit").GetString());
         WriteManifest(Second);
         Assert.Equal(0, await Pin());
-    }
-
-    [Fact]
-    public async Task Publishing_failure_keeps_the_previous_pin_and_both_content_folders()
-    {
-        WriteManifest(First);
-        Assert.Equal(0, await Pin());
-        var before = File.ReadAllBytes(Path.Combine(Install, "current.json"));
-        WriteManifest(Second);
-        DurableFile.BeforeCommit.Value = _ => throw new IOException("fake publication failure");
-        Assert.Equal(1, await Pin());
-        Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
-        Assert.Equal(2, Directory.GetDirectories(Path.Combine(Install, "versions")).Length);
     }
 
     [Theory]

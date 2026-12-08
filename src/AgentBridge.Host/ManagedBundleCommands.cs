@@ -30,7 +30,7 @@ internal static class ManagedBundleCommands
         { error.WriteLine("{\"state\":\"refused\"}"); return 4; }
         try
         {
-            var manifest = pin ? Read<Manifest>(args[2]) : null;
+            var manifest = pin ? Read<Manifest>(args[2], out _) : null;
             if (manifest is not null) { Validate(manifest.Repository, manifest.Commit); }
             var root = pin ? manifest!.InstallPath : args[2];
             if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
@@ -91,8 +91,6 @@ internal static class ManagedBundleCommands
             or UnauthorizedAccessException or System.ComponentModel.Win32Exception or OperationCanceledException)
         { error.WriteLine($"bundle operation failed: {e.Message}"); return 1; }
     }
-
-    static T Read<T>(string path) => Read<T>(path, out _);
 
     static T Read<T>(string path, out byte[] bytes)
     {
@@ -185,7 +183,7 @@ internal static class ManagedBundleCommands
         try
         {
             var output = Bounded(process.StandardOutput, ct);
-            await Task.WhenAll(output, Bounded(process.StandardError, ct), process.WaitForExitAsync(ct)).WaitAsync(ct);
+            await Drain(output, Bounded(process.StandardError, ct), process.WaitForExitAsync(ct)).WaitAsync(ct);
             if (process.ExitCode != 0) { throw new IOException($"Bundle git failed (exit {process.ExitCode}); the pin was not changed."); }
             return await output;
         }
@@ -194,6 +192,11 @@ internal static class ManagedBundleCommands
             if (!process.HasExited) { process.Kill(entireProcessTree: true); }
             throw;
         }
+    }
+
+    internal static async Task Drain(params Task[] tasks)
+    {
+        await foreach (var task in Task.WhenEach(tasks)) { await task; }
     }
 
     static async Task<string> Bounded(StreamReader reader, CancellationToken ct)
