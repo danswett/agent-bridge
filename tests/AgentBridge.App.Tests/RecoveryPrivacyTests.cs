@@ -98,6 +98,43 @@ public sealed class RecoveryPrivacyTests
     }
 
     [Theory]
+    [InlineData(int.MinValue)]
+    [InlineData(-2147467259)]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public async Task Recovery_upload_retains_the_typed_hresult_from_the_crashed_run(int hresult)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-recovery-hresult-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var marker = RunMarker.Start(folder, "1.2.3"))
+            {
+                marker.RecordCrash(new System.Runtime.InteropServices.COMException("private crash message", hresult));
+            }
+            using var restarted = RunMarker.Start(folder, "1.2.4");
+            var bundle = await Gather(restarted.Previous);
+            using var key = Key.Create(KeyAgreementAlgorithm.X25519, new KeyCreationParameters { ExportPolicy = KeyExportPolicies.AllowPlaintextExport });
+            var uplink = new Uplink();
+
+            Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(uplink, new("test", key.PublicKey.Export(KeyBlobFormat.RawPublicKey))).SendAsync(bundle, default));
+            var opened = FeedbackEnvelopeV1.Open(Assert.Single(uplink.Uploaded), key.Export(KeyBlobFormat.RawPrivateKey));
+
+            Assert.Equal(bundle.CanonicalBytes.ToArray(), opened);
+            using var doc = JsonDocument.Parse(opened);
+            var recovery = doc.RootElement.GetProperty("recovery");
+            Assert.Equal("1.2.3", recovery.GetProperty("Version").GetString());
+            Assert.Equal("crash", recovery.GetProperty("Stage").GetString());
+            Assert.Equal("System.Runtime.InteropServices.COMException", recovery.GetProperty("ExceptionType").GetString());
+            Assert.Equal(JsonValueKind.Number, recovery.GetProperty("HResult").ValueKind);
+            Assert.Equal(hresult, recovery.GetProperty("HResult").GetInt32());
+            Assert.DoesNotContain("private crash message", bundle.Text, StringComparison.Ordinal);
+            Assert.Equal(1, uplink.Slots);
+            restarted.Complete();
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
