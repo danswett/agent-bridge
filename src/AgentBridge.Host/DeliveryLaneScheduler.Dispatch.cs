@@ -248,6 +248,14 @@ internal sealed partial class DeliveryLaneScheduler
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
+        // #5865: a pending ring settles or retires here, outside the lock, before its fence is judged.
+        if (Mailbox is { } ringing && ringing.Ringing(session) && !cancellation.IsCancellationRequested)
+        {
+            (bool? Idle, bool? Empty) seen;
+            using (BeginFence?.Invoke()) { seen = screen(session); }
+            try { ringing.Settle(session, TargetFailure?.Invoke(session) is not null, seen.Idle, seen.Empty); }
+            finally { lock (sync) { LatchJournalUncertainty(); } }
+        }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)

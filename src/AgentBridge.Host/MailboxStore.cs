@@ -35,9 +35,9 @@ internal sealed partial class MailboxStore
     readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
     readonly HashSet<Guid> trimmed = [];
 
-    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log)
+    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log) { }
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time) { }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
         Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)

@@ -38,6 +38,29 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
 
+    // #5865: the transcript's latest user message and its turn position (null is unknown), and the clock for the clear window.
+    internal Func<string, (string? Text, long Position)?>? Seen { get; init; }
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
+    readonly ConcurrentDictionary<string, DateTimeOffset> clearSince = new(StringComparer.Ordinal);
+
+    // At a safe point, outside the scheduler lock: a pending ring settles on its own text in a later turn, or retires on the
+    // ringer's positive evidence (target ended, or idle, empty and unconsumed for its window). Unknown evidence keeps it pending.
+    internal string Settle(string session, bool ended, bool? idle, bool? empty)
+    {
+        if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
+        var target = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
+        var seen = Seen?.Invoke(session);
+        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(ring.Id, out _); return "ring-settled"; }
+        bool? unconsumed = seen is null ? null : seen.Value.Text != Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        var now = Time.GetUtcNow();
+        var clear = !ended && idle == true && empty == true && unconsumed == true;
+        if (!clear) { clearSince.TryRemove(ring.Id, out _); }
+        var since = clear ? clearSince.GetOrAdd(ring.Id, now) : now;
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since));
+        if (result != "doorbell-parked") { clearSince.TryRemove(ring.Id, out _); }
+        return result;
+    }
+
     internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code)
     {
         code = null;

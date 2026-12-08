@@ -51,7 +51,7 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -62,16 +62,55 @@ public static class LiteComposition
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
         var targetFence = TargetFence(launches, fenceSettings, modeOn);
+        InboxReadOps? inbox = null;
         if (gate is not null)
         {
+            var recovery = RecoveryFence(source, targetFence, account);
+            var adverts = new InboxReaderAdverts(source);
+            MailboxReader? reader = null;
+            inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
+                recovery: recovery)
+            {
+                ReceivingAccount = account,
+                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery.Mailbox, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log, readOnly),
+            };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
+
+    // #5865: the mailbox the lane opens with its journal. A proven reader is an incarnation whose inbox.read succeeded
+    // (InboxReaderAdverts); the reader is published once the journal opens, so inbox reads before then are unavailable.
+    // A read-only host (settings or G5) routes nothing to the mailbox, serves no inbox reads and types no doorbell; a mailbox
+    // that fails to open leaves the lane on the typed route. A ring's position is the transcript's turn count when it rang.
+    internal static Func<DeliveryJournal, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<string> mode,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string?>? readOnly = null) => journal =>
+    {
+        bool Writable() => readOnly?.Invoke() is null;
+        try
+        {
+            var queue = new DeliveryQueueStore(folder);
+            var store = new MailboxStore(folder, journal, queue, log, time);
+            var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
+            opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
+                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: { } pid } ? pid : null, injector);
+            var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
+            return new MailboxDelivery(() => Writable() ? mode() : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
+                store, ringer, journal, s => source.Get(s)?.Activity?.TurnCount ?? 0,
+                e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
+            { Seen = s => source.Get(s)?.Activity is { } a ? (a.UserMessage, a.TurnCount ?? 0) : null, Time = time };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        {
+            log($"mailbox unavailable; delivery stays typed ({e.GetType().Name})");
+            return null;
+        }
+    };
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>

@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // Leaf 7 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 5): which route a
-// message takes, decided once. Nothing calls this yet; live delivery, the migration batch and the doors that
-// advertise a reader (#5932 LocalApi, #5933 CLI, #5935 MCP) wire it in later slices.
+// message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read is the
+// door that proves a reader today, MCP registration (#5935) and the migration batch are later slices.
 internal enum MessageRoute { Typed, Mailbox, Refused }
 
 // Healthy; MailboxUnavailable when only mailbox-specific parts fail (typed is still safe); SharedRefuses when the
@@ -43,6 +44,37 @@ internal sealed class ProvenReaderGate
     }
 
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
+}
+
+// #5865: the host's door. A successful inbox read (MailboxReader binds it to the caller's ancestry) advertises the session's
+// current incarnation; it closes when that incarnation is gone. MCP registration (#5935) is a later door.
+internal sealed class InboxReaderAdverts : IInboxReaderAdverts
+{
+    readonly ISessionSource source;
+    readonly ConcurrentDictionary<string, DoorbellTarget> read = new(StringComparer.Ordinal);
+    public event Action<InboxReaderAdvert>? Advertised;
+    public event Action<DoorbellTarget>? Closed;
+
+    internal InboxReaderAdverts(ISessionSource source)
+    {
+        this.source = source;
+        source.Changed += (_, _) =>
+        {
+            foreach (var (session, target) in read)
+            { if (Incarnation(session) != target && read.TryRemove(new(session, target))) { Closed?.Invoke(target); } }
+        };
+    }
+
+    DoorbellTarget? Incarnation(string session) =>
+        source.ProcessOf(session) is { Id: > 0 } p ? new(session, p.Id, p.StartedAt?.UtcTicks ?? 0) : null;
+
+    internal void Read(string session)
+    {
+        if (Incarnation(session) is not { } target) { return; }
+        if (read.TryGetValue(session, out var old) && old != target) { Closed?.Invoke(old); }
+        read[session] = target;
+        Advertised?.Invoke(new(target, ProvenReaderGate.Capability, ["read"]));
+    }
 }
 
 internal static class MailboxRouting

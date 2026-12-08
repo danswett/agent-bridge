@@ -115,6 +115,24 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.All(States(), s => Assert.Equal("read", s));
     }
 
+    // #5865: only a successful fresh read proves the caller's reader; a refusal, replay or commit does not, nor does a read
+    // before the lane opens the host's reader.
+    [Fact]
+    public async Task Only_a_successful_read_names_its_session_as_a_proven_reader()
+    {
+        List<string> by = []; MailboxReader? opened = null;
+        var lazy = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(() => opened) { ReadBy = by.Add });
+        Assert.Equal(new InboxReply(Refused: "unavailable"), await Call("inbox.read", new { session = "s1" }, with: lazy));
+        opened = reader;
+        Offer("agent", "words");
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.read", new { session = "s2" }, with: lazy));
+        Assert.Empty(by);
+        var page = await Call("inbox.read", new { session = "s1" }, with: lazy);
+        await Call("inbox.read", new { session = "s1", page = page.Page }, with: lazy);
+        await Call("inbox.commit", new { session = "s1", page = page.Page }, with: lazy);
+        Assert.Equal(["s1"], by);
+    }
+
     [Fact]
     public async Task No_reader_a_non_pipe_channel_or_a_malformed_request_is_refused_before_anything_is_read()
     {

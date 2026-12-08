@@ -73,7 +73,7 @@ internal sealed class LaneComposition : IDisposable
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
-    internal Func<DeliveryJournal, MailboxDelivery>? OpenMailbox { get; init; }
+    internal Func<DeliveryJournal, MailboxDelivery?>? OpenMailbox { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.

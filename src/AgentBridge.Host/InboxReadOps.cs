@@ -10,15 +10,18 @@ namespace AgentBridge.Host;
 public sealed class InboxReadOps
 {
     public const string Read = "inbox.read", Commit = "inbox.commit";
-    readonly MailboxReader reader;
+    readonly Func<MailboxReader?> reader;
 
-    internal InboxReadOps(MailboxReader reader) => this.reader = reader;
+    internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
+    // #5865: the host's reader opens with the lane's journal, after the pipe is up; until then reads are unavailable.
+    internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
+    // A successful read proves the session's reader (InboxReaderAdverts).
+    internal Action<string>? ReadBy { get; init; }
 
-    // ops is null until the mailbox is wired on this host (activation is #5865); a relay channel has no ancestry.
+    // ops is null when the mailbox is not wired on this host; a relay channel has no ancestry.
     internal static InboxReply Handle(InboxReadOps? ops, IProtocolChannel channel, string op, JsonElement data, Action<string>? log)
     {
-        if (ops is null || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
-        var reader = ops.reader;
+        if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
         string? session, through, page;
         try
         {
@@ -32,7 +35,10 @@ public sealed class InboxReadOps
         catch (InvalidOperationException) { return Refuse("request", op, log); }
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
-        return page is null ? reader.Read(session, caller, through) : through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log);
+        if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
+        var reply = reader.Read(session, caller, through);
+        if (reply.Refused is null && session is not null) { ops.ReadBy?.Invoke(session); }
+        return reply;
     }
 
     // A closed reason and the op only: never the caller's text, a body or a sender.
