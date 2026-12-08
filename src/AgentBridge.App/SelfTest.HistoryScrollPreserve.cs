@@ -25,7 +25,7 @@ static partial class SelfTest
         exit(failed.Count == 0 ? 0 : 1);
     }
 
-    static async Task CheckHistoryScrollPreserve(MainWindow window, MainViewModel main, DemoHost demo, Action<bool, string> check)
+    static async Task CheckHistoryScrollPreserve(MainWindow window, MainViewModel main, DemoHost demo, Action<bool, string> check, DemoFleetLink? reconnect = null)
     {
         const string id = "demo-history-scroll-preserve";
         const int turns = 300;
@@ -131,16 +131,17 @@ static partial class SelfTest
                 var provider = FrameworkElementAutomationPeer.CreatePeerForElement(scroll)?.GetPattern(PatternInterface.Scroll) as IScrollProvider;
                 check(provider is not null, "scroll-preserve UIA: obtains the native ScrollPattern");
                 if (provider is null) { return; }
-                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
-                    "scroll-preserve SDK: native panel follows the pinned end");
+                if (reconnect is not null) { await CheckRestoredEndAcrossReconnect(window, main, reconnect, view, card, scroll, Rendered, check); }
+                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
+                    "scroll-preserve SDK: deferred end following leaves native item anchoring unchanged");
                 view.HoldConversationPointer(349);
-                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
-                    "scroll-preserve SDK: a pointer merely over the transcript keeps native end anchoring (#4243)");
+                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
+                    "scroll-preserve SDK: a pointer merely over the transcript does not enable native end anchoring (#4243)");
                 check(await Rendered() && view.FollowsConversationEnd,
                     $"scroll-preserve SDK: the pointer hold does not consume the pin; {view.PinState()}");
                 view.ReleaseConversationPointer(349);
-                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView,
-                    "scroll-preserve SDK: the pointer leaving keeps native end anchoring");
+                check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
+                    "scroll-preserve SDK: the pointer leaving does not switch native anchoring");
                 view.DuringConversationLayout(() =>
                 {
                     provider.SetScrollPercent(-1, 100 * (scroll.ScrollableHeight - 299) / scroll.ScrollableHeight);
@@ -249,6 +250,68 @@ static partial class SelfTest
         {
             Away(window, main);
             await demo.RemoveSessionAsync(id);
+        }
+    }
+
+    static async Task CheckRestoredEndAcrossReconnect(MainWindow window, MainViewModel main, DemoFleetLink link,
+        SessionView view, SessionCardViewModel card, ScrollViewer scroll, Func<Task<bool>> rendered, Action<bool, string> check)
+    {
+        var oldSize = window.AppWindow.Size;
+        var oldWidths = window.Sessions.Widths;
+        var oldRecovery = view.Recovery;
+        var debug = Application.Current.DebugSettings;
+        var oldTracing = debug.LayoutCycleTracingLevel;
+        var recovery = new SessionRecovery(null, AppLog.Write);
+        var key = card.Row?.Key ?? throw new InvalidOperationException("Reconnect fixture has no session key.");
+        var panel = ById<ListView>(view, "Conversation")?.ItemsPanelRoot as ItemsStackPanel
+            ?? throw new InvalidOperationException("Reconnect fixture has no native items panel.");
+        var modeChanges = 0;
+        var token = panel.RegisterPropertyChangedCallback(ItemsStackPanel.ItemsUpdatingScrollModeProperty, (_, _) => modeChanges++);
+        try
+        {
+            debug.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
+            AppLog.Write("self-test: restored-end reconnect layout fixture begins (#3782)");
+            var widths = new PaneWidths(null);
+            widths.Set(PaneDivider.List, 292, 2000, PaneMode.Three, true);
+            widths.Set(PaneDivider.Inspector, 399, 2000, PaneMode.Three, true);
+            window.Sessions.Widths = widths;
+            Resize(window, 1794 / 1.25, 1578 / 1.25);
+            Away(window, main);
+            view.Recovery = recovery;
+            recovery.Remember(new(key, new(20856.8, true)));
+            var restored = await Choose(window, main, card.Id, "Conversation");
+            check(ReferenceEquals(restored, view) && ReferenceEquals(view.Recovery, recovery),
+                "reconnect layout: rebinds the selected native session with an in-memory saved end position");
+            bool AtEnd() => view.FollowsConversationEnd && scroll.ScrollableHeight > 0
+                && Math.Abs(scroll.VerticalOffset - scroll.ScrollableHeight) <= 1.5;
+            check(await rendered() && await Until(AtEnd, TimeSpan.FromSeconds(10)),
+                $"reconnect layout: restores the saved end at incident geometry; {view.PinState()}");
+
+            link.SetConnected(false);
+            Resize(window, 1793 / 1.25, 1578 / 1.25);
+            check(await Until(() => ById<InfoBar>(window.RootElement, "FleetNote") is { IsOpen: true }, TimeSpan.FromSeconds(10)),
+                "reconnect layout: draws the real animated fleet reconnect banner");
+            check(await rendered() && await Until(AtEnd, TimeSpan.FromSeconds(10)),
+                $"reconnect layout: keeps the restored end while the banner opens and width reflows; {view.PinState()}");
+
+            link.SetConnected(true);
+            Resize(window, 1794 / 1.25, 1578 / 1.25);
+            check(await Until(() => ById<InfoBar>(window.RootElement, "FleetNote") is { IsOpen: false }, TimeSpan.FromSeconds(10)),
+                "reconnect layout: closes the real fleet banner after reconnect");
+            check(await rendered() && await Until(AtEnd, TimeSpan.FromSeconds(10)),
+                $"reconnect layout: keeps the end after reconnect and the second reflow; {view.PinState()}");
+            check(modeChanges == 0 && view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
+                $"reconnect layout: never switches native scroll ownership during restoration or reflow ({modeChanges} mode changes)");
+            AppLog.Write($"self-test: reconnect layout scale {view.XamlRoot.RasterizationScale:R}, window {window.AppWindow.Size.Width}x{window.AppWindow.Size.Height}, viewport {scroll.ViewportWidth:R}x{scroll.ViewportHeight:R}");
+        }
+        finally
+        {
+            panel.UnregisterPropertyChangedCallback(ItemsStackPanel.ItemsUpdatingScrollModeProperty, token);
+            link.SetConnected(true);
+            view.Recovery = oldRecovery;
+            window.Sessions.Widths = oldWidths;
+            window.AppWindow.Resize(oldSize);
+            debug.LayoutCycleTracingLevel = oldTracing;
         }
     }
 }
