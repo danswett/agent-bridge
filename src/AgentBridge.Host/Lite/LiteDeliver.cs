@@ -42,7 +42,7 @@ public sealed class LiteDeliver(
     // claudeBusyQueue (docs/message-delivery.md, #3828): read afresh per send; null or throwing means off.
     internal Func<bool>? ClaudeBusyQueue { get; init; }
     // #6176 P1: true unless the target is positively an allow-all launch (Ask, or unknown launch evidence). The legacy path then
-    // needs an empty Claude box at preflight and in the typing slot, so a person's draft is never sent with a relayed message.
+    // needs an empty box at preflight and in the typing slot, so a person's draft is never sent with a relayed message.
     // Null means never; a throw means strict.
     internal Func<string, bool>? EmptyComposerOnly { get; init; }
     // Memory-only status of busy-Claude sends and the depth cap; used only with ClaudeBusyQueue on.
@@ -228,9 +228,9 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
-        // An empty-box-only Claude send (#6159) takes the guarded handoff, as the lane does: every chunk and the Enter is fenced on
-        // the box holding only the text typed so far, so a person's draft typed partway is never submitted. A handoff needs StillCurrent.
-        var handoff = session.Agent == AgentKind.Claude && emptyBox && !busyQueue;
+        // Empty-box-only Claude and Copilot sends (#6159) take the guarded handoff, as the lane does: the complete composer
+        // is verified after pasting and pinned to Enter, so a person's edit is never submitted. A handoff needs StillCurrent.
+        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && !busyQueue;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             HandoffText = handoff ? () => safe : null,
@@ -265,7 +265,10 @@ public sealed class LiteDeliver(
                 store.SettleIf(body.Request, record => record.State != BusyQueueStore.Delivered && (record.Held || record.State == BusyQueueStore.InFlight),
                     state, reason, held: true, principal: peer);
         }
-        var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record, resume: handoff);
+        var tooLarge = false;
+        var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record, resume: handoff,
+            tooLarge: handoff && session.Agent == AgentKind.Copilot ? () => tooLarge = true : null);
+        if (tooLarge && result.KeyDisposition == ReplyKeyDisposition.NoKeysSent) { return Refused("tooLargeToVerify"); }
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -289,7 +292,7 @@ public sealed class LiteDeliver(
     // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is
     // never identity; pending offers leave no arm. Only a held busy-Claude send keeps its arm through uncertainty.
     internal async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct,
-        BusyQueueStore? store = null, Action<ReplyResult?>? record = null, bool resume = false)
+        BusyQueueStore? store = null, Action<ReplyResult?>? record = null, bool resume = false, Action? tooLarge = null)
     {
         var from = envelope.Body.Principal;
         var peer = Principal(from);
@@ -302,6 +305,12 @@ public sealed class LiteDeliver(
         var attributed = request with
         {
             Text = framed,
+            LimitHandoff = request.LimitHandoff ?? (tooLarge is null ? null : fits =>
+            {
+                var fit = fits?.Invoke(framed) != false;
+                if (!fit) { tooLarge(); }
+                return fit;
+            }),
             HandoffText = handoff is null ? null : () =>
             {
                 framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored, request.HandoffSummary?.Invoke());

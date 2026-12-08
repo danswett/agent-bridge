@@ -619,9 +619,9 @@ Permission mode does not decide receipt (#6159): an `ask` launch receives under 
 #5884 with messaging explicitly on) and guards as an allow-all launch, including queued
 dispatch/recovery. The forced-ask gate (`forcedAskUnproven`) governs only answering protected
 prompts, not message receipt. An `ask` launch never has a person's draft sent with a message
-(#6176): even without a lane, an `ask` Claude target (or one whose launch mode is momentarily
+(#6176): even without a lane, an `ask` Claude or Copilot target (or one whose launch mode is momentarily
 unknown) needs a strictly empty composer at preflight and again in the typing slot (`RequireEmptyBox`), else `composerNotEmpty` with no keys,
-and is typed through the guarded handoff, so a draft typed partway stops it before the next chunk or Enter, and a swallowed Enter gets the handoff's one fenced recovery Enter; allow-all
+and is typed through the guarded handoff, so a draft typed partway stops it before the next chunk or Enter; Copilot's complete post-paste composer is pinned to Enter. A Copilot message too large to verify in the visible composer is refused as `tooLargeToVerify` before any key. A swallowed Enter gets the handoff's one fenced recovery Enter; allow-all
 legacy behavior is unchanged.
 
 Each evaluated gate also logs its name, decision and refusal reason with the target and request id,

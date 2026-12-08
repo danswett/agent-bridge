@@ -220,24 +220,29 @@ public sealed class TypedDeliveryContractTests
 
     // #6159/#6176 outcome change: an Ask-mode lite launch was refused before typing; now it receives the message. It must
     // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted. A draft
-    // typed after the first chunk (ForeignParagraph) stops the send before its next key, so no Enter submits it. A swallowed
-    // Enter (no lane to park in) gets the handoff's one fenced recovery Enter.
+    // typed after the first chunk (ForeignParagraph), or an edit that leaves the border/footer unchanged (SameRowEdit),
+    // stops the send before Enter. A swallowed Enter (no lane to park in) gets the handoff's one fenced recovery Enter.
     [Theory]
-    [InlineData(ComposerFault.None)]
-    [InlineData(ComposerFault.ForeignParagraph)]
-    [InlineData(ComposerFault.EnterSwallowed)]
-    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(ComposerFault fault)
+    [InlineData(AgentKind.Claude, ComposerFault.None, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.EnterSwallowed, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized)
     {
         using var fixture = new Fixture();
-        var (id, transcript) = Session(fixture, AgentKind.Claude);
+        var (id, transcript) = Session(fixture, agent);
         await using var source = fixture.Source();
         await source.RefreshAsync();
         await using var clock = new PollClock();
-        var console = new ComposerConsole(AgentKind.Claude, transcript, fault);
+        var console = new ComposerConsole(agent, transcript, fault, width: 300);
         var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
             PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
         var launches = new LiteLaunchLog(source.ProcessOf);
-        launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.Ask });
+        launches.Launched(id, new LaunchedWith { Agent = agent == AgentKind.Claude ? "claude" : "copilot", Permissions = LaunchProtocol.Ask });
         var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
             { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
             fixture.Time, _ => () => true, () => "acct") { EmptyComposerOnly = LiteComposition.StrictComposer(launches) };
@@ -253,16 +258,29 @@ public sealed class TypedDeliveryContractTests
 
         console.Draft("");
         var request = Guid.NewGuid().ToString("D");
-        var sent = await Send(Body, request);
-        if (fault == ComposerFault.ForeignParagraph)
+        var sent = await Send(oversized ? new string('x', LiteDeliver.MaxChars) : Body, request);
+        if (oversized)
+        {
+            Assert.Equal(new LiteDelivery(false, "tooLargeToVerify"), sent);
+            Assert.Empty(console.HostTyped);
+            Assert.Empty(console.Submits);
+            Assert.Empty(console.Recorded);
+            Assert.Empty(console.Box);
+            return;
+        }
+        Assert.NotEmpty(console.HostTyped);
+        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit)
         {
             Assert.DoesNotContain(console.Recorded, r => r.Contains(ComposerConsole.Foreign, StringComparison.Ordinal));
             Assert.Empty(console.Recorded);
-            Assert.EndsWith(ComposerConsole.Foreign, console.Box, StringComparison.Ordinal);
+            Assert.Empty(console.Submits);
+            Assert.NotEqual(console.HostTyped, console.Box);
+            if (fault == ComposerFault.ForeignParagraph) { Assert.EndsWith(ComposerConsole.Foreign, console.Box, StringComparison.Ordinal); }
             Assert.False(sent.Typed);
+            Assert.Equal(LiteKind.Unconfirmed, sent.Outcome);
             return;
         }
-        Assert.True(sent.Typed);
+        Assert.True(sent.Typed, $"{sent}; box={console.Box}; recorded={string.Join(" | ", console.Recorded)}");
         Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
         Assert.DoesNotContain("drafted over", console.HostTyped);
     }
