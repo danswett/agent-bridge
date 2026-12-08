@@ -14,6 +14,37 @@ internal static class HostwBundle
     static readonly byte[] Signature = Convert.FromHexString("8B1202B96A612038727B930214D7A03213F5B9E6EFAE3318EE3B2DCE24B36AAE");
     sealed record Entry(long Offset, long Size, long Compressed, byte Type, string Name);
 
+    internal static bool HasEmbeddedBundle(Stream image)
+    {
+        Span<byte> window = stackalloc byte[8192];
+        int retained = 0, read;
+        while ((read = image.Read(window[retained..])) != 0)
+        {
+            var bytes = window[..(retained + read)];
+            for (var start = 8; start <= bytes.Length - Signature.Length;)
+            {
+                var at = bytes[start..].IndexOf(Signature);
+                if (at < 0) break;
+                at += start;
+                if (BinaryPrimitives.ReadInt64LittleEndian(bytes[(at - 8)..]) != 0) return true;
+                start = at + 1;
+            }
+            retained = Math.Min(8 + Signature.Length - 1, bytes.Length);
+            bytes[^retained..].CopyTo(window);
+        }
+        return false;
+    }
+
+    internal static void RequireSelfContained(JsonElement config)
+    {
+        if (config.ValueKind != JsonValueKind.Object || !config.TryGetProperty("runtimeOptions", out var options) || options.ValueKind != JsonValueKind.Object
+            || options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
+            || !options.TryGetProperty("includedFrameworks", out var frameworks) || frameworks.ValueKind != JsonValueKind.Array
+            || !frameworks.EnumerateArray().Any(f => f.ValueKind == JsonValueKind.Object && f.TryGetProperty("name", out var name)
+                && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App"))
+        { throw new InvalidDataException("Runtime configuration is not self-contained."); }
+    }
+
     internal static void Verify(Stream image, PackageDigest expected, string runtimeTarget)
     {
         if (!expected.Matches(image)) { throw new PackageMismatchException("Hostw bundle differs from its verified package digest."); }
@@ -145,10 +176,7 @@ internal static class HostwBundle
         if (deps.GetProperty("runtimeTarget").GetProperty("name").GetString() != runtimeTarget) { throw Bad("Embedded runtime target differs from the package."); }
         // The SDK's embedded deps defines native closure; static apphost components have no separate entry.
         foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget)) { Require(name, type); }
-        var options = documents[4].GetProperty("runtimeOptions");
-        if (options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
-            || !options.GetProperty("includedFrameworks").EnumerateArray().Any(f => f.GetProperty("name").GetString() == "Microsoft.NETCore.App"))
-        { throw Bad("Hostw bundle is not self-contained."); }
+        RequireSelfContained(documents[4]);
     }
 
     static InvalidDataException Bad(string message) => new("Hostw bundle: " + message);

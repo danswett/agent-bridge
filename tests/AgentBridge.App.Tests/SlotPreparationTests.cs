@@ -1,49 +1,10 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
-using System.Security.Cryptography;
 using AgentBridge.App.Core;
 using Xunit;
 
-public sealed partial class SlotPublicationTests : IDisposable
+public sealed partial class SlotPreparationTests
 {
-    readonly string temp = Directory.CreateTempSubdirectory("ab-slots-").FullName;
-    const string Version = "0.2.0";
-    static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
-        "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
-        "AgentBridge.dll", "AgentBridge.deps.json", "AgentBridge.runtimeconfig.json",
-        "agent-bridge-host.dll", "agent-bridge-host.deps.json", "agent-bridge-host.runtimeconfig.json",
-        "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json",
-        "Assets/AgentBridge.ico", "Assets/AgentBridge.png", "Assets/Fonts/SlipgatesSans.ttc",
-        "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
-        "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll", "dependency.dll"];
-    string Root => Path.Combine(temp, "install");
-    string Package => Path.Combine(temp, "release.nupkg");
-    PackageDigest Digest => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Package))));
-    string Slot => Path.Combine(Root, "slots", $"{Version}-{Digest.Hex.ToLowerInvariant()}");
-
-    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version)
-    {
-        using var zip = ZipFile.Open(Package, ZipArchiveMode.Create);
-        foreach (var name in Required.Append("Assets/nested/resource.dat").Where(n => n != omit))
-        {
-            using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + name).Open());
-            writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
-                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
-                : "verified " + name);
-        }
-        using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
-        {
-            writer.Write($"<package><metadata><id>AgentBridgeApp</id><version>{manifestVersion}</version></metadata></package>");
-        }
-        if (extra is not null)
-        {
-            var entry = zip.CreateEntry(extra);
-            entry.ExternalAttributes = attributes;
-            using var writer = new StreamWriter(entry.Open());
-            writer.Write("untrusted");
-        }
-    }
-
     SlotPreparation.Prepared Prepare(string? version = null, PackageDigest? digest = null) =>
         SlotPreparation.Prepare(Root, version ?? Version, Package, digest ?? Digest, static v => v == " v0.2.0+build " ? Version : v);
 
@@ -74,7 +35,7 @@ public sealed partial class SlotPublicationTests : IDisposable
     [InlineData("/absolute")]
     [InlineData("lib/app/agentbridge.exe")]
     [InlineData("lib/app/link.__symlink")]
-    public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
+    public void Publication_rejects_unsafe_or_case_colliding_archive_paths(string entry)
     {
         MakePackage(extra: entry);
         Assert.Throws<InvalidDataException>(() => Prepare());
@@ -84,7 +45,7 @@ public sealed partial class SlotPublicationTests : IDisposable
     [Theory]
     [InlineData(0xA1FF0000)] // Unix symbolic link.
     [InlineData(0x00000400)] // Windows reparse point.
-    public void Archive_links_are_not_extracted(uint attributes)
+    public void Publication_does_not_extract_archive_links(uint attributes)
     {
         MakePackage(extra: "lib/app/link", attributes: unchecked((int)attributes));
         Assert.Throws<InvalidDataException>(() => Prepare());
@@ -92,14 +53,12 @@ public sealed partial class SlotPublicationTests : IDisposable
 
     [Theory]
     [MemberData(nameof(MissingFiles))]
-    public void Incomplete_payloads_never_become_slots(string missing)
+    public void Publication_never_creates_incomplete_slots(string missing)
     {
         MakePackage(omit: missing);
         Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Slot));
     }
-    public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
-
     [Fact]
     public void A_package_with_the_wrong_digest_never_becomes_a_slot()
     {
@@ -159,18 +118,17 @@ public sealed partial class SlotPublicationTests : IDisposable
     [Theory]
     [InlineData("release.nuspec")]
     [InlineData("lib/app/AgentBridge.deps.json")]
+    [InlineData("lib/app/agent-bridge-hostw.runtimeconfig.json")]
     public void Oversized_metadata_is_rejected_before_parsing(string name)
     {
         MakePackage();
-        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        string text;
+        using (var zip = ZipFile.OpenRead(Package))
         {
-            var entry = zip.GetEntry(name)!;
-            string text;
-            using (var reader = new StreamReader(entry.Open())) { text = reader.ReadToEnd(); }
-            entry.Delete();
-            using var writer = new StreamWriter(zip.CreateEntry(name).Open());
-            writer.Write(text.PadRight(4 * 1024 * 1024 + 1));
+            using var reader = new StreamReader(zip.GetEntry(name)!.Open());
+            text = reader.ReadToEnd();
         }
+        ReplaceEntry(name, System.Text.Encoding.UTF8.GetBytes(text.PadRight(4 * 1024 * 1024 + 1)), payload: false);
         Assert.Contains("metadata", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
         Assert.False(Directory.Exists(Root));
     }
@@ -214,5 +172,111 @@ public sealed partial class SlotPublicationTests : IDisposable
         else { Prepare(); Assert.True(Directory.Exists(Slot)); }
     }
 
-    public void Dispose() => Directory.Delete(temp, recursive: true);
+    void ReplaceEntry(string name, byte[] contents, bool payload = true)
+    {
+        if (payload) name = "lib/app/" + name;
+        using var zip = ZipFile.Open(Package, ZipArchiveMode.Update);
+        zip.GetEntry(name)!.Delete();
+        using var output = zip.CreateEntry(name).Open();
+        output.Write(contents);
+    }
+
+    [Theory]
+    [InlineData("AgentBridge", "malformed")]
+    [InlineData("agent-bridge-host", "malformed")]
+    [InlineData("agent-bridge-hostw", "malformed")]
+    [InlineData("AgentBridge", "framework")]
+    [InlineData("agent-bridge-host", "framework")]
+    [InlineData("agent-bridge-hostw", "framework")]
+    [InlineData("AgentBridge", "frameworks")]
+    [InlineData("AgentBridge", "missing")]
+    [InlineData("AgentBridge", "shape")]
+    [InlineData("AgentBridge", "duplicate")]
+    public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string damage)
+    {
+        MakePackage();
+        var config = damage switch
+        {
+            "malformed" => "not JSON", "missing" => """{"runtimeOptions":{}}""",
+            "shape" => """{"runtimeOptions":null}""",
+            "duplicate" => """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
+            _ => """{"runtimeOptions":{"POLICY":{},"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""".Replace("POLICY", damage)
+        };
+        ReplaceEntry(executable + ".runtimeconfig.json", System.Text.Encoding.UTF8.GetBytes(config));
+        var error = Record.Exception(() => Prepare());
+        Assert.True(error is InvalidDataException or System.Text.Json.JsonException, error?.ToString() ?? "Invalid runtime configuration was accepted.");
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Fact]
+    public void A_valid_archive_comment_can_end_with_footer_like_bytes()
+    {
+        MakePackage();
+        using (var file = File.Open(Package, FileMode.Open, FileAccess.ReadWrite))
+        {
+            file.Position = file.Length - 2;
+            file.Write([4, 0]);
+            file.Write("PK\u0005\u0006"u8);
+        }
+        Prepare();
+        Assert.True(Directory.Exists(Slot));
+    }
+
+    [Theory]
+    [InlineData(63, false)]
+    [InlineData(65, true)]
+    public void Actual_central_directory_bytes_are_bounded_even_when_the_footer_understates_them(int count, bool oversized)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+            for (var i = 0; i < count; i++) zip.CreateEntry($"padding/{i}").Comment = new string('x', 65535);
+        if (oversized)
+        {
+            using var file = File.Open(Package, FileMode.Open, FileAccess.Write);
+            file.Position = file.Length - 10;
+            file.Write([1, 0, 0, 0]);
+        }
+        if (oversized)
+        {
+            Assert.Contains("directory byte limit", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
+            Assert.False(Directory.Exists(Root));
+        }
+        else { Prepare(); Assert.True(Directory.Exists(Slot)); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Sidecars_cannot_override_the_helpers_embedded_layout(bool bundled, bool incomplete)
+    {
+        MakePackage();
+        var image = HostwBundleTests.Bundle(omit: incomplete ? "dependency.dll" : null);
+        if (!bundled) BinaryPrimitives.WriteInt64LittleEndian(image.AsSpan(0x210), 0);
+        ReplaceEntry("agent-bridge-hostw.exe", image);
+        if (bundled) { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.False(Directory.Exists(Root)); }
+        else { Prepare(); Assert.True(Directory.Exists(Slot)); }
+    }
+
+    [Fact]
+    public void Required_archive_names_are_published_at_their_canonical_paths()
+    {
+        MakePackage(omit: "agent-bridge-host.exe", extra: "lib/app/Agent-Bridge-Host.exe");
+        Prepare();
+        Assert.Contains("agent-bridge-host.exe", Directory.GetFiles(Slot).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void Reuse_requires_the_canonical_paths_to_resolve_without_repair()
+    {
+        MakePackage();
+        Prepare();
+        var canonical = Path.Combine(Slot, "agent-bridge-host.exe");
+        var alias = Path.Combine(Slot, "Agent-Bridge-Host.exe");
+        File.Move(canonical, canonical + ".moving");
+        File.Move(canonical + ".moving", alias);
+        if (File.Exists(canonical)) Prepare();
+        else Assert.Throws<InvalidDataException>(() => Prepare());
+        Assert.Contains("Agent-Bridge-Host.exe", Directory.GetFiles(Slot).Select(Path.GetFileName));
+    }
 }

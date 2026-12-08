@@ -144,6 +144,16 @@ public sealed class HostwBundleTests
     public void A_bundle_with_the_wrong_custody_digest_is_rejected() =>
         Assert.Throws<PackageMismatchException>(() => Verify(Bundle(), new(PackageDigest.Sha256, new string('0', 64))));
 
+    [Theory]
+    [InlineData(7633)]
+    [InlineData(7653)]
+    [InlineData(7670)]
+    public void Embedded_marker_detection_retains_offsets_and_signatures_across_read_boundaries(int padding)
+    {
+        using var image = new MemoryStream(new byte[padding].Concat(Bundle()).ToArray());
+        Assert.True(HostwBundle.HasEmbeddedBundle(image));
+    }
+
     [Fact]
     public void Native_members_follow_the_published_embedded_inventory_not_prebundle_sidecars() =>
         Verify(Bundle(omit: "coreclr.dll", deps: Deps.Replace("\"coreclr.dll\":{},", "")));

@@ -77,7 +77,7 @@ public static class SlotPreparation
         var tail = new byte[(int)Math.Min(archive.Length, 65557)];
         archive.Position = archive.Length - tail.Length;
         archive.ReadExactly(tail);
-        var end = tail.AsSpan().LastIndexOf("PK\u0005\u0006"u8);
+        var end = tail.AsSpan(0, Math.Max(0, tail.Length - 18)).LastIndexOf("PK\u0005\u0006"u8);
         if (end < 0 || tail.Length - end < 22) { throw new InvalidDataException("Missing slot archive directory."); }
         long directory = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(end + 16));
         long entries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(end + 10));
@@ -102,7 +102,7 @@ public static class SlotPreparation
         if (entries < 0 || entries > 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
         if (directory < 0 || directory > archive.Length - 4) { throw new InvalidDataException("Invalid slot archive directory offset."); }
         archive.Position = directory;
-        // Count fixed-size headers before ZipArchive materializes any entry names or extra fields.
+        // Bound actual headers and variable metadata before ZipArchive materializes them; footer totals are untrusted.
         for (var count = 0; archive.Position <= archive.Length - 46 && reader.ReadUInt32() == 0x02014b50; count++)
         {
             if (count >= 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
@@ -110,6 +110,7 @@ public static class SlotPreparation
             var skip = reader.ReadUInt16() + reader.ReadUInt16() + reader.ReadUInt16() + 12;
             if (archive.Position > archive.Length - skip) { throw new InvalidDataException("Truncated slot archive directory."); }
             archive.Position += skip;
+            if (archive.Position - directory > 4 * 1024 * 1024) { throw new InvalidDataException("Slot archive exceeds the directory byte limit."); }
         }
         archive.Position = 0;
     }
@@ -146,6 +147,11 @@ public static class SlotPreparation
         var hostwSidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
         var bundledHostw = !hostwSidecars.Any(files.ContainsKey);
         if (!bundledHostw) foreach (var name in hostwSidecars) Require(files, name);
+        if (!bundledHostw)
+        {
+            using var helper = new PayloadStream(files["agent-bridge-hostw.exe"]);
+            if (HostwBundle.HasEmbeddedBundle(helper)) { throw new InvalidDataException("Slot helper mixes embedded and sidecar layouts."); }
+        }
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1) { throw new InvalidDataException("Slot package requires its release manifest."); }
         using var manifest = Metadata(manifests[0]);
@@ -159,6 +165,9 @@ public static class SlotPreparation
         foreach (var executable in new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" })
         {
             if (executable == "agent-bridge-hostw" && bundledHostw) { continue; } // Its embedded closure is mandatory after extraction.
+            using var configStream = Metadata(files[executable + ".runtimeconfig.json"]);
+            using var config = JsonDocument.Parse(configStream, new() { AllowDuplicateProperties = false });
+            HostwBundle.RequireSelfContained(config.RootElement);
             using var stream = Metadata(files[executable + ".deps.json"]);
             using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
             var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
@@ -182,8 +191,10 @@ public static class SlotPreparation
 
     static void Require(Dictionary<string, ZipArchiveEntry> files, string name)
     {
-        if (!files.TryGetValue(name.Replace('/', Path.DirectorySeparatorChar), out var entry) || entry.Length == 0)
+        name = name.Replace('/', Path.DirectorySeparatorChar);
+        if (!files.Remove(name, out var entry) || entry.Length == 0)
         { throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}."); }
+        files.Add(name, entry); // Preserve the required disk spelling, not just the case-insensitive lookup.
     }
 
     static void Validate(string directory, Dictionary<string, ZipArchiveEntry> expected, string runtime, bool bundledHostw)
@@ -214,6 +225,8 @@ public static class SlotPreparation
             }
         }
         if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
+        foreach (var name in expected.Keys)
+            if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); }
     }
 
     sealed class PayloadStream(ZipArchiveEntry entry) : Stream

@@ -28,6 +28,7 @@ public sealed partial class SlotPreparationTests : IDisposable
             using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + name).Open());
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
                 ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
+                : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}]}}"""
                 : "verified " + name);
         }
         using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
