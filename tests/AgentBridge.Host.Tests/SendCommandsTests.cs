@@ -494,6 +494,9 @@ public sealed class SendCommandsTests
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--text-file", "-")]
     [InlineData("--session-id", "0123456789abcdef", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
     [InlineData("--session-id", "0123456789abcdef", "--session-id", "0123456789abcdef", "--text", "hello")]
+    [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "invalid")]
+    [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "urgent")]
+    [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "normal", "--urgent")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();
@@ -604,6 +607,27 @@ public sealed class SendCommandsTests
             }, busyRetryDelay: _ => Task.CompletedTask));
         Assert.Equal(2, sends);
         Assert.Equal(request, SingleReply(output).GetProperty("request").GetString());
+    }
+
+    [Theory]
+    [InlineData("normal", null)]
+    [InlineData("urgent", "release blocked")]
+    public async Task Explicit_priority_uses_the_shared_send_fields(string priority, string? reason)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var args = Normal.Concat(["--priority", priority]).ToArray();
+        if (reason is not null) { args = [.. args, "--reason", reason]; }
+        Assert.Equal(0, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == LiteAgentSend.Op)
+            {
+                var json = JsonSerializer.SerializeToElement(data);
+                Assert.Equal(priority, json.GetProperty("priority").GetString());
+                Assert.Equal(reason, json.GetProperty("reason").GetString());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
     }
 
     [Theory]

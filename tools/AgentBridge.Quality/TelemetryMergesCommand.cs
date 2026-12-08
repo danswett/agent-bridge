@@ -1,0 +1,162 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+static class TelemetryMergesCommand
+{
+    const string Usage = """
+          telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE]
+              Read-only hourly UTC merged-PR telemetry; no Actions reads or PowerShell.
+              Snapshots require repository, collection clock, window and completeness provenance.
+        """;
+    const int Limit = 1000;
+    const string Query = """
+        query($search:String!, $cursor:String) {
+          search(query:$search, type:ISSUE, first:100, after:$cursor) {
+            issueCount pageInfo { hasNextPage endCursor }
+            nodes { ... on PullRequest { id mergedAt repository { nameWithOwner } } }
+          }
+        }
+        """;
+
+    [QualityCommand("telemetry-merges", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub? github = null,
+        DateTimeOffset? observationClock = null)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+            if (args[i] is not ("--repo" or "--days" or "--now" or "--snapshot")
+                || i + 1 == args.Count || string.IsNullOrWhiteSpace(args[i + 1])
+                || args[i + 1].StartsWith("--", StringComparison.Ordinal)
+                || !options.TryAdd(args[i], args[++i]))
+                throw new ArgumentException("Expected unique telemetry-merges options with values.");
+        var repo = options.GetValueOrDefault("--repo") ?? throw new ArgumentException("--repo is required.");
+        if (!Regex.IsMatch(repo, @"\A[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}\z)[A-Za-z0-9_.-]+\z",
+            RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
+            throw new ArgumentException("--repo must be OWNER/REPO.");
+        if (!double.TryParse(options.GetValueOrDefault("--days") ?? "2", NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out var days) || !double.IsFinite(days) || days <= 0 || days > 366)
+            throw new ArgumentException("--days must be positive and no greater than 366.");
+        if (options.ContainsKey("--now") && !options.ContainsKey("--snapshot"))
+            throw new ArgumentException("--now requires --snapshot; live telemetry uses the collection clock.");
+        var now = options.TryGetValue("--now", out var clock)
+            ? CiSpeedCommand.Clock(JsonSerializer.SerializeToElement(new { clock }), "clock", true)!.Value.ToUniversalTime()
+            : observationClock ?? DateTimeOffset.UtcNow;
+        if (days > (now - DateTimeOffset.MinValue).TotalDays)
+            throw new ArgumentException("--days exceeds the clock range.");
+        try
+        {
+            using var snapshot = options.TryGetValue("--snapshot", out var file)
+                ? JsonDocument.Parse(CiSpeedCommand.ReadSnapshot(file, "merge telemetry"),
+                    new JsonDocumentOptions { AllowDuplicateProperties = false })
+                : Capture(github ?? GhCli.Instance, repo, days, now);
+            var root = snapshot.RootElement;
+            if (!string.Equals(CiSpeedCommand.Text(root, "repo", true), repo, StringComparison.OrdinalIgnoreCase))
+                throw new FormatException("Merge telemetry snapshot names another repository.");
+            var stamp = CiSpeedCommand.Clock(root, "generated_at_utc", true)!.Value.ToUniversalTime();
+            if (stamp > now || now - stamp > TimeSpan.FromMinutes(5))
+                throw new FormatException("Merge telemetry snapshot is stale or future-dated.");
+            var window = Field(root, "window_days", JsonValueKind.Number);
+            if (!window.TryGetDouble(out var sampledDays) || sampledDays != days
+                || days > (stamp - DateTimeOffset.MinValue).TotalDays)
+                throw new FormatException("Merge telemetry snapshot does not cover the requested window.");
+            var truncated = Boolean(root, "truncated");
+            var rows = Field(root, "pull_requests", JsonValueKind.Array);
+            if (rows.GetArrayLength() > Limit)
+                throw new FormatException("Merge telemetry snapshot exceeds its 1000-PR bound.");
+            truncated |= rows.GetArrayLength() == Limit;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var times = new List<DateTimeOffset>();
+            foreach (var row in rows.EnumerateArray())
+            {
+                if (!ids.Add(CiSpeedCommand.Text(row, "id", true)!))
+                    throw new FormatException("Merge telemetry snapshot contains duplicate PRs.");
+                times.Add(CiSpeedCommand.Clock(row, "mergedAt", true)!.Value.ToUniversalTime());
+            }
+            var since = stamp.AddDays(-days);
+            output.WriteLine(JsonSerializer.Serialize(new
+            {
+                generated_at_utc = stamp.ToString("o", CultureInfo.InvariantCulture),
+                window_days = days,
+                repo,
+                truncated,
+                merges_by_hour = times.Where(at => at >= since && at <= stamp)
+                    .GroupBy(at => at.ToString("yyyy-MM-dd'T'HH", CultureInfo.InvariantCulture))
+                    .OrderBy(group => group.Key, StringComparer.Ordinal)
+                    .Select(group => new { hour_utc = group.Key, merges = group.Count() })
+            }));
+            return 0;
+        }
+        catch (JsonException e) { throw new FormatException("Invalid merge telemetry snapshot JSON.", e); }
+    }
+
+    static JsonDocument Capture(IGitHub github, string repo, double days, DateTimeOffset now)
+    {
+        var rows = new List<JsonElement>();
+        var variables = new Dictionary<string, object>
+        {
+            ["search"] = $"repo:{repo} is:pr is:merged merged:>={now.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}"
+        };
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        var truncated = false;
+        int? total = null;
+        for (var index = 0; ; index++)
+        {
+            using var response = github.GraphQL(Query, variables);
+            var search = Field(Field(response.RootElement, "data", JsonValueKind.Object), "search", JsonValueKind.Object);
+            var count = Field(search, "issueCount", JsonValueKind.Number);
+            if (!count.TryGetInt32(out var found) || found < 0)
+                throw new FormatException("Merge telemetry search count is invalid.");
+            truncated |= total is not null && total != found;
+            total = found;
+            var nodes = Field(search, "nodes", JsonValueKind.Array);
+            if (nodes.GetArrayLength() > 100)
+                throw new FormatException("Merge telemetry search page exceeds its bound.");
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (!string.Equals(CiSpeedCommand.Text(Field(node, "repository", JsonValueKind.Object), "nameWithOwner", true),
+                    repo, StringComparison.OrdinalIgnoreCase))
+                    throw new FormatException("Merge telemetry search returned another repository.");
+                rows.Add(node.Clone());
+            }
+            var page = Field(search, "pageInfo", JsonValueKind.Object);
+            var more = Boolean(page, "hasNextPage");
+            if (!more || rows.Count >= Limit || index == 9)
+            {
+                truncated |= more || rows.Count != found || rows.Count == Limit;
+                break;
+            }
+            var cursor = CiSpeedCommand.Text(page, "endCursor", true)!;
+            if (nodes.GetArrayLength() == 0 || !cursors.Add(cursor))
+                throw new FormatException("Merge telemetry search pagination made no progress.");
+            variables["cursor"] = cursor;
+        }
+        return JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            repo,
+            generated_at_utc = now,
+            window_days = days,
+            truncated,
+            pull_requests = rows
+        }));
+    }
+
+    static JsonElement Field(JsonElement item, string name, JsonValueKind kind)
+    {
+        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value) || value.ValueKind != kind)
+            throw new FormatException($"Merge telemetry requires {name} with kind {kind}.");
+        return value;
+    }
+
+    static bool Boolean(JsonElement item, string name)
+    {
+        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value)
+            || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new FormatException($"Merge telemetry requires a boolean {name}.");
+        return value.GetBoolean();
+    }
+}
