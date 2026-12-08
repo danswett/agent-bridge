@@ -69,7 +69,7 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "reply_to_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "reply_to_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session"], Names(readOnly[0]));

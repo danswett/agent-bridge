@@ -71,7 +71,7 @@ jobs:
           tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
           allow-no-subscriptions: true
       - name: Sign the executables, not an installer
-        uses: azure/artifact-signing-action@8cfbbcaea3db985b4931db178c5adb6acbaf3dbf
+        uses: azure/artifact-signing-action@060bd64444f20b44a416ec642dfcc1e6a862fae3
         with:
           endpoint: ${{ vars.APP_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.APP_SIGNING_ACCOUNT }}
