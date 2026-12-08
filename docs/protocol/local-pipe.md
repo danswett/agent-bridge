@@ -560,6 +560,24 @@ relay is detached. A live, correctly bound script sending to a pinned peer then 
 
 `request` is the sender's request id.
 
+The CLI `send` and MCP `send_to_agent_session` share a typed send operation and
+outcome/exit mapper. CLI `--priority normal|urgent` (legacy `--urgent` remains),
+`--reason`, `--expects-reply` and `--session-id` correspond to MCP `priority`,
+`reason`, `expects_reply` and `session_id`. MCP's optional `machine` is an exact
+device-id pin. UUID/short-id and reply-requested sends resolve and freshly
+recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
+Both preserve `correlation`, `nothingSent`, `attention` and the request id.
+MCP adds `exit_code`: delivered 0; refused/off/undeliverable 1;
+unconfirmed/discarded 2; pending/queued 6; busyExhausted 8.
+Legacy-selector argument errors also use 2 (the CLI usage-error convention);
+that pre-dispatch refusal does not imply a possible delivery.
+Unknown/malformed replies, missing reply markers and unvouched reply-requested
+refusals fail closed; an exception after dispatch is unconfirmed, not proof
+that nothing was sent, even when it carries an advisory refusal code.
+CLI busy retries require structured `nothingSent: true` and remain bounded
+with fresh-target fences. MCP remains single-attempt and returns vouched busy
+immediately, never leaving a background retry after a caller timeout.
+
 After caller and input validation, the host must append one audit **attempt** before calling
 the sender. An absent audit log, a false append or a thrown append raises the fixed error
 `refused: auditUnwritable: the agent audit log could not be written; nothing was sent`.

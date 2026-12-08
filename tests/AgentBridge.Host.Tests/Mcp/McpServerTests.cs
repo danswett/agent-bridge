@@ -15,6 +15,7 @@ public sealed class McpServerTests
     sealed class Conn(string? principal, params string[] caps) : IMcpConnection
     {
         public readonly List<string> Ops = [];
+        public readonly List<JsonNode?> Data = [];
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
@@ -23,6 +24,7 @@ public sealed class McpServerTests
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Ops.Add(op);
+            Data.Add(JsonSerializer.SerializeToNode(data));
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -102,7 +104,10 @@ public sealed class McpServerTests
     [InlineData("launch_agent_session", """{"request":"k1\n"}""")]
     [InlineData("launch_agent_session", """{"role":"\ufeff"}""")]
     [InlineData("list_agent_sessions", "null")]
-    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"machine":null,"session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","expects_reply":"true"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"normal","reason":"unused"}""")]
     [InlineData("send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":""}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
@@ -146,6 +151,72 @@ public sealed class McpServerTests
         Assert.DoesNotContain("send_to_agent_session", Names(replies[0]));
         Assert.True((bool?)replies[1]["result"]!["isError"]);
         Assert.Empty(conn.Ops);
+    }
+
+    [Theory]
+    [InlineData("delivered", null, false, "delivered", 0, true)]
+    [InlineData("delivered", null, false, "unconfirmed", 2, false)]
+    [InlineData("refused", "credential", true, "refused", 1, true)]
+    [InlineData("refused", "deliveryFailed", false, "unconfirmed", 2, true)]
+    [InlineData("queued", null, false, "queued", 6, true)]
+    [InlineData("discarded", "private-detail", false, "discarded", 2, true)]
+    public async Task Send_fields_and_outcome_evidence_match_the_CLI(string outcome, string? code, bool nothingSent, string expected, int exit, bool marked)
+    {
+        const string full = "01234567-89ab-cdef-0123-456789abcdef";
+        const string machine = "0123456789abcdef0123456789abcdef";
+        const string node = "agent_bridge_0123456789abcdef";
+        var request = Guid.NewGuid().ToString("D");
+        var correlation = nothingSent || !marked ? (Guid?)null : Guid.NewGuid();
+        var conn = new Conn("agent:m/s")
+        {
+            Answer = op => op == "fleet.find"
+                ? JsonSerializer.SerializeToNode(new { result = "found", fleetScope = "fixture-account", session = new { node, sessionId = full, machine, state = "idle", online = true, trust = "own-account" } })
+                : JsonSerializer.SerializeToNode(new { outcome, code, request, correlation, nothingSent = nothingSent ? (bool?)true : null }),
+        };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session",
+            $$"""{"machine":"{{machine}}","session_id":"{{full}}","text":"hello","priority":"urgent","reason":"release blocked","expects_reply":true}"""));
+        Assert.Contains("agent.send", conn.Ops);
+        var sent = conn.Data[conn.Ops.IndexOf("agent.send")]!;
+        Assert.Equal(node, (string?)sent["session"]);
+        Assert.Equal(full, (string?)sent["sessionId"]);
+        Assert.Equal("urgent", (string?)sent["priority"]);
+        Assert.Equal("release blocked", (string?)sent["reason"]);
+        Assert.True((bool?)sent["expectsReply"]);
+        var reply = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(expected, (string?)reply["outcome"]);
+        Assert.Equal(exit, (int?)reply["exit_code"]);
+        Assert.Equal(marked ? request : "", (string?)reply["request"]);
+        Assert.Equal(correlation?.ToString("D"), (string?)reply["correlation"]);
+        Assert.Equal(nothingSent ? true : (bool?)null, (bool?)reply["nothingSent"]);
+        Assert.Equal(!marked ? "unconfirmed" : outcome == "discarded" ? null : code, (string?)reply["code"]);
+        Assert.Equal(1, conn.Ops.Count(op => op == "agent.send"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Unpinned_short_ID_sends_apply_the_same_lookup_retry_and_fresh_refusal_fence(bool failFresh)
+    {
+        const string id = "0123456789abcdef";
+        var lookups = 0;
+        var conn = new Conn("agent:m/s")
+        {
+            Answer = op =>
+            {
+                if (op != "fleet.find") { return new JsonObject { ["outcome"] = "delivered", ["request"] = Guid.NewGuid().ToString("D") }; }
+                if (++lookups == (failFresh ? 2 : 1))
+                { throw new McpToolException($"refused: fleet.find sessionId \"{id}\" is unknown, stale or offline", McpFailure.Refused); }
+                return JsonSerializer.SerializeToNode(new { result = "found", fleetScope = "fixture-account",
+                    session = new { node = "agent_bridge_" + id, machine = "0123456789abcdef0123456789abcdef", state = "idle", online = true, trust = "own-account" } });
+            },
+        };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{"session_id":"{{id}}","text":"hello"}"""));
+        var reply = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(failFresh ? "refused" : "delivered", (string?)reply["outcome"]);
+        Assert.Equal(failFresh ? "targetChanged" : null, (string?)reply["code"]);
+        Assert.Equal(failFresh ? 1 : 0, (int?)reply["exit_code"]);
+        Assert.Equal(failFresh ? 2 : 3, lookups);
+        Assert.Equal(failFresh ? 0 : 1, conn.Ops.Count(op => op == "agent.send"));
     }
 
     [Fact]
