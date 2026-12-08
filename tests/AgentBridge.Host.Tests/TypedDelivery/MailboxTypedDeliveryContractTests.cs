@@ -1,9 +1,7 @@
 using AgentBridge.Host;
 using Xunit;
 
-// outcome_guard (#4791) for #6191: typed delivery to a session whose mail rang a doorbell waits at each lane safe point
-// (DeliveryLaneScheduler's Settle) until that ring settles or retires on positive evidence. Unknown evidence holds it with no
-// key and no 120 s timeout; a replacement process retires the ring at once, keyless, and the typed words go.
+// outcome_guard (#4791) for #6191: typing behind a doorbell holds on unknown evidence (no key, no 120 s timeout); a replacement retires the ring keyless.
 public sealed partial class MailboxActivationTests
 {
     [Theory, InlineData("no-message"), InlineData("replaced")]

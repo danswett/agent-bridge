@@ -115,8 +115,7 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.All(States(), s => Assert.Equal("read", s));
     }
 
-    // #5865: only a successful fresh read proves the caller's reader; a refusal, replay or commit does not, nor does a read
-    // before the lane opens the host's reader.
+    // #5865: only a successful fresh read proves the caller's reader; a refusal, replay, commit or read before the lane opens does not.
     [Fact]
     public async Task Only_a_successful_read_names_its_session_as_a_proven_reader()
     {

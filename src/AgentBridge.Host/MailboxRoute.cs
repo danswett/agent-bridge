@@ -46,8 +46,7 @@ internal sealed class ProvenReaderGate
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
 }
 
-// #5865: the host's door. A successful inbox read (MailboxReader binds it to the caller's ancestry) advertises the session's
-// current incarnation; it closes when that incarnation is gone. MCP registration (#5935) is a later door.
+// #5865: a successful inbox read (bound to the caller's ancestry) advertises the session's incarnation until it is gone.
 internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 {
     readonly ISessionSource source;
@@ -58,22 +57,16 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
     internal InboxReaderAdverts(ISessionSource source)
     {
         this.source = source;
-        source.Changed += (_, _) =>
-        {
-            foreach (var (session, target) in read)
-            { if (Incarnation(session) != target && read.TryRemove(new(session, target))) { Closed?.Invoke(target); } }
-        };
+        source.Changed += (_, _) => { foreach (var (session, target) in read) { if (Incarnation(session) != target && read.TryRemove(new(session, target))) { Closed?.Invoke(target); } } };
     }
 
-    internal DoorbellTarget? Incarnation(string session) =>
-        source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
+    internal DoorbellTarget? Incarnation(string session) => source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
 
     // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
     internal void Read(DoorbellTarget bound)
     {
         if (Incarnation(bound.Session) is not { } target || target != bound) { return; }
-        var session = bound.Session;
-        if (read.TryGetValue(session, out var old) && old != target) { Closed?.Invoke(old); }
+        var session = bound.Session; if (read.TryGetValue(session, out var old) && old != target) { Closed?.Invoke(old); }
         read[session] = target;
         Advertised?.Invoke(new(target, ProvenReaderGate.Capability, ["read"]));
     }

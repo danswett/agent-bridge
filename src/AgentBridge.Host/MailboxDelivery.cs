@@ -38,8 +38,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
 
-    // #5865: the transcript's latest user message and its turn position (null is unknown), and the clock for the clear window.
-    // #6191: only that incarnation's transcript, read whole: a stale or partial read is unknown.
+    // #5865: the transcript's latest user message and turn position (null unknown), #6191 that incarnation's only; and the clear-window clock.
     internal Func<DoorbellTarget, (string? Text, long Position)?>? Seen { get; init; }
     internal TimeProvider Time { get; init; } = TimeProvider.System;
     // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
@@ -47,9 +46,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
 
-    // At a safe point, outside the scheduler lock: a pending ring settles on its own text in a later turn of its own incarnation,
-    // or retires on the ringer's positive evidence (target ended or replaced, or idle, empty and unconsumed for its window). Unknown
-    // evidence keeps it parked; `enter` fences a recovery Enter, which also needs the ring's incarnation still bound.
+    // Outside the scheduler lock: a pending ring settles on its text in a later turn of its incarnation or retires on positive evidence;
+    // unknown keeps it parked. `enter` fences a recovery Enter, which also needs the ring's incarnation still bound.
     internal string Settle(string session, bool ended, bool? idle, bool? empty, Func<bool>? enter = null)
     {
         foreach (var gone in clearSince.Keys.Except(journal.RingingSessions())) { clearSince.TryRemove(gone, out _); }
@@ -60,12 +58,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         if (current is null && !ended) { clearSince.TryRemove(session, out _); return "doorbell-parked"; } // #6191: unknown breaks the window
-        var target = rung;
-        var seen = Seen?.Invoke(target);
+        var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
-        // #6191: a prompt consumed after the ring ends its input episode (the box may hold a person's recall of the pointer), so
-        // recovery ownership is given up for good, on this read and on the one right before the key.
+        // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
         Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
         var now = Time.GetUtcNow();
@@ -122,8 +118,5 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // (#5968). Returns the ringer's closed reason: "rung", "doorbell-parked" (keys unconfirmed), "composer-busy", ...
     // #6191: each key also needs the target still the session's live bound incarnation, not only the records' owed one.
     internal string Ring(DoorbellTarget target, Func<bool> paste, Func<bool> enter)
-    {
-        bool Live() => Current is null || Current(target.Session) == target;
-        return ringer.Ring(target, position(target.Session), still: () => paste() && Live(), served: () => served(target.Session), enter: () => enter() && Live());
-    }
+    { bool Live() => Current is null || Current(target.Session) == target; return ringer.Ring(target, position(target.Session), still: () => paste() && Live(), served: () => served(target.Session), enter: () => enter() && Live()); }
 }

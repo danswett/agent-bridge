@@ -73,12 +73,8 @@ public static class LiteComposition
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: recovery)
-            {
-                ReceivingAccount = account,
-                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log,
-                    KeyFence(copilotHome, guard, processes), readOnly),
-            };
+                recovery: recovery) { ReceivingAccount = account, OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes), readOnly) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -86,10 +82,8 @@ public static class LiteComposition
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
 
-    // #5865: the mailbox the lane opens with its journal. A proven reader is an incarnation whose inbox.read succeeded
-    // (InboxReaderAdverts); the reader is published once the journal opens, so inbox reads before then are unavailable.
-    // A read-only host (settings or G5) routes nothing to the mailbox, serves no inbox reads and types no doorbell; a mailbox
-    // that fails to open leaves the lane on the typed route. A ring's position is the transcript's turn count when it rang.
+    // #5865: the lane's mailbox; a proven reader's inbox.read succeeded (InboxReaderAdverts), and reads before the journal opens are unavailable.
+    // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
         InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
@@ -106,10 +100,8 @@ public static class LiteComposition
                 store, ringer, journal, s => source.Get(s) is { } now ? Consumed(now) : 0,
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
-                // #6191: from one capture, only when its transcript is read and its process is the ring's incarnation. A cold read
-                // skimmed past its window still parses the latest turns, so it is not required whole: that would park long sessions for good.
-                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is
-                    { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
+                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
+                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s)) : null,
                 Time = time, Current = adverts.Incarnation,
             };
@@ -128,38 +120,46 @@ public static class LiteComposition
     // #6191: turns the session has taken, counting a working one (TurnCount leaves it out until it ends) that is not a notice.
     static long Consumed(Session s) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && s.Activity is { Notice: null } ? 1 : 0);
 
-    // #6191: the reply path's final effect fence (ReplyService.FinalEffect) for each doorbell key: the target guard passes the bound
-    // process, the OS still runs that incarnation (id and start), and a read of its transcript is readable with nothing asking. A
-    // ring's later keys (Enter, recovery) also need no prompt of the person's since its paste: a pointer recalled and sent by
-    // hand looks the same in the box. Without a home, a guard or a process list nothing is keyed.
+    // #6191: ReplyService.FinalEffect per doorbell key: guard passes, the OS runs that incarnation, its transcript (the file read all along) is readable
+    // with nothing asking. Later keys also need no person's prompt since the paste and, as ReplyService.Unchanged, the paste's file still ending exactly
+    // at its complete boundary. One refusal spends the paste for good and reads the file afresh. Without a home, guard or process list nothing is keyed.
     internal static Func<string, SessionProcess, bool, bool> KeyFence(string? copilotHome, ITargetGuard? guard, IProcessInspector? processes)
     {
         var keyed = new ConcurrentDictionary<string, Keyed>(StringComparer.Ordinal);
         return (session, p, paste) =>
         {
-            if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)
-                || guard.Refuse(p.Id) is not null || !processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at)) { return false; }
+            if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)) { return false; }
+            var ok = guard.Refuse(p.Id) is null && processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at);
             var path = Path.Combine(copilotHome, "session-state", session, "events.jsonl");
-            var k = keyed.AddOrUpdate(session, _ => new(p, new(path)), (_, old) => old.Process == p ? old : new(p, new(path)));
-            try
+            var k = keyed.AddOrUpdate(session, _ => new(p, path), (_, old) => old.Process == p ? old : new(p, path));
+            lock (k)
             {
-                lock (k)
+                try
                 {
-                    if (k.Input.Read() is not { Readable: true, Asking: false, Resumed: false } state) { return false; }
-                    if (paste) { k.Pasted = state.ScannedTo; return true; }
-                    return k.Pasted is { } from && CopilotPrompts.Since(path, from) is { Readable: true, Prompts.Count: 0 };
+                    if (ok && Ends(path, k.Seen, null) && k.Input.Read() is { Readable: true, Asking: false, Resumed: false } state
+                        && JsonlMark.Of(path, state.ScannedTo) is var mark && Ends(path, k.Seen, null))
+                    {
+                        k.Seen = mark;
+                        if (paste && Ends(path, mark, state.ScannedTo)) { (k.Pasted, k.Mark) = (state.ScannedTo, mark); return true; }
+                        if (!paste && k is { Pasted: { } from, Mark: { } held } && state.ScannedTo == from && CopilotPrompts.Since(path, from) is { Readable: true, Prompts.Count: 0 } since
+                            && since.ScannedTo == from && Ends(path, held, from)) { return true; }
+                    }
                 }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                (k.Pasted, k.Mark, k.Input, k.Seen) = (null, null, new(path), JsonlMark.Of(path, 0));
+                return false;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
         };
     }
 
-    // #6191: an incarnation's transcript, read on from where the last key left it as the reply path's, and where it stood at the paste.
-    sealed class Keyed(SessionProcess process, CopilotInput input)
+    static bool Ends(string path, JsonlMark mark, long? at) { using var stream = Jsonl.Open(path); return stream is not null && mark.Holds(stream) && stream.Length == (at ?? stream.Length); }
+
+    // #6191: an incarnation's transcript, read on from where the last key left it as the reply path's, and the file and boundary of its paste.
+    sealed class Keyed(SessionProcess process, string path)
     {
         public readonly SessionProcess Process = process;
-        public readonly CopilotInput Input = input;
-        public long? Pasted;
+        public CopilotInput Input = new(path); public JsonlMark Seen = JsonlMark.Of(path, 0);
+        public long? Pasted; public JsonlMark? Mark;
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(

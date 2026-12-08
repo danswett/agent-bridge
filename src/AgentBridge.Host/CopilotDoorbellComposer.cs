@@ -7,25 +7,20 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-// #5865: the production doorbell keys for Copilot CLI sessions. The paste is held to an empty composer the reply path
-// would type into (SubmitGuard.Ready: idle, or only background work) with the same footer evidence; Enter only follows
-// a fresh read that holds exactly the doorbell text.
+// #5865: Copilot doorbell keys: paste only into an empty composer the reply path would type into; Enter only on a fresh exact read.
 internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
     Func<string, SessionProcess, bool, bool>? effect = null) : IDoorbellComposer
 {
     static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };
     static readonly InjectionResult Lost = Unheld with { Detail = "composer-lost" }; // a complete read of the box without its text
     static readonly TimeSpan Redraw = TimeSpan.FromSeconds(2);
-    // #6191: text this composer wrote whole into an incarnation's box (its process id and start) with no Enter written, owned on
-    // write evidence as the reply handoff owns its words; recovery submits nothing else.
+    // #6191: text written whole into an incarnation's box with no Enter, owned on write evidence; recovery submits nothing else.
     readonly ConcurrentDictionary<string, (SessionProcess Process, string Text)> owned = new(StringComparer.Ordinal);
 
-    // #6191: the session's bound process, with a known start, that its console is; every key holds it up to the key.
-    (Session, SessionProcess)? Bound(string session) =>
-        target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
+    // #6191: the session's bound process with a known start; every key holds it up to the key.
+    (Session, SessionProcess)? Bound(string session) => target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
 
-    // #6191: every key also holds the bound process and `effect`, the reply path's final effect fence (target guard, running
-    // incarnation, fresh transcript); `paste` marks the key that starts a ring, the ones after it are held to what it saw.
+    // #6191: each key also holds `effect`, the reply path's final effect fence; `paste` marks the key that starts a ring.
     Func<bool> Held(string session, SessionProcess p, Func<bool> fence, bool paste = false) => () => fence() && process(session) == p && (effect?.Invoke(session, p, paste) ?? true);
 
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
@@ -54,31 +49,25 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 
-    // Unheld: no fresh read proved the composer holds exactly `text`, so no Enter was sent; null is a throw (unknown). #6191: a paste
-    // draws over several frames, so while the box shows a start of the text it is read again, up to Redraw, as the reply handoff
-    // does. Recovery reads once and needs the text exactly on one drawn row; a box still drawing a start of it keeps its
-    // ownership for a later look, as the handoff's "incomplete"; an unreadable or any other box spends it.
+    // Unheld: no Enter sent; null is unknown. #6191: a box drawing a start of the text is read again up to Redraw; recovery reads once,
+    // needs it exactly on one row, keeps ownership while a start is drawn ("incomplete") and spends it on any other box.
     InjectionResult? Submit(Session session, int id, string text, Func<bool> enter, bool recovery)
     {
-        var started = Stopwatch.GetTimestamp();
-        CopilotInputBoxState? state;
+        var started = Stopwatch.GetTimestamp(); CopilotInputBoxState? state;
         while ((state = Read(id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
             && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
         if (state is not { Main: true, Complete: true, Shell: false }) { return recovery ? Lost : Unheld; }
         var inexact = recovery && !Exact(state, text);
         if (inexact || !SubmitGuard.Ready(session, state) || Left(state.Content, text) != 0)
         { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= (inexact ? 1 : 0) && left < text.Length ? Unheld : Lost; }
-        var footer = state.Rows[^1].Row + 1;
-        return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
+        var footer = state.Rows[^1].Row + 1; return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
             [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), enter);
     }
 
-    // How much of `words` a box drawing them wrapped over rows (joined by '\n') has yet to show: 0 holds them all, -1 shows
-    // anything else, a blank row among them too (ReplyService.Left).
+    // How much of `words` wrapped rows have yet to show: 0 all, -1 anything else or a blank row (ReplyService.Left).
     static int Left(string content, string words)
     {
-        var rows = content.Split('\n');
-        var rest = words.AsSpan();
+        var rows = content.Split('\n'); var rest = words.AsSpan();
         foreach (var row in rows)
         {
             if (row.Length == 0 && rows.Length > 1 || !rest.StartsWith(row, StringComparison.Ordinal)) { return -1; }
@@ -88,8 +77,7 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     }
 
     // Recovery's ownership, as the reply handoff's (owner decision 2026-12-06): exactly the text, on one drawn row.
-    static bool Exact(CopilotInputBoxState box, string text) =>
-        box.Lines == 1 && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + text || row == "\u276F " + text);
+    static bool Exact(CopilotInputBoxState box, string text) => box.Lines == 1 && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + text || row == "\u276F " + text);
 
     static IEnumerable<ScreenRowCheck> Mode(int footer, CopilotInputBoxState state, bool held = false) =>
     [
