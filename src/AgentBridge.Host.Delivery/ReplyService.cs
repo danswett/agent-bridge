@@ -316,7 +316,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -813,7 +813,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -910,6 +910,8 @@ public sealed partial class ReplyService : ISessionReplier
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
                 if (pinned.Checks!.Any(c => !c.Passes(rows)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
+                // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
+                limitHandoff?.Invoke(box.Fit(agent, rows));
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
                 box = pinned;

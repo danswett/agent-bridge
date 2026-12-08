@@ -661,11 +661,11 @@ No scheduler wiring, issuing UI, registered adapter, second scheduler or activat
 Canonical Fleet flags remain [#651](https://github.com/danswett/slipgates-fleet/issues/651), owned by Fleet Quality.
 - **Hygiene (#6158, shipped):** `send --topic <word>` (pipe and wire field `topic`, 1-64 of `A-Za-z0-9._:-`) replaces an
   unsent queued item from the same sender, principal and topic, in its queue place; the old one is journaled `dropped`
-  `superseded`. Queued agent items expire on the next dispatch pass, even at a busy target: fyi after 30 min, normal after 4 h
+  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer drops every older unsent one. Queued agent items expire on the next dispatch pass, even at a busy target: fyi after 30 min, normal after 4 h
   (`dropped` `ttl`); urgent, owner and system words never expire or merge. Each is told as a drop notice. The next typed
   principal handoff after any drop carries one host-written summary in its provenance line (`q=1 Quality 0 expired 126,
-  SRE 1 expired 64`: items still waiting, then per sender label waiting/expired/replaced; at most 96 characters), only if
-  read composer geometry proves the widest frame with it still fits; otherwise, or if no key went, the counts wait for a later handoff. Known limits:
+  SRE 1 expired 64`: items still waiting, then per sender label waiting/expired/replaced, with `-<4 hex>` added when two senders share a label; at most 96 characters), only if
+  read composer geometry (Copilot, Claude or Codex box) proves the widest frame with it still fits; a Claude or Codex fit only trims the batch and gates the summary, never refuses the head; otherwise, or if no key went, the counts wait for a later handoff. Known limits:
   topics are unsigned (like priority) and only reach the same sender's own items; a restored item keeps no topic; an
   envelope-framed (non-principal) handoff shows no summary.
 ## Guarantees, each with its hosted-CI test (fakes for console, clock and transcript)

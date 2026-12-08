@@ -125,4 +125,49 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal($"q=0 {Part('C')}, {Part('D')}", f.LastSummary);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_member_trimmed_from_the_batch_is_still_replaced_by_a_newer_offer_on_its_topic(bool third)
+    {
+        using var f = new Fake(dispatch: true, batch: true) { ComposerFit = t => !t.Contains("ci v1", StringComparison.Ordinal) };
+        Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        f.Scheduler.Offer(ids[0], "target", Quality, "head", () => true, verifiedPrincipal: Peer);
+        void Ci(int v) => f.Scheduler.Offer(ids[v], "target", Quality, $"ci v{v}", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        Ci(1);
+        f.BeforeLimit = () => { f.BeforeLimit = null; Ci(2); };
+        if (third) { f.Sending = () => { f.Sending = () => Task.CompletedTask; Ci(3); return Task.CompletedTask; }; }
+        Assert.Equal((LaneResult.HandedOff, "head"), (await f.Next(), f.LastFrame));
+        var old = f.Scheduler.Query(ids[1], "target", Quality);
+        Assert.Equal((DeliveryOfferState.Dropped, "superseded"), (old.State, old.Reason));
+        Assert.Equal(ids[1..(third ? 3 : 2)].Select(id => (id.ToString("D"), DeliveryNoticeCause.Superseded)), f.Causes);
+        f.ComposerFit = null;
+        Assert.Equal((LaneResult.HandedOff, third ? "ci v3" : "ci v2"), (await f.Next(), f.LastFrame));
+    }
+
+    [Fact]
+    public async Task Senders_sharing_a_label_keep_their_own_counts()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        DeliverySender[] senders = [new("m/x", "build"), new("m/y", "build")];
+        foreach (var sender in senders)
+        {
+            f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "v1", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+            f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "v2", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        }
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        var parts = System.Text.RegularExpressions.Regex.Match(f.LastSummary ?? "", @"^q=0 build-([0-9a-f]{4}) 0 replaced 1, build-([0-9a-f]{4}) 0 replaced 1$");
+        Assert.True(parts.Success && parts.Groups[1].Value != parts.Groups[2].Value, f.LastSummary);
+    }
+
+    [Fact]
+    public async Task A_claude_lane_never_refuses_its_head_as_too_large_from_the_advisory_fit()
+    {
+        using var f = new Fake(dispatch: true) { Adapter = AgentKind.Claude, ComposerFit = _ => false };
+        var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", Quality, "head", () => true, verifiedPrincipal: Peer);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(id, "target", Quality).State);
+    }
 }

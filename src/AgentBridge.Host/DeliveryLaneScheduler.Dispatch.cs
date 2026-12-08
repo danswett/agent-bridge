@@ -338,7 +338,7 @@ internal sealed partial class DeliveryLaneScheduler
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
         var tooLarge = false;
         string? summary = null;
-        KeyValuePair<(string Session, string Label), (int Ttl, int Replaced)>[]? counted = null;
+        KeyValuePair<(string Session, string From), (int Ttl, int Replaced)>[]? counted = null;
         Func<string, bool>? geometry = null;
         bool Current()
         {
@@ -393,9 +393,11 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
+                    // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
+                    inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
                     var fit = fits?.Invoke(Typed(authority.Principal, item, [item])) ?? false;
                     // Unreadable geometry is not proof the text is too large: keep waiting.
-                    tooLarge = !fit && fits is not null;
+                    tooLarge = !fit && fits is not null && agent == AgentKind.Copilot;
                     return fit; } } }, cancellation);
             if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
@@ -441,11 +443,16 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally
         {
+            List<LaneNotice> merged = [];
             lock (sync)
             {
                 dispatching.Remove(session); inFlight.ExceptWith(admitted);
                 if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+                // Members still queued (trimmed, or no handoff) yield to a newer offer; a failed drop write never masks the result.
+                try { if (!uncertain) foreach (var (_, id) in admitted) { Reconcile(session, id, merged); } }
+                catch (Exception x) when (uncertain || x is MailboxDamagedException) { }
             }
+            foreach (var n in merged) { notice(n); }
         }
 
         // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
