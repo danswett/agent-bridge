@@ -30,7 +30,7 @@ internal sealed partial class DeliveryLaneScheduler
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
-        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, int? composerBudget = null)
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -80,16 +80,16 @@ internal sealed partial class DeliveryLaneScheduler
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
             { return Refuse("invalid durable binding", "invalidDurableBinding"); }
-            // composerBudget is the caller's fresh read of the composer for this offer, sized as the handoff sizes it; zero is unreadable and never refuses.
+            // composerFit is the caller's fresh read of the composer for this offer, sized as the handoff sizes it; null is unreadable and never refuses.
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
             // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
             // The one route decision: sizing and filing never see different proof.
             var choice = durable is not null ? Mailbox?.Choose(durable) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
             if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
-            if (!filed && composerBudget is { } budget && budget > 0 && (verifiedPrincipal is null
-                ? FrameBytes(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
-                : Lite.LiteDeliver.FramedBytes(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))) > budget)
+            if (!filed && composerFit is { } fits && !fits(verifiedPrincipal is null
+                ? Framed(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
+                : Lite.LiteDeliver.Framed(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))))
             { return Refuse("the message is too large to verify in the target's visible composer", "tooLargeToVerify"); }
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
@@ -255,6 +255,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
+        await ObserveAsync(session);
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
@@ -384,12 +385,11 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 StillCurrent = Current, HandoffText = Handoff,
-                LimitHandoff = columns => { lock (sync) { batch = BatchFor(session, item, batch, columns, checkAuthority: false);
-                    var fits = (authority.Principal is null ? FrameBytes(item) :
-                        Lite.LiteDeliver.FramedBytes(authority.Principal, item.Header.Id, item.Body)) <= columns;
-                    // A zero budget is unreadable geometry, not proof the text is too large: keep waiting.
-                    tooLarge = !fits && columns > 0;
-                    return fits; } } }, cancellation);
+                LimitHandoff = fits => { lock (sync) { batch = BatchFor(session, item, batch, fits, checkAuthority: false);
+                    var fit = fits?.Invoke(Typed(authority.Principal, item, [item])) ?? false;
+                    // Unreadable geometry is not proof the text is too large: keep waiting.
+                    tooLarge = !fit && fits is not null;
+                    return fit; } } }, cancellation);
             if (handedOff.Count == 0) { if (tooLarge) { RefuseTooLarge(session, item); } return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
             // Audit item 3: keys may have gone and the agent did not take the send, so the host's own text may sit in the box.
