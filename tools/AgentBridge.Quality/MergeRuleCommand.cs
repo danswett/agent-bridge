@@ -800,9 +800,7 @@ static partial class MergeRuleCommand
     static (PullRequestFacts Pr, MergeVerdict? Verdict) Assess(Session session, PullRequestFacts light)
     {
         var verdict = MergeRule.Evaluate(session.Config, session.Main, light);
-        // A red main is lifted only by what the files show, so an exempt label needs the full read.
-        var needsFiles = session.Main.State != "success" && light.Labels.Any(l => session.Config.MainGreen.ExemptLabels.Contains(l, StringComparer.OrdinalIgnoreCase));
-        if (verdict is null || (verdict.State is ("failure" or "error") && !needsFiles && !ReceiptsHidden(session.Config, light)))
+        if (verdict is null || (verdict.State is ("failure" or "error") && !ReceiptsHidden(session.Config, light)))
             return (light, verdict);
         try
         {
@@ -1323,7 +1321,8 @@ static partial class MergeRuleCommand
             // not, the runs below it are read together, a few at a time, and each answer is used in order,
             // so the answer is the one reading them one after another gave. A failed read of a run not yet
             // reached is raised when that run is, not before.
-            var ordered = runs.EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64()).Select(r => r.Clone()).ToList();
+            var ordered = runs.EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64())
+                .Where(r => !UnfinishedOrCancelled(r)).Select(r => r.Clone()).ToList();
             var ahead = new JobsRead?[ordered.Count];
             for (var at = 0; at < ordered.Count; at++)
             {
@@ -1340,9 +1339,6 @@ static partial class MergeRuleCommand
                     skipped?.Add(id);
                     continue;
                 }
-                // A concurrency-displaced run is cancelled before any job exists.
-                if (jobs.Count == 0 && (Incomplete(run) || run.GetProperty("conclusion").GetString() == "cancelled"))
-                    continue;
                 if (jobs.Any(j => !j.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
                     || string.IsNullOrWhiteSpace(name.GetString())))
                     throw new InvalidOperationException("CI job has missing or invalid name");
@@ -1387,6 +1383,13 @@ static partial class MergeRuleCommand
                 throw new InvalidOperationException("CI run history is incomplete (100-run window)");
         }
     }
+
+    // Ignore superseded runs before reading jobs, but leave unknown/malformed states to fail closed.
+    static bool UnfinishedOrCancelled(JsonElement run) =>
+        run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
+        && (status.GetString() is "queued" or "in_progress" or "waiting" or "pending" or "requested"
+            || (status.GetString() == "completed" && run.TryGetProperty("conclusion", out var conclusion)
+                && conclusion.ValueKind == JsonValueKind.String && conclusion.GetString() == "cancelled"));
 
     // A page of a run's jobs, the document disposed if its body turns out to have no jobs.
     static (JsonDocument Doc, JsonElement Jobs) ReadJobs(Session session, string path)

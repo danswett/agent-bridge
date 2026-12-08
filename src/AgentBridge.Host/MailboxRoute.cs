@@ -56,6 +56,9 @@ internal static class MailboxRouting
             _ => false,
         };
 
+    // Whether the mode covers a fleet-launched Copilot session, whose launch prompt then asks for one inbox read (#5942).
+    internal static bool CoversFleetCopilot(string mode) => Covers(mode, AgentKind.Copilot, fleetLaunched: true);
+
     // Whether a session's typed backlog may move to its mailbox: never while the setting excludes it, and never for
     // a session no doorbell can name, or the moved backlog would have no way to reach the reader.
     internal static bool MayMigrate(string mode, AgentKind agent, bool fleetLaunched, MailboxHealth health, ProvenReaderGate readers,

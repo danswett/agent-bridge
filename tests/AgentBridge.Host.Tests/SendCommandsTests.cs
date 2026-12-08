@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Fleet;
@@ -6,6 +8,8 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
+using AgentBridge.Transport;
+using Codec = AgentBridge.Roster.Codec;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -511,6 +515,112 @@ public sealed class SendCommandsTests
         var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Single(lines);
         return JsonDocument.Parse(lines[0]).RootElement.Clone();
+    }
+
+    static readonly DateTimeOffset DeliveredAt = new(2026, 12, 8, 8, 0, 7, TimeSpan.FromHours(-8));
+
+    [Fact]
+    public async Task AgentLiteSender_returns_At_in_LiteOutcome_and_LiteSendReply_carries_it()
+    {
+        var run = await DeliveryTimeRun();
+        Assert.Equal(DeliveredAt, JsonSerializer.SerializeToElement(run.Outcome, ProtocolJson.Options).GetProperty("at").GetDateTimeOffset());
+        Assert.Equal(DeliveredAt, JsonSerializer.SerializeToElement(run.PipeReply, ProtocolJson.Options).GetProperty("at").GetDateTimeOffset());
+    }
+
+    [Fact]
+    public async Task The_send_command_prints_the_delivery_time_for_a_delivered_outcome()
+    {
+        var run = await DeliveryTimeRun();
+        Assert.Equal(0, run.Exit);
+        var at = run.Reply.GetProperty("at").GetDateTimeOffset();
+        Assert.Equal(DeliveredAt, at);
+        Assert.Equal(TimeSpan.Zero, at.Offset);
+    }
+
+    [Fact]
+    public async Task An_ack_without_At_still_parses_and_prints_no_time()
+    {
+        var run = await DeliveryTimeRun(withTime: false);
+        Assert.Equal(0, run.Exit);
+        Assert.Equal("delivered", run.Reply.GetProperty("outcome").GetString());
+        Assert.False(run.Reply.TryGetProperty("at", out _));
+    }
+
+    [Fact]
+    public async Task A_dropped_target_ended_message_reports_refused_with_code_targetEnded()
+    {
+        var run = await DeliveryTimeRun(status: "refused", code: "targetEnded");
+        Assert.Equal(1, run.Exit);
+        Assert.Equal(("refused", "targetEnded"), (run.Reply.GetProperty("outcome").GetString(), run.Reply.GetProperty("code").GetString()));
+        Assert.False(run.Reply.TryGetProperty("at", out _));
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("queued")]
+    [InlineData("unconfirmed")]
+    [InlineData("refused")]
+    public async Task Non_delivered_acknowledgements_never_claim_delivery_time(string status)
+    {
+        var run = await DeliveryTimeRun(status: status);
+        Assert.False(JsonSerializer.SerializeToElement(run.Outcome, ProtocolJson.Options).TryGetProperty("at", out _));
+        Assert.Equal(status, run.Reply.GetProperty("outcome").GetString());
+        Assert.False(run.Reply.TryGetProperty("at", out _));
+    }
+
+    static async Task<(int Exit, JsonElement Reply, LiteOutcome Outcome, LiteSendReply? PipeReply)> DeliveryTimeRun(
+        bool withTime = true, string status = "delivered", string? code = null)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "delivery-time-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var point = key.ExportParameters(false).Q;
+            var link = new TimedReceiver(withTime, status, code);
+            var credentials = new AgentCredentials(folder, link.Self);
+            var channel = new AgentPipeLaunchTests.Chan();
+            var started = DateTimeOffset.UtcNow;
+            var token = credentials.Mint("sender-session", "fixture", 100, started, AgentProtocol.ScopeRead);
+            credentials.Accept(channel, credentials.Check(token, new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+            var sender = new AgentLiteSender(link, link, credentials.IsLive,
+                () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!]), TimedReceiver.Static);
+            var outcome = await sender.SendAsync(credentials.Of(channel)!,
+                new LiteSendInput(new string('3', 32), "agent_bridge_0123456789abcdef", "hello"), default);
+            LiteSendReply? pipeReply = null;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", async (op, data) =>
+            {
+                if (op != LiteAgentSend.Op) { return JsonSerializer.SerializeToElement(new { }); }
+                pipeReply = Assert.IsType<LiteSendReply>(await LiteAgentSend.HandleAsync(credentials, sender, channel,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options), windows: true, appendAttempt: (_, _) => true));
+                return JsonSerializer.SerializeToElement(pipeReply, ProtocolJson.Options);
+            });
+            return (exit, SingleReply(output), outcome, pipeReply);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    sealed class TimedReceiver(bool withTime, string status, string? code) : ILiteLink, ILiteMode
+    {
+        public static readonly byte[] Static = new byte[32];
+        public string Self => Wire.DeviceId(Static);
+        public string Account => new('a', 32);
+        public IReadOnlyList<PresenceEntry> Presence => [new(new string('3', 32), "receiver", "host", DateTimeOffset.UnixEpoch)];
+        public bool On => true;
+        public long KillEpoch => 0;
+        public void TurnOff(string why) => throw new InvalidOperationException("unexpected kill");
+        public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected epoch");
+        public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+        {
+            var body = JsonSerializer.SerializeToElement(request);
+            Assert.True(Codec.TryBase64Url(body.GetProperty("envelope").GetString()!, out var bytes));
+            var envelope = Envelope.Parse(bytes);
+            var ack = new Dictionary<string, object?> { ["status"] = status, ["code"] = code, ["request"] = envelope.Body.Request, ["killEpoch"] = 0 };
+            if (withTime) { ack["at"] = DeliveredAt; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(ack).Deserialize<LiteAck>()!);
+        }
     }
 
     [Theory]

@@ -91,6 +91,28 @@ as `composerNotEmpty`
 The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
 did not start keeps the person's own setting.
 
+## Home Assistant launch busy holder
+
+The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
+(10 minutes by default, longer than the normal 60-second registration answer).
+On its first launch pass at or after that age it releases a stuck turn exactly once.
+A normal completion gets one pass of publication grace; failed control refresh or
+outcome-note publication cannot hold the gate forever. A late completion retains its own outcome but cannot
+release a newer holder or overwrite that holder's Starting note.
+Unsettled dispatched requests stay tracked independently of busy ownership, including
+completions awaiting note publication. Pausing and resuming the same connector preserves
+their pending outcomes; a fresh connector still marks abandoned requests unconfirmed.
+Each busy refusal and each expiry writes one `host.log` line naming the holding request
+id, agent, configured folder label and monotonic age in seconds; no prompt, credentials,
+full working directory or session text is added.
+
+This releases only the connector's busy turn: it does not cancel or retry the underlying
+launch, prove it failed, answer a trust question, or change the launcher's start lock.
+Existing busy answers, press ordering and launch-request deduplication are unchanged.
+`LaunchStartQueue` remains unwired; its waiter `queue-timeout` is not changed here.
+Fleet launches still pass through the HA launch route; its retirement is tracked in
+[HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
+
 ## Terminal process isolation
 
 For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
@@ -200,9 +222,10 @@ Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 
 `launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
 that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
 answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
-no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
-profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
-Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
+no `resumablePending` and starts no scan. Profile lookup has a separate turn from session scans
+(#4711), so even a resume waiting on a slow scan cannot delay a pre-check's cached or fresh profile
+lookup. Agency is still asked for profiles when the copy is old; this change does not bound that
+separate lookup or the resume folder checks. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
 and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
 background scan at a time, and an event during one asks for one more after it. A scan that times
@@ -224,13 +247,17 @@ by-id lookup does not wait, though it can start a background scan). Sessions see
 started here and still starting, are left out whichever list is used. While scans fail, the held
 list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
 the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
-read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
-its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
-lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
-are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
-so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
+read keeps the last good list; a valid empty list replaces it, so removed sessions leave the cache
+after a successful refresh. A launch that resumes nothing builds no resume list at all (no scan of
+its own, no transcript reads, no resume folder checks). While no scan has worked, each queued resume
+that waits for a scan runs its own, at most about 20 s of scanning for each; profile lookups and
+pre-checks do not join that queue, regardless of the cached session count.
+Each `launch.options` call logs one line of phase times
 (launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
-milliseconds): counts and milliseconds only.
+milliseconds): counts and milliseconds only. A timeout explicitly says `sessions scan timed out`
+and names the 20000 ms limit and cached session count (`unknown` before a successful scan), not
+an offline host. The cached count is not a claim about how many sessions the timed-out command
+would have returned. No launcher script, host setting or scan limit is changed by this native fix.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 

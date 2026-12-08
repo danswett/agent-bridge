@@ -1,0 +1,6 @@
+{"type":"user","timestamp":"2026-10-28T04:00:01.000Z","message":{"role":"user","content":"Start a background command, then stop it."}}
+{"type":"assistant","timestamp":"2026-10-28T04:00:02.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"bash1","name":"Bash","input":{"command":"sleep 99999","run_in_background":true}}],"stop_reason":"tool_use"}}
+{"type":"user","timestamp":"2026-10-28T04:00:03.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bash1","content":"Command running in background with ID: bg1.","is_error":false}]},"toolUseResult":{"stdout":"","stderr":"","backgroundTaskId":"bg1"}}
+{"type":"assistant","timestamp":"2026-10-28T04:00:04.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"stop1","name":"TaskStop","input":{"task_id":"bg1"}}],"stop_reason":"tool_use"}}
+{"type":"user","timestamp":"2026-10-28T04:00:05.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"stop1","content":"Successfully stopped task.","is_error":false}]},"toolUseResult":{"message":"Successfully stopped task","task_id":"bg1","task_type":"local_bash","command":"sleep 99999"}}
+{"type":"system","subtype":"turn_duration","timestamp":"2026-10-28T04:00:06.000Z"}

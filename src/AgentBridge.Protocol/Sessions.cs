@@ -166,6 +166,13 @@ public static class Limits
     }
 }
 
+public static class DisplayTitles
+{
+    public const string Op = "session.title";
+    public static bool Valid(string? value) => value is { Length: > 0 and <= 120 } && !Invisible.Blank(value)
+        && value.EnumerateRunes().All(r => r.Value == ' ' || !Invisible.Is(r));
+}
+
 // Every Session as sent - in a list page, an event or session.get - fits this budget, so a
 // page of at least one session always fits a message. Field limits alone cannot promise
 // it (question options, escaping, history), so hosts finish with Fit.
@@ -418,6 +425,8 @@ public sealed record Session
     public SessionFinishedEvidence? Finished { get; init; }
     public required AgentKind Agent { get; init; }
     public string? Title { get; init; }
+    public string? DisplayTitle { get => displayTitle; init => displayTitle = DisplayTitles.Valid(value) ? value : null; }
+    string? displayTitle;
     public string? Cwd { get; init; }
     public string? Repository { get; init; }
     public string? Branch { get; init; }
@@ -550,6 +559,10 @@ public sealed record Activity
     public string? ResponseTurn { get; init; }
     // The main reply's session.history response-part id; updates to it remain one message.
     public string? ResponseId { get; init; }
+    // Which reply the main reply is (#4245): an opaque hash of its message identity (record identity when absent), equal only for updates of one reply.
+    // Present whether or not ResponseId is (the host cannot always say which history part a reply is), so a client with no id can still tell a new
+    // reply from an update without inferring anything from its text (#2667). Equality only; not an id of anything.
+    public string? ResponseRef { get; init; }
     public int? TurnCount { get; init; }
     public int? Compactions { get; init; }
     // Work the session started that outlives its own turn, still running. Absent when there
@@ -916,11 +929,17 @@ public sealed record ReplyRequest
     public Action? KeysGoing { get; init; }
     [JsonIgnore]
     public Func<string>? HandoffText { get; init; }
+    // Host-only (#6158): the lane's backlog summary for the provenance line, read after HandoffText.
+    [JsonIgnore]
+    public Func<string?>? HandoffSummary { get; init; }
     // Host-only: given whether a text fits the visible composer (null when unreadable), trims the handoff to it; false holds an oversized head before reservation.
     [JsonIgnore]
     public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
     [JsonIgnore]
     public bool QueueSubmit { get; init; }
+    // Host-only (#6154): set by the lane scheduler from the item's urgent priority; it alone may spend a working session's steer.
+    [JsonIgnore]
+    public bool Urgent { get; init; }
     // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
     // Mode, RequireIdle, sender labels and message text cannot supply this authority.
     [JsonIgnore]

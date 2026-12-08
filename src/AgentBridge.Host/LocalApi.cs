@@ -185,6 +185,13 @@ public static class LocalApi
             catch (JsonException) { throw new ArgumentException($"{op} needs a session"); }
             catch (ArgumentException e) { throw new InvalidOperationException($"refused: {e.Message}"); }
         }
+        if (op == DisplayTitles.Op)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (caller.Kind is not (CallerKind.App or CallerKind.HostCli) || credentials?.IsCredentialed(channel) == true)
+            { throw Refuse(op, caller, "only the person in the app or host command line may set a display title", log); }
+            return await sessions.HandleAsync(channel, op, data);
+        }
         if (op == Fleet.FleetNames.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -280,13 +287,22 @@ public static class LocalApi
             throw Refuse(op, new Caller(CallerKind.Agent, credentials.PrincipalOf(answering)),
                 "answering, replying, ending and launching sessions are for the person, from the app or a phone", log);
         }
-        if (op == FleetStopCommands.Op)
+        if (op is FleetStopCommands.Op or FleetEndBatch.Op)
         {
             // Same grant gate as a granted launch: only a live agent session credential, never a script, the app or the CLI.
             var ending = callers.Classify(channel, fresh: true);
             if (fleetStop is null || credentials is null || ending.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } ender)
             { throw Refuse(op, ending, "fleet end needs a live agent session credential", log); }
-            return await fleetStop.HandleAsync(ender, data);
+            if (op == FleetStopCommands.Op) { return await fleetStop.HandleAsync(ender, data); }
+            try
+            {
+                if (ProtocolJson.ByteCount(data) > 16384) { throw new JsonException("batch too large"); }
+                FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target");
+                var batch = data.Deserialize<FleetEndBatchRequest>(FleetEndCommands.BatchJson) ?? throw new JsonException("missing batch");
+                var targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(batch.Sessions);
+                return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions });
+            }
+            catch (JsonException) { throw Refuse(op, ending, "fleet end batch needs a valid bounded request", log); }
         }
         if (op == FleetResumeCommands.Op)
         {
