@@ -1250,7 +1250,7 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
   minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
