@@ -583,6 +583,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task An_unrelated_section_problem_at_dispatch_preserves_plain_launches_but_refuses_fleet_grants(bool granted)
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key);
+        launcher.BeforeDispatch = () =>
+        {
+            var path = Path.Combine(folder, HostSettings.FileName);
+            var policy = JsonNode.Parse(File.ReadAllText(path))!;
+            policy["usage"] = false;
+            File.WriteAllText(path, policy.ToJsonString());
+            Assert.NotEmpty(HostSettings.Load(folder).Settings.UsageProblems);
+        };
+        var result = granted ? (await GrantedLaunch(pipe, GrantBody(grant))).Result : await Launch(pipe, Body());
+        Assert.Equal(granted ? LaunchOutcome.Refused : LaunchOutcome.Started, result.Outcome);
+        Assert.Equal(granted ? 0 : 1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task The_agent_live_cap_is_rechecked_at_dispatch_for_plain_and_granted_launches(bool granted)
     {
         using var key = P256KeyPair.Generate();

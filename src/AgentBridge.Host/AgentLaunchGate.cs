@@ -39,7 +39,7 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
     public AgentLaunchPolicyVerdict CheckDispatch(string origin, string request, string requestSha256)
     {
         var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { return new(false, "policy", null); }
+        if (problem is not null || settings.AgentsProblems.Count != 0) { return new(false, "policy", null); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { return new(false, "kill-switch", null); }
         var current = settings.Agents.Limits.Launch;
