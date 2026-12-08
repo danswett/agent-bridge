@@ -61,7 +61,8 @@ public sealed class FleetRolePolicyRecord
         var classes = root.GetProperty("classes");
         Require(classes.ValueKind == JsonValueKind.Array && classes.GetArrayLength() is >= 1 and <= MaxClasses, "classes");
         var names = classes.EnumerateArray().Select(Text).ToArray();
-        Require(names.All(LaunchProtocol.IsRole) && names.Distinct(StringComparer.Ordinal).Count() == names.Length, "classes");
+        Require(names.All(name => !name.Any(char.IsControl) && LaunchProtocol.IsRole(name))
+            && names.Distinct(StringComparer.Ordinal).Count() == names.Length, "classes");
         var by = Text(root.GetProperty("by"));
         Require(Codec.IsId(by), "by");
         var sig = Text(root.GetProperty("sig"));
@@ -103,7 +104,9 @@ public sealed class FleetRolePolicyRecord
     static void Fields(JsonElement value, params string[] required)
     {
         Require(value.ValueKind == JsonValueKind.Object, "fields");
-        var names = value.EnumerateObject().Select(p => p.Name).ToArray();
+        string[] names;
+        try { names = value.EnumerateObject().Select(p => p.Name).ToArray(); }
+        catch (InvalidOperationException) { throw new JsonException("fleet role policy: fields"); }
         Require(names.Length == required.Length && names.Distinct(StringComparer.Ordinal).Count() == names.Length
             && names.All(name => required.Contains(name, StringComparer.Ordinal)), "fields");
     }

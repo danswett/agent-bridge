@@ -78,6 +78,7 @@ public sealed class FleetRolePolicyRecordTests
     [InlineData("classes", "[]")]
     [InlineData("classes", "[\"Chief\",\"Chief\"]")]
     [InlineData("classes", "[\"not a role\"]")]
+    [InlineData("classes", "[\"Chief\\n\"]")]
     [InlineData("classes", "[null]")]
     [InlineData("classes", "[1]")]
     [InlineData("caps", """{"livePerMachine":0,"launchesPerCallerPerHour":3}""")]
@@ -87,6 +88,7 @@ public sealed class FleetRolePolicyRecordTests
     [InlineData("caps", """{"livePerMachine":6.0,"launchesPerCallerPerHour":3}""")]
     [InlineData("caps", """{"livePerMachine":6}""")]
     [InlineData("caps", """{"livePerMachine":6,"launchesPerCallerPerHour":3,"extra":1}""")]
+    [InlineData("caps", """{"livePerMachine":6,"launchesPerCallerPerHour":3,"\ud800":1}""")]
     public void Invalid_policy_vectors_are_refused_instead_of_defaulting(string field, string json)
     {
         var wire = Encoding.UTF8.GetString(Wire(Record()));
@@ -117,6 +119,8 @@ public sealed class FleetRolePolicyRecordTests
     [InlineData("\"Version\":1")]
     [InlineData("\"version\":1")]
     [InlineData("\"\\u0076ersion\":1")]
+    [InlineData("\"\\ud800\":1")]
+    [InlineData("\"x\\udc00y\":1")]
     public void Unknown_wrong_case_and_duplicate_fields_are_refused(string field)
     {
         var wire = Encoding.UTF8.GetString(Wire(Record()));
