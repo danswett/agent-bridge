@@ -17,14 +17,14 @@ public sealed class ManagedBundleTests : IDisposable
         JsonSerializer.Serialize(new { repository, commit, installPath = Install }));
 
     Task<int> Pin(Func<string, string, string, CancellationToken, Task>? prepare = null,
-        Func<Caller>? caller = null, bool credential = false) =>
+        Func<Caller>? caller = null, bool credential = false, CancellationToken ct = default) =>
         ManagedBundleCommands.RunAsync(["bundles", "pin", Manifest], caller ?? Person, credential, output, error,
             prepare ?? ((_, commit, path, _) =>
             {
                 Directory.CreateDirectory(path);
                 File.WriteAllText(Path.Combine(path, "content.txt"), commit);
                 return Task.CompletedTask;
-            }));
+            }), ct);
 
     async Task<JsonDocument> Show()
     {
@@ -50,10 +50,7 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("io")]
-    [InlineData("output")]
-    [InlineData("error")]
-    [InlineData("publication")]
+    [InlineData("io"), InlineData("output"), InlineData("error"), InlineData("publication"), InlineData("cancel")]
     public async Task Failed_preparation_or_publication_preserves_the_active_selection(string failure)
     {
         WriteManifest(First);
@@ -64,12 +61,30 @@ public sealed class ManagedBundleTests : IDisposable
         var failed = failure == "publication" ? Task.CompletedTask : Task.FromException(failure == "io"
             ? new IOException("fake preparation failure") : new InvalidDataException("fake preparation failure"));
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
-        Assert.Equal(1, await Pin(failure == "publication" ? null : async (_, _, _, _) =>
+        using var stop = new CancellationTokenSource();
+        Assert.Equal(1, await Pin(failure == "publication" ? null : async (_, _, _, ct) =>
+        {
+            if (failure == "cancel") { stop.Cancel(); ct.ThrowIfCancellationRequested(); }
             await ManagedBundleCommands.Drain(failure == "error" ? Task.CompletedTask : failed,
-                failure == "error" ? failed : pending, pending).WaitAsync(TimeSpan.FromSeconds(10))));
+                failure == "error" ? failed : pending, pending).WaitAsync(TimeSpan.FromSeconds(10));
+        }, ct: stop.Token));
         Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
-        Assert.Contains("fake preparation failure", error.ToString());
+        Assert.Contains(failure == "cancel" ? "canceled" : "fake preparation failure", error.ToString());
         if (failure == "publication") { Assert.Equal(2, Directory.GetDirectories(Path.Combine(Install, "versions")).Length); }
+    }
+
+    [Fact]
+    public void The_console_forwards_cancellation_and_refuses_inherited_sessions_before_pinning()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var block = program[program.IndexOf("if (command == \"bundles\")", StringComparison.Ordinal)..program.IndexOf("if (command == \"inbox\"", StringComparison.Ordinal)];
+        Assert.Contains("if (arguments.ElementAtOrDefault(1) == \"pin\" && Refused(\"pin a managed bundle\", stateOnly: true)) { return 4; }", block);
+        Assert.Contains("ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };", block);
+        Assert.Contains("Console.CancelKeyPress += cancel;", block);
+        Assert.Contains("Console.Out, Console.Error, ct: stop.Token);", block);
+        Assert.Contains("finally { Console.CancelKeyPress -= cancel; }", block);
     }
 
     [Fact]
