@@ -316,14 +316,13 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
-    // Off the pass and its lock: it reads only the transcript, which the agent keeps writing, and
+    // Seed under the pass (a rejected arm drops its turns there), read off it: the transcript and
     // the main agent's delegates as of the session's last update.
     public async Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default)
     {
         AgentKind agent;
         string? transcript;
         Conversation.HistorySeed seed;
-        // A rejected arm's cache removal shares the transcript pass; wait before taking its seed.
         await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
