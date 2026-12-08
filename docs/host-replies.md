@@ -53,6 +53,18 @@ no ownership or keys survive its uncertain receipt. Logs never contain reply tex
 The cleanup key sequence has fake-injector regression coverage only; there is no
 live-CLI proof yet.
 
+**Interrupted lane handoffs ([#6266](https://github.com/danswett/agent-bridge/issues/6266)).**
+An interrupted Ctrl+Q attempt now offers clear-only recovery at safe points. Native
+count/hash proof that no submit key went is still required: uncertain submission
+or a person's edited draft gets no recovery key. A proven partial paste is cleared
+even after the session becomes idle, never submitted as a truncated message.
+Only a complete paste from the Enter path remains eligible for a recovery Enter.
+Removal uses the existing fenced Ctrl+End, Ctrl+U path, with the same exact-own-text,
+visible-row-cap, footer, authority, question and worker checks; a generating turn
+waits. Nothing is retyped, and the original send stays unconfirmed unless recorded.
+Fake-console tests verify that a following person reply is no longer refused as
+occupied after the owned text is removed; no live-host test or restart is claimed.
+
 Ported from agent-ha-bridge (`hooks/decision-inject.ps1`, `Send-CopilotSessionPrompt`):
 the words as one burst, 300 ms, then a submit key of its own. The CLI takes a burst
 as a paste. Enter submits as before; #2468's queue path uses Ctrl+Q while working.
