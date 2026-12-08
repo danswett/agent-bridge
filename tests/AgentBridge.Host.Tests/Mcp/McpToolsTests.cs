@@ -211,10 +211,25 @@ public sealed class McpToolsTests
     [InlineData("pending", null)]
     public async Task A_send_hands_the_caller_the_outcome_and_code_the_host_verb_returned(string outcome, string? code)
     {
-        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = outcome, ["code"] = code, ["request"] = "" } };
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = outcome, ["code"] = code, ["request"] = outcome == "off" ? "" : Guid.NewGuid().ToString("D") } };
         var sent = await McpTools.SendAsync(host, Machine, Node, "x");
         Assert.Equal(outcome, (string?)sent["outcome"]);
         Assert.Equal(code, (string?)sent["code"]);
+        Assert.Single(host.Calls);
+    }
+
+    [Theory]
+    [InlineData(true, "refused", 1)]
+    [InlineData(false, "unconfirmed", 2)]
+    public async Task A_busy_MCP_send_returns_after_one_attempt_and_requires_evidence_to_claim_refused(bool nothingSent, string outcome, int exit)
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["code"] = "busy",
+            ["request"] = Guid.NewGuid().ToString("D"), ["nothingSent"] = nothingSent ? true : null } };
+        var sent = await McpTools.SendAsync(host, Machine, Node, "hello", cancel.Token);
+        Assert.Equal(outcome, (string?)sent["outcome"]);
+        Assert.Equal("busy", (string?)sent["code"]);
+        Assert.Equal(exit, (int?)sent["exit_code"]);
         Assert.Single(host.Calls);
     }
 
@@ -223,10 +238,11 @@ public sealed class McpToolsTests
     {
         var refusing = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: textTooLong: text is over 4096 characters", McpFailure.Refused) };
         var refused = await McpTools.SendAsync(refusing, Machine, Node, "x");
-        Assert.Equal("refused", (string?)refused["outcome"]);
+        Assert.Equal("unconfirmed", (string?)refused["outcome"]);
         Assert.Equal("textTooLong", (string?)refused["code"]);
+        Assert.Equal(2, (int?)refused["exit_code"]);
         var unavailable = new FakeHost { Answer = (op, d) => throw new McpToolException("refused: agent.send isn't available on this host", McpFailure.Refused) };
-        Assert.Null((await McpTools.SendAsync(unavailable, Machine, Node, "x"))["code"]);
+        Assert.Equal("unconfirmed", (string?)(await McpTools.SendAsync(unavailable, Machine, Node, "x"))["code"]);
         var lost = new FakeHost { Answer = (op, d) => throw new McpToolException("did not answer", McpFailure.Unavailable) };
         var unconfirmed = await McpTools.SendAsync(lost, Machine, Node, "x");
         Assert.Equal("unconfirmed", (string?)unconfirmed["outcome"]);
@@ -238,14 +254,16 @@ public sealed class McpToolsTests
     }
 
     [Fact]
-    public async Task A_bad_machine_refusal_that_echoes_may_have_been_sent_stays_refused()
+    public async Task A_bad_machine_is_refused_before_any_host_call_even_if_it_contains_uncertainty_words()
     {
         // The refusal quotes the caller's machine value, so those words alone cannot mean the message left.
         var echo = AgentBridge.Host.Lite.AgentLiteSender.MachineRefusal("may have been sent", "badMachine", "must be an exact device ID; names never route");
         var host = new FakeHost { Answer = (op, d) => throw new McpToolException(echo, McpFailure.Refused) };
         var sent = await McpTools.SendAsync(host, "may have been sent", Node, "x");
         Assert.Equal("refused", (string?)sent["outcome"]);
-        Assert.Equal("badMachine", (string?)sent["code"]);
+        Assert.Equal("invalidArgument", (string?)sent["code"]);
+        Assert.Equal(2, (int?)sent["exit_code"]);
+        Assert.Empty(host.Calls);
     }
 
     const string Session1 = "11111111-1111-4111-8111-111111111111";

@@ -694,7 +694,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (fromAgency.Count == 0 && copilotLauncher is not null) { kinds.Add("copilot"); }
         var stored = await Task.Run(() => resumable.Read(kinds), ct);
 
-        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency)
+        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
             .Concat(stored.Where(e => e.Agent == AgentKind.Copilot).Select(e => e with { Launcher = copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
@@ -703,7 +703,27 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return (candidates, pending);
     }
 
-    // One stored session by its id for a restore: among the candidates, else read by its id alone,
+    // Agency's updated_at can stay at launch time while a long-lived Copilot keeps appending.
+    // Read only the transcript's time, on each listing even when Agency's catalog is cached.
+    ResumeEntry WithCopilotActivity(ResumeEntry entry)
+    {
+        try
+        {
+            var events = Path.Combine(options.CopilotHome, "session-state", entry.Id, "events.jsonl");
+            if (File.Exists(events))
+            {
+                DateTimeOffset updated = File.GetLastWriteTimeUtc(events);
+                if (updated > (entry.Updated ?? DateTimeOffset.MinValue)) { return entry with { Updated = updated }; }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"launch.options: a Copilot transcript activity time could not be read: {e.GetType().Name}");
+        }
+        return entry;
+    }
+
+    // One stored session by its id: among the candidates, else read by its id alone,
     // whatever its age (ResumableStore.Find), under the launcher that resumes it here. Never one
     // whose agent's discovery is held.
     async Task<ResumeEntry?> FindAsync(IReadOnlyDictionary<string, string> executables, string id, CancellationToken ct)
@@ -996,16 +1016,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
             }
-            if (restoring && request.Resume is { } restoreId)
+            if (request.Resume is { } restoreId && (restoring || !fleet && !peer.StartsWith("agent:", StringComparison.Ordinal)))
             {
                 // Found among every stored session, not only the newest resumeCount; Settle and
                 // StartAsync still check its folder and that it is not running.
                 if (!resolved.Resumable.Any(e => string.Equals(e.Id, restoreId, StringComparison.OrdinalIgnoreCase))
+                    && source.Get(restoreId) is null && !Starting(restoreId)
                     && await FindAsync(resolved.Executables, restoreId, ct) is { } found)
                 {
                     resolved = resolved with { Resumable = [.. resolved.Resumable, found] };
                 }
-                request = StillOffered(request, resolved);
+                if (restoring) { request = StillOffered(request, resolved); }
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
