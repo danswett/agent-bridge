@@ -9,6 +9,8 @@ namespace AgentBridge.Host;
 internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
 internal sealed record FleetEndBatchResult(string Session, string Outcome, string? Reason);
 internal sealed record FleetEndBatchReceipt(Guid Request, IReadOnlyList<FleetEndBatchResult> Results, string? Reason = null);
+internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
+internal sealed record FleetEndBatchReply(Guid Request, IReadOnlyList<AgentBridge.Protocol.FleetEndBatchResult> Results, string? Reason = null);
 
 internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
     Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>> stop, Func<AgentCredential, Guid, (string? Denied, long Generation)> standing,
@@ -93,6 +95,41 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
 public sealed partial class FleetStopCommands
 {
     FleetEndBatch? batch;
+    internal async Task<FleetEndBatchReply> HandleBatchRequestAsync(AgentCredential caller, JsonElement data)
+    {
+        FleetEndBatchInput? input = null;
+        AgentBridge.Protocol.FleetEndBatchRequest targets;
+        try
+        {
+            if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > 16384
+                || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
+                || data.EnumerateObject().Any(p => p.Name is not ("version" or "request" or "grant" or "sessions" or "target"))
+                || !data.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
+            { throw new JsonException("invalid batch envelope"); }
+            input = data.Deserialize<FleetEndBatchInput>(Json);
+            if (input is null || input.Version != 1 || input.Request == Guid.Empty)
+            { throw new JsonException("invalid batch identity"); }
+            targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(input.Sessions);
+        }
+        catch (JsonException)
+        {
+            audit.Say("fleet end batch refused: bad-argument");
+            return new(input?.Request ?? Guid.Empty, [], "bad-argument");
+        }
+        var result = await HandleBatchAsync(caller, new(input.Request, input.Grant, targets.Sessions, input.Target));
+        return new(result.Request, result.Results.Select(row =>
+        {
+            if (row.Outcome == "refused" && !FleetEndCommands.Reasons.Contains(row.Reason, StringComparer.Ordinal))
+            {
+                audit.Say("fleet end batch result unproved: invalid single-end refusal code");
+                return AgentBridge.Protocol.FleetEndBatchResult.Create(row.Session, "unproved");
+            }
+            // Diagnostic reasons stay in the durable audit; the wire contract gives only refusals a reason.
+            return AgentBridge.Protocol.FleetEndBatchResult.Create(row.Session, row.Outcome,
+                row.Outcome == "refused" ? row.Reason : null);
+        }).ToArray(), result.Reason);
+    }
+
     internal Task<FleetEndBatchReceipt> HandleBatchAsync(AgentCredential caller, FleetEndBatchRequest input) =>
         (batch ??= new(folder, audit, (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options)),
             Standing, credentials.PrincipalOf)).HandleAsync(caller, input);
