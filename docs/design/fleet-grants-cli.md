@@ -234,6 +234,8 @@ One JSON object on stdout for every exit, including refusals.
 - A launch receipt missing `result.outcome`, or supplying incomplete usage counters
   (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
   Raw peer fields are checked before the sender normalizes a remote receipt.
+  Invalid non-null caps are unconfirmed; a registered legacy receipt with no caps
+  must already carry the exact `policy` reason before normalization.
   Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
   Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.

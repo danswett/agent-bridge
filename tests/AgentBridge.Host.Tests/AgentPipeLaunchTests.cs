@@ -1352,6 +1352,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("zero-usage", 0)]
     [InlineData("legacy-replay", 0)]
     [InlineData("no-caps", 7)]
+    [InlineData("bad-hourly-cap", 7)]
+    [InlineData("bad-daily-cap", 7)]
+    [InlineData("bad-live-cap", 7)]
+    [InlineData("unknown-legacy-reason", 7)]
     [InlineData("refused", 5)]
     [InlineData("outcome", 7)]
     [InlineData("usage", 7)]
@@ -1374,8 +1378,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
             if (shape == "refused") { peer = peer with { Result = new(LaunchOutcome.Refused), Registered = false,
                 Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
             if (shape is "legacy-replay" or "no-caps") { peer = peer with { Caps = null, Reason = shape == "legacy-replay" ? "policy" : null }; }
+            if (shape == "unknown-legacy-reason") { peer = peer with { Caps = null, Reason = "private peer text" }; }
+            if (shape.StartsWith("bad-", StringComparison.Ordinal)) { peer = peer with { Reason = "policy" }; }
             var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
-            if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
+            if (shape == "bad-hourly-cap") { raw["caps"]!["hourly"] = 0; }
+            else if (shape == "bad-daily-cap") { raw["caps"]!["daily"] = 5001; }
+            else if (shape == "bad-live-cap") { raw["caps"]!["live"] = -1; }
+            else if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
             else if (shape == "usage") { raw.Remove("usage"); }
             else if (shape == "empty-usage") { raw["usage"] = new JsonObject(); }
             else if (shape is "hourly" or "daily" or "live") { raw["usage"]!.AsObject().Remove(shape); }
@@ -1403,13 +1412,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
         using var output = new StringWriter();
         using var error = new StringWriter();
         var submissions = 0;
+        FleetLaunchReceipt? received = null;
         var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error,
             "fixture", async (op, data) =>
             {
                 if (op != LaunchProtocol.Launch) { return JsonSerializer.SerializeToElement(new { }); }
                 submissions++;
-                return JsonSerializer.SerializeToElement(await s.Sender.SendAsync(s.Caller,
-                    Assert.IsType<FleetLaunchInput>(data), CancellationToken.None), ProtocolJson.Options);
+                received = await s.Sender.SendAsync(s.Caller, Assert.IsType<FleetLaunchInput>(data), CancellationToken.None);
+                return JsonSerializer.SerializeToElement(received, ProtocolJson.Options);
             }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
         using var parsed = JsonDocument.Parse(output.ToString());
         var result = parsed.RootElement;
@@ -1417,6 +1427,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(expected == 0 ? "started" : expected == 7 ? "unconfirmed" : "refused", result.GetProperty("outcome").GetString());
         Assert.Equal(expected == 7, result.GetProperty("uncertain").GetBoolean());
         Assert.Equal(expected == 0, result.GetProperty("registered").GetBoolean());
+        if (shape.StartsWith("bad-", StringComparison.Ordinal) || shape is "no-caps" or "unknown-legacy-reason")
+        { Assert.Equal(LaunchOutcome.Unconfirmed, received!.Result.Outcome); }
+        if (expected == 0)
+        {
+            Assert.Equal(input.Request.ToString("D"), result.GetProperty("sessionId").GetString());
+            Assert.Equal("ask", result.GetProperty("permissions").GetString());
+        }
         Assert.Equal(1, submissions);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
@@ -1525,7 +1542,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             var peer = new FleetLaunchReceipt(sent.Request, sent.Grant, 1,
                 new(LaunchOutcome.Started, "free text from the peer") { Session = session.ToString("N"),
                     Launched = new LaunchedWith { Agent = "claude", Cwd = @"C:\peer\secret", Permissions = "ask" } },
-                "ask", true, null, null, null);
+                "ask", true, new(1, 2, 1), new(3, 10, 6), null);
             return Task.FromResult(JsonSerializer.SerializeToElement(peer, ProtocolJson.Options));
         });
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
