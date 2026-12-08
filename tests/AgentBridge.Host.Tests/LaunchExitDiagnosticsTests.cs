@@ -42,8 +42,8 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
-        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}", "-c", "env.API_KEY=\"\\u007e\\u0060\\u007C\\U0000003f\\t\\\\\\u003b\"", "-c", "env={\"\\u0054OKEN\"=\"\\u003c\\u003e{}\"}"], app);
-        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\"\n~`|?\t\\;\n<>{}"), LaunchExitDiagnostics.PrivateOutput(spec)); Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.Equal(10, result!.Split("[redacted]").Length);
+        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}", "-c", "env.API_KEY=\"\\u007e\\u0060\\u007C\\U0000003f\\t\\\\\\u003b\"",         "-c", "env={\"\\u0054OKEN\"=\"\\u003c\\u003e{}\"}",         "--mcp-config", "{\"mcpServers\":{\"f\":{\"env\":{\"API_KEY\": \"?~/;.\", \"TOKEN\":\"\\ud83d\\udd11!@#\"}}}}"], app);
+                result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\"\n~`|?\t\\;\n<>{}\n?~/;.\n\U0001F511!@#"), LaunchExitDiagnostics.PrivateOutput(spec)); Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.Equal(12, result!.Split("[redacted]").Length);
     }
     [Theory]
     [InlineData("http", "alice:orchard")]
@@ -117,7 +117,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("prefixprivatewordsuffix", "privateword", 16, "privateword")]
     [InlineData("Bearer orchard7 rejected by server", "orchard7", 0, "Check bearer authentication")]
     [InlineData("authentication failed for eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "eyJzdWIiOiJmaXh0dXJlIn0")]
-    [InlineData("authentication failed for eyJhbGciOiJIUzI1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "adQssw5c", 30)]
+    [InlineData("authentication failed for eyJhbGciOiJIUzI1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "adQssw5c", 30), InlineData("authentication failed for eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiJmaXh0dXJlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SflKxwRJ", 80), InlineData("authentication failed for eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmaXh0dXJlIn0.\nSflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SflKxwRJ"), InlineData("rejected abcdefghijklmnopqrstuvwxyz0123\n456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", "456789ABCD", 80)]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
         output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";
