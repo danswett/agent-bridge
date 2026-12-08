@@ -1,0 +1,258 @@
+using System.Text.Json;
+
+namespace AgentBridge.Quality.Tests;
+
+public class TelemetryMergesTests
+{
+    const string Now = "2026-12-07T16:30:00Z";
+    const string Repo = "sample/product";
+    static int Collect(IGitHub github, TextWriter output) =>
+        TelemetryMergesCommand.Run(["--repo", Repo], output, github, DateTimeOffset.Parse(Now));
+
+    static string Snapshot(string pulls, bool truncated = false, string stamp = Now, string repo = Repo,
+        double days = 2) => JsonSerializer.Serialize(new
+        {
+            repo,
+            generated_at_utc = stamp,
+            window_days = days,
+            truncated,
+            pull_requests = JsonSerializer.Deserialize<JsonElement>(pulls)
+        });
+
+    static string Invoke(string snapshot, string repo = Repo, params string[] extra)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, snapshot);
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["telemetry-merges", "--repo", repo, "--now", Now,
+                "--snapshot", path, .. extra], output));
+            return output.ToString();
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void Hourly_counts_use_UTC_and_clip_both_exact_window_edges()
+    {
+        using var result = JsonDocument.Parse(Invoke(Snapshot("""
+            [{"id":"old","mergedAt":"2026-12-05T16:29:59Z"},
+             {"id":"start","mergedAt":"2026-12-05T16:30:00Z"},
+             {"id":"offset","mergedAt":"2026-12-07T08:01:00-08:00"},
+             {"id":"same","mergedAt":"2026-12-07T16:10:00Z"},
+             {"id":"end","mergedAt":"2026-12-07T16:30:00Z"},
+             {"id":"future","mergedAt":"2026-12-07T16:30:01Z"}]
+            """)));
+        var root = result.RootElement;
+        Assert.Equal(Repo, root.GetProperty("repo").GetString());
+        Assert.Equal(2, root.GetProperty("window_days").GetDouble());
+        Assert.False(root.GetProperty("truncated").GetBoolean());
+        var hours = root.GetProperty("merges_by_hour").EnumerateArray().ToArray();
+        Assert.Equal(2, hours.Length);
+        Assert.Equal("2026-12-05T16", hours[0].GetProperty("hour_utc").GetString());
+        Assert.Equal(1, hours[0].GetProperty("merges").GetInt32());
+        Assert.Equal("2026-12-07T16", hours[1].GetProperty("hour_utc").GetString());
+        Assert.Equal(3, hours[1].GetProperty("merges").GetInt32());
+    }
+
+    [Fact]
+    public void Fractional_windows_and_empty_complete_samples_remain_supported()
+    {
+        using var result = JsonDocument.Parse(Invoke(Snapshot("[]", days: 0.5), Repo, "--days", "0.5"));
+        Assert.Empty(result.RootElement.GetProperty("merges_by_hour").EnumerateArray());
+        Assert.Equal(0.5, result.RootElement.GetProperty("window_days").GetDouble());
+    }
+
+    [Fact]
+    public void Incomplete_samples_keep_the_unknown_marker_and_original_collection_clock()
+    {
+        using var result = JsonDocument.Parse(Invoke(Snapshot(
+            """[{"id":"one","mergedAt":"2026-12-07T16:00:00Z"}]""", true, "2026-12-07T16:29:00Z")));
+        Assert.True(result.RootElement.GetProperty("truncated").GetBoolean());
+        Assert.Equal(DateTimeOffset.Parse("2026-12-07T16:29:00Z"),
+            result.RootElement.GetProperty("generated_at_utc").GetDateTimeOffset());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("""[{"id":"one"}]""")]
+    [InlineData("""[{"id":"one","mergedAt":null}]""")]
+    [InlineData("""[{"id":" ","mergedAt":"2026-12-07T16:00:00Z"}]""")]
+    [InlineData("""[{"id":"one","mergedAt":"2026-12-07T16:00:00"}]""")]
+    [InlineData("""[{"id":"one","mergedAt":"bad"}]""")]
+    [InlineData("""[{"id":"one","mergedAt":"2026-12-07T16:00:00Z"},{"id":"one","mergedAt":"2026-12-07T16:01:00Z"}]""")]
+    public void Malformed_or_duplicate_records_are_not_reported_as_zero(string pulls) =>
+        Assert.Throws<FormatException>(() => Invoke(Snapshot(pulls)));
+
+    [Theory]
+    [InlineData("2026-12-07T16:24:59Z", Repo, 2)]
+    [InlineData("2026-12-07T16:30:01Z", Repo, 2)]
+    [InlineData(Now, "other/product", 2)]
+    [InlineData(Now, Repo, 1)]
+    public void Stale_future_unattributed_and_wrong_window_samples_are_refused(string stamp, string repo, double days) =>
+        Assert.Throws<FormatException>(() => Invoke(Snapshot("[]", stamp: stamp, repo: repo, days: days)));
+
+    [Theory]
+    [InlineData("--days", "0")]
+    [InlineData("--days", "NaN")]
+    [InlineData("--days", "Infinity")]
+    [InlineData("--days", "367")]
+    [InlineData("--repo", "sample/product")]
+    [InlineData("--unexpected", "value")]
+    public void Invalid_or_duplicate_options_fail_before_producing_a_report(string name, string value) =>
+        Assert.Throws<ArgumentException>(() => Invoke(Snapshot("[]"), Repo, name, value));
+
+    [Theory]
+    [InlineData("../product")]
+    [InlineData("owner/.")]
+    [InlineData("owner/..")]
+    [InlineData("own.er/repo")]
+    [InlineData("own_er/repo")]
+    [InlineData("owner/repo is:open")]
+    [InlineData("owner/repo/extra")]
+    public void Invalid_repository_input_never_reaches_GitHub(string repo)
+    {
+        using var output = new StringWriter();
+        var github = new FakeGitHub();
+        Assert.Throws<ArgumentException>(() => TelemetryMergesCommand.Run(["--repo", repo], output, github));
+        Assert.Empty(github.Reads);
+        Assert.Equal("", output.ToString());
+    }
+
+    [Theory]
+    [InlineData(Repo)]
+    [InlineData("sample/.github")]
+    [InlineData("sample/_tools")]
+    [InlineData("sample/-tools")]
+    public void Repository_punctuation_works_with_live_transport_and_snapshot_replay(string repo)
+    {
+        var github = new GhCli((args, _) =>
+        {
+            Assert.Single(args, arg => arg.StartsWith("query=", StringComparison.Ordinal));
+            Assert.Contains($"search=repo:{repo} is:pr is:merged merged:>=2026-12-05", args);
+            return (0, Page(0, 0, 0), "");
+        });
+        using var output = new StringWriter();
+        Assert.Equal(0, TelemetryMergesCommand.Run(["--repo", repo], output, github, DateTimeOffset.Parse(Now)));
+        using var replay = JsonDocument.Parse(Invoke(Snapshot("[]", repo: repo), repo));
+        Assert.Equal(repo, replay.RootElement.GetProperty("repo").GetString());
+    }
+
+    [Fact]
+    public void Replay_clocks_are_refused_before_any_live_read()
+    {
+        using var output = new StringWriter();
+        Assert.Throws<ArgumentException>(() =>
+            TelemetryMergesCommand.Run(["--repo", Repo, "--now", Now], output, new FakeGitHub()));
+    }
+
+    [Fact]
+    public void Native_collection_paginates_one_search_and_keeps_repository_attribution()
+    {
+        var github = new FakeGitHub(Page(0, 1, 2, true, "next"), Page(1, 1, 2));
+        using var output = new StringWriter();
+        Assert.Equal(0, Collect(github, output));
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.False(result.RootElement.GetProperty("truncated").GetBoolean());
+        Assert.Equal(2, result.RootElement.GetProperty("merges_by_hour")[0].GetProperty("merges").GetInt32());
+        Assert.Equal(2, github.Reads.Count);
+        Assert.Equal($"repo:{Repo} is:pr is:merged merged:>=2026-12-05", github.Reads[0]["search"]);
+        Assert.False(github.Reads[0].ContainsKey("cursor"));
+        Assert.Equal("next", github.Reads[1]["cursor"]);
+    }
+
+    [Theory]
+    [InlineData(0, 0, false)]
+    [InlineData(1, 2, true)]
+    public void Empty_complete_and_short_incomplete_searches_remain_distinct(int rows, int total, bool truncated)
+    {
+        var github = new FakeGitHub(Page(0, rows, total));
+        using var output = new StringWriter();
+        Collect(github, output);
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.Equal(truncated, result.RootElement.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public void The_legacy_cap_and_search_page_budget_never_claim_complete_coverage()
+    {
+        foreach (var rows in new[] { 1, 100 })
+        {
+            var pages = Enumerable.Range(0, 10).Select(i => Page(i * rows, rows, 1000, true, $"c{i}")).ToArray();
+            var github = new FakeGitHub(pages);
+            using var output = new StringWriter();
+            Collect(github, output);
+            using var result = JsonDocument.Parse(output.ToString());
+            Assert.True(result.RootElement.GetProperty("truncated").GetBoolean());
+            Assert.Equal(10, github.Reads.Count);
+        }
+    }
+
+    [Theory]
+    [InlineData("foreign")]
+    [InlineData("repeat")]
+    [InlineData("empty")]
+    [InlineData("duplicate")]
+    public void Foreign_records_and_broken_pagination_fail_without_a_success_report(string fault)
+    {
+        var pages = fault switch
+        {
+            "foreign" => new[] { Page(0, 1, 1, repo: "other/product") },
+            "empty" => [Page(0, 0, 1, true, "next")],
+            "duplicate" => [Page(0, 1, 2, true, "next"), Page(0, 1, 2)],
+            _ => [Page(0, 1, 3, true, "same"), Page(1, 1, 3, true, "same")]
+        };
+        using var output = new StringWriter();
+        Assert.Throws<FormatException>(() =>
+            Collect(new FakeGitHub(pages), output));
+        Assert.Equal("", output.ToString());
+    }
+
+    [Fact]
+    public void Changing_search_totals_missing_completeness_and_duplicate_properties_are_not_silently_trusted()
+    {
+        using var output = new StringWriter();
+        Collect(new FakeGitHub(Page(0, 1, 1, true, "next"), Page(1, 1, 2)), output);
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.True(result.RootElement.GetProperty("truncated").GetBoolean());
+        Assert.Throws<FormatException>(() => Invoke(Snapshot("[]").Replace("\"truncated\":false,", "", StringComparison.Ordinal)));
+        Assert.Throws<FormatException>(() => Invoke(Snapshot("[]").Replace(
+            "\"truncated\":false", "\"truncated\":false,\"truncated\":true", StringComparison.Ordinal)));
+    }
+
+    static string Page(int first, int count, int total, bool more = false, string? cursor = null, string repo = Repo) =>
+        JsonSerializer.Serialize(new
+        {
+            data = new
+            {
+                search = new
+                {
+                    issueCount = total,
+                    pageInfo = new { hasNextPage = more, endCursor = cursor },
+                    nodes = Enumerable.Range(first, count).Select(i => new
+                    {
+                        id = $"pr{i}",
+                        mergedAt = "2026-12-07T16:00:00Z",
+                        repository = new { nameWithOwner = repo }
+                    })
+                }
+            }
+        });
+
+    sealed class FakeGitHub(params string[] pages) : IGitHub
+    {
+        readonly Queue<string> responses = new(pages);
+        internal List<Dictionary<string, object>> Reads { get; } = [];
+        public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables)
+        {
+            Assert.Contains("... on PullRequest", query, StringComparison.Ordinal);
+            Reads.Add(new(variables));
+            return JsonDocument.Parse(responses.Dequeue());
+        }
+        public JsonDocument Rest(string path) => throw new InvalidOperationException("No REST or Actions reads.");
+        public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl) =>
+            throw new InvalidOperationException("No GitHub writes.");
+    }
+}
