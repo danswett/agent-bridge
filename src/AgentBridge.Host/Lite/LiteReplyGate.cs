@@ -74,7 +74,7 @@ public static class LiteComposition
             inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
                 recovery: recovery) { ReceivingAccount = account, OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
-                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes), readOnly) };
+                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -124,13 +124,13 @@ public static class LiteComposition
     // #6191: ReplyService.FinalEffect per doorbell key: guard passes, the OS runs that incarnation, its transcript (the file read all along) is readable
     // with nothing asking. Later keys also need no person's prompt since the paste and, as ReplyService.Unchanged, the paste's file still ending exactly
     // at its complete boundary. One refusal spends the paste for good and reads the file afresh. Without a home, guard or process list nothing is keyed.
-    internal static Func<string, SessionProcess, bool, bool> KeyFence(string? copilotHome, ITargetGuard? guard, IProcessInspector? processes)
+    internal static Func<string, SessionProcess, bool, bool> KeyFence(string? copilotHome, ITargetGuard? guard, IProcessInspector? processes, Func<string, string?>? launchHeld = null)
     {
         var keyed = new ConcurrentDictionary<string, Keyed>(StringComparer.Ordinal);
         return (session, p, paste) =>
         {
             if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)) { return false; }
-            var ok = guard.Refuse(p.Id) is null && processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at);
+            var ok = launchHeld?.Invoke(session) is null && guard.Refuse(p.Id) is null && processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at);
             var path = Path.Combine(copilotHome, "session-state", session, "events.jsonl");
             var k = keyed.AddOrUpdate(session, _ => new(p, path), (_, old) => old.Process == p ? old : new(p, path));
             lock (k)

@@ -109,7 +109,7 @@ internal sealed partial class MailboxStore
     // nothing escapes into the timer thread, where it would end the host.
     internal ITimer StartSweep() => time.CreateTimer(_ =>
     {
-        try { Sweep(); }
+        try { Sweep(); Trim(); }
         catch (Exception x) when (x is not OutOfMemoryException)
         { log($"mailbox expiry sweep failed ({x.GetType().Name}); it runs again next minute"); }
         finally { Doubt(); }

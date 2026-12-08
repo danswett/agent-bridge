@@ -46,7 +46,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     // As the worker: a failing fence, a moved expected row or a failing check types nothing; a paste then shows in the box.
     sealed class Console : IConsoleInjector
     {
-        public volatile List<string> Rows = Box(); public readonly List<KeySend> Sent = []; public Action? AfterPaste; public Action<KeySend, bool>? BeforeFence;
+        public volatile List<string> Rows = Box(); public readonly List<KeySend> Sent = []; public Action? AfterPaste; public Action<KeySend, bool>? BeforeFence; public InjectionResult? PasteResult;
         public (int Width, InjectionStatus? Enter) Next = (999, null); public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         { var screen = new ConsoleScreen(Rows, null); if (Frames.TryDequeue(out var next)) { Rows = next; } return Task.FromResult(screen); }
@@ -63,15 +63,15 @@ public sealed partial class MailboxActivationTests : IDisposable
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
             Rows = send.Enter ? Box() : Box(send.Text, Next.Width);
             if (!send.Enter) { AfterPaste?.Invoke(); }
+            if (!send.Enter && PasteResult is { } pasted) { return Task.FromResult(pasted); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok") { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text) });
         }
     }
 
-    // Enter follows only a fresh exact read: wrapped wider than the window, with only background agents (#6191) or drawn over frames (#6191).
-    [Theory, InlineData("plain"), InlineData("wrapped"), InlineData("background"), InlineData("frames")]
+    // Enter follows only a fresh exact read, with only background agents or drawn over frames.
+    [Theory, InlineData("plain"), InlineData("background"), InlineData("frames")]
     public void The_Copilot_composer_pastes_into_an_empty_idle_box_and_presses_Enter_only_on_a_fresh_read_of_exactly_its_text(string box)
     {
-        if (box == "wrapped") { console.Next = (60, null); }
         if (box == "background")
         {
             source.Activity = new() { Background = new() { Agents = 1 } };
@@ -80,6 +80,46 @@ public sealed partial class MailboxActivationTests : IDisposable
         if (box == "frames") { console.AfterPaste = () => { console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]); console.Frames.Enqueue(Box(Ring[..Ring.IndexOf(' ', 80)])); console.Frames.Enqueue(Box(Ring)); }; }
         Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
         Assert.Equal([(Ring, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_post_paste_newline_or_unproven_wrap_never_submits_or_retains_ownership(bool wrapped)
+    {
+        var split = Ring.IndexOf(" n=", StringComparison.Ordinal);
+        console.AfterPaste = () => console.Rows = wrapped ? Box(Ring, 60) :
+            [.. Box().Take(3), "\u2503 " + Ring[..split], "\u2503 " + Ring[(split + 1)..], .. Box(Ring).TakeLast(2)];
+        var composer = Composer();
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Single(console.Sent); Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    [Theory, InlineData("full"), InlineData("short"), InlineData("fingerprint"), InlineData("unknown-submit")]
+    public void An_interrupted_paste_is_recoverable_only_with_complete_proven_unsubmitted_write_evidence(string evidence)
+    {
+        console.PasteResult = new(InjectionStatus.Interrupted, "last-key-up")
+        { TextWritten = Ring.Length - (evidence == "short" ? 1 : 0), TextFingerprint = InjectionResult.Fingerprint(evidence == "fingerprint" ? "other" : Ring), SubmitWritten = evidence == "unknown-submit" ? null : false };
+        var composer = Composer();
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+        Assert.Equal(evidence == "full", composer.SubmitOwnPrefix(S, Ring, () => true));
+    }
+
+    [Theory]
+    [InlineData("paste", false), InlineData("paste", true), InlineData("enter", false), InlineData("enter", true)]
+    [InlineData("recovery", false), InlineData("recovery", true)]
+    public void Launch_readiness_is_rechecked_before_every_doorbell_key_at_both_worker_fences(string phase, bool final)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        File.WriteAllText(transcript, "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n");
+        var held = false;
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => held ? "launch-held" : null));
+        if (phase == "recovery") { Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false)); }
+        console.BeforeFence = (send, last) => { if (last == final && send.Enter == (phase != "paste")) { held = true; } };
+        if (phase == "recovery") { Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        else { Assert.Equal(phase == "paste" ? DoorbellKeys.NotTyped : DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true)); }
+        Assert.Equal(phase == "paste" ? 0 : 1, console.Sent.Count); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
     // Recovery Enter, only on this composer's write evidence: a refusal before the key keeps it; a landed, lost or interrupted Enter spends it.

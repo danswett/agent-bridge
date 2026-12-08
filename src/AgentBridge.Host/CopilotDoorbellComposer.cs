@@ -34,7 +34,11 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         var footer = box.Rows[^1].Row + 1;
         var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, state, paste, paste: true));
         if (typed?.Status != InjectionStatus.Typed)
-        { return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
+        {
+            if (typed is { Status: InjectionStatus.Interrupted } && (typed.SubmitWritten ?? typed.EnterWritten) == false
+                && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (p, text); }
+            return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
+        }
         var sent = Submit(session, p, text, enter, recovery: false);
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (p, text); }
@@ -58,7 +62,7 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         while ((state = Read(p.Id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
             && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
         if (state is not { Main: true, Complete: true, Shell: false }) { return recovery ? Lost : Unheld; }
-        var inexact = recovery && !Exact(state, text);
+        var inexact = !Exact(state, text);
         if (inexact || Left(state.Content, text) != 0)
         { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= (inexact ? 1 : 0) && left < text.Length ? Unheld : Lost; }
         var footer = state.Rows[^1].Row + 1; return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
@@ -77,7 +81,7 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         return rest.Length;
     }
 
-    // Recovery's ownership, as the reply handoff's (owner decision 2026-12-06): exactly the text, on one drawn row.
+    // Screen rows cannot prove a soft wrap rather than a person's newline: both Enters require one exact drawn row.
     static bool Exact(CopilotInputBoxState box, string text) => box.Lines == 1 && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + text || row == "\u276F " + text);
 
     static IEnumerable<ScreenRowCheck> Mode(int footer, CopilotInputBoxState state, bool held = false) =>
