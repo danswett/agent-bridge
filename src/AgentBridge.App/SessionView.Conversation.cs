@@ -478,7 +478,7 @@ public sealed partial class SessionView
         conversationWidthChanged = false;
         if (RestoreReading()) { return; }
         if (pinEnd) { FollowPinnedEnd(); return; }
-        KeepAnchoredBlock(widthChanged);
+        if (!KeepAnchoredBlock(widthChanged) && widthChanged) { conversationWidthChanged = true; }
     }
 
     static double Top(UIElement element, UIElement viewport) => element.TransformToVisual(viewport).TransformPoint(default).Y;

@@ -139,6 +139,22 @@ public sealed class ConversationEndPinTests
         Assert.Equal(160, Assert.Single(view.Scroller.Targets));
     }
 
+    [Fact]
+    public void A_width_anchor_waits_for_an_inflight_correction_before_consuming_the_reflow()
+    {
+        var view = new SessionView();
+        view.ReleasePin();
+        view.TakeAnchorForProbe(-10);
+        view.AnchorForProbe(120);
+        view.Scroller.Targets.Clear();
+        view.BlockTopForProbe = 20;
+        Assert.False(view.TryWidthAnchorForProbe());
+        Assert.Empty(view.Scroller.Targets);
+        view.Moved(120);
+        Assert.True(view.TryWidthAnchorForProbe());
+        Assert.Equal(150, Assert.Single(view.Scroller.Targets));
+    }
+
     [Theory, InlineData("pan"), InlineData("scroll"), InlineData("key")]
     public void A_deferred_width_anchor_does_not_override_active_reader_navigation(string gesture)
     {

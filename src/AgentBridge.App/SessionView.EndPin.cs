@@ -279,21 +279,24 @@ public sealed partial class SessionView
     // After a layout under a still view, the block across the top edge back where it was (ui.md §6.4).
     // Not while the person pans, holds a scrollbar part or a scroll is under way, nor while a correction of ours
     // is on its way: a thumb drag's steps are final view changes, and a ChangeView under it bounced the bar (#1756).
-    void KeepAnchoredBlock(bool widthChanged = false)
+    bool KeepAnchoredBlock(bool widthChanged = false)
     {
-        if (anchoring is not null || anchor is not { } a || ConversationScroll is not { } scroll || !ConversationList.IsLoaded
-            || ConversationList.ContainerFromIndex(a.Index) is not FrameworkElement c) { return; }
+        // An earlier correction must settle before a queued width change can be consumed.
+        if (anchoring is not null) { return false; }
+        if (anchor is not { } a || ConversationScroll is not { } scroll || !ConversationList.IsLoaded
+            || ConversationList.ContainerFromIndex(a.Index) is not FrameworkElement c) { return true; }
         // A layout skipped while held was drawn: the person saw the block move. After the release (which may raise no
         // view change), start again from where it is, rather than pull the view back by it (#4243, trackpad).
         // Only a pan or a pressed scrollbar part can end with no view change; a wheel notch or key scroll ends in its own,
         // and a wheel event without one lapses, after which its realisation is still put back (CI 45325080892).
-        if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return; }
-        if (ReaderScrolling || keyTarget is not null) { return; }
-        if (anchorHeld) { anchorHeld = false; anchor = new(a.Index, Top(c, scroll)); anchorAt = scroll.VerticalOffset; return; }
+        if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return true; }
+        if (ReaderScrolling || keyTarget is not null) { return true; }
+        if (anchorHeld) { anchorHeld = false; anchor = new(a.Index, Top(c, scroll)); anchorAt = scroll.VerticalOffset; return true; }
         var correction = widthChanged
             ? a.OffsetFor(scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight)
             : a.Correction(anchorAt, scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight);
         if (correction is { } to && Math.Abs(to - scroll.VerticalOffset) >= 0.5) { Anchoring(scroll, to); }
+        return true;
     }
     // Set when the person held the view through a layout; a fresh anchor (TakeAnchor) clears it.
     bool anchorHeld;
