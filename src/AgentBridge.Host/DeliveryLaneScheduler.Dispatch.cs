@@ -36,7 +36,8 @@ internal sealed partial class DeliveryLaneScheduler
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
         var id = request.ToString("D");
-        lock (sync)
+        List<LaneNotice> notices = [];
+        try { lock (sync)
         {
             if (journal.Find(request) is { } prior)
             {
@@ -128,9 +129,11 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
+            if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
-        }
+        } }
+        finally { foreach (var n in notices) { notice(n); } }
     }
 
     public string? BoundTarget(Guid request, DeliverySender sender)
@@ -276,7 +279,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 using var snapshot = BeginFence?.Invoke();
-                if (!uncertain) { DropRefused(session); }
+                if (!uncertain) { DropRefused(session); Expire(session, notices); }
                 if (admission is null || uncertain || dispatching.Contains(session) || Mailbox?.Ringing(session) == true || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
@@ -327,6 +330,8 @@ internal sealed partial class DeliveryLaneScheduler
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
         var tooLarge = false;
+        string? summary = null;
+        Func<string, bool>? geometry = null;
         bool Current()
         {
             lock (sync)
@@ -366,6 +371,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     foreach (var member in handedOff) { RemoveItem(session, member.Header.Id); }
                 }
+                summary = authority.Principal is { } principal ? Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) : null;
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
                     ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
             }
@@ -376,8 +382,8 @@ internal sealed partial class DeliveryLaneScheduler
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
-                StillCurrent = Current, HandoffText = Handoff,
-                LimitHandoff = fits => { lock (sync) { batch = BatchFor(session, item, batch, fits, checkAuthority: false);
+                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
+                LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     var fit = fits?.Invoke(Typed(authority.Principal, item, [item])) ?? false;
                     // Unreadable geometry is not proof the text is too large: keep waiting.
                     tooLarge = !fit && fits is not null;

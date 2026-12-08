@@ -12,7 +12,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -43,7 +43,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--profile") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -54,8 +54,9 @@ public static class SendCommands
             var text = values.GetValueOrDefault("--text");
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
+            var topic = values.GetValueOrDefault("--topic");
             var priority = urgent ? "urgent" : "normal";
-            DeliveryPriorityRequest.Validate(priority, reason);
+            DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
@@ -197,7 +198,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, sentAt, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, sentAt };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, topic, sentAt };
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&

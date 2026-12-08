@@ -34,7 +34,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 ### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
-[--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+[--urgent --reason <text>] [--topic <word>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
@@ -64,7 +64,7 @@ propagation. Reconcile this literal with the future exact
 before its separate publication; a mismatch requires a new scope decision.
 
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
-[--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
+[--urgent --reason <text>] [--topic <word>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
 The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
@@ -114,7 +114,8 @@ null, wrong type or malformed UUID refuses as `badRequest` before auditing or
 sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
-by default, or `urgent`) and optional `reason` beside the signed envelope.
+by default, or `urgent`), optional `reason` and optional `topic` (#6158: `send --topic`, 1-64 of
+`A-Za-z0-9._:-`; the newest queued item per sender and topic replaces the unsent one) beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified
 agent/script principal and the existing journal grants or demotes urgency.
 Capability issuance and receiver-audience binding are described in [Urgent CLI and priority authority](#urgent-cli-and-priority-authority).

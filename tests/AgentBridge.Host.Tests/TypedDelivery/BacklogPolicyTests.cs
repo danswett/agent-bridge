@@ -1,0 +1,69 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #6158: typed-route backlog policy (TTL, topic supersede, per-sender summary).
+public sealed partial class DeliveryLaneSchedulerTests
+{
+    static readonly DeliverySender Quality = new("m/quality", "Quality"), Sre = new("m/sre", "SRE");
+
+    [Theory]
+    [InlineData("fyi", 30)]
+    [InlineData("normal", 240)]
+    public async Task A_queued_agent_item_expires_at_its_priority_ttl_even_while_the_target_is_busy_and_owner_words_never_do(string priority, int minutes)
+    {
+        using var f = new Fake(dispatch: true);
+        var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", Quality, "body", () => true, priority: new(priority));
+        f.Add("owner-1", DeliveryClass.Owner);
+        f.Screen = (false, false);
+        f.Clock.Advance(TimeSpan.FromMinutes(minutes) - TimeSpan.FromSeconds(1));
+        await f.Next();
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(id, "target", Quality).State);
+        f.Clock.Advance(TimeSpan.FromHours(24));
+        await f.Next();
+        var status = f.Scheduler.Query(id, "target", Quality);
+        Assert.Equal((DeliveryOfferState.Dropped, "ttl"), (status.State, status.Reason));
+        Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Expired), Assert.Single(f.Causes));
+        Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "owner-1"));
+    }
+
+    [Fact]
+    public async Task A_190_item_backlog_types_the_live_items_with_one_expired_count_per_sender_never_190_turns()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        for (var i = 0; i < 190; i++)
+        { f.Scheduler.Offer(Guid.NewGuid(), "target", i % 3 == 0 ? Sre : Quality, "old " + i, () => true, verifiedPrincipal: Peer); }
+        f.Clock.Advance(TimeSpan.FromHours(4));
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 1", () => true, verifiedPrincipal: Peer);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 2", () => true, verifiedPrincipal: Peer);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Sre, "live 3", () => true, verifiedPrincipal: Peer with { Session = "sess-10" });
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal((1, "live 1  live 2"), (f.Dispatches, f.LastFrame));
+        Assert.Equal("q=1 Quality 0 expired 126, SRE 1 expired 64", f.LastSummary);
+        Assert.Equal(190, f.Causes.Count(c => c.Cause == DeliveryNoticeCause.Expired));
+        // The summary rides the host's provenance line, never the sender's text; a bracket cannot close it early.
+        Assert.EndsWith(" · q=1 SRE 1 · not typed by your user] live", LiteDeliver.Frame(Peer, "r", "live", summary: "q=1 SRE 1]"), StringComparison.Ordinal);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("live 3", null), (f.LastFrame, f.LastSummary));
+    }
+
+    [Fact]
+    public async Task A_newer_offer_on_the_same_sender_and_topic_replaces_the_unsent_one_in_its_queue_place()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        f.Scheduler.Offer(ids[0], "target", Quality, "ci v1", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        f.Scheduler.Offer(ids[1], "target", Quality, "other", () => true, verifiedPrincipal: Peer);
+        f.Scheduler.Offer(ids[2], "target", Sre, "sre ci", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        f.Scheduler.Offer(ids[3], "target", Quality, "ci v2", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        var old = f.Scheduler.Query(ids[0], "target", Quality);
+        Assert.Equal((DeliveryOfferState.Dropped, "superseded"), (old.State, old.Reason));
+        Assert.Equal((ids[0].ToString("D"), DeliveryNoticeCause.Superseded), Assert.Single(f.Causes));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal("ci v2  other  sre ci", f.LastFrame);
+        Assert.Equal("q=0 Quality 0 replaced 1", f.LastSummary);
+        Assert.Throws<ArgumentException>(() => DeliveryPriorityRequest.Validate("normal", null, "bad topic!"));
+    }
+}

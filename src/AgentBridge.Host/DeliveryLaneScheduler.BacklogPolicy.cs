@@ -1,0 +1,77 @@
+using System.Text;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// #6158: typed-route backlog policy. Only queueable agent items expire or merge; owner, system and granted urgent words never do.
+internal sealed partial class DeliveryLaneScheduler
+{
+    internal const int MaxSummary = 96;
+    static readonly TimeSpan FyiTtl = TimeSpan.FromMinutes(30), NormalTtl = TimeSpan.FromHours(4);
+    // Per target and sender label: items dropped since that target last saw a summary.
+    readonly Dictionary<(string Session, string Label), (int Ttl, int Replaced)> drops = [];
+
+    // Runs every dispatch pass, before admission, so a busy target's stale backlog still leaves.
+    void Expire(string session, List<LaneNotice> notices)
+    {
+        if (dispatching.Contains(session) || !sessions.TryGetValue(session, out var lanes)) { return; }
+        var now = time.GetUtcNow();
+        foreach (var item in lanes.Queueable.Where(i => now - i.Header.At >= (i.Header.Priority == "fyi" ? FyiTtl : NormalTtl)).ToArray())
+        { Drop(session, item, "ttl", DeliveryNoticeCause.Expired, notices); }
+    }
+
+    // The newest offer on a sender's topic takes the unsent one's place in the queue.
+    void Supersede(string session, string id, string topic, DeliverySender sender, AgentPrincipal? principal, List<LaneNotice> notices)
+    {
+        var lane = sessions[session].Queueable;
+        if (lane.Count == 0 || lane[^1].Header.Id != id || dispatching.Contains(session)) { return; }
+        var at = lane.FindIndex(i => i.Topic == topic && i.Header.Id != id &&
+            fences.TryGetValue((session, i.Header.Id), out var a) && a.Sender == sender && Equals(a.Principal, principal));
+        if (at < 0) { return; }
+        var old = lane[at];
+        lane.Insert(at, lane[^1]);
+        lane.RemoveAt(lane.Count - 1);
+        Drop(session, old, "superseded", DeliveryNoticeCause.Superseded, notices);
+    }
+
+    void Drop(string session, Item item, string reason, DeliveryNoticeCause cause, List<LaneNotice> notices)
+    {
+        Record(session, item.Header, item.Body, DeliveryState.Dropped, reason);
+        RemoveItem(session, item.Header.Id); fences.Remove((session, item.Header.Id));
+        if (Guid.TryParse(item.Header.Id, out var uuid)) { recoverable.Remove(uuid); RemovePayload(uuid); }
+        var key = (session, Label(item.Header));
+        var (ttl, replaced) = drops.GetValueOrDefault(key);
+        drops[key] = cause == DeliveryNoticeCause.Expired ? (ttl + 1, replaced) : (ttl, replaced + 1);
+        notices.Add(new(session, item.Header, $"Target {session}: dropped id={item.Header.Id} reason={reason}.", cause));
+    }
+
+    // "agent:<id> (Display)" names the sender by its display, else the last segment of its id; only a safe short word survives.
+    static string Label(DeliveryHeader header)
+    {
+        var from = header.From;
+        var open = from.IndexOf(" (", StringComparison.Ordinal);
+        var name = open >= 0 && from.EndsWith(')') ? from[(open + 2)..^1] : Uri.UnescapeDataString(from[(from.IndexOf(':') + 1)..]);
+        name = new string(name[(name.LastIndexOf('/') + 1)..].Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-').Take(24).ToArray());
+        return name.Length > 0 ? name : "agent";
+    }
+
+    // One line for the next typed handoff after a drop: how many still wait, and per sender what waits, expired or was replaced.
+    // It rides only if the frame still fits with a full-length one; otherwise its counts wait for a later handoff.
+    string? Summary(string session, AgentPrincipal principal, Item head, IEnumerable<Item> batch, Func<string, bool>? fits)
+    {
+        var dropped = drops.Where(d => d.Key.Session == session).ToArray();
+        var text = Lite.LiteDeliver.Frame(principal, head.Header.Id, string.Join("  ", batch.Select(i => i.Body)), 0, true, new string('x', MaxSummary));
+        if (dropped.Length == 0 || Encoding.UTF8.GetByteCount(text) > Limits.ReplyText || fits?.Invoke(text) == false) { return null; }
+        foreach (var d in dropped) { drops.Remove(d.Key); }
+        var waiting = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).ToArray() : [];
+        var parts = waiting.Where(i => i.Sender == DeliveryClass.Agent).Select(i => Label(i.Header)).Concat(dropped.Select(d => d.Key.Label))
+            .Distinct().Order(StringComparer.Ordinal).Select(label =>
+            {
+                var (ttl, replaced) = dropped.FirstOrDefault(d => d.Key.Label == label).Value;
+                return $"{label} {waiting.Count(i => i.Sender == DeliveryClass.Agent && Label(i.Header) == label)}" +
+                    (ttl > 0 ? $" expired {ttl}" : "") + (replaced > 0 ? $" replaced {replaced}" : "");
+            });
+        return Limits.KeepStart($"q={waiting.Length} " + string.Join(", ", parts), MaxSummary);
+    }
+}
