@@ -1446,8 +1446,8 @@ Check 'A pack required to sign, without the means to, builds nothing' {
     }
 }
 
-# --- CI's signing job (#734): it packs and signs the folder an app job published, building nothing,
-# so no build or test holds the signing identity.
+# --- CI's signing job (#734): packs and signs the published folder without rebuilding the app.
+# The repo-side Quality tool may build; its metadata-reader invocation is mocked above.
 function New-PpPublished([string]$Runtime = 'win-x64', [switch]$Release) {
     & $packScript -Version '0.1.600' -Runtime $Runtime -Out $scratch -Release:$Release -NoPack 6>$null 3>$null
     $global:PpPublishRids.Clear()

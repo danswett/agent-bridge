@@ -27,7 +27,8 @@ param(
     [switch]$Release,
     [switch]$NoPack,
     # Packs the publish folder already in -Out (an app job's, downloaded) rather than publishing
-    # one. The native Quality reader may build; it never loads or runs the host being checked.
+    # one: CI's signing job, which holds the signing identity and does not rebuild or self-test
+    # the app. The native Quality reader may build; it never loads or runs the host being checked.
     # The folder gets the same checks a fresh one does, which only read its files.
     [switch]$PackOnly,
     # A GitHub repository whose latest release (pre-releases included) the new package gets a
@@ -42,7 +43,7 @@ param(
     # what it packed against the publisher's Artifact Signing identity EKU, and fails if any is not.
     [switch]$RequireSignature,
     [string]$SignerEku,
-    # Markdown the package carries as its release notes (build/release-notes.ps1): what an
+    # Markdown the package carries as its release notes (native release-notes gather/render): what an
     # installed copy's toast says changed after it updates.
     [string]$ReleaseNotes
 )

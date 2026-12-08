@@ -129,6 +129,7 @@ public sealed class CiAppJobTests
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
         var signing = (YamlMappingNode)jobs.Children[new YamlScalarNode("sign")];
         var steps = ((YamlSequenceNode)signing.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        Assert.Single(steps, s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
         var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
         var login = steps.FindIndex(s => Field(s, "uses")?.StartsWith("azure/login@", StringComparison.Ordinal) == true);
         var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -PackOnly ", StringComparison.Ordinal) == true);
