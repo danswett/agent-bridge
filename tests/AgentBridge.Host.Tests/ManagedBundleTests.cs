@@ -165,23 +165,23 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("120000"), InlineData("160000"), InlineData("wrong-commit")]
-    public async Task Unverified_or_linked_content_never_reaches_checkout(string problem)
+    [InlineData("120000"), InlineData("160000"), InlineData("wrong-commit"), InlineData("100644\n100755\n")]
+    public async Task Preparation_verifies_content_before_checkout_and_checks_out_only_regular_files(string content)
     {
         var calls = new List<string[]>();
-        await Assert.ThrowsAsync<InvalidDataException>(() => ManagedBundleCommands.Prepare(Repo, First, Path.Combine(root, "prepared"),
-            default, (_, _, args) =>
-            {
-                calls.Add(args);
-                var reply = args[0] switch
-                {
-                    "rev-parse" => problem == "wrong-commit" ? Second : First,
-                    "ls-tree" => problem == "wrong-commit" ? "100644" : problem,
-                    _ => "",
-                };
-                return Task.FromResult(reply);
-            }));
-        Assert.DoesNotContain(calls, args => args[0] == "checkout");
+        using var stop = new CancellationTokenSource();
+        var preparation = ManagedBundleCommands.Prepare(Repo, First, Path.Combine(root, "prepared"), stop.Token, (path, ct, args) =>
+        {
+            Assert.Equal(Path.Combine(root, "prepared"), path); Assert.Equal(stop.Token, ct);
+            calls.Add(args);
+            return Task.FromResult(args[0] == "rev-parse" ? (content == "wrong-commit" ? Second : First) : content);
+        });
+        if (content == "100644\n100755\n") { await preparation; } else { await Assert.ThrowsAsync<InvalidDataException>(() => preparation); }
+        string[][] expected = [["init", "--quiet", "--template="],
+            ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", Repo, First],
+            ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], ["ls-tree", "-r", "--format=%(objectmode)", First],
+            ["checkout", "--quiet", "--detach", First]];
+        Assert.Equal(expected.Take(content switch { "wrong-commit" => 3, "100644\n100755\n" => 5, _ => 4 }), calls);
     }
 
     [Fact]
