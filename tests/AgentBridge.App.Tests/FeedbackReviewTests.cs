@@ -46,6 +46,66 @@ public sealed class FeedbackReviewTests
     }
 
     [Fact]
+    public async Task Recovery_reviews_the_previous_run_without_collecting_optional_content_or_sending_automatically()
+    {
+        var sender = new FakeSender();
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var previous = new PreviousRun(true, "1.2.3", DateTimeOffset.UnixEpoch);
+        var vm = new FeedbackReviewViewModel(source, send, "s1", "Build fix", source, recovery: previous);
+        vm.Start();
+        var request = Assert.Single(source.Calls).Request;
+        Assert.Same(previous, Assert.IsType<FeedbackRecovery>(request.Recovery).Run);
+        Assert.True(vm.RowsExpanded);
+        Assert.False(vm.HasSession);
+        Assert.Null(request.SessionTurnsFor);
+        Assert.Empty(request.Note);
+        Assert.Null(request.ScreenshotPng);
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        Assert.Equal("Previous app run", Assert.Single(vm.Rows).Label);
+        Assert.Empty(sender.Sent);
+        await send.SendAsync();
+        await send.SendAsync();
+        Assert.Single(sender.Sent);
+    }
+
+    [Fact]
+    public async Task Dismissing_recovery_sends_nothing_and_a_late_gather_cannot_restore_the_preview()
+    {
+        var sender = new FakeSender();
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true));
+        vm.Start();
+        vm.Close();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        await send.SendAsync();
+        Assert.Empty(sender.Sent);
+        Assert.Empty(vm.PreviewText);
+        Assert.False(send.CanSend);
+    }
+
+    [Fact]
+    public void Recovery_cannot_fall_back_to_free_text_even_if_optional_fields_are_changed()
+    {
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, new FeedbackSendViewModel(new FakeSender()),
+            "s1", "Build fix", source, recovery: new PreviousRun(true));
+        vm.Start();
+        vm.Note = "private note";
+        vm.ScreenshotPng = [1, 2, 3];
+        vm.IncludeSessionTurns = true;
+        Assert.All(source.Calls, call =>
+        {
+            Assert.NotNull(call.Request.Recovery);
+            Assert.Empty(call.Request.Note);
+            Assert.Null(call.Request.ScreenshotPng);
+            Assert.Null(call.Request.SessionTurnsFor);
+        });
+        vm.Close();
+    }
+
+    [Fact]
     public async Task The_exact_preview_cannot_outlive_its_gather_or_return_after_close()
     {
         var (vm, send, source, _) = Make();
