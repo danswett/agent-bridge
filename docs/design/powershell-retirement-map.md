@@ -9,7 +9,7 @@ status ledger. No script, task, caller, permission or runtime setting changes he
 Source verification: December 5, 2026 PT, main
 [`fb2b0157a54e97e6709e454a26586d5dbdf4f3a0`][cut].
 `git ls-files -- '*.ps1' '*.psm1'` returns **100 files, all `.ps1`, none
-under `src/`**. Counts below partition those files. Embedded PowerShell,
+under `src/`**. Counts below retain that baseline. Embedded PowerShell,
 generated tasks, workflow shells and external installations are separate debt;
 a native command inside a PowerShell launcher is not retirement.
 
@@ -43,7 +43,7 @@ unknown outcomes and work-preservation gates; never replace them with wrappers.
 ## Tracked scripts by directory and owner area
 
 Names within each group are relative to its stated directory. Together these
-groups cover all 100 tracked scripts; the canonical inventory retains detailed
+groups retain the 100-script baseline except the retired source-pin parser; the canonical inventory retains detailed
 caller and per-path evidence.
 
 ### `.github/actions`: CI bootstrap and desktop preparation (3)
@@ -97,7 +97,7 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37)
+### `quality`: repo automation, execution and regressions (37 at baseline; 36 retained)
 
 Automation group: `ci-speed.ps1`, `main-red.ps1`, `merge-rule-backstop.ps1`,
 `merge-rule-sweep.ps1`, `pages-candidate.ps1`, `pages-gate.ps1`,
@@ -105,7 +105,7 @@ Automation group: `ci-speed.ps1`, `main-red.ps1`, `merge-rule-backstop.ps1`,
 `revert-culprit.ps1`.
 
 Execution/evidence group: `efficiency-active-session.ps1`,
-`nuget-mirror.ps1`, `plan.ps1`, `product-os-pin.ps1`,
+`nuget-mirror.ps1`, `plan.ps1`,
 `product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
 `stage-ci-diagnostics.ps1`, `stage-test-results.ps1`, `watchdog.ps1`.
 
@@ -156,7 +156,9 @@ Native admission gates alone do not replace the harness or its negative tests.
 
 ### `tools/agents`: messaging and wake callers (3)
 
-`reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+At the pinned cut: `reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+The wake script is removed in [5567](https://github.com/danswett/agent-bridge/issues/5567);
+native Quality `wake-watch` and its parity tests remain.
 
 The first two paths and their catalog caller are retired by [5568](https://github.com/danswett/agent-bridge/issues/5568);
 the counts above remain the pinned December 5 inventory, not current installed state.
