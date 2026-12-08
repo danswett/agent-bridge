@@ -97,7 +97,7 @@ the rollback's fence also clears it by design.
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
 
-`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]` compares the eight recorded HA artifacts offline; `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). Source-checkout recording/exporter exit 2 remain PowerShell; scripts and workflow are unchanged pending cutover.
+`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR] [--export-exit CODE --export-log FILE]` compares the eight recorded HA artifacts offline. A failed exporter produces exit 2 and a summary with its last 40 log lines, without requiring recorded fixtures. `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). The workflow uses these native commands; only source-checkout recording remains in the existing exporter. The Test/Publish drift scripts are retired; committed fixtures are unchanged.
 
 ### Adding a native Quality command
 

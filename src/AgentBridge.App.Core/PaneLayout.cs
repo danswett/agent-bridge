@@ -11,7 +11,7 @@ namespace AgentBridge.App.Core;
 // The session shown is MainViewModel.Selected, so a resize changes only how it is shown.
 public enum PaneMode { One, Two, Three }
 
-public enum SessionTab { Conversation, Delegates, Tools }
+public enum SessionTab { Conversation, Delegates, Tools, Queue }
 
 // What the panes did that motion shows (ui.md §5.3): a push or a pop in one column, the inspector
 // shown by its toggle, a tab chosen, or a question arriving on the session shown, which settles
@@ -35,6 +35,7 @@ public sealed class PaneLayoutViewModel : Observable
     SessionCardViewModel? history;
     // The card whose selected delegate is on screen, its words fetched.
     SessionCardViewModel? delegateShown;
+    SessionCardViewModel? queueShown;
 
     public PaneLayoutViewModel(MainViewModel main)
     {
@@ -44,6 +45,7 @@ public sealed class PaneLayoutViewModel : Observable
         Watch(main.Selected);
         SyncHistory();
         SyncDelegate();
+        SyncQueue();
     }
 
     public static PaneMode ModeFor(double width) =>
@@ -116,6 +118,8 @@ public sealed class PaneLayoutViewModel : Observable
     public bool ViewingConversation => ShowConversation && onScreen;
     public bool ShowDelegates => Has && Shown == SessionTab.Delegates;
     public bool ShowTools => Has && Shown == SessionTab.Tools;
+    public bool ShowQueue => Has && Shown == SessionTab.Queue;
+    public bool WantsQueue => onScreen && (ShowSessionInspector || ShowQueue);
     // The tool history is wanted where it is on screen: the inspector's session details or the
     // Tools tab.
     public bool WantsTools => onScreen && (ShowSessionInspector || ShowTools) && ShowToolsTab;
@@ -248,11 +252,22 @@ public sealed class PaneLayoutViewModel : Observable
             nameof(ShowList), nameof(ShowSession), nameof(ShowBack), nameof(ShowEmpty), nameof(CanToggleInspector), nameof(ShowInspector),
             nameof(InspectorToggleName), nameof(ShowTabs), nameof(ShowDelegatesTab), nameof(ShowToolsTab), nameof(ShowConversation), nameof(ViewingConversation), nameof(ShowDelegates),
             nameof(ShowTools), nameof(WantsTools), nameof(ShownTab), nameof(ShowStrip), nameof(ShowDelegateInspector), nameof(ShowSessionInspector),
-            nameof(ShowDelegateList), nameof(ShowDelegateDetail), nameof(ShowDelegateCounts), nameof(WantsDelegate),
+            nameof(ShowDelegateList), nameof(ShowDelegateDetail), nameof(ShowDelegateCounts), nameof(WantsDelegate), nameof(ShowQueue),
         }) { Raise(p); }
         SyncHistory();
         SyncDelegate();
+        SyncQueue();
         if (shifted) { ConversationShifted?.Invoke(); }
+    }
+
+    void SyncQueue()
+    {
+        var queue = WantsQueue ? main.Selected : null;
+        if (queueShown != queue)
+        {
+            queueShown = queue;
+            if (queue is not null) { _ = queue.Queue.RefreshAsync(); }
+        }
     }
 
     // The delegate's words likewise: asked for while its detail is on screen, on this card only.
