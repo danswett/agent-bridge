@@ -250,7 +250,7 @@ own `issuedAt`; otherwise it is ignored and the header says `send time not given
 When a send ends `unconfirmed` (no acknowledgement in 10 s, the channel lost, or the mode switched off while waiting) the sender
 cannot say whether the text was typed, and `reply-session` prints "Delivery is uncertain; Receipt lookup is unavailable; do not
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B (the sender record, probe and `agent.receipt`) is built by [#3891](https://github.com/danswett/agent-bridge/pull/3891).
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
@@ -260,14 +260,16 @@ first attempt became. The receiver journal/probe answers it; that alone does not
 
 **Two different things, never mixed (a, b).** A lookup can fail in two ways that look alike and mean opposite things.
 
-* **(a) The journaled outcome of the first attempt.** Only an answered receipt (`status: "receipt"`) carries it, in `code`. If that code
-  is `refused:<code>`, the first attempt really was refused and nothing was typed: this is the only case a sender may call "not delivered".
+* **(a) The journaled outcome of the first attempt.** Only an answered receipt carries it: `status: "receipt"` with the outcome in `code`,
+  or `status: "receipt-refused"` with the refusal code. Only `receipt-refused` says the first attempt really was refused and nothing was
+  typed: this is the only case a sender may call "not delivered". A `receipt` with `refused:<code>` (receivers before #3891 said that even
+  for a refusal that may have typed) is not trusted: it stays uncertain, `unknown` with `lookup: unproven refusal`.
 * **(b) Anything that goes wrong with the lookup itself.** A `refused` acknowledgement to the probe (`off` or killed, `rate`,
   `notPeer`, `notSameAccount`, `malformed`, `busy` (the replay memory is full), `peerError`, `lite-action` from a host that does not know the probe, any envelope code), a timeout, a lost
   channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
   stays uncertain. A lookup result never feeds `reply-session`'s busy retry or the Home Assistant fallback, and never invites a resend.
 
-**Landed receiver contract (items 1 to 3); sender B requirements (item 4) and deferred fleet tool (item 5).**
+**Receiver contract (items 1 to 3), sender B (item 4, #3891) and deferred fleet tool (item 5).**
 
 1. **Receiver journal.** Beside the replay id the receiver records what the first attempt became, exactly as it acknowledged it and
    nothing stronger: `in-flight`, `delivered`, `refused` with its code, or the lane's `pending`/`queued`/`unconfirmed`. If delivery throws
@@ -284,18 +286,19 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    id up: it never reaches delivery, and never adds the id to the replay memory (a replayed probe only reads again). Probes have their
    own budget, 6 a minute per asking peer and request id, apart from the pair's delivery budget. An old host refuses the probe as
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
-3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
-   `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
+3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `pending`, `queued`, `unconfirmed`,
+   `in-flight`), `status: "receipt-refused"` with `code` the refusal code (a refusal not proven `NoKeysSent` is journaled `unconfirmed`,
+   #3891), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
    original acknowledgement did not already, and exposes no session or text.
-4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
+4. **Sender B: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host keeps the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
-   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
+   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serves `agent.receipt { request }`. Caller rules are
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
-   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
+   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a `receipt-refused` answer (a); and for everything else
    (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
    never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
    uncertain and is never resent. This is not an exactly-once guarantee.
@@ -309,8 +312,8 @@ A channel that finishes opening after cancellation must close without sending th
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
 reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
-(3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is #3891;
+(3) `reply-session` remains DEFERRED. No fleet tool uses the lookup yet; this is not full receipt-feature completion.
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
@@ -319,8 +322,8 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements `ILiteReceipts`
+only over that 150-second journal (#3891); it does not read these durable facts. This is not durable end-to-end sender status.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -349,8 +352,8 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** back the existing `ILiteReceipts` lookup (which already keeps the
+original request's credential/target ownership) with these durable facts, and extend its reply additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json

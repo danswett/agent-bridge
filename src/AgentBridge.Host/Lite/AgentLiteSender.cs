@@ -36,7 +36,7 @@ public sealed class AgentLiteSender(
     public const string OfflineText = "that machine is offline; nothing was queued";
     public const string NoCredential = "credential", NoSigner = "no-sign-key", NotPeer = LiteReceiver.NotPeer, Malformed = LiteReceiver.Malformed, BadMachine = "badMachine", NoSuchMachine = "noSuchMachine";
     public const int MaxReceiptRecords = 64, MaxTotalReceiptRecords = 256;
-    public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement";
+    public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement", UnprovenRefusal = "unproven refusal";
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly string machine = Wire.DeviceId(staticPublic);
@@ -221,12 +221,12 @@ public sealed class AgentLiteSender(
             {
                 case "unknown": return Unknown(null);
                 case "refused": return Unknown("lookup: refused:" + (ack.Code ?? "refused"));
+                // Only this status says the first attempt was refused before anything typed (#3891).
+                case "receipt-refused" when ack.Code is { Length: > 0 } code && !code.Contains(':'): return new LiteReceiptReply("refused", code, request);
+                // An older receiver's `refused:<code>` may be a refusal that typed, so it stays uncertain.
                 case "receipt" when ack.Code is { Length: > 0 } code:
-                    var colon = code.IndexOf(':');
-                    var outcome = colon < 0 ? code : code[..colon];
-                    if (outcome == "refused" && (colon < 0 || colon == code.Length - 1)) { return Unknown("lookup: " + BadAck); }
-                    if (outcome != "refused" && colon >= 0) { return Unknown("lookup: " + BadAck); }
-                    return ReceiptOutcomes.Contains(outcome) ? new LiteReceiptReply(outcome, colon < 0 ? null : code[(colon + 1)..], request) : Unknown("lookup: " + BadAck);
+                    if (code.StartsWith("refused:", StringComparison.Ordinal) && code.Length > "refused:".Length) { return Unknown("lookup: " + UnprovenRefusal); }
+                    return ReceiptOutcomes.Contains(code) && code != "refused" ? new LiteReceiptReply(code, null, request) : Unknown("lookup: " + BadAck);
                 default: return Unknown("lookup: " + BadAck);
             }
         }

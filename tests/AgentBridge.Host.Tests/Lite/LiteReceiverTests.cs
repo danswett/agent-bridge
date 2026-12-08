@@ -490,10 +490,12 @@ public class LiteReceiverTests
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Calls++; return Gate.Task; }
     }
 
+    // A refusal answers its own status (#3891), so a sender never reads an older receiver's may-have-typed refusal as refused.
     static void Receipt(LiteAck ack, string outcome, string request)
     {
-        Assert.Equal("receipt", ack.Status);
-        Assert.Equal(outcome, ack.Code);
+        var refused = outcome.StartsWith("refused:", StringComparison.Ordinal);
+        Assert.Equal(refused ? "receipt-refused" : "receipt", ack.Status);
+        Assert.Equal(refused ? outcome["refused:".Length..] : outcome, ack.Code);
         Assert.Equal(request, ack.Request);
         Assert.Equal(7, ack.KillEpoch);
     }

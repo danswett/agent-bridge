@@ -244,6 +244,20 @@ public partial class AgentLiteSenderTests
         Assert.NotNull(await sender.ReceiptAsync(Caller with { Id = "cred-256" }, last.Request, default));
     }
 
+    // A receiver from before #3891 answered `receipt` + `refused:<code>` even for a refusal that may have typed, so only the new status is trusted.
+    [Theory, InlineData("receipt", "refused:busy"), InlineData("receipt", "refused")]
+    [InlineData("receipt-refused", ""), InlineData("receipt-refused", "busy:x"), InlineData("receipt-refused", null)]
+    public async Task Only_a_receipt_refused_answer_with_a_plain_code_says_refused(string status, string? code)
+    {
+        using var r = new Rig(); LostAck(r);
+        var (sender, request) = await Unconfirmed(r);
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request, 0));
+        var unknown = "lookup: " + (status == "receipt" && code == "refused:busy" ? AgentLiteSender.UnprovenRefusal : AgentLiteSender.BadAck);
+        Assert.Equal(new LiteReceiptReply("unknown", unknown, request), await sender.ReceiptAsync(Caller, request, default));
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt-refused", "busy", request, 0));
+        Assert.Equal(new LiteReceiptReply("refused", "busy", request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
     [Theory, InlineData("refused"), InlineData("refused:")]
     public async Task A_receipt_without_a_nonempty_refusal_code_stays_uncertain(string code)
     {

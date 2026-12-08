@@ -100,8 +100,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
-            return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
-                : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
+            // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
+            return Replays.Peek(key, body.Principal.SenderId) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
+                : o.State == "refused" ? new LiteAck("receipt-refused", o.Code, body.Request, mode.KillEpoch)
+                : new LiteAck("receipt", o.State, body.Request, mode.KillEpoch);
         }
         DeliveryPriorityRequest priority;
         try { priority = DeliveryPriorityRequest.Read(data); }
