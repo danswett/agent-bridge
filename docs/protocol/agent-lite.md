@@ -310,7 +310,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
-   Receiver-refused sends also retain records. Before dispatch, a separate atomic credential/request/target/text-digest binding refuses changed-target/text reuse as `requestReused`
+   Receiver-refused sends also retain records. Before dispatch, an atomic stable-sender/request/target/text-digest binding survives credential replacement and refuses changed-target/text reuse as `requestReused`
    for 390 s (120 s envelope + 120 s allowed clock skew + 150 s receiver journal), independently of lookup eviction.
    At 4,096 live bindings, a new id is refused `requestCapacity`, never evicted; bindings are also memory-only.
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to

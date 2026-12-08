@@ -287,17 +287,17 @@ public partial class AgentLiteSenderTests
         Assert.Equal(new LiteReceiptReply("delivered", null, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
-    // Every send that left binds its id to one target and text, so even an older receiver's untargeted receipt never speaks for a reuse (#3891).
-    [Theory, InlineData("agent-c3", "hello"), InlineData("agent-b2", "changed")]
-    public async Task A_delivered_request_id_reused_for_another_target_or_text_is_refused_before_dispatch(string session, string text)
+    [Theory, InlineData(false, "agent-c3", "hello"), InlineData(false, "agent-b2", "changed")]
+    [InlineData(true, "agent-c3", "hello"), InlineData(true, "agent-b2", "changed")]
+    public async Task A_delivered_request_id_reused_for_another_target_or_text_is_refused_even_after_credential_replacement(bool replace, string session, string text)
     {
         using var r = new Rig(); var receiver = LostAck(r); var sender = r.Sender();
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(new LiteChannel(Self, "host", OwnStatic, Other, Account, true), JsonSerializer.SerializeToElement(req), ct);
         var first = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
         r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", "delivered", first.Request, 0)); var opened = r.Link.Opened;
-        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, session, text, Request: first.Request), default);
+        var caller = replace ? Caller with { Id = "replacement" } : Caller; var reused = await sender.SendAsync(caller, new LiteSendInput(Other, session, text, Request: first.Request), default);
         Assert.Equal((LiteKind.Delivered, LiteKind.Refused, "requestReused", true, opened), (first.Kind, reused.Kind, reused.Code, reused.NothingSent, r.Link.Opened));
-        Assert.Null(await sender.ReceiptAsync(Caller, first.Request, default));
+        Assert.Null(await sender.ReceiptAsync(caller, first.Request, default));
     }
 
     [Theory, InlineData("agent-c3", "hello"), InlineData("agent-b2", "changed")]

@@ -45,12 +45,12 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
-    // Ownership outlives evictable lookup records: an envelope can arrive late and leave a 150 s receipt.
+    // Stable sender ownership survives credential replacement and evictable lookup records; late envelopes can leave a 150 s receipt.
     sealed record Sent(string Credential, string Request, string Machine, string Session, string Digest, DateTimeOffset Until);
     static string Digest(string? text) => Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(text ?? "")));
     readonly object recordsGate = new();
     readonly List<Sent> records = [];
-    readonly Dictionary<(string Credential, string Request), Sent> bindings = [];
+    readonly Dictionary<(string Sender, string Request), Sent> bindings = [];
 
     string? Remember(AgentCredential caller, string request, LiteSendInput input, long issuedAt, bool lookup = true)
     {
@@ -62,7 +62,7 @@ public sealed class AgentLiteSender(
             if (!lookup)
             {
                 foreach (var key in bindings.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { bindings.Remove(key); }
-                var id = (caller.Id, request);
+                var id = (caller.Principal ?? caller.Session, request);
                 if (bindings.TryGetValue(id, out var prior) && (prior.Machine != sent.Machine || prior.Session != sent.Session || prior.Digest != sent.Digest)) { return "requestReused"; }
                 if (!bindings.ContainsKey(id) && bindings.Count >= ReplayStore.Max) { return "requestCapacity"; }
                 bindings[id] = sent with { Until = until.AddSeconds(UnverifiedEnvelope.MaxSkewSeconds) + ReplayStore.Lifetime };
