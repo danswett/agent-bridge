@@ -195,16 +195,21 @@ public sealed class TypedDeliveryContractTests
     }
 
     // #6159/#6176 outcome change: an Ask-mode lite launch was refused before typing; now it receives the message. It must
-    // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted.
-    [Fact]
-    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft()
+    // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted. A draft
+    // typed after the first chunk (ForeignParagraph) stops the send before its next key, so no Enter submits it. A swallowed
+    // Enter (no lane to park in) gets the handoff's one fenced recovery Enter.
+    [Theory]
+    [InlineData(ComposerFault.None)]
+    [InlineData(ComposerFault.ForeignParagraph)]
+    [InlineData(ComposerFault.EnterSwallowed)]
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(ComposerFault fault)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, AgentKind.Claude);
         await using var source = fixture.Source();
         await source.RefreshAsync();
         await using var clock = new PollClock();
-        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
+        var console = new ComposerConsole(AgentKind.Claude, transcript, fault);
         var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
             PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
         var launches = new LiteLaunchLog(source.ProcessOf);
@@ -224,7 +229,16 @@ public sealed class TypedDeliveryContractTests
 
         console.Draft("");
         var request = Guid.NewGuid().ToString("D");
-        Assert.True((await Send(Body, request)).Typed);
+        var sent = await Send(Body, request);
+        if (fault == ComposerFault.ForeignParagraph)
+        {
+            Assert.DoesNotContain(console.Recorded, r => r.Contains(ComposerConsole.Foreign, StringComparison.Ordinal));
+            Assert.Empty(console.Recorded);
+            Assert.EndsWith(ComposerConsole.Foreign, console.Box, StringComparison.Ordinal);
+            Assert.False(sent.Typed);
+            return;
+        }
+        Assert.True(sent.Typed);
         Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
         Assert.DoesNotContain("drafted over", console.HostTyped);
     }

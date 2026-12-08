@@ -228,9 +228,13 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
+        // An empty-box-only Claude send (#6159) takes the guarded handoff, as the lane does: every chunk and the Enter is fenced on
+        // the box holding only the text typed so far, so a person's draft typed partway is never submitted. A handoff needs StillCurrent.
+        var handoff = session.Agent == AgentKind.Claude && emptyBox && !busyQueue;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
-            StillCurrent = byNode || stillAllowed is not null || account is not null
+            HandoffText = handoff ? () => safe : null,
+            StillCurrent = handoff || byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
             {
@@ -261,7 +265,7 @@ public sealed class LiteDeliver(
                 store.SettleIf(body.Request, record => record.State != BusyQueueStore.Delivered && (record.Held || record.State == BusyQueueStore.InFlight),
                     state, reason, held: true, principal: peer);
         }
-        var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record);
+        var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record, resume: handoff);
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -285,7 +289,7 @@ public sealed class LiteDeliver(
     // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is
     // never identity; pending offers leave no arm. Only a held busy-Claude send keeps its arm through uncertainty.
     internal async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct,
-        BusyQueueStore? store = null, Action<ReplyResult?>? record = null)
+        BusyQueueStore? store = null, Action<ReplyResult?>? record = null, bool resume = false)
     {
         var from = envelope.Body.Principal;
         var peer = Principal(from);
@@ -315,7 +319,14 @@ public sealed class LiteDeliver(
         };
         ReplyResult result;
         // The verified sender owns its remembered outcome: another sender reusing the request ID is never told it (#5839 review).
-        try { result = await replier.ReplyAsync(attributed, peer, ct); }
+        try
+        {
+            result = await replier.ReplyAsync(attributed, peer, ct);
+            // With no lane to park in, a handoff whose Enter was swallowed gets the handoff's one fenced recovery Enter now (#6176 review):
+            // it presses only when the box still holds exactly these words, and only the agent recording them makes it delivered.
+            if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again } && await again() == ReplyResult.ResumeDelivered)
+            { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
+        }
         catch
         {
             record?.Invoke(null);
