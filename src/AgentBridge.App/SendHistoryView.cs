@@ -45,12 +45,14 @@ public sealed class SendHistoryView : UserControl
 
     void Draw()
     {
-        refresh.IsEnabled = !working && viewModel is not null;
+        refresh.IsEnabled = viewModel is not null;
+        AutomationProperties.SetItemStatus(refresh, working ? "Reading the send history..." : "");
         var model = viewModel?.SendHistory;
         rows.Children.Clear();
-        if (model is null) { status.Text = ""; return; }
-        status.Text = working && !model.Read ? "Reading the send history…"
+        status.Text = model is null ? "" : working ? "Reading the send history…"
             : model.Notice ?? (model.Read && model.Pairs.Count == 0 ? "No agent sends on this PC yet." : "");
+        ReceiptMarkView.SetAnnouncement(status, status.Text);
+        if (model is null) { return; }
         foreach (var pair in model.Pairs)
         {
             rows.Children.Add(new TextBlock

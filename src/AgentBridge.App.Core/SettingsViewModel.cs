@@ -95,7 +95,10 @@ public sealed partial class SettingsViewModel : Observable
         clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
-        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(), manager.Layout);
+        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_PROFILE_ROOT"] = manager.Layout.DataRoot,
+        }), manager.Layout);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
