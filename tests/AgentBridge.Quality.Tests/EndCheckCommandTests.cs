@@ -9,8 +9,10 @@ public sealed class EndCheckCommandTests : GitRepoTestBase
     sealed class FakeGitHub(Func<IReadOnlyDictionary<string, object>, string>? answer = null) : IGitHub
     {
         public List<IReadOnlyDictionary<string, object>> Queries { get; } = [];
+        public string Query { get; private set; } = "";
         public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables)
         {
+            Query = query;
             Queries.Add(variables);
             return JsonDocument.Parse((answer ?? (_ => Open(0, [], 0, [])))(variables));
         }
@@ -83,6 +85,19 @@ public sealed class EndCheckCommandTests : GitRepoTestBase
         Assert.Equal(0, code);
         Assert.Equal("allowed", answer.GetProperty("End").GetString());
         Assert.Single(github.Queries);
+    }
+
+    [Theory]
+    [InlineData("local")]
+    [InlineData("upstream")]
+    public void The_query_only_counts_open_pull_requests_with_each_requested_head(string side)
+    {
+        OnBranch("work", upstream: "builder/pushed-name");
+        var github = new FakeGitHub();
+        Assert.Equal(0, Check(github).Code);
+        Assert.Matches(
+            $@"\b{side}:\s*pullRequests\([^)]*\bstates:\s*OPEN\b[^)]*\bheadRefName:\s*\${side}\b",
+            github.Query);
     }
 
     [Fact]
