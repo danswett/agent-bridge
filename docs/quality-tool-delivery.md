@@ -29,7 +29,25 @@ hash-matched, timestamped, pinned-publisher executable with the requested signed
 commit version. Refusals report `Quality bootstrap: cause=<name>`; strict mode
 fails, while allowed exact-source fallback leaves action outputs unset.
 Cleanup errors remain fatal (`cause=io`), never silent best-effort deletion.
-This is a preparatory slice: the action still uses `download.ps1`. Trusted
-bootstrap distribution and the non-PowerShell action cutover follow separately;
-they must not introduce a tool-download cycle or an SDK/build requirement for
-strict no-build callers. The execution-map design is unchanged.
+The delivery workflow also publishes `quality-bootstrap-win-x64-<full commit SHA>`
+for 90 days. Its framework-dependent single-file `agent-bridge-quality-bootstrap.exe`
+is built without signing authority, then signed and verified in the existing signing
+job. `bootstrap-pin.json` in that artifact and the successful upload's job summary
+record the signed executable's SHA-256 and source commit; the summary also links
+the published archive and its separate archive digest. Neither is an automatic
+repository-pin update.
+
+The CODEOWNERS-protected `.github/actions/quality-tool/bootstrap-pin.json` is the
+reviewed trust anchor for that executable, with `bootstrap-pin.schema.json`
+defining its format. **Pin value pending publish:** both values remain null until
+a real successful publication supplies them. A reviewed PR must copy the tuple
+from that published artifact/workflow evidence, never from a builder's local
+binary, a PR build or the archive digest. The staged native pin reader refuses
+missing/null pins with `cause=pin-missing`, malformed/ambiguous pins with
+`cause=pin-malformed`, and read failures with `cause=io`.
+
+The action still uses `download.ps1`; no caller consumes the new pin yet. The next
+slice verifies bootstrap downloads against the populated pin before execution,
+without an SDK/build requirement for strict no-build callers. Attestation is
+[follow-up 5996](https://github.com/danswett/agent-bridge/issues/5996), not this
+trust anchor. The execution-map design is unchanged.

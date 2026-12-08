@@ -9,6 +9,26 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 
+## Local session lists: CLI and native MCP
+
+The CLI `agent-bridge-host sessions [--cursor <next>]` returns one authorized
+`sessions.list` page, including its `revision`, optional `next` and structured
+`discoveryHeld` (`reason`, `agents`). A non-null `next` means more pages remain.
+The native MCP `list_agent_sessions` follows every cursor on the same connection,
+without a session-count cutoff, and returns the combined list only after the last
+page. Both doors use the host's authorization and the same absence semantics:
+`discoveryHeld` means discovery is incomplete for those agents; a missing session
+must not be treated as gone. MCP preserves any observed hold even if a later page
+omits it.
+
+A failed page/cursor, malformed page, repeated cursor, changed revision or conflicting
+discovery hold makes the MCP call a tool error (`isError: true`), without partial
+`structuredContent`. It does not silently restart on a new snapshot. Retry a read
+from the beginning; for a continuously changing roster use `sessions.subscribe`.
+The CLI exposes each page's revision for callers to detect changes themselves.
+See [sessions.list](v1-sessions.md#sessionslist) and
+[the local-pipe doors](local-pipe.md#command-line-doors).
+
 ## `fleet.list`
 
 ```json
@@ -37,6 +57,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - `machineName` is the relay's existing machine display name, independent of `include`: at most 64 raw UTF-16 code units, then trimmed. Control, format, unpaired surrogate and line/paragraph separator characters (Cc, Cf, Cs, Zl, Zp) are rejected before trimming; ordinary Unicode and valid emoji pairs stay. Missing, non-string, empty, overlong or invalid values are omitted, never guessed. It is display text, not an identity; `machine` remains the ID.
 - `machines` includes the caller's account-scoped registry and `known` machines, ordered by machine ID. Its `state` is `online` or `offline`. An expired registry record stays offline; a known-only machine uses the relay's supplied socket `online` flag, so a connected host without a record remains online, without invented sessions. A missing flag from an older relay is treated as offline. Registry liveness and supplied metadata win regardless of frame order; `known` fills only missing last-seen metadata and missing display names on machines with no sessions. A registry machine with sessions keeps its original display name, including omission, so session and lookup replies stay unchanged. `known` never overrides a registry machine's liveness.
 - `complete` is true only when the machine is online and an untruncated registry snapshot has been received, including an explicitly empty snapshot. Offline, truncated and online-known-only machines report false. A reader may treat a name as absent only when every machine reports `complete: true`.
+- Optional machine `sessionsByState` counts `working`, `waiting`, `idle`, `ending`, `errored` and `unknown` separately. It is omitted for incomplete, offline or stale machine snapshots, never defaulted to zero capacity. Counts use the [decision-field contract](../design/roster-contract.md), not legacy display state: missing, partial, conflicting or expired field observations mean unknown, and unsupported error evidence cannot prove idle. Legacy producers therefore count as unknown. Pages recheck against their original evidence and capture time: unknown never becomes known on a continuation. A heartbeat does not refresh it. Counts are descriptive, not authorization or proof of stop/launch eligibility. Declared `durable-v1` errors are consumed only by the native decision reader, not copied into the incompatible legacy lane-error field; legacy evidence validation otherwise remains unchanged. This adds no host publisher or relay schema admission.
 - Machine `health` optionally contains `hostVersion` and `updateState`, each `{value, observedAt}`. Update values are `current`, `pending` or `failed`; absent means unknown. Only a pinned serving host's signed, matching, live record supplies health; observations and records outside the 60-second freshness window are omitted. Health may also contain `laneDelivery` `{value, since, observedAt}` while that host has stopped lane delivery; the machine then has `attention` `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`, which disappears once delivery resumes or the record goes stale. See [the machine-health wire contract](roster.md#session-registry-each-machines-sessions). It is informational only and never grants authority.
 - `lastSeen` is the existing relay metadata timestamp, serialized like session `since`. Missing or null metadata omits the field; no current-time or other default is invented. Invalid timestamps fail the read explicitly. No new relay disclosure or persistence is added.
 - A machine that is offline or has not reported lately has no fresh record. Its last accepted rows are kept in memory and listed with `machineOnline: false` and `stale: true` (#2643), for at most 24 hours. A refused out-of-order record also leaves them stale. They drop at once when the machine leaves the relay's `registry` and `known` lists, the signed device roster, or this host's relay connection. Once the host holds a pinned, verified device roster, only its serving hosts are read; without a pin, rows pass unverified as before. A pin that is unreadable, another account's or not yet verified refuses the read instead (#3262). `fleet.find` verification, matching and result precedence are unchanged; stale rows are never live, and a known-only machine has no session to match.
