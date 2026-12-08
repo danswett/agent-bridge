@@ -24,12 +24,17 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     Func<bool> Held(string session, SessionProcess p, CopilotInputBoxState state, Func<bool> fence, bool paste = false) => () => fence() && process(session) == p &&
         target(session) is { } now && now.ProcessId == p.Id && SubmitGuard.Ready(now, state) && (effect?.Invoke(session, p, paste) ?? true);
 
+    // Submit proves only one row, so the ASCII pointer and cursor must fit that row before journaling or paste.
+    (SessionProcess, SubmitScreen)? Ready(string session, string text) =>
+        Bound(session) is ({ } now, { } p) && Read(p.Id) is { Box: { } box, State: { } state } screen && SubmitGuard.Ready(now, state)
+        && text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length && CopilotInputBoxReader.Fit(box)?.Invoke(text) == true ? (p, screen) : null;
+
+    public bool CanType(string session, string text) => Ready(session, text) is not null;
+
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
         owned.TryRemove(session, out _);
-        // Submit proves only one row, so the ASCII pointer and cursor must fit that row before paste.
-        if (Bound(session) is not ({ } now, { } p) || Read(p.Id) is not { Box: { } box, State: { } state } || !SubmitGuard.Ready(now, state)
-            || text.Length + 5 > box.Rows[^1].Text.TrimEnd().Length || CopilotInputBoxReader.Fit(box)?.Invoke(text) != true)
+        if (Ready(session, text) is not ({ } p, { Box: { } box, State: { } state }))
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
         var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, state, paste, paste: true));

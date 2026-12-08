@@ -324,6 +324,21 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
+    [Theory, InlineData(120), InlineData(180)]
+    public async Task Repeated_doorbell_passes_journal_nothing_unless_the_pointer_fits_one_console_row(int columns)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        console.Rows = Box(cells: columns); console.Next = (columns - 3, null);
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        for (var pass = 0; pass < 3; pass++) { time.Advance(TimeSpan.FromSeconds(2)); source.Change(); await pump.WhenIdleAsync(); }
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        if (columns == 180) { Assert.True(Assert.Single(journal.Rings(S)).Pending); Assert.Equal(2, console.Sent.Count); return; }
+        Assert.Empty(journal.Rings(S)); Assert.Empty(console.Sent);
+        Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);
+        mode = MessageDeliverySettings.Off; await Send(lane, pump, "typed words"); Assert.Equal([S], typed.Sent);
+    }
+
     // #6191: a recovery Enter needs the transcript, read again, to show another message last, and is given up after a later prompt.
     [Theory, InlineData("other"), InlineData("shown"), InlineData("none"), InlineData("later")]
     public async Task A_recovery_Enter_is_held_while_the_transcript_already_shows_the_ring(string said)

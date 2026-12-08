@@ -37,6 +37,7 @@ internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 // evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
 internal interface IDoorbellComposer
 {
+    bool CanType(string session, string text) => true;
     // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
     // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
     // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
@@ -97,6 +98,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
+            if (!composer.CanType(target.Session, text)) { return "not-current"; }
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
