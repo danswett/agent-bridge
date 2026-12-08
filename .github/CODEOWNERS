@@ -3,6 +3,7 @@
 # is tested by, and a change to any of them runs the whole ring (ci.yml's whole-ring step), so it
 # is a workflow change and needs the owner's review (#487). Keep this in step with that list.
 /.github/                         @danswett
+/.github/actions/quality-tool/bootstrap-pin.json @danswett
 /quality/                         @danswett
 /tools/AgentBridge.Quality/       @danswett
 /tools/AgentBridge.QualityBootstrap/ @danswett

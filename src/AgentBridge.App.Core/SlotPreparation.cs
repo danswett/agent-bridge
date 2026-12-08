@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 using AgentBridge.Host.Delivery.Staging;
 
@@ -15,7 +16,6 @@ public static class SlotPreparation
         "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
         "AgentBridge.dll", "AgentBridge.deps.json", "AgentBridge.runtimeconfig.json",
         "agent-bridge-host.dll", "agent-bridge-host.deps.json", "agent-bridge-host.runtimeconfig.json",
-        "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json",
         "Assets/AgentBridge.ico", "Assets/AgentBridge.png", "Assets/Fonts/SlipgatesSans.ttc",
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
@@ -117,9 +117,10 @@ public static class SlotPreparation
     static PayloadStream Metadata(ZipArchiveEntry entry) => entry.Length <= 4 * 1024 * 1024 ? new(entry)
         : throw new InvalidDataException("Slot metadata exceeds the size limit.");
 
-    static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
+    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
     {
         const string prefix = "lib/app/";
+        if (zip.Entries.Count > 10000) throw new InvalidDataException("Slot archive exceeds the entry limit.");
         long expanded = 0;
         var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -137,13 +138,19 @@ public static class SlotPreparation
             if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) { continue; }
             files.Add(entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar), entry);
         }
-        var hostwSidecars = Required.Where(n => n.StartsWith("agent-bridge-hostw.", StringComparison.Ordinal) && !n.EndsWith(".exe", StringComparison.Ordinal)).ToArray();
-        var bundledHostw = hostwSidecars.All(n => !files.ContainsKey(n));
-        foreach (var required in Required.Where(n => !bundledHostw || !hostwSidecars.Contains(n))) { Require(files, required); }
+        foreach (var path in files.Keys)
+            for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+                if (files.ContainsKey(parent))
+                    throw new InvalidDataException($"Slot payload file is also an ancestor directory: {parent}.");
+        foreach (var required in Required) Require(files, required);
+        var hostwSidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
+        var bundledHostw = !hostwSidecars.Any(files.ContainsKey);
+        if (!bundledHostw) foreach (var name in hostwSidecars) Require(files, name);
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1) { throw new InvalidDataException("Slot package requires its release manifest."); }
         using var manifest = Metadata(manifests[0]);
-        var metadata = XDocument.Load(manifest).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
+        using var xml = XmlReader.Create(manifest, new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var metadata = XDocument.Load(xml).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
         if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
             || metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "version")?.Value is not { } actualVersion
             || !string.Equals(releaseIdentity(actualVersion), version, StringComparison.OrdinalIgnoreCase))
@@ -154,12 +161,21 @@ public static class SlotPreparation
             if (executable == "agent-bridge-hostw" && bundledHostw) { continue; } // Its embedded closure is mandatory after extraction.
             using var stream = Metadata(files[executable + ".deps.json"]);
             using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
-            var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString()!;
-            if ((!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
+            var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
+            if (target is null || (!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
                 || (runtimeTarget is not null && runtimeTarget != target))
             { throw new InvalidDataException("Slot runtime closures must target the same Windows architecture."); }
             runtimeTarget = target;
             foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) { Require(files, name); }
+        }
+        if (bundledHostw)
+        {
+            using var contents = new PayloadStream(files["agent-bridge-hostw.exe"]);
+            using var image = new MemoryStream();
+            contents.CopyTo(image);
+            image.Position = 0;
+            var digest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(image)));
+            HostwBundle.Verify(image, digest, runtimeTarget ?? throw new InvalidDataException("Missing slot runtime target."));
         }
         return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, bundledHostw);
     }
