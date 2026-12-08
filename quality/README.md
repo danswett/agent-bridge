@@ -27,6 +27,22 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### PowerShell retirement ratchet
+
+`agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
+`.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
+`quality/powershell-ceiling.txt` is one integer line, currently 85 at integrated main
+`61662db92466d3e5f8187d5d161c31c84963b7cb`. Stage script deletions and the lowered
+ceiling together: both the script count and ceiling come from the Git index, so
+unstaged ceiling edits or deletion do not affect the result. Counts above or below
+the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
+(default `origin/main`). A base without a ceiling uses its actual tracked count.
+Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
+failure, and 2 is invalid arguments. The command only reads local git and files:
+no fetch, script execution, workflow wiring or required-check change.
+Each Git child enforces `GIT_NO_LAZY_FETCH=1`, so missing objects in partial/blobless
+clones fail instead of being fetched implicitly, regardless of the caller's setting.
+
 ### Offline complete product-shard evidence
 
 `agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
@@ -413,9 +429,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    a new push replaces the older pending run, never the running one. This supersedes per-commit
    main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
-   order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
-   still going that isn't product evidence, holds main on a finished run that failed or lacks
-   required work, and otherwise judges the newest product evidence (item 9).
+   order between push runs: the merge rule passes over cancelled and unfinished whole runs,
+   holds main on a completed non-cancelled run that failed or lacks required work,
+   and otherwise judges the newest completed product evidence (item 9).
    So a main run's change is everything since its base. For it the plan
    reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
    `actions: read` token), takes the newest covered one (below) that is an ancestor of this one, fetches
@@ -683,13 +699,21 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      runner and every `*.csproj`, `Directory.*` file, `nuget.config`, `global.json` and the
      tool manifest, and only on `main`'s push runs; a pull request restores main's, and the
      nearest older NuGet key when its projects differ. `full.yml` (the FULL lane) only restores:
-     NuGet for `spikes`, Playwright's browsers (keyed by Playwright's version) for `spikes-linux`,
+     NuGet for `spikes`, Playwright's browsers (keyed by OS, architecture and all three consumer lockfiles) for `spikes-linux`,
      `pwa-ui` and `pwa-e2e`, and the archives-only apt cache, through the restore-only `playwright-system-packages` action. It runs from a `workflow_run` in the default branch's context, so it never writes a cache (CodeQL's cache-poisoning alerts, S2 piece 4), and no job in `ci.yml` calls the `-save` action any more
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that
       changes the action or a package lock, daily, and by hand (`gh workflow run prime-playwright-cache.yml --ref main`); it reads the repository only and saves exactly the key FULL restores, once every `.deb`
       passed its signed-index check. Until it merges nothing writes that cache, so every FULL job that needs Playwright's system packages (`pwa-ui`, `pwa-e2e`, `spikes-linux`) downloads them all: slower, still correct. A pull request's cache entry cannot seed what the FULL lane restores.
      `app` and `publish` restore nothing:
      the package main publishes is built from what the feeds serve.
+     Browser binaries are seeded separately by `playwright-browser-cache.yml`, only on a push to `main`
+     changing that workflow or a consumer lockfile. Its exact-key bundle installs Chromium and WebKit
+     for `pwa`, S2 and S4, including distinct pinned revisions when their locks disagree. No restore
+     prefixes cross a lockfile or OS boundary. FULL skips browser installation only on an exact hit;
+     a miss installs normally, and system packages are installed either way. This adds no required
+     check and does not change FAST, FULL or merge gating. Cache priming may race the first FULL run;
+     a missing or evicted entry costs a download, never a skipped test. State lives in GitHub Actions
+     cache storage, not on a particular runner; losing a runner loses no required state.
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
@@ -809,14 +833,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
      walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
      a separate finished run for every merged commit: the newest finished usable product
-     evidence decides, subject to the finished-run holds and reliance checks below. A
-     replaced pending run with no jobs proves nothing and is passed over; cumulative
+     evidence decides, subject to the finished-run holds and reliance checks below. An
+     unfinished or cancelled whole run proves nothing and is passed over before its jobs
+     are read, even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
-     **A run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
+     **A remaining completed run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
      failure when nothing readable is left), only when all of these hold: it was created over 15 minutes ago (a fresh run can 404 briefly, and
-     until then the judge errors as it always has); it is not completed, or ended `cancelled`, `success`, `neutral`, `skipped`, `stale` or
+     until then the judge errors as it always has); it ended `success`, `neutral`, `skipped`, `stale` or
      `action_required` (an ALLOW-list: a failure, a conclusion GitHub doesn't document, a completed run with none, and a run with no status are
      never skipped, so the unexpected fails closed); and a second read of its jobs, 3 seconds after the first, also failed. There is no memory
      between evaluations, so a run unreadable on both reads of one evaluation is skipped even if the outage was brief: that is the limit.
@@ -843,8 +868,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
      read only as itself, and from the cutoff on a run whose record can't be traced this way is held as one with no record is.
      A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
-     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
-     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     named job still queued or in progress. Unfinished and cancelled whole runs are always passed over before this product-evidence
+     check; the pull request's own running checks still block. **A completed, non-cancelled run that isn't product evidence is passed over
      only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
@@ -887,11 +912,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      more than one failed step holds, and the job's failure annotations (one extra read) must all
      show a network or runner cause, such as exit
      code 124 or a timeout, HTTP 429/5xx, a connection reset, DNS failure or a lost runner. Unknown
-     failures and missing/empty step data hold. Cancellation needs evidence no test/build step
-     started, and a step that failed before it is judged like any other; a never-assigned runner
-     also needs a nonempty step manifest. Cancelled runs are
-     inspected rather than hiding a test failure behind older green evidence; a cancelled run
-     with no jobs (cancelled before it started, including a replaced pending push) is passed over.
+     failures and missing/empty step data hold. A cancelled job in a completed, non-cancelled
+     run needs evidence no test/build step started, and a step that failed before it is judged
+     like any other; a never-assigned runner
+     also needs a nonempty step manifest. Unfinished and cancelled main runs are not evidence:
+     pass them over, regardless of their jobs, and judge the newest completed, non-cancelled
+     run. No completed evidence in the bounded history fails closed.
      An infra-only failure never holds. On a first attempt it adds `ALERT infra-only` to the
      merge-rule description (after any blocking reason, compacted) and to the detailed log;
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
@@ -1247,6 +1273,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   conclusion is `success`, whose event is `push`, and whose branch is `main` (the trigger reads the run through this repository's API, so a fork's run never resolves; a pull request's or another
   branch's run never starts a job); and every checkout is `ref: ${{ needs.trigger.outputs.tested }}` (the trigger reads the CI run's commit through the API and refuses anything but 40 lowercase hex; no other job reads the event's commit) with `persist-credentials: false`.
   The trigger also exports `ci-run-id` and `ci-run-number` from that completed successful FAST push, for app artifacts and `0.1.<FAST run number>` versions.
+  An unsuccessful upstream FAST completion selects no work: the trigger skips FAST evidence validation,
+  the FULL jobs stay skipped, and `full-gate` succeeds with a "nothing to test" summary, avoiding a false FULL incident.
+  Selected FAST metadata rejects empty TSV fields before Bash can collapse them into apparently valid evidence.
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
   **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
@@ -1338,18 +1367,17 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
-  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
-  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
-  required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
+  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by native `ProductOsPin`.
+  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses its Roslyn dependency:
+  it parses, never executes, the target; missing/unreadable source or unsupported syntax fails
   closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
   append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
   helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
   outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
-  The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
-  native byte-oracle tests still need `plan.ps1`. CI's four planner callers are native;
-  script retirement remains deferred.
-  Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
+  The PowerShell parser and its process adapter are retired. `CiRunnerResolutionTests`' legacy-map check and
+  native byte-oracle tests still need `plan.ps1`; that script's retirement remains deferred. CI's four planner callers are native.
+  The source lint catches accidents and plain-text edits, not deliberately obfuscated code by an author who can also
   edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
 
@@ -1633,7 +1661,7 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
-### Native wake watcher (legacy test retirement stage)
+### Native wake watcher
 
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
 [--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
@@ -1649,9 +1677,10 @@ replays history. Unreadable state is left untouched, and failed saves warn once
 and continue in memory. Wakes are announced before progress is saved.
 
 Native `WakeWatchTests` in `AgentBridge.Quality.Tests` cover this behavior through
-the existing `quality-tool` suite in CI's `product` job. The legacy Pester tests
-and their workflow/catalog wiring are retired. The PowerShell watcher and
-PR-event-relay design references remain unchanged until the script-removal stage.
+the existing `quality-tool` suite in CI's `product` job. The PowerShell watcher
+source is retired under [5567](https://github.com/danswett/agent-bridge/issues/5567);
+its legacy Pester tests and workflow/catalog wiring were retired earlier.
+No workflow or script calls the retired source. Existing restart state is retained.
 No installed watcher or registration is changed.
 This is not permission to start a watcher or bypass the no-polling rule.
 An event-driven replacement is follow-up design, not behavior retired by this port.
