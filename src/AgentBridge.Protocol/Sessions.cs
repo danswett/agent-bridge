@@ -929,6 +929,9 @@ public sealed record ReplyRequest
     public Action? KeysGoing { get; init; }
     [JsonIgnore]
     public Func<string>? HandoffText { get; init; }
+    // Host-only (#6158): the lane's backlog summary for the provenance line, read after HandoffText.
+    [JsonIgnore]
+    public Func<string?>? HandoffSummary { get; init; }
     // Host-only: given whether a text fits the visible composer (null when unreadable), trims the handoff to it; false holds an oversized head before reservation.
     [JsonIgnore]
     public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
