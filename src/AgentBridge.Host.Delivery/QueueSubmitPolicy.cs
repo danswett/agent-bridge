@@ -28,8 +28,7 @@ internal static class QueueSubmitPolicy
 
     public static IDisposable UseBusyQueue(bool on)
     {
-        var prior = busyQueue.Value;
-        busyQueue.Value = on;
+        var prior = busyQueue.Value; busyQueue.Value = on;
         return new Restore(() => busyQueue.Value = prior);
     }
 
@@ -46,10 +45,7 @@ internal static class QueueSubmitPolicy
         return steers.TrySpend(session) ? key : Inputs[agent].Enqueue;
     }
 
-    sealed class Restore(Action undo) : IDisposable
-    {
-        public void Dispose() => undo();
-    }
+    sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
 
     public static SubmitKey? Select(AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false)
     {
@@ -60,27 +56,25 @@ internal static class QueueSubmitPolicy
     }
 }
 
-// Urgent steers per session: one in any 60 seconds.
+// Urgent steers per session: one in any 60 seconds, timed on the monotonic clock; expired spends are pruned.
 internal sealed class SteerBudget(TimeProvider time)
 {
     static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
-    readonly Dictionary<string, DateTimeOffset> last = new(StringComparer.Ordinal);
+    readonly Dictionary<string, long> last = new(StringComparer.Ordinal);
     readonly Lock gate = new();
 
     public bool TrySpend(string session)
     {
-        var now = time.GetUtcNow();
         lock (gate)
         {
-            if (last.TryGetValue(session, out var at) && now - at < Window) { return false; }
-            last[session] = now;
+            foreach (var (key, at) in last) { if (time.GetElapsedTime(at) >= Window) { last.Remove(key); } }
+            if (last.ContainsKey(session)) { return false; }
+            last[session] = time.GetTimestamp();
             return true;
         }
     }
 
-    // A steer that typed nothing is given back; only the latest spend can be live inside the window.
-    public void Refund(string session)
-    {
-        lock (gate) { last.Remove(session); }
-    }
+    // A steer that sent no Enter is given back; only the latest spend can be live inside the window.
+    public void Refund(string session) { lock (gate) { last.Remove(session); } }
+    internal int Count { get { lock (gate) { return last.Count; } } }
 }

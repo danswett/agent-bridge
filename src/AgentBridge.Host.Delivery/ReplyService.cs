@@ -488,6 +488,7 @@ public sealed partial class ReplyService : ISessionReplier
         bool working;
         var sent = SubmitKey.Enter;
         var steered = false;
+        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null;
         const string retryChangedReason = "the retry is no longer current, so nothing was typed";
         var retryChanged = false;
         string? Freshness()
@@ -626,28 +627,39 @@ public sealed partial class ReplyService : ISessionReplier
                 if (request.LimitHandoff?.Invoke(CopilotInputBoxReader.Fit(box)) == false)
                 { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
-                var submit = keys.Sends[1].Submit;
-                // #6154: the key is chosen from the status at send time, after every refusal: an urgent send to a working session
-                // steers once a minute and queues within it; a queued send that finds the session idle submits with Enter.
-                // Idle means the status and the screen agree: an Idle status under a turn's footer is still busy.
-                if (!requireIdle && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
+                var provisional = keys.Sends[1].Submit;
+                // #6154: the key is chosen after the paste (a turn can start or end during it); only lane urgency steers, once a
+                // minute, spent on the Enter actually sent. Idle needs status and screen to agree; this pre-paste key is provisional.
+                if (!requireIdle && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle or SessionStatus.Working } current)
                 {
-                    var ready = SubmitGuard.Ready(fresh, state, allowWorkingWait: false);
-                    submit = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
-                        ready, true, urgent: !request.QueueSubmit) ?? submit;
-                    steered = !request.QueueSubmit && !ready && submit == SubmitKey.Enter
-                        && QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
+                    provisional = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown,
+                        SubmitGuard.Ready(current, state, allowWorkingWait: false), true, request.Urgent) ?? provisional;
+                    choose = box =>
+                    {
+                        if (source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
+                        { sent = provisional; return null; }
+                        var ready = SubmitGuard.Ready(fresh, box, allowWorkingWait: false);
+                        var key = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
+                            ready, true, urgent: request.Urgent) ?? provisional;
+                        var queued = QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
+                        steered = request.Urgent && !ready && key == SubmitKey.Enter && queued;
+                        sent = key;
+                        // With the busy queue on, any ready Enter keeps the idle checks, so a turn starting now never takes an unbudgeted steer.
+                        return (key, ready && key == SubmitKey.Enter && (queued || !request.Urgent));
+                    };
                 }
-                sent = submit;
-                keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1] with { Submit = submit }] };
+                sent = provisional;
+                keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1] with { Submit = provisional }] };
             }
             timeline.InjectStart();
             try
             {
                 request.KeysGoing?.Invoke();
                 result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
-                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
-                if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); if (steered) { Steers.Refund(session.Id); } }
+                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait, choose);
+                if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
+                // A steer that sent no Enter (refused before, interrupted after the paste, or stopped at the final fence) is refunded.
+                if (steered && (result.Status == InjectionStatus.NothingTyped || result.SubmitWritten == false)) { Steers.Refund(session.Id); }
             }
             catch (Exception e)
             {

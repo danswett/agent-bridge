@@ -103,24 +103,13 @@ internal sealed class LaneComposition : IDisposable
     sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
 
     // agentMessaging.copilotBusyQueue (#6154) holds for every key choice and send under a fence; a setting that cannot be read is off.
-    bool CopilotBusyQueue()
-    {
-        try { return ReadSettings().CopilotBusyQueue; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
-    }
+    bool CopilotBusyQueue() { try { return ReadSettings().CopilotBusyQueue; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } }
 
     IDisposable BeginFence()
-    {
-        var settingsFence = BeginSettingsFence();
-        var busyQueue = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue());
-        return new SettingsFence(() => { busyQueue.Dispose(); settingsFence.Dispose(); });
-    }
+    { var settings = BeginSettingsFence(); var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return new SettingsFence(() => { busy.Dispose(); settings.Dispose(); }); }
 
-    async Task<ReplyResult> DispatchAsync(ReplyRequest request, CancellationToken cancellation)
-    {
-        using var busyQueue = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue());
-        return await replier.ReplyAsync(request, null, cancellation);
-    }
+    Func<ReplyRequest, CancellationToken, Task<ReplyResult>> WithBusyQueue(Func<ReplyRequest, CancellationToken, Task<ReplyResult>> dispatch) =>
+        async (r, c) => { using var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return await dispatch(r, c); };
 
     internal void ObservePump(Func<bool> accepting, Func<(string Reason, DateTimeOffset Since)?>? stopped = null)
     { lock (sync) { pumpAccepting = accepting; pumpStopped = stopped; } }
@@ -172,7 +161,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = DispatchAsync, BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = OpenMailbox?.Invoke(journal) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = OpenMailbox?.Invoke(journal) };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -213,11 +202,7 @@ internal sealed class LaneComposition : IDisposable
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
         // #6154: a per-offer dispatch types outside the lane's own dispatch, so it carries the busy-queue setting too.
-        var gated = dispatch is null ? null : (Func<ReplyRequest, CancellationToken, Task<ReplyResult>>)(async (r, c) =>
-        {
-            using var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue());
-            return await dispatch(r, c);
-        });
+        var gated = dispatch is null ? null : WithBusyQueue(dispatch);
         DeliveryOfferStatus status;
         try
         {

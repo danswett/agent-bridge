@@ -7,12 +7,12 @@ Part of #5062 (https://github.com/danswett/agent-bridge/issues/5062).
 the separately scoped, inert C1 readiness selector described below.
 Q1 accepts queue-by-default and the safe-point/inbox/capped-exception rule.
 The 120-second, 15-minute and three-batch figures remain OPEN proposals.
-**Dec 2026 (#6154):** Q5 is CLOSED below. Busy Copilot delivery of agent messages
-is wired behind `agentMessaging.copilotBusyQueue` (default off; see
-[host-config.md](../host-config.md)): normal = text, 300 ms, Ctrl+Q; urgent = Enter
-at most once per session per 60 s, else Ctrl+Q; idle (status and screen both idle) = Enter.
-An interrupted Ctrl+Q send stays `Unconfirmed` and is never resumed with Enter. Doorbell rings must
-use the same `QueueSubmitPolicy.Choose` and steer budget. Other agents are unchanged.
+**Dec 2026 (#6154):** Q5 is CLOSED below. Busy Copilot delivery of agent messages is wired behind
+`agentMessaging.copilotBusyQueue` (default off; see [host-config.md](../host-config.md)): normal = text, 300 ms,
+Ctrl+Q; urgent (lane priority `urgent` only, still behind the person-issued agent-priority grant and its 3/hour cap) =
+Enter at most once per session per 60 s, else Ctrl+Q; idle (status and screen both idle) = Enter. The key is chosen
+after the paste and only an Enter actually sent spends the steer. An interrupted Ctrl+Q send stays `Unconfirmed` and is
+never resumed with Enter. Doorbell rings must use the same `QueueSubmitPolicy.Choose` and steer budget. Other agents are unchanged.
 The [current delivery contract](../message-delivery.md) remains the implementation reference;
 normative changes must accompany a separately authorized activating PR.
 
@@ -118,12 +118,11 @@ A possible paste/submit becomes `Unconfirmed`, never a claim of "nothing typed".
 
 ## Q5 CLOSED: exact receipt and proof-specific latch settlement
 
-**Answer (#6154):** confirmation is only the matching transcript `user.message` with
-`delivery: "queued"` ([host-replies.md](../host-replies.md) working-session rules,
-#2468); a screen hint or successful keys never confirm. Without it the outcome stays
-`Unconfirmed` with the existing latch and no replay. No provider receipt,
-`AwaitingConsumption` state, 15-minute deadline or late text-match release is adopted;
-the proposals below are kept as history only and are not implemented.
+**Answer (#6154):** for lane delivery, confirmation is only the matching transcript `user.message`, which for a Ctrl+Q
+send must carry `delivery: "queued"`, within the lane's fixed 60-second window; a screen hint or successful keys never confirm. The
+`session.reply` working-session mode ([host-replies.md](../host-replies.md), #2468) is not implemented by this. Without
+it the outcome stays `Unconfirmed` with the existing latch and no replay. No provider receipt, `AwaitingConsumption`,
+15-minute deadline or late text-match release is adopted; the proposals below are history only.
 
 The 60-second confirmation timeout followed by a host-run target latch can freeze
 later messages even if a long-running tool eventually consumes the first steer.

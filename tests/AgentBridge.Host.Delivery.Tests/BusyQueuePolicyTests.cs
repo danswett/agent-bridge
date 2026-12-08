@@ -44,6 +44,30 @@ public sealed class BusyQueuePolicyTests
     }
 
     [Fact]
+    public void The_steer_window_follows_the_monotonic_clock_and_spends_are_forgotten_when_it_ends()
+    {
+        var time = new SplitClock();
+        var steers = new SteerBudget(time);
+        Assert.True(steers.TrySpend("a"));
+        Assert.True(steers.TrySpend("b"));
+        time.Wall += TimeSpan.FromHours(1);
+        Assert.False(steers.TrySpend("a"));
+        (time.Wall, time.Ticks) = (time.Wall - TimeSpan.FromHours(3), time.Ticks + TimeSpan.FromSeconds(60).Ticks);
+        Assert.True(steers.TrySpend("c"));
+        Assert.Equal(1, steers.Count);
+        Assert.True(steers.TrySpend("a"));
+    }
+
+    sealed class SplitClock : TimeProvider
+    {
+        public DateTimeOffset Wall = DateTimeOffset.UnixEpoch;
+        public long Ticks = 1;
+        public override DateTimeOffset GetUtcNow() => Wall;
+        public override long GetTimestamp() => Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    [Fact]
     public void With_the_setting_off_or_another_adapter_urgent_sends_steer_as_today()
     {
         var steers = new SteerBudget(new FakeTimeProvider());
