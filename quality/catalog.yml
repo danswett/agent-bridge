@@ -874,7 +874,7 @@ suites:
     select: always
     platforms: [linux-x64]
     runner: hosted
-    command: see ha-contract-drift.yml (daily, against agent-ha-bridge main)
+    command: see ha-contract-drift.yml (daily export, native ha-contract-compare and ha-contract-publish)
     where: ha-contract-drift.yml
     status: exists
 
@@ -887,7 +887,7 @@ suites:
     # fixtures, run at the fixtures' pinned agent-ha-bridge commit, must reproduce them exactly.
     platforms: [win-x64]
     runner: hosted
-    triggers: [tools/ha-contract/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
+    triggers: [tools/ha-contract/**, tools/AgentBridge.Quality/**, tests/AgentBridge.Quality.Tests/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
     command: see ha-contract-drift.yml (pull_request)
     where: ha-contract-drift.yml
     status: exists
@@ -1019,6 +1019,19 @@ suites:
     triggers: [.github/actions/playwright-system-packages/**]
     command: bash .github/actions/playwright-system-packages/test.sh
     where: ci.yml light
+    status: exists
+
+  - id: playwright-browser-cache
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/playwright-browser-cache.yml, pwa/package-lock.json, spikes/s2-noise-interop/package-lock.json, spikes/s4-relay/package-lock.json]
+    # Main-only cache priming, not a required check; FULL's misses still install normally.
+    command: see playwright-browser-cache.yml (main push only; exact-key browser bundle for FULL)
+    where: playwright-browser-cache.yml browsers
     status: exists
 
   - id: pwa-pages
