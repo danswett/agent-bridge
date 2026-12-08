@@ -1,15 +1,16 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
 static class RedMinutesCommand
 {
     internal const string Usage = """
-          red-minutes --runs-file FILE --now ISO8601 --hours N
-              Offline JSON report of main's red spells and hourly 10/3/30 targets.
-              Requires a local run array (or single run), explicit UTC/offset clock and positive window.
-              No GitHub reads, cache updates or Pacific-time text formatter; existing callers unchanged.
+          red-minutes --runs-file FILE --now ISO8601 --hours N [--text]
+              or: red-minutes --repository OWNER/REPO [--now ISO8601] [--hours N] [--cache-file FILE] [--text]
+              JSON report of main's red spells and hourly 10/3/30 targets; --text prints Pacific spell details.
+              Local snapshots stay offline. Repository reads use an ETag cache and default to UTC now / 24 hours.
         """;
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     internal sealed record Spell(DateTimeOffset From, DateTimeOffset To, string? Sha, string? Url);
@@ -36,25 +37,39 @@ static class RedMinutesCommand
     [QualityCommand("red-minutes", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
 
-    internal static int Run(string[] args, TextWriter output)
+    internal static int Run(string[] args, TextWriter output, Func<string, string?, string>? read = null)
     {
         try
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
+            var text = false;
             for (var i = 0; i < args.Length; i++)
             {
                 var name = args[i];
-                if (name is not ("--runs-file" or "--now" or "--hours") || i + 1 == args.Length ||
+                if (name == "--text" && !text) { text = true; continue; }
+                if (name is not ("--runs-file" or "--now" or "--hours" or "--repository" or "--cache-file") || i + 1 == args.Length ||
                     args[i + 1].StartsWith("--", StringComparison.Ordinal) || !options.TryAdd(name, args[++i]))
                     throw new ArgumentException("Expected unique --runs-file, --now and --hours values.");
             }
             string Need(string name) => options.GetValueOrDefault(name) ??
                 throw new ArgumentException("Requires --runs-file, --now and --hours.");
+            var online = options.TryGetValue("--repository", out var repository);
+            if (online)
+            {
+                if (options.ContainsKey("--runs-file") || !Regex.IsMatch(repository!, @"\A[\w.-]+/[\w.-]+\z"))
+                    throw new ArgumentException("Use one run source and a valid repository.");
+                options.TryAdd("--now", DateTimeOffset.UtcNow.ToString("o", Inv));
+                options.TryAdd("--hours", "24");
+            }
+            else if (options.ContainsKey("--cache-file")) throw new ArgumentException("Cache requires a repository.");
             var now = Clock(JsonSerializer.SerializeToElement(Need("--now")));
             if (!int.TryParse(Need("--hours"), NumberStyles.Integer, Inv, out var hours) || hours <= 0 ||
                 hours > (now - DateTimeOffset.MinValue).TotalHours)
                 throw new ArgumentException("--hours must be positive and within the clock range.");
-            using var snapshot = JsonDocument.Parse(File.ReadAllText(Need("--runs-file")));
+            using var snapshot = JsonDocument.Parse(online
+                ? ReadRuns(repository!, hours, now, options.GetValueOrDefault("--cache-file") ??
+                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read ?? ((path, etag) => GhCli.Instance.RestHeaders(path, etag, TimeSpan.FromSeconds(30))))
+                : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
             var runs = root.ValueKind switch
             {
@@ -101,7 +116,15 @@ static class RedMinutesCommand
             if (longest > 30) over.Add("longest spell");
             var line = FormattableString.Invariant($"Main red, last {hours} h: {Math.Round(total)} of {(long)hours * 60} min ({Math.Round(100 * total / (hours * 60d))}%); per hour p90 {p90} min (target 10), mean {mean} (target 3); longest spell {longest} min (target 30); {inWindow.Length} spell(s). ") +
                 (over.Count == 0 ? "Within target." : "Over target: " + string.Join(", ", over) + ".");
-            output.WriteLine(JsonSerializer.Serialize(new
+            if (text)
+            {
+                var zone = TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "Pacific Standard Time" : "America/Los_Angeles");
+                string Pacific(DateTimeOffset at) => TimeZoneInfo.ConvertTime(at, zone).ToString("MM-dd HH:mm", Inv) + " PT";
+                output.WriteLine(line);
+                foreach (var spell in inWindow)
+                    output.WriteLine(FormattableString.Invariant($"  {Pacific(spell.From)} to {Pacific(spell.To)}  {Math.Round((spell.To - spell.From).TotalMinutes),4} min  first red {spell.Sha?[..Math.Min(8, spell.Sha.Length)]}  cause: (name it)  {spell.Url}"));
+            }
+            else output.WriteLine(JsonSerializer.Serialize(new
             {
                 hours,
                 red_minutes = total,
@@ -122,17 +145,65 @@ static class RedMinutesCommand
             }));
             return 0;
         }
-        catch (Exception e) when (e is ArgumentException or FormatException or JsonException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is ArgumentException or FormatException or JsonException or IOException or UnauthorizedAccessException
+            or InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception or TimeZoneNotFoundException or InvalidTimeZoneException)
         {
             output.WriteLine(e switch
             {
                 JsonException => "red-minutes: malformed run snapshot JSON.",
                 IOException or UnauthorizedAccessException => "red-minutes: cannot read run snapshot.",
+                InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception =>
+                    "red-minutes: cannot acquire a complete run snapshot; check GitHub access, quota and cache.",
+                TimeZoneNotFoundException or InvalidTimeZoneException => "red-minutes: cannot format spell details without Pacific time-zone data.",
                 FormatException => "red-minutes: invalid run fields or clock; expected ISO8601 timestamps.",
                 _ => "red-minutes: requires unique --runs-file, --now and positive --hours within clock range."
             });
             return 2;
         }
+    }
+
+    sealed record Cached(string? etag, string body);
+
+    static string ReadRuns(string repository, int hours, DateTimeOffset now, string cacheFile, Func<string, string?, string> read)
+    {
+        var cache = File.Exists(cacheFile)
+            ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
+                throw new FormatException("Invalid run cache.")
+            : [];
+        var runs = new List<JsonElement>();
+        for (var page = 1; page <= 6; page++)
+        {
+            var path = $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page={page}";
+            cache.TryGetValue(path, out var saved);
+            var parts = read(path, saved?.etag).Replace("\r\n", "\n").Split("\n\n", 2);
+            var status = Regex.Match(parts[0], @"\AHTTP/\S+\s+(200|304)\b").Groups[1].Value;
+            int Budget(string name) => int.TryParse(Regex.Match(parts[0], $@"(?im)^{name}:\s*(\d+)").Groups[1].Value,
+                NumberStyles.None, Inv, out var value) ? value : 0;
+            var limit = Budget("X-RateLimit-Limit");
+            if (limit <= 0 || Budget("X-RateLimit-Remaining") <= limit * .1)
+                throw new InvalidOperationException("Run read quota unavailable.");
+            string body;
+            if (status == "304" && saved is not null) body = saved.body;
+            else if (status == "200" && parts.Length == 2)
+            {
+                body = parts[1];
+                var etag = Regex.Match(parts[0], @"(?im)^etag:\s*([^\r\n]+)").Groups[1].Value.Trim();
+                cache[path] = new(etag.Length == 0 ? null : etag, body);
+            }
+            else throw new InvalidOperationException("Run page unavailable.");
+            using var document = JsonDocument.Parse(body);
+            if (!document.RootElement.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
+                throw new FormatException("Run page requires workflow_runs.");
+            var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
+            runs.AddRange(got);
+            if (got.Length < 100 || got.Any(r => Text(r, "conclusion") == "success" &&
+                r.TryGetProperty("updated_at", out var at) && Clock(at) < now.AddHours(-hours)))
+            {
+                File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
+                return JsonSerializer.Serialize(runs);
+            }
+        }
+        throw new InvalidOperationException("Run history exceeds the six-page acquisition limit.");
     }
 
     static DateTimeOffset Clock(JsonElement value)
