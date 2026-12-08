@@ -252,6 +252,59 @@ public sealed class McpServerTests
         Assert.NotNull(replies[1]["result"]);
     }
 
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("unavailable")]
+    [InlineData("malformed")]
+    public async Task A_list_with_a_failing_page_after_five_hundred_rows_is_an_error_without_partial_content(string failure)
+    {
+        var pages = 0;
+        var conn = new Conn(null, "sessions.read")
+        {
+            Answer = _ => ++pages == 1
+                ? new JsonObject { ["sessions"] = new JsonArray(Enumerable.Range(0, 500).Select(i => (JsonNode)new JsonObject { ["id"] = $"s{i}" }).ToArray()), ["next"] = "remaining" }
+                : failure == "malformed" ? new JsonObject()
+                : throw new McpToolException("page failed", failure == "refused" ? McpFailure.Refused : McpFailure.Unavailable),
+        };
+        var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), """{"jsonrpc":"2.0","id":2,"method":"ping"}""");
+        var result = replies[0]["result"]!;
+        Assert.True((bool?)result["isError"]);
+        Assert.Null(result["structuredContent"]);
+        Assert.DoesNotContain("s499", (string?)result["content"]![0]!["text"]);
+        Assert.Equal(2, pages);
+        Assert.NotNull(replies[1]["result"]);
+    }
+
+    [Fact]
+    public async Task A_fake_pipe_returns_all_five_hundred_and_one_sessions_and_the_hosts_discovery_hold()
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-list-").FullName;
+        try
+        {
+            var endpoint = LocalEndpoint.For(root);
+            var cursors = new List<string?>();
+            await using var server = LocalServer.Start(endpoint, (_, op, data) =>
+            {
+                if (op == "hello") { return Task.FromResult<object?>(new { protocol = 1, machine = new { id = "00000000000000000000000000000001", name = "test", os = "windows", hostVersion = "0" }, capabilities = new[] { "sessions.read" } }); }
+                Assert.Equal("sessions.list", op);
+                var cursor = data.TryGetProperty("cursor", out var c) ? c.GetString() : null;
+                cursors.Add(cursor);
+                return Task.FromResult<object?>(cursor is null
+                    ? new { sessions = Enumerable.Range(0, 500).Select(i => new { id = $"s{i}" }), revision = 1, next = "500", discoveryHeld = new { reason = "capacity", agents = new[] { "copilot" } } }
+                    : (object)new { sessions = new[] { new { id = "s500" } }, revision = 1 });
+            });
+            await using var host = await McpHost.OpenAsync(endpoint, null);
+            var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(host), Call(1, "list_agent_sessions"));
+            var result = replies.Single()["result"]!["structuredContent"]!;
+            Assert.Equal(501, result["sessions"]!.AsArray().Count);
+            Assert.Equal("s500", (string?)result["sessions"]![500]!["id"]);
+            Assert.Equal("capacity", (string?)result["discoveryHeld"]?["reason"]);
+            Assert.Equal("copilot", (string?)result["discoveryHeld"]?["agents"]?[0]);
+            Assert.Equal([null, "500"], cursors);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task An_unknown_method_or_broken_line_gets_a_json_rpc_error()
     {

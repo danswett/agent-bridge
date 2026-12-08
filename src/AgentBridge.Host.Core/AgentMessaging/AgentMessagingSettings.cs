@@ -22,9 +22,10 @@ namespace AgentBridge.Host.Core.AgentMessaging;
 //   allowAllTargetSessions [] (default): exact session ids allowed with allowAllTargets on; names and wildcards grant nothing.
 //   allowAllLaunchedTargets true when absent (#5884), false when set false or invalid: all live allow-all launches here, independently
 //                    of the list path. Counts only while messaging is explicitly on, like the flags around it.
-//   laneDelivery     false (default): the owner-gated lane delivery path (docs/message-delivery.md). Counts only while messaging is
-//                    explicitly on; a consumer must also AND it with liteKill.On. Nothing reads it yet. The Scope property has no
-//                    consumer yet either: PR4's Settings control (docs/design/beta-messaging.md) is the first.
+//   laneDelivery     true when absent (#6160), false when set false or invalid: the lane delivery path (docs/message-delivery.md).
+//                    Counts only while messaging is on (not "off" from remote or scope, and no problem in a section without either);
+//                    unlike the flags above it needs no explicit on, so fresh and upgraded hosts match. A consumer must also AND it
+//                    with liteKill.On. The Scope property has no consumer yet: PR4's Settings control (docs/design/beta-messaging.md).
 //
 // Only a clean absent key is on. An explicit "off" (which the kill writes), an unknown value, a
 // section that is not an object, any problem in a section without remote or scope, or a file that cannot
@@ -45,7 +46,7 @@ public sealed record AgentMessagingSettings
     // Every key Read knows: a new one is added here too, or a file that has it turns messaging off.
     static readonly string[] Keys = ["remote", "scope", "allowAllTargets", "allowAllTargetSessions", "allowAllLaunchedTargets", "laneDelivery", "claudeBusyQueue"];
 
-    public static readonly AgentMessagingSettings Default = new() { Remote = OwnAccount };
+    public static readonly AgentMessagingSettings Default = new() { Remote = OwnAccount, LaneDelivery = true };
 
     // What a section or a config.json that cannot be read means.
     public static readonly AgentMessagingSettings Closed = new();
@@ -142,7 +143,7 @@ public sealed record AgentMessagingSettings
         if (s.TryGetProperty("laneDelivery", out var lane))
         {
             if (lane.ValueKind is JsonValueKind.True or JsonValueKind.False) { settings = settings with { LaneDelivery = lane.ValueKind == JsonValueKind.True }; }
-            else { problems.Add("agentMessaging.laneDelivery is not true or false, so lane delivery is off"); }
+            else { settings = settings with { LaneDelivery = false }; problems.Add("agentMessaging.laneDelivery is not true or false, so lane delivery is off"); }
         }
         if (s.TryGetProperty("claudeBusyQueue", out var busyQueue))
         {
@@ -175,7 +176,10 @@ public sealed record AgentMessagingSettings
         // explicit own-account keeps its list problems as before. allow-all counts only with remote set to own-account.
         if (!settings.RemoteSet && problems.Count > 0) { settings = settings with { Remote = Off }; }
         if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllTargets = false }; }
-        if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllLaunchedTargets = false, LaneDelivery = false, ClaudeBusyQueue = false }; }
+        if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllLaunchedTargets = false, ClaudeBusyQueue = false }; }
+        // #6160: lane delivery changes how a message is delivered, not whom agents may message, so it needs messaging on but not an
+        // explicit on: an upgraded host whose file never named it reads on, as a fresh install does.
+        if (!settings.RemoteEnabled) { settings = settings with { LaneDelivery = false }; }
         return (settings, problems);
     }
 }
