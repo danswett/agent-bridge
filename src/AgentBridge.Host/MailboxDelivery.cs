@@ -43,6 +43,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
     // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
     internal Func<string, DoorbellTarget?>? Current { get; init; }
+    internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
 
     // At a safe point, outside the scheduler lock: a pending ring settles on its own text in a later turn of its own incarnation,

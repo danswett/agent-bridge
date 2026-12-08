@@ -129,6 +129,18 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
+    [Theory, InlineData(""), InlineData("someone else's words")]
+    public void Ownership_ends_once_the_box_is_seen_without_its_text(string seen)
+    {
+        var composer = Composer();
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        foreach (var rows in new[] { seen, Ring }) { console.Rows = Box(rows); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        (console.Rows, console.AfterPaste) = (Box(), () => console.Rows = Box(seen));
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
     [Theory]
     [InlineData("draft", "NotTyped", 0)]
     [InlineData("working", "NotTyped", 0)]
@@ -154,12 +166,9 @@ public sealed partial class MailboxActivationTests : IDisposable
         var gate = new ProvenReaderGate(adverts);
         var first = new DoorbellTarget(S, 42, Started.UtcTicks);
         Assert.False(gate.Proven(first));
-        adverts.Read(first);
-        Assert.True(gate.Proven(first));
-        source.Change();
-        Assert.True(gate.Proven(first));
-        source.Process = new(43, Started.AddMinutes(1));
-        source.Change();
+        adverts.Read(first); Assert.True(gate.Proven(first));
+        source.Change(); Assert.True(gate.Proven(first));
+        source.Process = new(43, Started.AddMinutes(1)); source.Change();
         Assert.False(gate.Proven(first));
         adverts.Read(first); // #6191: a read bound to the replaced process proves neither
         Assert.False(gate.Proven(new(S, 43, Started.AddMinutes(1).UtcTicks)));
@@ -175,6 +184,7 @@ public sealed partial class MailboxActivationTests : IDisposable
 
     readonly Typed typed = new();
     string mode = MessageDeliverySettings.All;
+    int ttl = 60; bool laneOn = true; DeliveryJournal? journal; readonly List<string> logs = [];
     MailboxReader? opened;
 
     // The lane with the host's mailbox, and its pump; `reader` proves the first incarnation before any offer.
@@ -183,11 +193,11 @@ public sealed partial class MailboxActivationTests : IDisposable
         var gate = new DeliveryGate(time);
         var adverts = new InboxReaderAdverts(source);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
-        var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, typed,
+        var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
-            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery)
+            () => journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery)
         {
-            OpenMailbox = LiteComposition.Mailbox(source, console, folder, () => mode, recovery, () => "account", gate, adverts, r => opened = r, time, _ => { },
+            OpenMailbox = LiteComposition.Mailbox(source, console, folder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
                 () => readOnly ? "read-only" : null),
         };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status);
@@ -224,11 +234,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Task Send(string words) => this.Send(lane, pump, words);
         await Send("private words");
         if (reader != "proven" || setting == MessageDeliverySettings.Off || then == "read-only")
-        {
-            Assert.Equal([S], typed.Sent);
-            Assert.Empty(console.Sent);
-            return;
-        }
+        { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
         Assert.Empty(typed.Sent);
         var ring = Doorbell.Format(new(0, 1, 1, 1, S))!;
         Assert.Equal<(string, bool)>([(ring, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
@@ -241,5 +247,23 @@ public sealed partial class MailboxActivationTests : IDisposable
         await Send("typed words");
         if (then is "lane-clear") { Assert.Empty(typed.Sent); time.Advance(TimeSpan.FromSeconds(121)); await Send("more typed words"); }
         Assert.Equal(then is "unsettled" ? [] : [S], typed.Sent);
+    }
+
+    [Fact]
+    public async Task The_host_mailbox_sweeps_at_the_configured_TTL_and_obeys_the_lane_switch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        (ttl, console.AfterPaste) = (2, () => laneOn = false);
+        var (lane, pump) = Open(reader: true); await using var pumping = pump;
+        string State() => string.Join(",", journal!.Mailbox(S).Select(e => e.State + e.Reason));
+        await Send(lane, pump, "private words");
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+        time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("mailboxed", State());
+        time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("droppedttl", State());
+        (laneOn, console.AfterPaste) = (true, null);
+        await Send(lane, pump, "more words");
+        var swept = logs.Count; Assert.EndsWith("mailboxed", State());
+        lane.Dispose(); time.Advance(TimeSpan.FromMinutes(5));
+        Assert.EndsWith("mailboxed", State()); Assert.Equal(swept, logs.Count);
     }
 }

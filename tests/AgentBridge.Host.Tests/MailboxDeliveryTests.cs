@@ -250,7 +250,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
             recovery: _ => (() => current, () => revoked))
         {
-            OpenMailbox = journal =>
+            OpenMailbox = (journal, _) =>
             {
                 var store = new MailboxStore(Path.Combine(folder, "pump"), journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey,
                     id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);

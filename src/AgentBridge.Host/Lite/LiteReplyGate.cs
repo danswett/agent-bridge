@@ -73,7 +73,7 @@ public static class LiteComposition
                 recovery: recovery)
             {
                 ReceivingAccount = account,
-                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery.Mailbox, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log, readOnly),
+                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log, readOnly),
             };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
@@ -86,24 +86,25 @@ public static class LiteComposition
     // (InboxReaderAdverts); the reader is published once the journal opens, so inbox reads before then are unavailable.
     // A read-only host (settings or G5) routes nothing to the mailbox, serves no inbox reads and types no doorbell; a mailbox
     // that fails to open leaves the lane on the typed route. A ring's position is the transcript's turn count when it rang.
-    internal static Func<DeliveryJournal, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<string> mode,
+    internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
-        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string?>? readOnly = null) => journal =>
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string?>? readOnly = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         try
         {
             var queue = new DeliveryQueueStore(folder);
-            var store = new MailboxStore(folder, journal, queue, log, time);
+            var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings()));
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, new GateTrackedInjector(injector, gate), Writable);
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, new GateTrackedInjector(injector, gate), () => Writable() && on()); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
-            var delivery = new MailboxDelivery(() => Writable() ? mode() : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
+            var delivery = new MailboxDelivery(() => Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
                 store, ringer, journal, s => source.Get(s)?.Activity?.TurnCount ?? 0,
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             { Seen = s => source.Get(s)?.Activity is { } a ? (a.UserMessage, a.TurnCount ?? 0) : null, Time = time, Current = adverts.Incarnation };
             opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
+            delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
             return delivery;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)

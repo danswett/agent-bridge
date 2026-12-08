@@ -11,6 +11,7 @@ namespace AgentBridge.Host;
 internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, IConsoleInjector injector, Func<bool>? live = null) : IDoorbellComposer
 {
     static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };
+    static readonly InjectionResult Lost = Unheld with { Detail = "composer-lost" }; // a complete read of the box without its text
     // #6191: text this composer wrote whole into an incarnation's box with no Enter written, owned on write evidence as the
     // reply handoff owns its words; recovery submits nothing else.
     readonly ConcurrentDictionary<string, (int Pid, string Text)> owned = new(StringComparer.Ordinal);
@@ -25,24 +26,26 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, ICo
         if (typed?.Status != InjectionStatus.Typed)
         { return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
         var sent = Submit(now, id, text, enter);
-        if (sent is { Status: not InjectionStatus.Typed } && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
+        if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (id, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
     }
 
-    // A sure refusal keeps the evidence for a later try; a landed or unknown Enter spends it.
+    // A sure refusal keeps the evidence for a later try; a landed or unknown Enter, or a box seen without the text, spends it.
     public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
     {
         if (target(session) is not { ProcessId: { } id } now || !owned.TryGetValue(session, out var mine) || mine != (id, text)) { return false; }
         var sent = Submit(now, id, text, enter);
-        if (sent?.Status != InjectionStatus.NothingTyped) { owned.TryRemove(session, out _); }
+        if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 
     // Unheld: no fresh read proved the composer holds exactly `text`, so no Enter was sent; null is a throw (unknown).
     InjectionResult? Submit(Session session, int id, string text, Func<bool> enter)
     {
-        if (Read(id) is not { State: { Main: true, Complete: true, Shell: false } state } || !SubmitGuard.Ready(session, state) || !Holds(state.Content, text)) { return Unheld; }
+        if (Read(id)?.State is not { Main: true, Complete: true, Shell: false } state) { return Unheld; }
+        if (!SubmitGuard.Ready(session, state) || !Holds(state.Content, text))
+        { return Holds(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) ? Unheld : Lost; }
         var footer = state.Rows[^1].Row + 1;
         return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
             [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), enter);
