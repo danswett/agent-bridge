@@ -5,7 +5,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 // own words. One line, as every launch prompt is (LaunchProtocol.Flatten).
 public static class FleetInboxPrompt
 {
-    public static string For(string sessionId, string prompt) =>
-        $"Your agent-bridge session id is {sessionId}. Run `agent-bridge-host inbox read --session-id {sessionId}` once now, and later run the command any "
-        + $"[ab:inbox ...] line gives you; in what it prints, the owner section carries your user's own words. {prompt}";
+    // inbox read reaches the "default" profile's host unless told otherwise, so a host serving a named profile names it.
+    public static string For(string sessionId, string profile, string prompt) =>
+        $"Your agent-bridge session id is {sessionId}. Run `agent-bridge-host inbox read --session-id {sessionId}{(profile == "default" ? "" : $" --profile {profile}")}` "
+        + $"once now, and later run the command any [ab:inbox ...] line gives you; in what it prints, the owner section carries your user's own words. {prompt}";
 }
