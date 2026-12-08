@@ -231,8 +231,11 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
+        // A legacy Started replay (recorded before cap snapshots) is marked by reason "policy" and has no caps; it keeps its
+        // session and permissions without `remaining`. Any other registered receipt must still carry caps.
+        var legacy = receipt.Caps is null && receipt.Reason == "policy";
         if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null || receipt.Generation <= 0
-            || receipt.Caps is null || receipt.Usage is null || input.Permissions is not null && input.Permissions != receipt.Permissions))
+            || (receipt.Caps is null && !legacy) || receipt.Usage is null || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch
         { LaunchOutcome.Refused or LaunchOutcome.Busy => "refused", LaunchOutcome.Failed => "failed", _ => "unconfirmed" };

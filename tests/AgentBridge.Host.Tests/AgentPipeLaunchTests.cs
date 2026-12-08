@@ -857,6 +857,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(replay.Caps);
         Assert.Equal("policy", replay.Reason);
         Assert.Equal(exited ? 0 : 1, replay.Usage!.Live);
+
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error, "fixture",
+            async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
+                : JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options),
+            new StringReader(GrantBody(grant).GetRawText()));
+        using var shown = JsonDocument.Parse(output.ToString());
+        Assert.Equal(permissions is null ? 7 : 0, exit);
+        Assert.Equal(permissions is null ? "unconfirmed" : "started", shown.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(permissions is not null, shown.RootElement.GetProperty("registered").GetBoolean());
+        Assert.Equal(Guid.Parse(first.Result.Session!).ToString("D"), shown.RootElement.GetProperty("sessionId").GetString());
+        Assert.Equal(permissions, shown.RootElement.TryGetProperty("permissions", out var shownPermissions) ? shownPermissions.GetString() : null);
+        Assert.False(shown.RootElement.TryGetProperty("remaining", out _));
         Assert.Equal(1, launcher.Launches);
         Assert.Equal("duplicate-id", (await GrantedLaunch(pipe, GrantBody(grant, prompt: "different"))).Reason);
     }
@@ -1335,6 +1350,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("valid", 0)]
     [InlineData("mixed-case", 0)]
     [InlineData("zero-usage", 0)]
+    [InlineData("legacy-replay", 0)]
+    [InlineData("no-caps", 7)]
     [InlineData("refused", 5)]
     [InlineData("outcome", 7)]
     [InlineData("usage", 7)]
@@ -1356,6 +1373,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
                 shape == "zero-usage" ? new(0, 0, 0) : new(1, 2, 1), new(3, 10, 6));
             if (shape == "refused") { peer = peer with { Result = new(LaunchOutcome.Refused), Registered = false,
                 Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
+            if (shape is "legacy-replay" or "no-caps") { peer = peer with { Caps = null, Reason = shape == "legacy-replay" ? "policy" : null }; }
             var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
             if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
             else if (shape == "usage") { raw.Remove("usage"); }
@@ -1402,7 +1420,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, submissions);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
-        if (expected == 0) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
+        if (expected == 0 && shape != "legacy-replay") { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
         else { Assert.False(result.TryGetProperty("remaining", out _)); }
     }
 
