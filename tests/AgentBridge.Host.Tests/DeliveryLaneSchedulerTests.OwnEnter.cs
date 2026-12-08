@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("recorded"), InlineData("late"), InlineData("revoked"), InlineData("advanced")]
     [InlineData("newline"), InlineData("split"), InlineData("leading"), InlineData("wrapped"), InlineData("between"), InlineData("busy-truncated"), InlineData("confirm-truncated")]
-    [InlineData("confirm-restored"), InlineData("late-truncated")]
+    [InlineData("confirm-restored"), InlineData("late-truncated"), InlineData("scan-restored"), InlineData("scan-restored-partial")]
     // #5993: changed while the worker starts and attaches, after Proceed and before the Enter.
     [InlineData("attach-revoked"), InlineData("attach-recorded"), InlineData("attach-uncertain")]
     public async Task Unrecorded_whole_handoff_gets_one_fenced_Enter_only_on_its_own_text_and_never_after_a_record(string mode)
@@ -71,6 +71,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "foreign") console.Text += " other";
         if (mode == "recorded") Fixture.Append(events, Copilot.User(typed, 5));
         if (mode == "advanced") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
+        if (mode.StartsWith("scan-restored", StringComparison.Ordinal))
+        {
+            // r4831281962: seen only by the recovery's first, keyless read for the record, then put back before Unrecorded() measures.
+            var bytes = File.ReadAllBytes(events);
+            if (mode == "scan-restored") Fixture.Append(events, Copilot.Event("session.info", new { message = "x" }, 5));
+            else File.AppendAllText(events, "{\"type\":\"session.info\"");
+            replier.TranscriptOpened = () => { File.WriteAllBytes(events, bytes); replier.TranscriptOpened = null; };
+        }
         if (mode == "late") console.BeforeInject = () => { Fixture.Append(events, Copilot.User(typed, 5)); console.BeforeInject = null; };
         if (mode == "revoked") current = false;
         var exited = new TaskCompletionSource();
@@ -109,16 +117,28 @@ public sealed partial class DeliveryLaneSchedulerTests
         await source.RefreshAsync(); await screens.RefreshAsync(id);
 
         var own = mode == "own";
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        // #6110: once the transcript records the words, the parked send ends delivered rather than unconfirmed; recorded before
+        // the resume, it is read from the transcript with no claim and no key.
+        var recorded = mode is "own" or "recorded" or "late" or "between" or "attach-recorded";
+        if (mode == "recorded") { Assert.Equal((LaneResult.HandedOff, 1, DeliveryOfferState.Delivered),
+            (await scheduler.DeliverNextAsync(id), console.Submits, scheduler.Query(original, id, sender).State)); return; }
+        Assert.Equal(own ? LaneResult.HandedOff : LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
         Assert.Equal((own ? 2 : 1, own ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
+        if (own)
+        {
+            Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
+            Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State);
+            await source.RefreshAsync(); await screens.RefreshAsync(id); await scheduler.DeliverNextAsync(id); Assert.Equal(2, console.Submits); return;
+        }
+        if (mode.StartsWith("attach-", StringComparison.Ordinal)) Assert.Contains(logs, l => l.EndsWith(" refused=fence", StringComparison.Ordinal));
         Assert.Equal(mode == "foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
-        if (own) Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
 
-        // Never a second Enter within the attempt, whatever the box still shows.
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(own ? 2 : 1, console.Submits);
+        // Never a second Enter within the attempt, whatever the box still shows; a record made meanwhile is read as delivered.
+        Assert.Equal(recorded ? LaneResult.HandedOff : LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, console.Submits);
+        if (recorded) { Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); return; }
         current = true; console.Text = ""; exited.SetResult(); await screens.RefreshAsync(id);
         Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
-        Assert.Equal(own ? 2 : 1, console.Submits);
+        Assert.Equal(1, console.Submits);
         Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(original, id, sender).State);
     }
 

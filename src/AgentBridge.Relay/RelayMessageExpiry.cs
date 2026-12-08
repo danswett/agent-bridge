@@ -21,11 +21,11 @@ public sealed partial class RelayMessageQueue
     bool IsExpired(DateTimeOffset acceptedAt, DateTimeOffset now) =>
         ttl is { } duration && now - acceptedAt >= duration;
 
-    async Task<(StoredRoster? Stored, Document Document)> ReadAsync(string name, CancellationToken ct)
+    async Task<(StoredRoster? Stored, Document Document)> ReadAsync(string name, string account, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            var snapshot = await ReadDocumentAsync(name, ct);
+            var snapshot = await ReadDocumentAsync(name, account, ct);
             if (ttl is null && retention is null) { return snapshot; }
             var now = clock.GetUtcNow();
             var changed = false;
