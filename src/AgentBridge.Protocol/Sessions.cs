@@ -166,6 +166,13 @@ public static class Limits
     }
 }
 
+public static class DisplayTitles
+{
+    public const string Op = "session.title";
+    public static bool Valid(string? value) => value is { Length: > 0 and <= 120 } && !Invisible.Blank(value)
+        && value.EnumerateRunes().All(r => r.Value == ' ' || !Invisible.Is(r));
+}
+
 // Every Session as sent - in a list page, an event or session.get - fits this budget, so a
 // page of at least one session always fits a message. Field limits alone cannot promise
 // it (question options, escaping, history), so hosts finish with Fit.
@@ -418,6 +425,8 @@ public sealed record Session
     public SessionFinishedEvidence? Finished { get; init; }
     public required AgentKind Agent { get; init; }
     public string? Title { get; init; }
+    public string? DisplayTitle { get => displayTitle; init => displayTitle = DisplayTitles.Valid(value) ? value : null; }
+    string? displayTitle;
     public string? Cwd { get; init; }
     public string? Repository { get; init; }
     public string? Branch { get; init; }
