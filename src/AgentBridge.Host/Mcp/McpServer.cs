@@ -202,7 +202,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             case "reply_to_agent_session": Str("session_id"); Str("text", MaxText); break;
             case "send_to_agent_session":
                 Str("machine", optional: true); Str("session_id");
-                Str("priority", optional: true); Str("reason", optional: true);
+                // The shared validator caps reason at 256 characters; allow their worst-case UTF-8 size so MCP accepts what the CLI does.
+                Str("priority", optional: true); Str("reason", 256 * 3, optional: true);
                 DeliveryPriorityRequest.Validate((string?)a["priority"] ?? "normal", (string?)a["reason"]);
                 if (a.ContainsKey("expects_reply") && !(a["expects_reply"] is JsonValue flag && flag.TryGetValue<bool>(out _)))
                 { throw new McpToolException("expects_reply must be a boolean."); }

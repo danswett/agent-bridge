@@ -143,6 +143,21 @@ public sealed class McpServerTests
         Assert.Equal(["agent.send"], conn.Ops);
     }
 
+    // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
+    [Fact]
+    public async Task An_urgent_reason_at_the_shared_character_limit_is_sent_whatever_its_UTF8_size()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read");
+        string Send(int id, int length) => Call(id, "send_to_agent_session", $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent","reason":"{{new string('界', length)}}"}""");
+        var over = await RunAsync(With(conn), Send(1, 257));
+        Assert.True((bool?)over[0]["result"]!["isError"]);
+        Assert.Empty(conn.Ops);
+        var at = await RunAsync(With(conn), Send(2, 256));
+        Assert.Null(at[0]["result"]!["isError"]);
+        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('界', 256), (string?)conn.Data[0]!["reason"]);
+    }
+
     [Fact]
     public async Task A_send_without_an_accepted_principal_is_not_listed_and_is_refused_before_anything_is_sent()
     {
