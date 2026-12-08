@@ -71,7 +71,7 @@ public partial class App : Application
             var uiThreadId = Environment.CurrentManagedThreadId;
             hangWatchdog = new UiHangWatchdog(ui, new WindowsMiniDump(Path.Combine(Paths.DataRoot, "dumps"), TimeProvider.System), TimeProvider.System, AppLog.Write,
                 uiState: () => UiStateReader.Read(window?.Content?.XamlRoot),
-                recordHang: stalled => Program.Marker?.RecordHang(uiThreadId, stalled, []));
+                recordHang: stalled => Program.Marker?.RecordHang(uiThreadId, stalled, AppLog.RecentLines()));
             hangWatchdog.Start();
             resumeNotifier = new ResumeNotifier(hangWatchdog.NoteResume);  // a sleep is not a hang
         }

@@ -5,6 +5,7 @@ using AgentBridge.App;
 using AgentBridge.App.Core;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -949,6 +950,36 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(processes.Started);
         // The other profile's probe is left to finish.
         Assert.Empty(other.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_native_mcp_client_needs_no_serving_host_hold_at_any_update_gate()
+    {
+        await StartAsync();
+        NativeHostProcesses.Observed mcp = new(8181, Path.Combine(app, "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" mcp", Make.T0);
+        var updating = Manager(packageNow: () => HostManager.HostsFromApp(app, [mcp]));
+        var applied = false;
+
+        await updating.StopAndApplyAsync(() => { }, () => applied = true);
+
+        Assert.True(applied);
+        Assert.DoesNotContain(8181, processes.Killed);
+    }
+
+    [Theory]
+    [InlineData("mcp", false, true)]
+    [InlineData("mcp", true, false)]
+    [InlineData("mcp --profile work", true, true)]
+    [InlineData("\"mcp\"", true, true)]
+    [InlineData("serve --profile work", true, true)]
+    public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
+    {
+        NativeHostProcesses.Observed observed = new(8181, image ? Path.Combine(app, "agent-bridge-host.exe") : null,
+            $"\"agent-bridge-host.exe\" {args}", started ? Make.T0 : null);
+        Assert.Contains(8181, HostManager.HostsFromApp(app, [observed]));
+        Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
     }
 
     [Fact]

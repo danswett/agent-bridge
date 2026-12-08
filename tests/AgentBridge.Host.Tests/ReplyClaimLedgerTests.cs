@@ -11,11 +11,13 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     readonly List<string> logs = [];
     static readonly string Text = new('a', 64), Attachments = new('b', 64);
     ReplyClaimLedger Open(Action<string, byte[]>? write = null) => new(folder, key, logs.Add, time, write);
+    ReplyClaimLedger Compacting(Action<string, string, string>? replace = null) =>
+        new(folder, key, logs.Add, time, null, compactBytes: 1, replace: replace);
+    string Journal => Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName);
+    string Marker => Path.Combine(folder, ReplyClaimLedger.MarkerName);
     Action<string, byte[]> FailAt(int n) { var writes = 0;
         return (path, bytes) => { if (++writes == n) { throw new IOException("fixture interrupted"); } DeviceMacFile.Write(path, bytes, logs.Add); }; }
     public void Dispose() { key.Dispose(); Directory.Delete(folder, true); }
-    ReplyClaimLedger Small(Action<string, byte[]>? write = null) => new(folder, key, logs.Add, time, write, maxBytes: 40_000);
-    string Journal => Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName);
 
     [Theory]
     [InlineData(false), InlineData(true)]
@@ -191,48 +193,223 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         Assert.False(Open().Initialize());
     }
 
-    [Fact]
-    public void Compaction_keeps_live_claims_bounds_the_journal_and_refuses_a_rolled_back_copy()
+    [Theory]
+    [InlineData(2), InlineData(14), InlineData(-1)]
+    public void A_torn_final_frame_is_dropped_and_replay_continues_from_the_last_whole_frame(int cut)
     {
-        var ledger = Small(); Assert.True(ledger.Initialize());
-        var kept = ledger.Acquire("s", "kept", Text, Attachments);
-        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "kept", kept.Generation, delivered: true).State);
-        byte[]? before = null;
-        for (var i = 0; i < 100; i++)
-        {
-            var claim = ledger.Acquire("s", $"r{i}", Text, Attachments);
-            Assert.Equal(ReplyClaimState.Acquired, claim.State);
-            Assert.Equal(ReplyClaimState.Released, ledger.Release("s", $"r{i}", claim.Generation, noKeysSent: true).State);
-            Assert.True(new FileInfo(Journal).Length <= 40_000);
-            if (i == 10) { before = File.ReadAllBytes(Journal); }
-        }
-        Assert.Equal(ReplyClaimState.Delivered, Small().Acquire("s", "kept", Text, Attachments).State);
-        Assert.Equal(ReplyClaimState.Acquired, Small().Acquire("s", "r0", Text, Attachments).State);
-        File.WriteAllBytes(Journal, before!);
-        Assert.Equal(ReplyClaimState.Unavailable, Small().Acquire("s", "kept", Text, Attachments).State);
+        Assert.True(Open().Initialize()); _ = Open().Acquire("s", "r1", Text, Attachments);
+        var whole = File.ReadAllBytes(Journal);
+        using (var stream = new FileStream(Journal, FileMode.Append)) { stream.Write(whole[..(cut < 0 ? whole.Length + cut : cut)]); }
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r1", Text, Attachments).State);
+        Assert.Equal(whole, File.ReadAllBytes(Journal));
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r2", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public void Damage_to_a_frame_the_marker_covers_holds_and_preserves_the_journal(bool cut)
+    {
+        Assert.True(Open().Initialize()); _ = Open().Acquire("s", "r1", Text, Attachments); _ = Open().Acquire("s", "r2", Text, Attachments);
+        var bytes = File.ReadAllBytes(Journal);
+        if (cut) { bytes = bytes[..^1]; } else { bytes[10] ^= 1; }
+        File.WriteAllBytes(Journal, bytes);
+        Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(bytes, File.ReadAllBytes(Journal));
+    }
+
+    ReplyClaimResult SeedHistory()
+    {
+        Assert.True(Open().Initialize());
+        var dead = Open().Acquire("s", "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Released, Open().Release("s", "r1", dead.Generation, noKeysSent: true).State);
+        var kept = Open().Acquire("s", "r2", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: true).State);
+        return kept;
     }
 
     [Fact]
-    public void Compaction_interrupted_before_its_marker_resumes_from_the_snapshot_link()
+    public void Compaction_keeps_only_live_claims_and_their_generations()
     {
-        long last = 0; var crashed = false;
-        var ledger = Small((file, bytes) =>
+        var kept = SeedHistory(); var before = new FileInfo(Journal).Length;
+        Assert.Equal(ReplyClaimState.Acquired, Compacting().Acquire("s", "r3", Text, Attachments).State);
+        Assert.True(new FileInfo(Journal).Length < before);
+        Assert.False(File.Exists(Journal + ".compact")); Assert.False(File.Exists(Journal + ".bak"));
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: false).State);
+        Assert.Equal(ReplyClaimState.Claimed, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r1", Text, Attachments).State);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Compaction_interrupted_on_either_side_of_the_replace_loses_no_claim(bool replaced)
+    {
+        var kept = SeedHistory(); var live = File.ReadAllBytes(Journal);
+        var crashing = Compacting((source, target, backup) =>
+        { if (replaced) { File.Replace(source, target, backup); } throw new IOException("fixture crash"); });
+        Assert.Equal(ReplyClaimState.Unavailable, crashing.Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(replaced, !live.SequenceEqual(File.ReadAllBytes(Journal)));
+        Assert.Equal(ReplyClaimState.Delivered, Open().Complete("s", "r2", kept.Generation, delivered: false).State);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r3", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Acquired, Compacting().Acquire("s", "r4", Text, Attachments).State);
+        Assert.Equal(ReplyClaimState.Delivered, Open().Acquire("s", "r2", Text, Attachments).State);
+    }
+
+    [Fact]
+    public void Hard_bound_pressure_compacts_completed_claims_without_rewriting_a_live_snapshot()
+    {
+        var session = new string('s', 1024);
+        // Retain two superseded frames before pressure compaction, even without a snapshot header.
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 6000, maxBytes: 8192);
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var first = ledger.Acquire(session, "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r1", first.Generation, delivered: true).State);
+        var second = ledger.Acquire(session, "r2", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r2", second.Generation, delivered: true).State);
+        var before = new FileInfo(Journal).Length;
+        Assert.InRange(before, 4096, 8192);
+        var third = ledger.Acquire(session, "r3", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, third.State);
+        var afterAcquire = new FileInfo(Journal).Length;
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r3", third.Generation, delivered: true).State);
+        Assert.True(afterAcquire < before);
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, first.Generation),
+            reopened.Acquire(session, "r1", Text, Attachments));
+        var snapshot = File.ReadAllBytes(Journal);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, second.Generation),
+            reopened.Acquire(session, "r2", Text, Attachments));
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, third.Generation),
+            reopened.Acquire(session, "r3", Text, Attachments));
+        Assert.Equal(snapshot, File.ReadAllBytes(Journal));
+    }
+
+    [Fact]
+    public void Hard_bound_pressure_reclaims_one_superseded_row_without_a_snapshot_header()
+    {
+        var session = new string('s', 1024);
+        long compactedLength = 0;
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 4096, maxBytes: 8192,
+            replace: (source, target, backup) =>
+            { compactedLength = new FileInfo(source).Length; File.Replace(source, target, backup); });
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var claims = Enumerable.Range(1, 4).Select(n => ledger.Acquire(session, $"r{n}", Text, Attachments)).ToArray();
+        Assert.All(claims, claim => Assert.Equal(ReplyClaimState.Acquired, claim.State));
+        Assert.DoesNotContain("reply claim journal compacted", logs);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r1", claims[0].Generation, delivered: true).State);
+        var before = new FileInfo(Journal).Length;
+        Assert.InRange(before, 4096, 8192);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r2", claims[1].Generation, delivered: true).State);
+        Assert.InRange(compactedLength, 1, before - 1);
+        for (var n = 3; n <= 4; n++)
+        { Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, $"r{n}", claims[n - 1].Generation, delivered: true).State); }
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claims[0].Generation),
+            reopened.Acquire(session, "r1", Text, Attachments));
+        var snapshot = File.ReadAllBytes(Journal);
+        for (var n = 2; n <= 4; n++)
+        { Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claims[n - 1].Generation),
+            reopened.Acquire(session, $"r{n}", Text, Attachments)); }
+        Assert.Equal(snapshot, File.ReadAllBytes(Journal));
+    }
+
+    [Fact]
+    public void Snapshot_header_does_not_count_as_superseded_claim_history()
+    {
+        Assert.True(Open().Initialize());
+        var claim = Open().Acquire("s", "kept", Text, Attachments);
+        var dead = Open().Acquire("s", "dead", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Released, Open().Release("s", "dead", dead.Generation, noKeysSent: true).State);
+        var ledger = Compacting();
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Claimed, claim.Generation),
+            ledger.Acquire("s", "kept", Text, Attachments));
+        Assert.Contains("reply claim journal compacted", logs);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "kept", claim.Generation, delivered: true).State);
+        var journal = File.ReadAllBytes(Journal);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            ledger.Acquire("s", "kept", Text, Attachments));
+        Assert.Equal(journal, File.ReadAllBytes(Journal));
+    }
+
+    [Theory]
+    [InlineData(512), InlineData(2048)]
+    public void A_nonshrinking_snapshot_preserves_duplicate_reads_and_remaining_append_space(int spareBytes)
+    {
+        Assert.True(Open().Initialize());
+        var claim = Open().Acquire("s", "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, claim.State);
+        var first = File.ReadAllBytes(Journal);
+        var binding = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (OperatingSystem.IsWindows()) { binding = binding.ToUpperInvariant(); }
+        var profileHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(binding)));
+        var frameKey = DeviceMacFile.Mac(System.Text.Encoding.UTF8.GetBytes(profileHash), key, "reply-claims-frame"u8);
+        // One in-memory fixture crosses the 999 sequence boundary; no repeated ledger writes or load test.
+        using (var journal = new MemoryStream())
         {
-            var length = File.Exists(Journal) ? new FileInfo(Journal).Length : 0;
-            if (file.EndsWith(ReplyClaimLedger.MarkerName) && length < last && !crashed) { crashed = true; throw new IOException("fixture crash"); }
-            last = length; DeviceMacFile.Write(file, bytes, logs.Add);
-        });
-        Assert.True(ledger.Initialize());
-        var kept = ledger.Acquire("s", "kept", Text, Attachments);
-        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "kept", kept.Generation, delivered: true).State);
-        for (var i = 0; !crashed && i < 100; i++)
-        { var claim = ledger.Acquire("s", $"r{i}", Text, Attachments); ledger.Release("s", $"r{i}", claim.Generation, noKeysSent: true); }
-        Assert.True(crashed);
-        var whole = File.ReadAllBytes(Journal);
-        File.WriteAllBytes(Journal, whole[..(4 + BitConverter.ToInt32(whole) + 32)]); // snapshot header only
-        Assert.Equal(ReplyClaimState.Unavailable, Small().Acquire("s", "kept", Text, Attachments).State);
-        File.WriteAllBytes(Journal, whole);
-        Assert.Equal(ReplyClaimState.Delivered, Small().Acquire("s", "kept", Text, Attachments).State);
-        Assert.Equal(ReplyClaimState.Acquired, Small().Acquire("s", "fresh", Text, Attachments).State);
+            journal.Write(first);
+            var previous = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(first.AsSpan(4, BitConverter.ToInt32(first))));
+            for (var sequence = 2; sequence <= 901; sequence++)
+            {
+                var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    v = 1, sequence, previous, session = "s",
+                    request = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes(sequence == 901 ? "r1" : $"r{sequence}"))),
+                    text = Text.ToUpperInvariant(), attachments = Attachments.ToUpperInvariant(),
+                    generation = sequence == 901 ? claim.Generation : Guid.NewGuid(), first = time.GetUtcNow(),
+                    state = sequence == 901 ? ReplyClaimState.Delivered : ReplyClaimState.Claimed
+                });
+                journal.Write(BitConverter.GetBytes(bytes.Length)); journal.Write(bytes);
+                journal.Write(System.Security.Cryptography.HMACSHA256.HashData(frameKey, bytes));
+                previous = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            }
+            File.WriteAllBytes(Journal, journal.ToArray());
+        }
+        var before = File.ReadAllBytes(Journal);
+        var bound = before.Length + spareBytes;
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 1, maxBytes: bound);
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var marker = File.ReadAllBytes(Marker);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            ledger.Acquire("s", "r1", Text, Attachments));
+        Assert.Equal(before, File.ReadAllBytes(Journal));
+        Assert.Equal(marker, File.ReadAllBytes(Marker));
+        Assert.False(File.Exists(Journal + ".compact")); Assert.False(File.Exists(Journal + ".bak"));
+        var added = ledger.Acquire("s", "new", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, added.State);
+        Assert.InRange(new FileInfo(Journal).Length, before.Length + 1L, bound);
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            reopened.Acquire("s", "r1", Text, Attachments));
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Claimed, added.Generation),
+            reopened.Acquire("s", "new", Text, Attachments));
+        Assert.DoesNotContain("reply claim journal compacted", logs);
+    }
+
+    [Theory]
+    [InlineData("older"), InlineData("wrong-hash"), InlineData("incomplete-snapshot")]
+    public void Operator_recovery_accepts_only_a_backup_that_covers_the_marker(string kind)
+    {
+        byte[] backup, covering;
+        if (kind == "incomplete-snapshot")
+        {
+            _ = SeedHistory();
+            _ = Compacting((source, target, copy) => { File.Replace(source, target, copy); throw new IOException("fixture crash"); })
+                .Acquire("s", "r3", Text, Attachments);
+            covering = File.ReadAllBytes(Journal);
+            backup = covering[..(4 + BitConverter.ToInt32(covering) + 32)]; // the snapshot frame without the claim it promised
+        }
+        else
+        {
+            Assert.True(Open().Initialize());
+            var (journal, marker) = (File.ReadAllBytes(Journal), File.ReadAllBytes(Marker));
+            _ = Open().Acquire("s", "r1", Text, Attachments); backup = File.ReadAllBytes(Journal);
+            if (kind == "wrong-hash") { File.WriteAllBytes(Journal, journal); File.WriteAllBytes(Marker, marker); }
+            _ = Open().Acquire("s", "r2", Text, Attachments); covering = File.ReadAllBytes(Journal);
+        }
+        File.WriteAllBytes(Journal, backup);
+        Assert.Equal(ReplyClaimState.Unavailable, Open().Acquire("s", "r9", Text, Attachments).State);
+        File.WriteAllBytes(Journal, covering);
+        Assert.Equal(ReplyClaimState.Acquired, Open().Acquire("s", "r9", Text, Attachments).State);
     }
 }
