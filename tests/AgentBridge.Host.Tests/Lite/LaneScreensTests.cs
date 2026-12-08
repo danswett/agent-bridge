@@ -1,5 +1,6 @@
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -55,6 +56,64 @@ public sealed class LaneScreensTests
         failure = new OperationCanceledException();
         await Assert.ThrowsAsync<OperationCanceledException>(() => screens.RefreshAsync("t"));
         Assert.Equal((true, true), screens.Get("t"));
+    }
+
+    [Theory]
+    [InlineData("pid")]
+    [InlineData("start")]
+    [InlineData("undated")]
+    [InlineData("missing")]
+    [InlineData("during-read")]
+    public async Task Resuming_the_same_session_cannot_publish_the_previous_process_screen_proof(string change)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { ProcessId = 100 }] };
+        var id = source.Sessions[0].Id;
+        SessionProcess? binding = new(100, clock.GetUtcNow());
+        source.Binding = _ => binding;
+        var read = new TaskCompletionSource<ConsoleScreen>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var screens = LaneScreens.Create(source, new Screen(() => read.Task), clock);
+        var original = binding;
+        var refreshing = screens.RefreshAsync(id);
+        if (change != "during-read")
+        {
+            read.SetResult(new(Box, null));
+            await refreshing;
+            Assert.NotNull(screens.Proof(id, binding));
+        }
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        binding = change switch
+        {
+            "pid" => new(101, binding.StartedAt),
+            "undated" => new(100, null),
+            "missing" => null,
+            _ => new(100, clock.GetUtcNow()),
+        };
+        if (change == "during-read")
+        {
+            read.SetResult(new(Box, null));
+            await refreshing;
+        }
+        Assert.Null(screens.Proof(id, binding));
+        Assert.Null(screens.Proof(id, original));
+        if (binding is { StartedAt: not null })
+        {
+            source.Sessions[0] = source.Sessions[0] with { ProcessId = binding.Id };
+            await screens.RefreshAsync(id);
+            Assert.NotNull(screens.Proof(id, binding));
+            Assert.Null(screens.Proof(id, original));
+        }
+        else
+        {
+            await screens.RefreshAsync(id);
+            Assert.Null(screens.Proof(id, binding));
+        }
+    }
+
+    sealed class Screen(Func<Task<ConsoleScreen>> read) : IConsoleInjector
+    {
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => read();
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("screen proof never types");
     }
 
     static readonly string[] Box = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
