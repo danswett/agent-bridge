@@ -28,6 +28,20 @@ public class DriverTests
         Activity = new Activity { TurnCount = turns, UserMessage = message },
     };
 
+    // An attachment-only person reply has no words to match, so it takes no attribution slot (#5309).
+    [Fact]
+    public void A_person_reply_without_words_takes_no_attribution_slot()
+    {
+        var d = new SessionDrivers().For(Id);
+        for (var i = 0; i < HistoryLimits.Kept - 1; i++) { d.ArmAgent(Fixture.T0, "Agent", "pending " + i, "Agent"); }
+        var empty = d.ExpectPersonReply(Fixture.T0, "");
+        var blank = d.ExpectPersonReply(Fixture.T0, " \r\n\t ");
+        Assert.True(empty < 0 && blank < 0 && empty != blank);
+        d.CompleteReply(empty, null);
+        Assert.True(d.ExpectPersonReply(Fixture.T0, "real words") < 0);
+        Assert.Throws<PromptAttributionCapacityException>(() => d.ExpectPersonReply(Fixture.T0, "one too many"));
+    }
+
     [Fact]
     public void A_prompt_whose_text_is_read_after_its_count_is_one_turn_not_two()
     {

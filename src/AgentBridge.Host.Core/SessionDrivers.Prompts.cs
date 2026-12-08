@@ -32,7 +32,8 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             var token = --personExpectation;
-            ExpectPrompt(token, now, Collapse(text), null, isAgent: false);
+            // An attachment-only reply has no words to match; it must not hold a slot for a day.
+            if (Collapse(text) is { Length: > 0 } said) { ExpectPrompt(token, now, said, null, isAgent: false); }
             return token;
         }
     }

@@ -687,8 +687,9 @@ public sealed partial class HaConnector
             // A person's known words compete on their own: an agent may have armed while the box was read.
             try
             {
-                drive.Expect(words, generation);
-                if (DriverOf(press.Snapshot?.UserId) != "agent") { person = drive.ExpectPersonReply(now, words); }
+                var isPerson = DriverOf(press.Snapshot?.UserId) != "agent";
+                drive.Expect(words, generation, attribute: !isPerson);
+                if (isPerson) { person = drive.ExpectPersonReply(now, words); }
             }
             catch (PromptAttributionCapacityException e)
             {

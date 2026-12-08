@@ -78,6 +78,40 @@ public sealed class AgentMessageAttributionTests
         Assert.Single(ha.To(HaContract.Topics(node).ActivityState), p => p.Payload == "Reply NOT sent");
     }
 
+    // A person's box words take one attribution slot, not two (#5309).
+    [Fact]
+    public async Task A_persons_first_press_is_sent_with_one_attribution_slot_left()
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        var replies = new List<HaReply>();
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers,
+            AgentUserIds = ["agent-user"], FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => null, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: (reply, _) => { replies.Add(reply); return Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)); });
+        await connector.TickAsync();
+        for (var i = 0; i < HistoryLimits.Kept - 1; i++) { drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Agent", "pending " + i, "Agent"); }
+        var node = HaContract.NodeId(id);
+        ha.Type(SessionEntities.Reply(node), "the person's words");
+        connector.Observe(ha.Press(SessionEntities.Submit(node), "person-user"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        Assert.Equal("the person's words", Assert.Single(replies).Text);
+        Assert.DoesNotContain(ha.To(HaContract.Topics(node).ActivityState), p => p.Payload == "Reply NOT sent");
+    }
+
     [Fact]
     public async Task A_refused_reply_without_a_republished_card_cancels_only_its_original_expectation()
     {

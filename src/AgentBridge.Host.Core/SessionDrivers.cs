@@ -194,7 +194,9 @@ public sealed partial class SessionDriver
 
     // The words the reply armed for is being sent with, once they are known (a press of Send arms
     // before the box is read). Bind delayed words to their captured generation, not a newer arm.
-    public void Expect(string text, long? forGeneration = null)
+    // A person's words already compete through ExpectPersonReply: attribute false keeps them from
+    // taking a second attribution slot (#5309), while the arm still learns its words.
+    public void Expect(string text, long? forGeneration = null, bool attribute = true)
     {
         lock (gate)
         {
@@ -206,9 +208,9 @@ public sealed partial class SessionDriver
                 {
                     // A delayed box read must not rewrite a newer send's known words.
                     if (expectedPrompts[index].Words is not null) { return; }
-                    expectedPrompts[index] = expectedPrompts[index] with { Words = said };
+                    if (attribute) { expectedPrompts[index] = expectedPrompts[index] with { Words = said }; }
                 }
-                else if (target == generation && pendingAt is { } at && openingPrompt is null)
+                else if (attribute && target == generation && pendingAt is { } at && openingPrompt is null)
                 { ExpectPrompt(generation, at, said, armedLabel, driver == SessionDrivers.Agent); }
                 if (target == generation) { (expected, wordsToCome) = (said, false); }
             }
