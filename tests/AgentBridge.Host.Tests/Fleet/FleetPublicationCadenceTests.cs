@@ -20,11 +20,11 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
 
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
-    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false)
+    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
-            relaySupportsFieldObservedAt: observations, relaySupportsScreenProof: screenProof);
+            relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -100,6 +100,28 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
         var stale = Row(await Read());
         Assert.False(stale.TryGetProperty("screenIdle", out _) || stale.TryGetProperty("mainInputReady", out _) || stale.TryGetProperty("screenObservedAt", out _));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Screen_proof_and_model_context_follow_their_own_relay_capabilities(bool screenProof, bool modelContext)
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1) with { Model = "gpt-6.1-sol" }];
+        var proof = new RosterScreenProof(true, false, clock.GetUtcNow());
+        var reads = 0;
+        publication = new(source, "machine", share: true, time: clock, screen: (_, _) => { reads++; return proof; });
+        Start(screenProof: screenProof, modelContext: modelContext);
+        var row = Assert.Single((await Read()).GetProperty("sessions").EnumerateArray());
+        Assert.Equal(screenProof ? 1 : 0, reads);
+        Assert.Equal(screenProof, row.TryGetProperty("screenIdle", out _));
+        Assert.Equal(screenProof, row.TryGetProperty("mainInputReady", out _));
+        Assert.Equal(screenProof, row.TryGetProperty("screenObservedAt", out _));
+        Assert.Equal(screenProof ? proof : null, RosterScreenProof.Read(row));
+        Assert.Equal(modelContext, row.TryGetProperty("model", out var model));
+        if (modelContext) { Assert.Equal("gpt-6.1-sol", model.GetString()); }
     }
 
     [Theory]
