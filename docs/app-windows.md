@@ -700,8 +700,9 @@ controls consume that same contract; this extraction does not disable or remove 
   Both ask the relay before GitHub and bypass the kept list on that path:
   `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
   the fallback after a GitHub refusal, where
-  a background check accepts an hour. The list is judged exactly as a background relay list is
-  (above), and a refusal, a stale copy or no answer goes on to GitHub as before. A press still asks
+  a background check accepts an hour. Its age and kept timestamp include body-read time.
+  The list is judged exactly as a background relay list is (above), and a refusal, a stale copy
+  or no answer goes on to GitHub as before. A press still asks
   GitHub first once its 6-hour revalidation is due, and the 24-hour relay grace and every other rule
   above are unchanged; a press while GitHub is held re-asks the relay rather than serving a kept copy.
   Eligibility is checked again after the relay answers, so a response cannot bypass due revalidation

@@ -127,6 +127,30 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.Equal(ReleaseDiscovery.Sources.GitHub, discovery.Source);
     }
 
+    [Theory]
+    [InlineData(299, false)]
+    [InlineData(60, true)]
+    public async Task A_pressed_check_counts_body_read_time_in_the_CDN_age_and_kept_timestamp(int seconds, bool fresh)
+    {
+        await GitHubAnswered();
+        time.Advance(TimeSpan.FromMinutes(1));
+        var received = time.GetUtcNow();
+        github.Answer = r => r.RequestUri!.AbsoluteUri == ReleaseDiscovery.CdnList
+            ? new(HttpStatusCode.OK)
+            {
+                Content = new SlowContent(ListOf("0.1.3"), () => time.Advance(TimeSpan.FromSeconds(2))),
+                Headers = { Age = TimeSpan.FromSeconds(seconds) },
+            }
+            : Ok(ListOf("0.1.4"), "\"v2\"");
+        using var discovery = Discovery();
+
+        Assert.Equal(ListOf(fresh ? "0.1.3" : "0.1.4"),
+            await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win", pressed: true));
+
+        Assert.Equal(fresh ? ReleaseDiscovery.Sources.Cdn : ReleaseDiscovery.Sources.GitHub, discovery.Source);
+        Assert.Equal(fresh ? received - TimeSpan.FromSeconds(seconds) : time.GetUtcNow(), discovery.FetchedAt);
+    }
+
     [Fact]
     public async Task A_pressed_check_while_GitHub_is_held_re_reads_the_CDN_past_a_kept_CDN_copy()
     {
@@ -889,6 +913,16 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.Equal(otherList ? Now.AddHours(-7) : Now, saved.RootElement.GetProperty("gitHubAnsweredAt").GetDateTimeOffset());
         Assert.Equal(otherList ? Now.AddHours(-25) : (DateTimeOffset?)null, saved.RootElement.GetProperty("relayBootstrapAt").Deserialize<DateTimeOffset?>());
         Assert.Equal(otherList, saved.RootElement.GetProperty("relayExpired").GetBoolean());
+    }
+
+    sealed class SlowContent(string body, Action read) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length) { length = System.Text.Encoding.UTF8.GetByteCount(body); return true; }
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            read();
+            await stream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(body));
+        }
     }
 
     sealed class FakeGitHub : HttpMessageHandler

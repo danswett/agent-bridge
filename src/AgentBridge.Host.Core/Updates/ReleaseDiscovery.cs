@@ -410,6 +410,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             if (response.RequestMessage?.RequestUri?.AbsoluteUri is { } answered && answered != CdnList) { return (null, null, "the CDN sent the check elsewhere"); }
             if (response.Headers.Age is not { } age) { return (null, null, "the CDN didn't say how old its copy is"); }
             if (age > (oldest ?? CdnOldest)) { return (null, age, $"its copy was {Span(age)} old"); }
+            var received = time.GetTimestamp();
             // Read as UTF-8 whatever charset it claims (GitHub's list is JSON), and only so much:
             // a reply this can't decode or that never ends is the relay's failure, not the check's.
             if (response.Content.Headers.ContentLength > CdnLargest) { return (null, age, "its list was too large"); }
@@ -423,6 +424,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 bytes.Write(buffer, 0, read);
             }
             var body = System.Text.Encoding.UTF8.GetString(bytes.GetBuffer(), 0, (int)bytes.Length);
+            age += time.GetElapsedTime(received);
+            if (age > (oldest ?? CdnOldest)) { return (null, age, $"its copy was {Span(age)} old"); }
             return CdnProblem(body, channel, prereleases, floor, installed, age) is { } problem ? (null, age, problem) : (body, age, null);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
