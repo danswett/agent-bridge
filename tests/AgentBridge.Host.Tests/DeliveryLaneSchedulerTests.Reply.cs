@@ -110,12 +110,12 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
-        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter;
+        public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter, WordWrap, InterruptClear;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
         public int Submits;
-        public string? Footer;
+        public string? Footer, Cleared;
         public Action? AfterPaste;
         public Action? BeforeInject, AfterInject, Attached;
         bool pasted;
@@ -124,13 +124,25 @@ public sealed partial class DeliveryLaneSchedulerTests
         {
             var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
             var columns = Width - 4;
-            var lines = shown.Split('\n').SelectMany(part => part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
+            var lines = shown.Split('\n').SelectMany(part => WordWrap ? Wrap(part, columns) : part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
                 .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
                 Footer ?? (working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
                     ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
             return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
+        }
+        // Copilot's soft wrap: after the last space that fits with a cell kept for the cursor; the space itself is not drawn.
+        // A word longer than the row is cut at the edge.
+        static IEnumerable<string> Wrap(string part, int columns)
+        {
+            while (part.Length + 1 > columns)
+            {
+                var at = part.LastIndexOf(' ', columns - 1);
+                if (at <= 0) { yield return part[..columns]; part = part[columns..]; continue; }
+                yield return part[..at]; part = part[(at + 1)..];
+            }
+            yield return part;
         }
         public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
             Task.FromResult(new ConsoleScreen(Rows(), null));
@@ -153,8 +165,12 @@ public sealed partial class DeliveryLaneSchedulerTests
                 if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
                     || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                     return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
-                // Ctrl+E, Ctrl+U: to the line's end, then delete back to its start.
-                if (send.Text == "\u0005\u0015") { Text = ""; continue; }
+                // Ctrl+E or Ctrl+End, then Ctrl+U: to the end, then delete back to the line's start. A clear cut short may have sent part.
+                if (send.Text is "\u0005\u0015" or "\u001b[1;5F\u0015")
+                {
+                    if (InterruptClear) { InterruptClear = false; return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted clear")); }
+                    Text = ""; Cleared = send.Text; continue;
+                }
                 Text += send.Text;
                 if (InterruptPaste && send.Text.Length > 0)
                 {   InterruptPaste = false; Text = send.Text[..12]; return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")

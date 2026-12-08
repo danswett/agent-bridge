@@ -9,15 +9,22 @@ public sealed partial class DeliveryLaneSchedulerTests
     // TypedDelivery contract, #6199: an interrupted paste left in the box while a background turn ran merged with the person's
     // later words. Busy with no turn generating, the recovery takes exactly ours back out (no Enter); a person's words after it
     // get no key; at idle our own prefix still gets the one fenced #6110 Enter. Under 80 columns the background footer hides
-    // the shell and vim labels, so it waits; a clear refused before any key keeps ours owned for the next look.
+    // the shell and vim labels, so it waits; a clear refused before any key keeps ours owned for the next look. "wrapped": the
+    // whole words pasted and soft-wrapped over rows, Enter refused by the final check. "incident": the live state still idle
+    // under the background footer. A clear fenced by authority, a question or an uncertain worker sends nothing and keeps
+    // ours; a clear that may have sent part ("sent") gives ours up, so no later look types again. "spaced": a person turned a
+    // wrap into a hard newline and a space, which Content's trimmed rows hide, so no key. Only Ctrl+End reaches a wrapped end.
     [Theory]
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
+    [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
     public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
         fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
-        var console = new BatchConsole(events, "", "") { InterruptPaste = true };
+        var current = true; var wrapped = mode is "wrapped" or "spaced";
+        var console = new BatchConsole(events, "", "") { InterruptPaste = !wrapped, WordWrap = wrapped };
+        if (wrapped) { console.AfterPaste = () => { current = false; console.AfterPaste = null; }; }
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
@@ -26,28 +33,46 @@ public sealed partial class DeliveryLaneSchedulerTests
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
-        var sender = new DeliverySender("agent"); var original = Guid.NewGuid(); scheduler.Offer(original, id, sender, "body text", () => true);
-        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
-        var partial = console.Text; Assert.NotEmpty(partial);
-        if (mode != "idle") { Fixture.Append(events, Copilot.TurnStart(5)); }
+        var sender = new DeliverySender("agent"); var original = Guid.NewGuid();
+        scheduler.Offer(original, id, sender, wrapped ? string.Join(' ', Enumerable.Repeat("wrapped words", 12)) : "body text", () => current);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); current = true;
+        var partial = console.Text; Assert.NotEmpty(partial); Assert.Equal(wrapped, partial.Length > console.Width);
+        if (mode == "spaced") { var cut = console.Width - 4; var at = cut + partial[cut..].LastIndexOf(' ', cut - 1); console.Text = partial = partial[..at] + "\n " + partial[(at + 1)..]; }
+        if (mode is not ("idle" or "incident")) { Fixture.Append(events, Copilot.TurnStart(5)); }
         const string background = " Waiting for background agents  ctrl+c clear input \u00B7 ctrl+q enqueue";
-        console.Footer = mode is "background" or "typed" or "narrow" or "refused" ? background : mode == "turn" ? " Working \u00B7 esc interrupt" : null;
+        console.Footer = mode is "busy" or "idle" ? null : mode == "turn" ? " Working \u00B7 esc interrupt" : background;
         if (mode == "typed") { console.Text += " and my own words"; }
         if (mode == "narrow") { console.Width = 60; }
         await source.RefreshAsync(); await screens.RefreshAsync(id);
-        if (mode == "refused")
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Each fence turns between the look's own checks and the clear's keys.
+        console.BeforeInject = mode switch
         {
-            // A turn starts while the worker attaches: the clear's checks refuse it with nothing typed.
-            console.Attached = () => { console.Footer = " Working \u00B7 esc interrupt"; console.Attached = null; };
-            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(partial, console.Text);
+            "authority" => () => current = false,
+            "question" => () => { Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "r", permissionRequest = new { kind = "shell" } }, 6));
+                Task.Run(() => source.RefreshAsync()).GetAwaiter().GetResult(); },
+            "uncertain" => () => gate.MarkWorkerUncertain(worker.Task),
+            _ => null,
+        };
+        console.InterruptClear = mode == "sent";
+        if (mode is "refused" or "authority" or "question" or "uncertain" or "sent")
+        {
+            // "refused": a turn starts while the worker attaches, so the clear's checks refuse it with nothing typed.
+            if (mode == "refused") { console.Attached = () => { console.Footer = " Working \u00B7 esc interrupt"; console.Attached = null; }; }
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal((partial, 0), (console.Text, console.Submits));
+            Assert.Contains(logs, l => l.EndsWith(" refused=fence", StringComparison.Ordinal));
+            if (mode == "question") { return; }
+            console.BeforeInject = null; current = true; worker.TrySetResult();
             console.Footer = background; await screens.RefreshAsync(id);
         }
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-        var removed = mode is "background" or "busy" or "refused";
+        var removed = mode is not ("turn" or "typed" or "idle" or "narrow" or "sent" or "spaced");
+        Assert.Equal(removed ? "\u001b[1;5F\u0015" : null, console.Cleared);
         Assert.Equal((removed ? "" : mode == "typed" ? partial + " and my own words" : mode == "idle" ? console.Text : partial, mode == "idle" ? 1 : 0),
             (console.Text, console.Submits));
         Assert.Equal(removed, logs.Any(l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal)));
         Assert.Equal(mode == "idle", logs.Any(l => l.Contains("lane recovered", StringComparison.Ordinal)));
+        Assert.Equal(mode == "sent", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
         Assert.Equal(mode == "typed" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         if (!removed) { return; }
         // The next pass finds the box empty and frees the lane; the words are never typed again.
