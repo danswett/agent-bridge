@@ -372,6 +372,104 @@ not producer journals, custody protection, audit retention or person-only conten
 | Stuck-prompt replacement `SessionRoot` local session-state input | [replacement adapter][replace]; replace with structured `wait`, health/progress, assignment and protection evidence; no local directory fallback. |
 | Stall alarm name/`Since` join and configured `lead_node` | [alarm][alarm] and [recipient config][alarm-role]; replace role/name inference and fixed recipient with `roleId`/`roleBinding`, state age and `launch.leadRoleId`. |
 
+## Consumer freshness crosswalk
+
+This compact join of the decision, typed-field and side-read inventories delivers
+[the consumer inventory slice](https://github.com/danswett/agent-bridge/issues/5558).
+It specifies the target read contract, not shipped fields or completed cutovers.
+The dated source baseline and "Today" column above remain historical; current
+wire limits belong to [the registry protocol](../protocol/roster.md) and
+[scale reconciliation](roster-scale.md), not the older sharding sketch below.
+No new field, authority, freshness profile or consumer fallback is introduced here.
+
+Each consumer reads the common rows plus its own rows. An object path includes
+every declared nested member in the typed inventory, with the same owning producer
+and bound unless explicitly split below. All rows retain their existing privacy
+gates. `H` and `R` name the owning producer defined above, not a consumer-side read.
+Freshness is per observation: **E** publish within 2 s, re-observe within 20 s,
+expire at 60 s; **S** refresh within 2 s, expire at 3 s; **V** current committed
+revision, backing revision re-confirmed within 60 s, immediate revocation;
+**U** earliest declared/reset/auth expiry or 5 min; **T** immutable ended event,
+retained 15 min. These are target bounds, not a claim that every producer meets
+them. Disconnect/gaps invalidate dependent facts sooner; a heartbeat never renews
+an unrelated measurement, event timestamp, receipt or completion binding.
+
+| All five consumers: exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| `V.scope`, `V.generation`, `V.revision` | R scoped view reducer | V | Connection/account fences exist; uniform public view fence remains a gap. |
+| `V.complete`, `V.page` | R verified publication coverage | E | Truncation flags/page assembly; incomplete coverage is not absence. |
+| `observations` | H measurements; R derived fields | Each member's profile | Per-field stamps/capability need producer-to-relay-to-reader parity; publication time alone is insufficient. |
+| `machine`, `node`, `sessionId`, `activationId` | H process-bound identity; R validates | E | Native session/process discovery; missing activation proof cannot be patched from a name or workspace. |
+| `machineOnline`, `stale`, `trust` | R presence/verified projection | E | Existing presence/trust channel; missing trust is not verified. |
+| `state`, `since`, `secondsInState`, `errorSupport`, `error` | H activity/durable error; R derives age | E | Native activity/error records; six-state/error parity remains a prerequisite, never infer healthy idle. |
+
+| Watcher: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| `name`, `nameSource`, `displayRole`, `launch`, `roleId`, `roleBinding` | H name/display-role/launch/role-ID metadata; R canonical roleBinding | V | Launch ledger, local claims/owner maps, name regex and registry-list error enrichment. |
+| `model`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `wait`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse` | H structured events/health counters | E | Registry/session health and Keeper transcript-size reads; no consumer transcript parsing. |
+| `owner`, `pr`, `finished`, `completion`, `delivery`, `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified` | H verified work/provider and delivery adapters; R receipt index | E summary; S delivery admission | Quality/verdict files, PR-body owner inference and delivery logs; exact activation/request/head correlation still required. |
+| `assignment`, `statusRef`, `custody` | H committed work/custody adapters | V; assignment.pr.state E | Launch/status/claim files; repo-qualified assignment and opaque artifact references replace local joins. |
+| `git` | H background worktree/provider observer | S | Consumer git/status/containment reads; must match assignment/completion head. |
+| `ended` | H process/end observer; R tombstone retention | E live; T ended | Registry disappearance/launch claims cannot prove an execution ended. |
+| `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding`, `C.roleClass`, `C.subject`, `C.roleId`, `C.state`, `C.revision`, `C.expiresAt` | R committed seat/custody authority | V | Private role-holder/subject maps; no title-derived routing or grant inheritance. |
+| `S.load`, `M.sessionsByState`, `M.pendingLaunches`, `M.recentLaunchFailures`, `M.modelWorking` | R complete aggregates; H launch/delivery reducers | E | KPI snapshots and pending/live ledgers; no partial count may prove spare capacity. |
+| `M.providerState`, `providerScopeKey` | H provider measurement/binding; R scope dedupe | U | Usage/provider side probes; expired allowance never qualifies work. |
+
+| End: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| `displayRole`, `sessionRole`, `sessionRoleTrust`, `lifecycle`, `custody`, `M.protection` | H approved launch/custody/settings; R verifies role trust | V | Lead-name regex, launch ledger and local protection settings; unknown keeps the session. |
+| `attention`, `openAsks`, `unsentLength`, `background` | H prompt/composer/unaged-work observations | E for attention/asks; S for composer/background | Native stop-safety/session reads; a trimmed background count cannot prove quiescence. |
+| `owner`, `pr`, `finished`, `completion`, `stopIntent` | H verified work/completion and durable stop adapters | E | Quality/PR-body completion guesses and prior-attempt/reservation files; known none must be explicit. |
+| `assignment`, `launch` | H committed work/launch provenance | V; assignment.pr.state E | Local launch/result joins; preserve request, revision and execution correlation. |
+| `git` | H background worktree/provider observer | S | Per-candidate git reads; no dirty/unpublished/unknown head qualifies. |
+| `ended` | H process/end observer; R tombstone retention | E live; T ended | HA status/registry disappearance cannot confirm an exact execution ended. |
+| `name`, `nameSource`, `roleId`, `roleBinding`, `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding` | H name producer; R verified seat binding | V | Name/seat resolution, when requested, must resolve before the end command and cannot grant stop authority. |
+
+| Reaper: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| All End rows | Same owners as End | Same per-field bounds | Native `ISessionSource`/stop-safety snapshot, settings, git and durable intent reads remain unmigrated. |
+| `lastActivityAt`, `lastReplyAt`, `lastProgressAt`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse`, `wait` | H structured progress/health producer | E | Session-directory/transcript-size/progress inspection; no mtime or byte-to-token inference. |
+| `lastTool`, `turn` | H structured tool/turn events | S | Native activity/session observations; missing tool timing is unknown. |
+| `assignment`, `launch`, `roleId`, `roleBinding` | H committed work/lead/role-ID provenance; R canonical roleBinding | V; assignment.pr.state E | Local owner/lead/fallback maps; escalate only to the exact verified lead execution. |
+
+| Send: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| `attention`, `openAsks`, `permissionMode`, `lastReplyAt` | H structured session/prompt/permission events | E | Retained HA status/decision/ack paths and native session reads. |
+| `screenIdle`, `mainInputReady`, `unsentLength`, `unsentHash`, `provenance`, `senderVerified` | H screen/composer producer; R preserves authenticated provenance | S | Direct console/composer inspection moves to the producer; effect-time typing guards remain deny-only. |
+| `delivery`, `M.messaging` | H scheduler/journal and effective settings | E summary; S admission; V settings | Scheduler/local logs and messaging settings; a summary never proves an arbitrary message outcome. |
+| `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified` | H committed journal; R exact-ID index | E | Journal/HA reply-ack joins; unconfirmed never permits blind resend. |
+| `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `predecessor`, `successor`, `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding`, `C.roleClass`, `C.subject`, `C.roleId`, `C.state`, `C.revision`, `C.expiresAt` | H metadata; R canonical continuation/seat/custody | V | Name/role maps and pump `node_roster`; prospective routing only, descriptive discovery is not holder selection. |
+| `S.load` | R complete custody index plus H delivery summary | E | Private load/holder maps; incomplete or unauthorized comparisons HOLD. |
+| `M.connectivity` | R transport presence plus H heartbeat | E | Per-machine status probes; offline/stale never qualifies delivery. |
+| `ended` | H end observer; R tombstone retention | E live; T ended | Missing discovery cannot exclude a holder as ended; routing needs the exact unexpired tombstone. |
+
+| App: additional exact fields | Owning producer | Bound | Remaining non-roster source / migration gap |
+|---|---|---|---|
+| `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding` | H metadata; R verified binding | V | Workspace/title/role joins; display labels confer no authority. |
+| `agentKind`, `model`, `effort`, `contextTier`, `contextUse`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `wait`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `delivery` | H session/health/delivery producers | E summary; S delivery admission | Per-machine session subscriptions supply today's summaries; migrate only after projection parity. |
+| `ended` | H end observer; R retention | E live; T ended | Local removal/offline cache is not an end reason or tombstone. |
+| `M.name`, `M.role`, `M.hostVersion`, `M.capacity` | H approved metadata/settings; R account-bound name | V | Per-machine hello/settings/KPI joins; version/name preserve existing disclosure gates. |
+| `M.connectivity`, `M.complete`, `M.discoveryHeld`, `M.sessionsByState`, `M.runner`, `M.update` | H discovery/runner/updater; R presence/coverage | E | Presence/hello/session/update subscriptions and probes; incomplete fleet stays visibly unknown. |
+| `M.load` | H sampler | L: sample within 10 s; expire at 30 s | Separate load channel/KPI snapshots; retain measurement time. |
+| `usage`, `providerScopeKey`, `M.providerState`, `M.providerState.windows` | H metering/provider adapters; R scope/window dedupe | U | Usage subscriptions/probes; retain stale warning history/age/reset parity, never turn expiry into zero usage. |
+
+End/Reaper command receipts and grant/request parameters are command inputs and
+outputs, not extra roster facts; [the native CLI](../../src/AgentBridge.Host/FleetEndCommands.cs)
+validates them separately. Likewise, send text, conversation/approval bodies,
+sign-in/diagnostic content and authorized action channels stay outside this inventory.
+Producers may keep the named authoritative sources; only the consumer-side fact
+joins are to be removed. Every action additionally needs its listed decision inputs,
+not merely the fields used to render a card.
+
+For current native evidence, see [Reaper intake](../../src/AgentBridge.Host/Reaping/SessionReaperNativeEvidence.cs),
+[Reaper policy](../../src/AgentBridge.Host/Reaping/SessionReaperPolicy.cs),
+[send resolution](../../src/AgentBridge.Host/SendCommands.cs), and the
+[app session](../../pwa/js/host-session.js) / [machine summaries](../../pwa/js/fleet.js).
+[The consumer boundary](roster-consumer-boundary.md) owns cutover/failing-read proof.
+These host producers and relay/account projections have no designated machine;
+node loss makes dependent observations offline/stale/unknown, never completed or
+relocated. Durable source authority remains in its approved store as described below.
+
 ## Publication, indexing, durability and performance
 
 Producers run on each owning host; verified reducers may run on any eligible
