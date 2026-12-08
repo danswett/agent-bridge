@@ -18,15 +18,20 @@ public sealed partial class SessionDriver
 
     void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
     {
-        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
-        expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
+        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention || p.Generation == nextGeneration || (words is null && p.Words is null));
         if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
         expectedPrompts.Add(new(nextGeneration, now, words, label));
     }
 
-    internal (bool IsAgent, string? Label)? AttributionFor(string turn)
+    internal (IReadOnlyList<(string Turn, string? Label)> Attributed, (DriverKind? Kind, string? Principal) Driver, (bool IsAgent, string? Label) Sender) ObservePrompts(
+        Session full, TimeProvider time, TimeSpan arm, string? prompt, int prompts, string? promptTurn, IReadOnlyList<DriverPrompt> read, bool discarded)
     {
-        lock (gate) { return promptAttributions.TryGetValue(turn, out var from) ? from : null; }
+        lock (gate)
+        {
+            var attributed = AttributePrompts(read, time.GetUtcNow(), discarded);
+            Observe(full, time.GetUtcNow(), arm, prompt, prompts);
+            return (attributed, ShownLocked(), promptTurn is { } turn && promptAttributions.TryGetValue(turn, out var from) ? from : PromptSender);
+        }
     }
 
     public void CompleteReply(long generation, DateTimeOffset? pending)
@@ -46,7 +51,7 @@ public sealed partial class SessionDriver
         {
             expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
             // Discarded evidence may have consumed any pending send; do not guess which one.
-            if (discarded) { expectedPrompts.Clear(); }
+            if (discarded) { expectedPrompts.Clear(); openingPrompt = null; }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
             var attributed = new List<(string, string?)>();
             if (discarded || expected is not null)
@@ -64,19 +69,15 @@ public sealed partial class SessionDriver
             {
                 var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false)).ToArray();
                 if (matches.Length == 0) { continue; }
-                // Identical agent/owner words in one read cannot be assigned safely.
-                // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
+                // Consume ambiguous matches too: they cannot claim a later owner's identical words.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
                 if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1)
+                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1 && (matches[0].From is null or UserMessageFrom.Agent))
                 {
                     var match = matches[0];
-                    if (match.From is null or UserMessageFrom.Agent)
-                    {
-                        var label = group.First().Label;
-                        attributed.Add((match.Turn, label));
-                        promptAttributions[match.Turn] = (true, label);
-                    }
+                    var label = group.First().Label;
+                    attributed.Add((match.Turn, label));
+                    promptAttributions[match.Turn] = (true, label);
                 }
                 foreach (var expected in group) { expectedPrompts.Remove(expected); }
             }

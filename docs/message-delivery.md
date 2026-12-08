@@ -50,26 +50,21 @@ with no blind key replay. The failed-stop limitation below still applies.
 
 ## Host prompt attribution (part of https://github.com/danswett/agent-bridge/issues/1737)
 
-The host retains a separate exact-word expectation for each agent reply, not just the latest
-driver arm. Every prompt read, including skimmed prompts, is matched by its stable transcript
-turn id, so distinct close-together replies to a busy session retain their own sender labels.
-Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
-are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
-rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
-Complete transcript text requires a whole-word/attachment match; display truncation cannot
-override a raw mismatch, even when a later malformed boundary makes the current turn unknown.
-A resumed Codex launch keeps its pending prompt distinction across a separate `task_started` refresh.
-If a refresh loses prompt evidence (past the buffer's count or size bound, an
-unreadable or overlong row, skipped bytes, a reread or another file), pending expectations are invalidated
-once for that batch. A refused HA send cancels its own generation. Delayed box words retain their own send generation.
+Per-reply exact-word expectations use stable turn ids and complete text, including skimmed
+prompts, to retain busy replies' senders apart from the 600-second driver arm. Only unique matches
+are attributed; ambiguous matches are consumed and native non-agent origins stay intact.
+Raw attribution, legacy observation and sender selection are atomic with arming; truncated
+display text and malformed boundaries cannot override raw mismatches. Resumed Codex launches
+retain their pending prompt across a separate `task_started` refresh. Lost evidence (count/size
+bounds, unreadable/overlong rows, missing/non-string text, gaps, rereads or file changes) invalidates pending expectations, including launches, once per batch.
+Refusal/rollback, delayed words and completion stay bound to the original driver and generation.
 
-This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
-Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
-an additional arm before replacing driver state. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
-and client history reloads within the host's bounded in-memory history. A host restart loses them.
+This is presentation, not authority: the driver arm, approval rules and delivery retry are unchanged.
+Expectations expire after 24 hours; `HistoryLimits.Kept` bounds the queue, which refuses a new arm
+before replacing state when full. Standalone HA observation clears unused raw expectations.
+Turn labels survive rereads and client history reloads within bounded host memory, not host restarts.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;
 recovered journal-only lane payloads still do not acquire verified-principal attribution (see above).
-No setting, flag, wire field or delivery retry changes.
 
 ## Native expected-reply foundation (S12a; https://github.com/danswett/agent-bridge/issues/5292)
 `ReplyExpectations` is an unwired durable engine, not completed S12 or an idle-reaper

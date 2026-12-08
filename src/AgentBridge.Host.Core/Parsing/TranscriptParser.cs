@@ -94,6 +94,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     protected virtual void UnreadableTurn() => S.TurnId = null;
 
+    protected void Unreadable() => Unreadable(_line.Span);
+
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone. Its start cannot rule out a prompt.
     void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }

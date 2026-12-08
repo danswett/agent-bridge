@@ -1431,20 +1431,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         string? agentLabel = null;
         if (_drivers is not null)
         {
-            var attributed = _drivers.For(full.Id).AttributePrompts(readPrompts ? entry.Tracker.ReadPrompts : [], _time.GetUtcNow(), readPrompts && entry.Tracker.PromptsDiscarded);
-            lock (_gate)
-            {
-                foreach (var (agentTurn, label) in attributed) { entry.AgentTurn(agentTurn, label); }
-            }
             // From what the transcript says, not the ending override: a new turn decides who drives it.
             // Every pass, changed or not: an arm runs out with time.
-            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
-            driver = _drivers.Shown(full.Id);
-            (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
-            if (entry.Tracker.PromptTurn is { } observedTurn && _drivers.For(full.Id).AttributionFor(observedTurn) is { } from)
-            { (agentsPrompt, agentLabel) = from; }
+            var observed = _drivers.For(full.Id).ObservePrompts(full, _time, _drivers.Arm, entry.Tracker.PromptKey,
+                entry.Tracker.Prompts, entry.Tracker.PromptTurn, readPrompts ? entry.Tracker.ReadPrompts : [], readPrompts && entry.Tracker.PromptsDiscarded);
+            driver = observed.Driver;
+            (agentsPrompt, agentLabel) = observed.Sender;
             lock (_gate)
             {
+                foreach (var (agentTurn, senderLabel) in observed.Attributed) { entry.AgentTurn(agentTurn, senderLabel); }
                 if (full.Activity.Turn is { } currentTurn && entry.AgentTurns.TryGetValue(currentTurn, out var label))
                 { (agentsPrompt, agentLabel) = (true, label); }
             }

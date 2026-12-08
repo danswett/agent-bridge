@@ -28,6 +28,14 @@ public class DriverTests
         Activity = new Activity { TurnCount = turns, UserMessage = message },
     };
 
+    static SessionSource CopilotSource(Fixture f, out SessionDrivers drivers, out string events, long tailBytes = 4 * 1024 * 1024)
+    {
+        drivers = new SessionDrivers();
+        events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        return f.Source(tailBytes: tailBytes, drivers: drivers);
+    }
+
     [Fact]
     public void A_prompt_whose_text_is_read_after_its_count_is_one_turn_not_two()
     {
@@ -428,34 +436,6 @@ public class DriverTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Discarded_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(bool fresh)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        Fixture.Append(events, Copilot.User("go", 1));
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Discarded");
-        Fixture.Append(events, Copilot.User("continue", 2));
-        Fixture.Append(events, [.. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 3 + i))]);
-        await source.RefreshAsync();
-        if (fresh)
-        {
-            drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), "Fresh", "continue", "Fresh");
-            await Until(source, s => s.DriverPrincipal == "Fresh");
-        }
-        f.Time.Advance(TimeSpan.FromMinutes(11));
-        Fixture.Append(events, Copilot.User("continue", 600));
-        await source.RefreshAsync();
-        Assert.Equal(fresh ? UserMessageFrom.Agent : (UserMessageFrom?)null, source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Equal(fresh ? UserMessageFrom.Agent : (UserMessageFrom?)null, (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-    }
-
-    [Theory]
     [InlineData("", false, false)]
     [InlineData(" OWNER DIFFERENT", false, false)]
     [InlineData("", true, false)]
@@ -465,10 +445,7 @@ public class DriverTests
     public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix, bool malformed, bool launch)
     {
         using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
+        await using var source = CopilotSource(f, out var drivers, out var events);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         await source.RefreshAsync();
         var prefix = new string('a', Limits.UserMessage);
@@ -493,27 +470,80 @@ public class DriverTests
     [InlineData("torn")]
     [InlineData("repaired")]
     [InlineData("budget")]
+    [InlineData("missing")]
+    [InlineData("nonstring")]
+    [InlineData("skim")]
+    [InlineData("launch")]
+    [InlineData("count")]
+    [InlineData("fresh")]
+    [InlineData("seen")]
     public async Task Lost_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(string loss)
     {
         using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
+        await using var source = CopilotSource(f, out var drivers, out var events, tailBytes: loss == "skim" ? 4096 : 4 * 1024 * 1024);
         var owner = Copilot.User("continue", 2);
-        Fixture.Append(events, Copilot.User("go", 1), loss == "repaired" ? owner[..^2] : Copilot.User("go on", 2));
+        Fixture.Append(events, Copilot.User("go", 1), loss == "repaired" ? owner[..^2] : loss == "seen" ? owner : Copilot.User("go on", 2));
+        var first = File.ReadAllText(events);
+        if (loss == "seen") { Fixture.Append(events, Copilot.User("go on", 3)); }
         await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Lost");
+        if (loss == "launch") { drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), "continue", resumed: true, Principal); }
+        else { drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Lost"); }
         if (loss == "repaired") { File.WriteAllText(events, File.ReadAllText(events).Replace(owner[..^2], owner, StringComparison.Ordinal)); }
-        if (loss == "malformed") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
+        if (loss == "seen") { File.WriteAllText(events, first); }
+        if (loss is "malformed" or "launch") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
         if (loss == "torn") { Fixture.Append(events, Copilot.User("continue", 3).Replace("\"user.message\"", "\"user.mess", StringComparison.Ordinal)); }
         if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
+        if (loss is "missing" or "skim") { Fixture.Append(events, Copilot.Event("user.message", new { }, 3)); }
+        if (loss == "nonstring") { Fixture.Append(events, Copilot.Event("user.message", new { content = 42 }, 3)); }
+        if (loss == "skim") { Fixture.Append(events, Copilot.Assistant(new string('x', 10000), 4)); }
+        if (loss is "count" or "fresh") { Fixture.Append(events, [Copilot.User("continue", 3), .. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 4 + i))]); }
         await source.RefreshAsync();
-        f.Time.Advance(TimeSpan.FromMinutes(11));
+        if (loss == "seen") { Assert.Equal("continue", source.Get(Id)!.Activity.UserMessage); Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
+        if (loss == "fresh")
+        {
+            drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), "Fresh", "continue", "Fresh");
+            await Until(source, s => s.DriverPrincipal == "Fresh");
+        }
+        f.Time.Advance(TimeSpan.FromMinutes(loss == "launch" ? 1 : 11));
         Fixture.Append(events, Copilot.User("continue", 600));
         await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
+        var sender = loss == "fresh" ? UserMessageFrom.Agent : (UserMessageFrom?)null;
+        Assert.Equal(sender, source.Get(Id)!.Activity.UserMessageFrom);
+        var turns = (await source.HistoryAsync(Id, null, 20)).Turns!;
+        Assert.Equal(sender, turns[^1].Prompt!.From);
+        Assert.All(turns.Take(turns.Count - 1), t => Assert.Null(t.Prompt?.From));
+    }
+
+    sealed class ObservingTime(Func<DateTimeOffset> read) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => read();
+    }
+
+    [Fact]
+    public async Task An_arm_between_raw_attribution_and_observation_cannot_claim_an_owners_prompt()
+    {
+        var drivers = new SessionDrivers { SourceObserves = true };
+        var d = drivers.For(Id);
+        var prefix = new string('a', Limits.UserMessage);
+        d.Observe(At(1, SessionStatus.Idle, "before"), Fixture.T0, drivers.Arm, "before", 1);
+        using var attempted = new ManualResetEventSlim();
+        Task? arm = null;
+        var reads = 0;
+        var time = new ObservingTime(() =>
+        {
+            if (++reads == 2)
+            {
+                arm = Task.Run(() => { attempted.Set(); d.ArmAgent(Fixture.T0, Principal, prefix + " AGENT", "Wrong"); });
+                Assert.True(attempted.Wait(TimeSpan.FromSeconds(10)));
+                arm.Wait(TimeSpan.FromSeconds(5));
+            }
+            return Fixture.T0;
+        });
+        var observed = d.ObservePrompts(At(1, SessionStatus.Working, prefix), time, drivers.Arm, "owner", 2, "owner", [new("owner", prefix + " OWNER", null)], false);
+        Assert.NotNull(arm);
+        await arm.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(observed.Sender.IsAgent);
+        Assert.False(d.ObservePrompts(At(1, SessionStatus.Working, prefix), time, drivers.Arm, "owner", 2, "owner", [], false).Sender.IsAgent);
     }
 
     [Theory]
@@ -522,10 +552,7 @@ public class DriverTests
     public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool refused)
     {
         using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
+        await using var source = CopilotSource(f, out var drivers, out var events);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
         await source.RefreshAsync();
         var driver = drivers.For(Id);
@@ -538,28 +565,6 @@ public class DriverTests
         var history = await source.HistoryAsync(Id, null, 20);
         Assert.Null(history.Turns![1].Prompt!.From);
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
-    }
-
-    // Read again from the start, an owner prompt seen before is still the owner's, though an unexpired
-    // agent arm expects its words.
-    [Fact]
-    public async Task A_seen_owner_prompt_read_again_cannot_take_an_unexpired_agent_arm()
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        Fixture.Append(events, Copilot.User("first task", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
-        var first = File.ReadAllText(events);
-        Fixture.Append(events, Copilot.User("second task", 4), Copilot.TurnStart(5), Copilot.TurnEnd(6));
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "first task", "Wrong");
-        File.WriteAllText(events, first);
-        await source.RefreshAsync();
-        Assert.Equal("first task", source.Get(Id)!.Activity.UserMessage);
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
     }
 
     // A completion said again (its card publish failed) starts the arm's window once, not again each time.
