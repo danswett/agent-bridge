@@ -88,8 +88,10 @@ says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, an
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
 again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
-the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and pointer captures on those elements, by type and `x:Name` only
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and every element holding a pointer capture, by type and `x:Name` only
 (never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+Capture holders are searched for in the window's and the open popups' visual trees, since a holder is often neither focused nor a popup root (a pane divider
+being dragged); the search stops after 4,096 elements (or 64 holders) and then says how many it searched, so an incomplete answer never reads as "none".
 The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and

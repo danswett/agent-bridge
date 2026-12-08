@@ -805,7 +805,7 @@ suites:
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
     command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app, app-installer; app-full.yml verify, app
+    where: ci.yml app, app-installer; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
@@ -837,7 +837,7 @@ suites:
     platforms: [win-x64, win-arm64]
     runner: hosted
     command: see ci.yml publish-gate, sign and publish (main only)
-    where: ci.yml publish-gate, sign, publish
+    where: ci.yml publish-gate, sign, publish; app-full.yml sign
     status: exists
 
   - id: app-upgrade
