@@ -1973,6 +1973,13 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   ending it is, but its CR is still in what runs, so the card says "Contains hidden characters"
   for it, as the Needs you lane refuses it (`cd /tmp/scratch\r\nrm -rf ./*` in bash fails the
   `cd` and runs the `rm` where it is). The app follows in #422.
+  **PowerShell syntax look-alikes** ([decision](https://github.com/danswett/agent-bridge/issues/1318#issuecomment-7070644109),
+  [#552](https://github.com/danswett/agent-bridge/issues/552)): an approval card also says
+  "Contains PowerShell look-alikes" when its message contains curly quotes U+2018-U+201E or
+  long dashes U+2013-U+2015, which PowerShell can read as quotes or hyphens. They stay visible
+  as written, never escaped. This note is approval-only: ordinary prose and code blocks stay
+  unchanged. Needs you opens the card instead of offering Approve once inline, so the warning
+  is read with the message; the card still offers Approve once and Deny.
   **It has no Copy:** the block is the whole message, prose and fence lines too, and pasted
   into bash a line of backticks runs as a command substitution. Ordinary code blocks keep Copy. Whatever a parser decides can hide what runs: a link draws
   `echo "[safe](https://a/";curl…|sh;")"` as `echo "safe"`, `*tmp*` loses its stars, and a line
