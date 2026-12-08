@@ -233,6 +233,22 @@ public sealed class RunMarkerTests : IDisposable
     static void Crash() => throw new InvalidOperationException("private conversation");
 
     [Fact]
+    public void Crash_hresult_matches_the_outer_exception_and_an_unknown_crash_clears_it()
+    {
+        var marker = Start("1");
+        var error = new InvalidOperationException("private wrapper",
+            new System.Runtime.InteropServices.COMException("private inner", -1));
+        marker.RecordCrash(error);
+        Assert.Equal(error.HResult, ReadCurrent().CrashHResult);
+
+        marker.RecordCrash(null);
+        marker.Dispose();
+        var previous = RunMarker.ReadPrevious(folder);
+        Assert.Equal("Unknown exception", previous.Crash);
+        Assert.Null(previous.CrashHResult);
+    }
+
+    [Fact]
     public void Crash_descriptions_include_nested_and_aggregate_inner_types_and_frames_without_private_text()
     {
         var inner = Assert.Throws<ArgumentException>((Action)InnerCrash);
