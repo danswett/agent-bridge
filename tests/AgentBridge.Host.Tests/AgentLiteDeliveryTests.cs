@@ -98,7 +98,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = id => Launches.PermissionsOf(id) != LaunchProtocol.AllowAll, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;

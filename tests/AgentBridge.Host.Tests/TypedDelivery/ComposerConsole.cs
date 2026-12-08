@@ -32,6 +32,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     public void Settle() => working = picker = unreadable = turn = false;
 
+    // The person's own words in the box (Draft(Foreign)), or the box cleared (Draft("")); never host-typed.
+    public void Draft(string words) => Box = words;
+
     // The next reads show the box half drawn, as a redraw after a turn does.
     public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
 

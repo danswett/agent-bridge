@@ -194,6 +194,41 @@ public sealed class TypedDeliveryContractTests
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
     }
 
+    // #6159/#6176 outcome change: an Ask-mode lite launch was refused before typing; now it receives the message. It must
+    // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted.
+    [Fact]
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+        var launches = new LiteLaunchLog(source.ProcessOf);
+        launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.Ask });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
+            fixture.Time, _ => () => true, () => "acct") { EmptyComposerOnly = LiteComposition.StrictComposer(launches) };
+        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
+        Task<LiteDelivery> Send(string text, string request) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
+            sender, new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+
+        console.Draft(ComposerConsole.Foreign);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.ComposerNotEmpty), await Send("drafted over", Guid.NewGuid().ToString("D")));
+        Assert.True(console.Recorded.Count == 0 && console.HostTyped.Length == 0 && console.Box == ComposerConsole.Foreign, console.HostTyped);
+
+        console.Draft("");
+        var request = Guid.NewGuid().ToString("D");
+        Assert.True((await Send(Body, request)).Typed);
+        Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
+        Assert.DoesNotContain("drafted over", console.HostTyped);
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
