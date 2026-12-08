@@ -493,6 +493,40 @@ public class DriverTests
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
     }
 
+    // Read again from the start, an owner prompt seen before is still the owner's, though an unexpired
+    // agent arm expects its words.
+    [Fact]
+    public async Task A_seen_owner_prompt_read_again_cannot_take_an_unexpired_agent_arm()
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("first task", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var first = File.ReadAllText(events);
+        Fixture.Append(events, Copilot.User("second task", 4), Copilot.TurnStart(5), Copilot.TurnEnd(6));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "first task", "Wrong");
+        File.WriteAllText(events, first);
+        await source.RefreshAsync();
+        Assert.Equal("first task", source.Get(Id)!.Activity.UserMessage);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
+    }
+
+    // A completion said again (its card publish failed) starts the arm's window once, not again each time.
+    [Fact]
+    public void A_delivered_reply_stamps_its_arm_once()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var at = DateTimeOffset.UnixEpoch;
+        var generation = driver.ArmAgent(at, Principal, "words", "Agent").Generation;
+        driver.CompleteReply(generation, at.AddSeconds(5));
+        driver.CompleteReply(generation, at.AddMinutes(9));
+        Assert.Equal(at.AddSeconds(5), driver.PendingAt);
+    }
+
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
     // is known by the same record as before: the agent's stays the agent's.
     [Fact]

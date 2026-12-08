@@ -10,6 +10,7 @@ public sealed partial class SessionDriver
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
     sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label);
+    long stamped;
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
@@ -33,7 +34,9 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             if (pending is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
-            if (this.generation == generation && pendingAt is not null) { pendingAt = pending; }
+            // Stamped once per delivery: a retried completion must not keep extending the arm.
+            if (this.generation == generation && pendingAt is not null && (pending is null || stamped != generation))
+            { (pendingAt, stamped) = (pending, pending is null ? stamped : generation); }
         }
     }
 
@@ -49,7 +52,11 @@ public sealed partial class SessionDriver
             if (discarded || (expected is not null && openingPrompt is null))
             {
                 // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
-                foreach (var prompt in fresh) { promptAttributions[prompt.Turn] = (false, null); }
+                // After lost evidence, a seen owner prompt read again too; a known agent's keeps its sender.
+                foreach (var prompt in discarded ? prompts : fresh)
+                {
+                    if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
+                }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
