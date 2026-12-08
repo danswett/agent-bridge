@@ -173,7 +173,8 @@ public sealed class TypedDeliveryContractTests
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, AgentKind.Claude);
-        await using var source = fixture.Source();
+        var drivers = new SessionDrivers();
+        await using var source = fixture.Source(drivers: drivers);
         await source.RefreshAsync();
         await using var clock = new PollClock();
         var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
@@ -183,15 +184,18 @@ public sealed class TypedDeliveryContractTests
         launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.AllowAll });
         var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
             { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
-            fixture.Time, _ => () => true, () => "acct");
+            fixture.Time, _ => () => true, () => "acct") { Drivers = drivers };
         var request = Guid.NewGuid().ToString("D");
         Task<LiteDelivery> From(string machine, string text) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
             new AgentPrincipal(machine, "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
             new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
             EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
-        Assert.True((await From("SENDER", Body)).Typed);
+        // #5406: a frame past the display cap still attributes the delivered turn to the agent via the full raw prompt.
+        Assert.True((await From("SENDER", Body + new string('x', 2600))).Typed);
         Assert.False((await From("OTHER", "other words")).Typed);
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
+        await source.RefreshAsync();
+        Assert.Equal(UserMessageFrom.Agent, (await source.HistoryAsync(id, null, 20)).Turns!.Last().Prompt!.From);
     }
 
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
