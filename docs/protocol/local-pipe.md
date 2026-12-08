@@ -655,7 +655,7 @@ across all credentials, and restart forgets them all. Anything else is refused l
 
 A confirmed refusal requires a `status: "receipt"` acknowledgement with `code: "refused:<nonempty code>"`. Bare `refused` or `refused:`
 is unreadable and returns `unknown` with `lookup: unreadable acknowledgement`, never a definitive refusal.
-The sender also rejects any suffix on a non-refused receipt outcome as an unreadable acknowledgement.
+The sender preserves a supplied suffix on a non-refused receipt outcome as `code`; the current receiver does not supply these detail codes.
 Neither `unknown` nor a lookup failure permits a resend, reoffer or Home Assistant fallback.
 See [receipt semantics and outstanding sender requirements](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 
