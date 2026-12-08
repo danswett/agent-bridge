@@ -101,6 +101,7 @@ public class TelemetryMergesTests
     [InlineData("--days", "367")]
     [InlineData("--repo", "sample/product")]
     [InlineData("--unexpected", "value")]
+    [InlineData("--pr-kpis", "--pr-kpis")]
     public void Invalid_or_duplicate_options_fail_before_producing_a_report(string name, string value) =>
         Assert.Throws<ArgumentException>(() => Invoke(Snapshot("[]"), Repo, name, value));
 
@@ -132,6 +133,7 @@ public class TelemetryMergesTests
         {
             Assert.Single(args, arg => arg.StartsWith("query=", StringComparison.Ordinal));
             Assert.Contains($"search=repo:{repo} is:pr is:merged merged:>=2026-12-05", args);
+            Assert.DoesNotContain(args, arg => arg.Contains("createdAt", StringComparison.Ordinal));
             return (0, Page(0, 0, 0), "");
         });
         using var output = new StringWriter();
@@ -221,6 +223,102 @@ public class TelemetryMergesTests
         Assert.Throws<FormatException>(() => Invoke(Snapshot("[]").Replace(
             "\"truncated\":false", "\"truncated\":false,\"truncated\":true", StringComparison.Ordinal)));
     }
+
+    [Fact]
+    public void Opt_in_PR_KPIs_clip_the_window_and_preserve_legacy_percentile_rounding()
+    {
+        var pulls = JsonSerializer.Serialize(new[]
+        {
+            Pull("old", "2026-12-05T16:29:59Z", 900, 999),
+            Pull("start", "2026-12-05T16:30:00Z", 10.04, 10),
+            Pull("offset", "2026-12-07T08:01:00-08:00", 30.06, 30),
+            Pull("end", Now, 20.05, 20),
+            Pull("future", "2026-12-07T16:30:01Z", 900, 999)
+        });
+        using var result = JsonDocument.Parse(Invoke(Snapshot(pulls), Repo, "--pr-kpis"));
+        var kpis = result.RootElement.GetProperty("pr_kpis");
+        Assert.Equal(3, kpis.GetProperty("merges").GetInt32());
+        Assert.Equal(0.06, kpis.GetProperty("merges_per_hour").GetDouble());
+        Assert.Equal(2, kpis.GetProperty("merges_last_24h").GetInt32());
+        Assert.Equal(2, kpis.GetProperty("best_hour_merges").GetInt32());
+        Assert.Equal(20.0, kpis.GetProperty("created_to_merged_min").GetProperty("p50").GetDouble());
+        Assert.Equal(20.0, kpis.GetProperty("created_to_merged_min").GetProperty("p90").GetDouble());
+        Assert.Equal(20, kpis.GetProperty("pr_size_lines").GetProperty("p50").GetDouble());
+        Assert.Equal(20, kpis.GetProperty("pr_size_lines").GetProperty("p90").GetDouble());
+        using var legacy = JsonDocument.Parse(Invoke(Snapshot(pulls)));
+        Assert.False(legacy.RootElement.TryGetProperty("pr_kpis", out _));
+        Assert.Equal(legacy.RootElement.GetProperty("merges_by_hour").GetRawText(),
+            result.RootElement.GetProperty("merges_by_hour").GetRawText());
+    }
+
+    [Fact]
+    public void Complete_empty_incomplete_and_short_windows_do_not_invent_KPIs()
+    {
+        using var empty = JsonDocument.Parse(Invoke(Snapshot("[]"), Repo, "--pr-kpis"));
+        var kpis = empty.RootElement.GetProperty("pr_kpis");
+        Assert.Equal(0, kpis.GetProperty("merges").GetInt32());
+        Assert.Equal(0, kpis.GetProperty("merges_per_hour").GetDouble());
+        Assert.Equal(0, kpis.GetProperty("merges_last_24h").GetInt32());
+        Assert.Equal(0, kpis.GetProperty("best_hour_merges").GetInt32());
+        Assert.Equal(JsonValueKind.Null, kpis.GetProperty("created_to_merged_min").GetProperty("p50").ValueKind);
+        Assert.Equal(JsonValueKind.Null, kpis.GetProperty("pr_size_lines").GetProperty("p90").ValueKind);
+        using var incomplete = JsonDocument.Parse(Invoke(Snapshot("[]", true), Repo, "--pr-kpis"));
+        Assert.Equal(JsonValueKind.Null, incomplete.RootElement.GetProperty("pr_kpis").ValueKind);
+        using var shortWindow = JsonDocument.Parse(Invoke(Snapshot("[]", days: 0.5), Repo, "--days", "0.5", "--pr-kpis"));
+        Assert.Equal(JsonValueKind.Null,
+            shortWindow.RootElement.GetProperty("pr_kpis").GetProperty("merges_last_24h").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("\"createdAt\":\"2026-12-07T17:00:00Z\",\"additions\":1,\"deletions\":0")]
+    [InlineData("\"createdAt\":\"2026-12-07T15:00:00\",\"additions\":1,\"deletions\":0")]
+    [InlineData("\"createdAt\":null,\"additions\":1,\"deletions\":0")]
+    [InlineData("\"createdAt\":\"2026-12-07T15:00:00Z\",\"additions\":-1,\"deletions\":0")]
+    [InlineData("\"createdAt\":\"2026-12-07T15:00:00Z\",\"additions\":1.5,\"deletions\":0")]
+    [InlineData("\"createdAt\":\"2026-12-07T15:00:00Z\",\"additions\":1")]
+    [InlineData("\"createdAt\":\"2026-12-07T15:00:00Z\",\"additions\":1,\"deletions\":\"0\"")]
+    public void Missing_or_invalid_KPI_evidence_fails_before_output_even_when_truncated(string fields)
+    {
+        var pulls = "[{\"id\":\"one\",\"mergedAt\":\"2026-12-07T16:00:00Z\"," + fields + "}]";
+        Assert.Throws<FormatException>(() => Invoke(Snapshot(pulls, true), Repo, "--pr-kpis"));
+        using var legacy = JsonDocument.Parse(Invoke(Snapshot(pulls)));
+        Assert.False(legacy.RootElement.TryGetProperty("pr_kpis", out _));
+    }
+
+    [Fact]
+    public void Native_KPI_collection_reuses_one_bounded_search_and_sums_sizes_without_integer_overflow()
+    {
+        var page = Page(0, 1, 1).Replace("\"mergedAt\":",
+            "\"createdAt\":\"2026-12-07T15:00:00Z\",\"additions\":2147483647,\"deletions\":2147483647,\"mergedAt\":",
+            StringComparison.Ordinal);
+        var reads = 0;
+        var github = new GhCli((args, _) =>
+        {
+            reads++;
+            Assert.Single(args, arg => arg.StartsWith("query=", StringComparison.Ordinal)
+                && arg.Contains("createdAt additions deletions", StringComparison.Ordinal));
+            Assert.DoesNotContain(args, arg => arg.StartsWith("includeKpis=", StringComparison.Ordinal));
+            return (0, page, "");
+        });
+        using var output = new StringWriter();
+        Assert.Equal(0, TelemetryMergesCommand.Run(["--pr-kpis", "--repo", Repo],
+            output, github, DateTimeOffset.Parse(Now)));
+        Assert.Equal(1, reads);
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.Equal(4294967294, result.RootElement.GetProperty("pr_kpis")
+            .GetProperty("pr_size_lines").GetProperty("p50").GetDouble());
+        Assert.Equal(60, result.RootElement.GetProperty("pr_kpis")
+            .GetProperty("created_to_merged_min").GetProperty("p50").GetDouble());
+    }
+
+    static object Pull(string id, string mergedAt, double minutes, int size) => new
+    {
+        id,
+        mergedAt,
+        createdAt = DateTimeOffset.Parse(mergedAt).AddMinutes(-minutes),
+        additions = size,
+        deletions = 0
+    };
 
     static string Page(int first, int count, int total, bool more = false, string? cursor = null, string repo = Repo) =>
         JsonSerializer.Serialize(new
