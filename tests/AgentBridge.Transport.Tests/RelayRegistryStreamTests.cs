@@ -277,6 +277,45 @@ public sealed class RelayRegistryStreamTests
         finally { await f.Stop(); }
     }
 
+    [Fact]
+    public async Task Stopping_during_subscription_awaits_the_published_bootstrap_task()
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var stream = new RelayRegistryStream(_ =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(5))) { throw new TimeoutException("subscription was not released"); }
+            return Task.CompletedTask;
+        }, _ =>
+        {
+            Interlocked.Increment(ref reads);
+            return Task.FromResult<IReadOnlyList<JsonElement>>([End()]);
+        }, _ => { });
+        var starting = Task.Run(() => stream.Start(true));
+        Task? completion = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stream.Stop();
+            completion = stream.Completion;
+            Assert.False(completion.IsCompleted);
+            stream.Start(true);
+            Assert.Same(completion, stream.Completion);
+        }
+        finally
+        {
+            release.Set();
+            await starting.WaitAsync(TimeSpan.FromSeconds(5));
+            stream.Stop();
+            await stream.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Same(completion, stream.Completion);
+        Assert.Equal(0, reads);
+        Assert.Null(stream.Snapshot);
+    }
+
     static RelayClient ClientWithCompletion(ClientWebSocket socket, Task completion)
     {
         var client = Assert.IsType<RelayClient>(Activator.CreateInstance(typeof(RelayClient),
