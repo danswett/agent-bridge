@@ -514,6 +514,80 @@ public sealed class LaunchRequestStoreTests : IDisposable
         return store;
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void An_older_claim_only_intent_survives_restart_and_keeps_its_authority_and_dedupe_evidence(bool launched, bool expired)
+    {
+        var store = QueueWithIntent();
+        if (launched)
+        {
+            Assert.True(store.Begin("req-1"));
+            Assert.True(store.Launched("req-1", "session-a"));
+        }
+        if (expired) { _time.Advance(LaunchRequestStore.Retention); store = Open(); }
+        var expected = store.Intent("req-1")! with { DisplayRole = null };
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!;
+        foreach (var record in json["requests"]!.AsArray()) { record!.AsObject().Remove("displayRole"); }
+        json["intents"]![0]!.AsObject().Remove("displayRole");
+        File.WriteAllText(FilePath, json.ToJsonString());
+
+        store = Open();
+
+        Assert.Equal(expected, store.Intent("req-1"));
+        Assert.Equal(expired ? EnqueueStatus.Used : EnqueueStatus.Existing, store.Enqueue("req-1", "binding with the secret prompt").Status);
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("req-1", "different").Status);
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "two").Status);
+        Assert.Equal(expected, Open().Intent("req-1"));
+        if (expired)
+        {
+            _time.Advance(LaunchRequestStore.UsedKept);
+            store = Open();
+            Assert.Equal(expected, store.Intent("req-1"));
+            Assert.Equal(EnqueueStatus.Used, store.Enqueue("req-1", "binding with the secret prompt").Status);
+            Assert.False(store.Begin("req-1"));
+        }
+    }
+
+    [Theory]
+    [InlineData("a\nb", null)]
+    [InlineData("assigned-slice", "unknown")]
+    public void Invalid_retained_intent_metadata_still_refuses_without_erasing_evidence(string claim, string? role)
+    {
+        var store = QueueWithIntent();
+        store.Begin("req-1");
+        store.Launched("req-1", "session-a");
+        _time.Advance(LaunchRequestStore.Retention);
+        Open();
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!;
+        var intent = json["intents"]![0]!.AsObject();
+        intent["claim"] = claim;
+        if (role is null) { intent.Remove("displayRole"); }
+        else { intent["displayRole"] = role; }
+        File.WriteAllText(FilePath, json.ToJsonString());
+        var before = File.ReadAllBytes(FilePath);
+
+        var (reopened, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(reopened);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    [Fact]
+    public void A_new_claim_only_intent_is_still_refused_before_it_is_stored()
+    {
+        var store = Open();
+
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding",
+            new LaunchRequest { Request = "req-1", Claim = "assigned-slice" },
+            new LaunchIntent("agent:h/s") { Prompt = "p" }));
+
+        Assert.Empty(store.All());
+        Assert.Null(store.Intent("req-1"));
+    }
+
     [Fact]
     public void A_pending_intent_survives_a_restart_with_its_prompt_binding_and_authority()
     {
