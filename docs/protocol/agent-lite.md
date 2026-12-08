@@ -303,8 +303,8 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `in-flight`), `status: "receipt-refused"` with `code` the refusal code (a refusal not proven `NoKeysSent` is journaled `unconfirmed`,
    #3891), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
    original acknowledgement did not already, and exposes no session or text.
-4. **Sender B: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host keeps the request id, target
-   machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
+4. **Sender B: a small record, not the envelope.** For each send that left, the sender's host keeps the request id, target machine, session, text digest
+   and credential in memory until signed `issuedAt` + 120 s; reuse with another target or text is `requestReused`, only `unconfirmed` ones look up (64 per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serves `agent.receipt { request }`. Caller rules are
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as

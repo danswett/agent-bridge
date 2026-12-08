@@ -283,26 +283,28 @@ public partial class AgentLiteSenderTests
         Assert.Equal(new LiteReceiptReply("delivered", null, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
-    [Fact]
-    public async Task A_delivered_request_id_reused_for_another_session_never_reads_as_delivered_there()
+    // Every send that left binds its id to one target and text, so even an older receiver's untargeted receipt never speaks for a reuse (#3891).
+    [Theory, InlineData("agent-c3", "hello"), InlineData("agent-b2", "changed")]
+    public async Task A_delivered_request_id_reused_for_another_target_or_text_is_refused_before_dispatch(string session, string text)
     {
         using var r = new Rig(); var receiver = LostAck(r); var sender = r.Sender();
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(new LiteChannel(Self, "host", OwnStatic, Other, Account, true), JsonSerializer.SerializeToElement(req), ct);
         var first = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
-        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-c3", "hello", Request: first.Request), default);
-        Assert.Equal((LiteKind.Delivered, LiteKind.Refused), (first.Kind, reused.Kind));
-        Assert.Equal(new LiteReceiptReply("unknown", null, first.Request), await sender.ReceiptAsync(Caller, first.Request, default));
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", "delivered", first.Request, 0)); var opened = r.Link.Opened;
+        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, session, text, Request: first.Request), default);
+        Assert.Equal((LiteKind.Delivered, LiteKind.Refused, "requestReused", true, opened), (first.Kind, reused.Kind, reused.Code, reused.NothingSent, r.Link.Opened));
+        Assert.Null(await sender.ReceiptAsync(Caller, first.Request, default));
     }
 
-    [Fact]
-    public async Task Racing_sends_of_one_request_id_to_different_targets_make_the_lookup_fail_closed()
+    [Theory, InlineData("agent-c3", "hello"), InlineData("agent-b2", "changed")]
+    public async Task Racing_sends_of_one_request_id_to_different_targets_or_texts_make_the_lookup_fail_closed(string session, string text)
     {
         using var r = new Rig(); var calls = 0;
         var (first, sender, request) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), r.Sender(), Guid.NewGuid().ToString("D"));
-        r.Link.Reply = async (_, _) => { if (++calls == 1) { await first.Task; } throw new TimeoutException(); };
+        r.Link.Reply = async (_, _) => { if (++calls == 1) { await first.Task; return new LiteAck("delivered", null, request, 0); } throw new TimeoutException(); };
         var a = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
-        var b = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-c3", "hello", Request: request), default);
-        first.SetResult(); Assert.Equal((LiteKind.Unconfirmed, LiteKind.Unconfirmed), ((await a).Kind, b.Kind));
+        var b = await sender.SendAsync(Caller, new LiteSendInput(Other, session, text, Request: request), default);
+        first.SetResult(); Assert.Equal((LiteKind.Delivered, LiteKind.Unconfirmed), ((await a).Kind, b.Kind));
         r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
         Assert.Equal(new LiteReceiptReply("unknown", "lookup: requestReused", request), await sender.ReceiptAsync(Caller, request, default));
     }
