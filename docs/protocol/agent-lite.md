@@ -145,9 +145,9 @@ The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
 `DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
 `Program` supplies the shared delivery gate to `LiteComposition`, which creates
 one composition, pump and notice sink, with shutdown wiring for that host run.
-`agentMessaging.laneDelivery` is **off by default in code**; a fresh install turns it on
-([host-config.md](../host-config.md), #5883), and an upgrade keeps its stored value.
-The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
+`agentMessaging.laneDelivery` is **on when absent** ([#6160](https://github.com/danswett/agent-bridge/issues/6160)), so a
+fresh install and an upgrade behave the same ([host-config.md](../host-config.md)); a person's explicit `false` stays off.
+The lane requires messaging on (not `"off"`) and `liteKill.On`, rechecked at dispatch;
 an unreadable setting leaves it off. An enabled lane whose journal cannot open
 refuses the send, never falls back to legacy typing.
 With the flag off, legacy Copilot delivery retains ordinary idle delivery and
