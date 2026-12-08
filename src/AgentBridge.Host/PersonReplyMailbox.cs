@@ -28,13 +28,19 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         lock (claim)
         {
             try { return Claim(request, id, peer); }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or
+                System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
             { return new(AnswerOutcome.Refused, "the delivery journal or mailbox store is unavailable; nothing was typed"); }
         }
     }
 
     ReplyResult? Claim(ReplyRequest request, Guid id, string peer)
     {
+        // A cold lane (after a restart) has not loaded its journal yet: load it first, so mail filed before the restart is
+        // seen below even when the route would now be typed (mailbox off, no reader proven). A wired lane that cannot load it
+        // cannot tell, so it types nothing. An off or unwired lane opens nothing and keeps today's typed path.
+        if (lane.OpenMailbox is not null && lane.Resolve().Status is LaneStatus.Refused or LaneStatus.Stopped)
+        { return new(AnswerOutcome.Refused, "lane delivery cannot load its history now; nothing was typed"); }
         var sender = new DeliverySender(peer, Owner: true);
         var person = request.Intent == ReplyIntent.Steer;
         if (person && lane.Status(id, request.Id, sender) is { State: not DeliveryOfferState.Refused } known &&

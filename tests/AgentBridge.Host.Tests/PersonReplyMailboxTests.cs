@@ -19,25 +19,35 @@ public sealed class PersonReplyMailboxTests : IDisposable
     readonly Replier replier = new();
     readonly Sessions sessions;
     readonly DoorbellTarget target;
-    readonly LaneComposition lane;
+    readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
+    readonly List<byte[]> appended = [];
+    LaneComposition lane;
     DeliveryJournal? journal;
     string mode = MessageDeliverySettings.All;
     bool failAppend, failOpen;
+    Exception fault = new IOException("disk full");
 
     public PersonReplyMailboxTests()
     {
         var started = time.GetUtcNow().AddHours(-1);
         target = new(S, 42, started.UtcTicks);
         sessions = new(new SessionProcess(42, started));
-        var readers = new ProvenReaderGate(doors);
+        lane = Lane();
         doors.Advertise(target);
+    }
+
+    // A new lane is a host restart: it replays what earlier runs appended, over the same mail store, and no reader is proven yet.
+    LaneComposition Lane()
+    {
+        var readers = new ProvenReaderGate(doors);
         var gate = new DeliveryGate(time);
-        var blobs = new Dictionary<Guid, DeliveryQueueItem>();
-        lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+        var history = appended.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
+        return new(() => new() { LaneDelivery = true }, () => true, gate, replier,
             new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
-            () => failOpen ? throw new IOException("locked") : journal = new DeliveryJournal(new byte[32], _ => { if (failAppend) { throw new IOException("disk full"); } }, _ => { }, time: time),
+            () => failOpen ? throw new IOException("locked") : journal = new DeliveryJournal(new byte[32], b => { if (failAppend) { throw fault; } appended.Add(b); }, _ => { }, history, time: time),
             () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
-            recovery: _ => (() => true, () => false))
+            // The typed route's durable queue needs DPAPI; elsewhere the lane queues without it.
+            recovery: OperatingSystem.IsWindows() ? _ => (() => true, () => false) : null)
         {
             OpenMailbox = j =>
             {
@@ -79,12 +89,46 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Single(Mail());
     }
 
-    // A write that may have landed leaves the UUID on the mailbox route: its retry is refused, never typed.
+    // After a restart the lane is cold and this run has no routes: persisted mail still keeps its UUID off the typed path,
+    // whether the mailbox has since been turned off or no reader is proven yet.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_reply_mailed_before_a_restart_is_never_typed_on_its_retry(bool mailboxOff)
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var first = Assert.IsType<ReplyResult>(await Reply(Service(), "phone", new { id = S, request, text = "please rebase" }));
+        lane.Dispose();
+        lane = Lane();
+        if (mailboxOff) { mode = MessageDeliverySettings.Off; }
+        var service = Service();
+
+        Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "app", new { id = S, request, text = "please rebase" })).Outcome);
+        Assert.Empty(replier.Typed);
+        Assert.Single(Mail());
+    }
+
+    // A restarted lane that cannot load its history cannot tell whether a UUID was mailed: no retry is typed, whatever its kind.
     [Fact]
-    public async Task An_uncertain_mailbox_write_is_never_retried_as_typing()
+    public async Task A_restarted_lane_that_cannot_load_its_history_types_no_retry()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        await Reply(Service(), "phone", new { id = S, request, text = "please rebase" });
+        lane.Dispose();
+        lane = Lane();
+        failOpen = true;
+
+        var retry = await Reply(Service(), "phone", new { id = S, request, text = "please rebase" }, ReplyIntent.Unknown);
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(retry).Outcome);
+        Assert.Empty(replier.Typed);
+    }
+
+    // A write that may have landed, or a store that refuses its bytes, leaves the UUID on the mailbox route: its retry is refused, never typed.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_uncertain_mailbox_write_is_never_retried_as_typing(bool tooLarge)
     {
         var service = Service();
         var request = Guid.NewGuid().ToString("D");
+        if (tooLarge) { fault = new InvalidDataException("Queued payload exceeds the message byte limit."); }
         failAppend = true;
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
         failAppend = false;
