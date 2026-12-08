@@ -1419,10 +1419,19 @@ public sealed partial class FleetStopTests : IDisposable
         public int Calls;
         public Exception? Failure;
         public Func<Task>? BeforeSlot;
+        public Action? BeforeFinal;
+        public InjectionResult? Result;
+        public KeyPlan? Plan;
+        public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
+        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "fixture" : null));
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             if (BeforeSlot is not null) { await BeforeSlot(); }
             if (plan.Proceed?.Invoke() is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
+            BeforeFinal?.Invoke();
+            if (plan.Final?.Invoke() is { } final) { return new(InjectionStatus.NothingTyped, final); }
+            Plan = plan;
+            if (Result is not null) { return Result; }
             Calls++; control.Exited = control.ExitOnTyping;
             if (Failure is not null) { throw Failure; }
             return new(InjectionStatus.Typed, "fixture");

@@ -94,6 +94,9 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     readonly ISessionJobs? jobs;
     readonly Func<int, DateTimeOffset, bool>? rootGone;
     readonly EndedCredentials ended;
+    // Host-lifetime record of agent-send deliveries this host made itself: same-user-writable audit files cannot prove one.
+    readonly Queue<string> deliveredOrder = new();
+    readonly HashSet<string> delivered = new(StringComparer.Ordinal);
 
     public AgentCredentials(string folder, string machine, TimeProvider? time = null, Action<string>? log = null, Func<int, DateTimeOffset, bool>? rootAlive = null, IScriptTaskReader? tasks = null,
         Func<int, ProcessAncestry>? reread = null, ISessionJobs? jobs = null, Func<int, DateTimeOffset, bool>? rootGone = null,
@@ -633,6 +636,23 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             : SessionPrincipal(credential.Session);
 
     internal string SessionPrincipal(string session) => AgentProtocol.Principal(machine, session);
+
+    internal void RecordDelivered(AgentCredential credential, string relay)
+    {
+        var key = PrincipalOf(credential) + "\n" + relay;
+        lock (gate)
+        {
+            if (!delivered.Add(key)) { return; }
+            deliveredOrder.Enqueue(key);
+            if (deliveredOrder.Count > 256) { delivered.Remove(deliveredOrder.Dequeue()); }
+        }
+    }
+
+    internal bool Delivered(AgentCredential credential, string relay)
+    {
+        var key = PrincipalOf(credential) + "\n" + relay;
+        lock (gate) { return delivered.Contains(key); }
+    }
 
     // The credential behind this channel's agent connection, or null when it has none or it has
     // been revoked or has expired since.

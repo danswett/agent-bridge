@@ -348,6 +348,30 @@ public sealed class StopService : ISessionStopper
                     }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
                     var plan = personConfirmation && stillAllowed is null ? ExitKeys : ExitKeys with { Proceed = Proceed };
+                    if (stillAllowed is not null)
+                    {
+                        // A self-end types only into an empty Copilot box, held to its rows and footer mode so a person's draft
+                        // or shell mode is never submitted. The Enter is a send of its own, so the grant is rechecked once more
+                        // just before it; it holds no rows, since the command menu "/exit" opens can move the box.
+                        ConsoleScreen? screen = null;
+                        try { screen = session.Agent == AgentKind.Copilot ? await injector.ReadScreenAsync(pid, deadline.Token) : null; }
+                        catch (Exception e) when (e is not OperationCanceledException) { }
+                        if (screen?.Rows is not { } rows || CopilotInputBoxReader.Read(rows).Box is not { Empty: true } box)
+                        { return Refused("the session's input box is not empty or could not be read; nothing was done"); }
+                        var footer = box.Rows[^1].Row + 1;
+                        ScreenRowCheck[] mode =
+                        [
+                            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+                            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                            .. CopilotInputBoxReader.Narrow(box) ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
+                            new(footer + 1, ScreenCheck.BlankFrom, []),
+                        ];
+                        plan = new KeyPlan(
+                        [
+                            new KeySend("/exit", false, 0, CopilotPlanner.ReplyEnterDelayMs, box.Rows, mode),
+                            new KeySend("", true, 0, 0),
+                        ]) { Proceed = Proceed, Final = Proceed };
+                    }
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
                     catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
                     { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
@@ -359,6 +383,12 @@ public sealed class StopService : ISessionStopper
                         typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
+                    // A self-end whose /exit did not go through whole is never turned into a termination.
+                    if (stillAllowed is not null && pendingWorker is null && typing.Status != InjectionStatus.Typed)
+                    {
+                        log($"self-end of {Short(session.Id)} (pid {pid}) stopped: {typing.Status} {typing.Detail}");
+                        return Refused("the session's input box changed before /exit was submitted; nothing was ended");
+                    }
                     typed = pendingWorker is null && typing.Status != InjectionStatus.NothingTyped;
                     log($"typed /exit into {Short(session.Id)} (pid {pid}) -> {typing.Status} {typing.Detail}");
                 }
