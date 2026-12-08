@@ -802,7 +802,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
@@ -1195,8 +1195,9 @@ jobs:
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
     # holds the signing identity: the app jobs build and run the source, and publish writes to the
-    # repository, and neither can sign. This job builds only the repo-side notes tool, before
-    # Azure sign-in, never the app: it packs the publish folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # repository, and neither can sign. This job builds the repo-side Quality tool for notes
+    # and metadata checks before Azure sign-in, never the app or host. It packs the publish
+    # folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
@@ -1378,6 +1379,10 @@ jobs:
           dotnet --info
       - name: Build main's selector
         run: dotnet build main-head/tools/AgentBridge.Quality -c Release --nologo -v q
+      - name: dotnet build tools/AgentBridge.Quality -c Release
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - run: dotnet tool install -g vpk --version 1.2.161
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
