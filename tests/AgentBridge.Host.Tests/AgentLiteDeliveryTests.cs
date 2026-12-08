@@ -2647,6 +2647,23 @@ public sealed class AgentLiteDeliveryTests
         Assert.Null(d.Shown.Kind);
     }
 
+    // The arm goes back, but words whose keys may have gone keep their sender for a prompt recorded late.
+    [Theory]
+    [InlineData("unconfirmed")]
+    [InlineData("throws")]
+    [InlineData("no keys")]
+    public async Task A_send_whose_keys_may_have_gone_keeps_its_words_sender_past_the_arm(string how)
+    {
+        var f = new Fixture { Drivers = new SessionDrivers(), Outcome = how == "unconfirmed" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused,
+            ThrowAfterKeys = how == "throws" ? new IOException("injector") : null, InjectorStops = how == "no keys" }; f.Launch(LaunchProtocol.Ask);
+        var d = f.Drivers.For(Target);
+        d.Observe(Shown(1, SessionStatus.Idle, "first"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        if (how == "throws") { await Assert.ThrowsAsync<IOException>(() => Send(f)); }
+        else { await Send(f); }
+        var late = d.AttributePrompts([new DriverPrompt("2", Assert.Single(f.Typed).Text!, null)], f.Clock.GetUtcNow().AddMinutes(11));
+        Assert.Equal(how != "no keys", late.Count == 1);
+    }
+
     [Fact]
     public async Task A_failed_lane_handoff_flush_sends_no_keys_and_leaves_no_agent_arm()
     {

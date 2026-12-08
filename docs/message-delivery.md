@@ -56,16 +56,18 @@ rollback, including a failed pre-delivery publish, targets that send's original 
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
 override a raw mismatch. If a refresh loses prompt evidence (past the buffer's count or size bound, an
 unreadable or overlong row, skipped bytes, a reread or another file), pending expectations are invalidated
-once for that batch. A refused HA send cancels its own generation. Delayed box words retain their own send generation.
+once for that batch, and prompts already seen are read again as the person's. A refused HA send cancels its own generation.
+Delayed box words retain their own send generation, and a person's known box words also compete on their own.
 Known person reply words compete with agent expectations before typing, without taking a newer
 driver's arm. Ambiguous identical words remain unlabelled; an empty HA person box reserves nothing.
+A Lite send whose keys may have gone (unconfirmed or failed after the keys) rolls back its arm but keeps its words' expectation.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
 an additional arm before replacing driver state. HA card and box paths report that refusal locally,
 without blocking replies to other sessions. The real Lite/replier reports attribution-capacity refusal
-as `NoKeysSent`. HA refusals cancel their captured expectation even if a paused connector could not
-republish the session's card. Each fresh prompt is normalized once
+as `NoKeysSent`. HA refusals cancel their captured expectation when the delivery ends, even while the
+connector is paused or could not republish the session's card. A delivered completion stamps its arm once. Each fresh prompt is normalized once
 for exact and attachment-ambiguity comparisons. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
 and client history reloads within the host's bounded in-memory history. A host restart loses them.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;

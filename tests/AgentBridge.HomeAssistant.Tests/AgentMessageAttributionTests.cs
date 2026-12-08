@@ -120,6 +120,129 @@ public sealed class AgentMessageAttributionTests
         Assert.Equal((UserMessageFrom.Agent, "Newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
     }
 
+    // A definite refusal is cancelled when it is known, even while the connector is paused and
+    // tells no card: an owner's identical words later are the owner's.
+    [Fact]
+    public async Task A_refusal_while_the_connector_is_paused_cancels_its_expectation_at_once()
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        string? daemon = null;
+        var go = new TaskCompletionSource();
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers,
+            FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => daemon, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: async (_, _) => { await go.Task; return new ReplyResult(AnswerOutcome.Refused, "no keys sent"); });
+        await connector.TickAsync();
+        connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "not sent", driver: "agent"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        daemon = "fixture daemon";
+        go.SetResult();
+        await connector.DeliveredAsync();
+        await connector.TickAsync();
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        Fixture.Append(events, Copilot.User("not sent", 10));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(id)!.Activity.UserMessageFrom);
+        Assert.All((await source.HistoryAsync(id, null, 20)).Turns!, turn => Assert.Null(turn.Prompt?.From));
+    }
+
+    // A person's box words compete for their prompt even when an agent armed while the box was read.
+    [Fact]
+    public async Task A_persons_box_words_stay_the_persons_when_an_agent_arms_during_the_box_read()
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers,
+            AgentUserIds = ["agent-user"], FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => null, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: (reply, _) => { Fixture.Append(events, Copilot.User(reply.Text!, 10)); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); });
+        await connector.TickAsync();
+        var node = HaContract.NodeId(id);
+        ha.Type(SessionEntities.Reply(node), "same words");
+        connector.Observe(ha.Press(SessionEntities.Submit(node), "person-user"));
+        ha.AfterRead = entity =>
+        {
+            if (entity != SessionEntities.Reply(node)) { return; }
+            ha.AfterRead = null;
+            drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Agent", "same words", "Agent");
+        };
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        await source.RefreshAsync();
+        Assert.Null(ha.AfterRead);
+        Assert.Null(source.Get(id)!.Activity.UserMessageFrom);
+        Assert.All((await source.HistoryAsync(id, null, 20)).Turns!, turn => Assert.Null(turn.Prompt?.From));
+    }
+
+    // A press that waited for its words arms the driver it will clean up, even if the session's
+    // driver was replaced while the box was read: a refusal leaves the replacement unarmed.
+    [Fact]
+    public async Task A_waiting_press_refused_after_its_driver_was_replaced_leaves_the_replacement_unarmed()
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        var sent = 0;
+        await using var connector = new HaConnector(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0",
+            StateFile = Path.Combine(f.Root, "ha-connector.json"), Drivers = drivers, ReplyCommitWait = TimeSpan.Zero,
+            AgentUserIds = ["agent-user"], FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero,
+        }, ha, source, () => null, time: f.Time,
+            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
+            reply: (_, _) => { sent++; return Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "no keys sent")); });
+        await connector.TickAsync();
+        var node = HaContract.NodeId(id);
+        connector.Observe(ha.Press(SessionEntities.Submit(node), "person-user"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        connector.Observe(ha.Type(SessionEntities.Reply(node), "words"));
+        ha.AfterRead = entity =>
+        {
+            if (entity != SessionEntities.Reply(node)) { return; }
+            ha.AfterRead = null;
+            drivers.Forget(id);
+        };
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        await connector.TickAsync();
+        Assert.Null(ha.AfterRead);
+        Assert.Equal(1, sent);
+        Assert.Null(drivers.For(id).PendingAt);
+    }
+
     static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false)
     {
         using var f = new Fixture();

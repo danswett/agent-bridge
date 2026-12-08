@@ -297,11 +297,34 @@ public class DriverTests
 
     // Read in one refresh, an agent's reply and the person's prompt typed after it: the latest is
     // the person's, and the words the reply was sent with say it is not the agent's.
+    [Fact]
+    public async Task A_persons_prompt_read_with_an_agents_reply_in_one_refresh_is_the_persons()
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        await source.RefreshAsync();
+
+        f.Time.Advance(TimeSpan.FromSeconds(5));
+        drivers.For(Id).ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), Principal);
+        drivers.For(Id).Expect("the agent's words");
+        await Until(source, s => s.Driver == DriverKind.Agent);
+        Fixture.Append(events, Copilot.User("the agent's words", 10), Copilot.TurnStart(11), Copilot.User("mine, typed meanwhile", 12));
+        await source.RefreshAsync();
+
+        var s = source.Get(Id)!;
+        Assert.Equal(("mine, typed meanwhile", (UserMessageFrom?)null), (s.Activity.UserMessage, s.Activity.UserMessageFrom));
+    }
+
+    // The same, with the person's competing send armed through the host.
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task A_persons_prompt_read_with_an_agents_reply_in_one_refresh_is_the_persons(bool identical, bool delayedWords)
+    public async Task A_competing_persons_send_read_with_an_agents_reply_in_one_refresh_is_the_persons(bool identical, bool delayedWords)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -476,6 +499,28 @@ public class DriverTests
         Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
     }
 
+    // Read again from the start, an owner prompt seen before is still the owner's, though an unexpired
+    // agent arm expects its words.
+    [Fact]
+    public async Task A_seen_owner_prompt_read_again_cannot_take_an_unexpired_agent_arm()
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("first task", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var first = File.ReadAllText(events);
+        Fixture.Append(events, Copilot.User("second task", 4), Copilot.TurnStart(5), Copilot.TurnEnd(6));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "first task", "Wrong");
+        File.WriteAllText(events, first);
+        await source.RefreshAsync();
+        Assert.Equal("first task", source.Get(Id)!.Activity.UserMessage);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.All((await source.HistoryAsync(Id, null, 20)).Turns!, t => Assert.Null(t.Prompt?.From));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -498,6 +543,18 @@ public class DriverTests
         var history = await source.HistoryAsync(Id, null, 20);
         Assert.Null(history.Turns![1].Prompt!.From);
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
+    }
+
+    // A completion said again (its card publish failed) starts the arm's window once, not again each time.
+    [Fact]
+    public void A_delivered_reply_stamps_its_arm_once()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var at = DateTimeOffset.UnixEpoch;
+        var generation = driver.ArmAgent(at, Principal, "words", "Agent").Generation;
+        driver.CompleteReply(generation, at.AddSeconds(5));
+        driver.CompleteReply(generation, at.AddMinutes(9));
+        Assert.Equal(at.AddSeconds(5), driver.PendingAt);
     }
 
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window

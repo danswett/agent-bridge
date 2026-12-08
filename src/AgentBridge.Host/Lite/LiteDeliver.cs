@@ -314,12 +314,12 @@ public sealed class LiteDeliver(
         catch
         {
             record?.Invoke(null);
-            if (!KeepHeldArm()) { Unarm(); }
+            if (!KeepHeldArm()) { Unarm(true); }
             throw;
         }
         record?.Invoke(result);
         var held = KeepHeldArm();
-        if (result.Outcome != AnswerOutcome.Delivered && !held) { Unarm(); }
+        if (result.Outcome != AnswerOutcome.Delivered && !held) { Unarm(result.KeyDisposition != ReplyKeyDisposition.NoKeysSent); }
         else if (result.Outcome == AnswerOutcome.Delivered) { Delivered(peer, request.Id, sent); }
         return result;
 
@@ -332,7 +332,7 @@ public sealed class LiteDeliver(
             { _ = ArmKeeper?.Start(envelope.Body.Request, () => driver.KeepArm(time.GetUtcNow(), arm.Generation), principal: peer); }
             return true;
         }
-        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
+        void Unarm(bool keysMayHaveGone) { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation, keysMayHaveGone); } }
     }
 
     static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)

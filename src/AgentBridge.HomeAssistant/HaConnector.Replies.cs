@@ -532,7 +532,7 @@ public sealed partial class HaConnector
         // Each said before the publish is marked used: if saying it fails, the next pass reads the
         // same publish again rather than finding it used with nothing done.
         var drive = p.Drive;
-        var armed = usable ? await ArmReplyAsync(p, attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), ct,
+        var armed = usable ? await ArmReplyAsync(p, drive, attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), ct,
             principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text, rid: rid, ackSender: sender) : 0;
         if (armed is null) { p.Reply.Handle(stamp); return CardRead.Taken; }
         var generation = armed.Value;
@@ -602,10 +602,10 @@ public sealed partial class HaConnector
 
     static (ReplyResult, bool) Failure(string why) => (new ReplyResult(AnswerOutcome.Refused, why), true);
 
-    async Task<long?> ArmReplyAsync(Published p, string by, DateTimeOffset now, CancellationToken ct,
+    async Task<long?> ArmReplyAsync(Published p, SessionDriver drive, string by, DateTimeOffset now, CancellationToken ct,
         string? principal = null, string? words = null, bool wordsToCome = false, string? rid = null, string? ackSender = null)
     {
-        try { return p.Drive.ArmDriver(by, now, principal, words, wordsToCome); }
+        try { return drive.ArmDriver(by, now, principal, words, wordsToCome); }
         catch (PromptAttributionCapacityException e)
         {
             if (rid is not null) { p.Reply.Ack = MakeAck(rid, ackSender, "refused"); }
@@ -624,10 +624,11 @@ public sealed partial class HaConnector
         // The arm as it was before this press, which arming for it replaces.
         var drive = p.Drive;
         var before = drive.Save();
-        var armed = first ? await ArmReplyAsync(p, DriverOf(press.Snapshot?.UserId), now, ct,
+        var armed = first ? await ArmReplyAsync(p, drive, DriverOf(press.Snapshot?.UserId), now, ct,
             PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : drive.Generation;
         if (armed is null) { p.Reply.HandledPress = press.Value; p.Reply.PendingPress = null; return; }
         var generation = armed.Value;
+        long? person = null;
         var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
         if (box.Kind == "unknown" && box.Snapshot is null) { return; }
         // The tap on Send is what commits the box, so the press usually arrives first: give its
@@ -677,13 +678,18 @@ public sealed partial class HaConnector
         // publish, say) may have armed the next turn meanwhile, and these words are the press's.
         if (!first)
         {
-            armed = await ArmReplyAsync(p, DriverOf(press.Snapshot?.UserId), now, ct, PrincipalOf(press.Snapshot?.UserId), words: text);
+            armed = await ArmReplyAsync(p, drive, DriverOf(press.Snapshot?.UserId), now, ct, PrincipalOf(press.Snapshot?.UserId), words: text);
             if (armed is null) { p.Reply.HandledPress = press.Value; p.Reply.PendingPress = null; return; }
             generation = armed.Value;
         }
         else if (text is { } words)
         {
-            try { drive.Expect(words, generation); }
+            // A person's known words compete on their own: an agent may have armed while the box was read.
+            try
+            {
+                drive.Expect(words, generation);
+                if (DriverOf(press.Snapshot?.UserId) != "agent") { person = drive.ExpectPersonReply(now, words); }
+            }
             catch (PromptAttributionCapacityException e)
             {
                 drive.CompleteReply(generation, null);
@@ -695,12 +701,17 @@ public sealed partial class HaConnector
             }
         }
         try { await TransientAsync(p, "Sending...", [], ct); }
-        catch { drive.CompleteReply(generation, null); throw; }
+        catch
+        {
+            drive.CompleteReply(generation, null);
+            if (person is { } own) { drive.CompleteReply(own, null); }
+            throw;
+        }
         p.Reply.HandledPress = press.Value;
         p.Reply.PendingPress = null;
         var request = RequestId(sessionId, "reply", "box:" + press.Value);
         Deliver(drive, sessionId, Preview(text, 0), box: true, text, [], async token =>
-            (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false), generation);
+            (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false), generation, person: person);
     }
 
     DeliverySender EnvelopeSender(string? userId) => new(string.IsNullOrWhiteSpace(userId) ? "unknown" : userId,
@@ -708,7 +719,7 @@ public sealed partial class HaConnector
 
     // Runs a delivery beside the passes; what came of it waits for the next one.
     void Deliver(SessionDriver drive, string sessionId, string shown, bool box, string? text, IReadOnlyList<string> images,
-        Func<CancellationToken, Task<(ReplyResult Result, bool Failed)>> send, long generation, string? rid = null, string? sender = null)
+        Func<CancellationToken, Task<(ReplyResult Result, bool Failed)>> send, long generation, string? rid = null, string? sender = null, long? person = null)
     {
         var number = Interlocked.Increment(ref deliveries);
         underWay[sessionId] = number;
@@ -719,6 +730,13 @@ public sealed partial class HaConnector
             try { outcome = await send(token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, "the host stopped while the reply was being delivered"), false); }
             catch (Exception e) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, $"delivery failed: {e.GetType().Name}"), false); }
+            // A definite failure is cancelled here, not when the card is told: a paused connector
+            // must not leave its words to mark someone else's prompt. A person's words go only when no keys went.
+            if (outcome.Result.Outcome is not (AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
+            {
+                drive.CompleteReply(generation, null);
+                if (person is { } own && (outcome.Failed || outcome.Result.KeyDisposition == ReplyKeyDisposition.NoKeysSent)) { drive.CompleteReply(own, null); }
+            }
             replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, drive, generation, outcome.Result, outcome.Failed, rid, sender));
         }, CancellationToken.None);
         Track(task);

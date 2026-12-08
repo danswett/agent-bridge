@@ -273,12 +273,13 @@ public sealed partial class SessionDriver
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
     // spent, or replaced by a later arm, is left as it is.
-    public void Restore(Saved saved, long? onlyAt = null)
+    // keepWords: the keys may have gone, so only the arm goes back; its exact words keep their sender.
+    public void Restore(Saved saved, long? onlyAt = null, bool keepWords = false)
     {
         bool changed;
         lock (gate)
         {
-            expectedPrompts.RemoveAll(p => p.Generation == (onlyAt ?? generation));
+            if (!keepWords) { expectedPrompts.RemoveAll(p => p.Generation == (onlyAt ?? generation)); }
             if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
             (awaitingAgentPrompt, awaitingLabel) = (false, null);
@@ -409,7 +410,8 @@ public sealed partial class SessionDriver
     // A reply may itself begin with "@README.md" or "[Image #1]": match it whole first,
     // then strip only complete attachments that delivery put before it.
     static bool MatchesNormalized(string words, string said) => said == words
-        || (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)]));
+        || (said.Length > words.Length && said[^(words.Length + 1)] == ' ' && said.AsSpan(said.Length - words.Length).SequenceEqual(words)
+            && Attachments().IsMatch(said.AsSpan(0, said.Length - words.Length - 1)));
 
     [GeneratedRegex(@"^(?:@\S+|(?:\[Image #\d+\])+)(?: (?:@\S+|(?:\[Image #\d+\])+))*$")]
     private static partial Regex Attachments();
