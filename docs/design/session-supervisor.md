@@ -192,6 +192,8 @@ The adapter writes an `AgentAuditLog` intent before dispatch and a correlated
 refused/requested/verified/unknown outcome afterward. A failed intent write blocks
 dispatch; a failed outcome write reports unknown, retaining the intent. Boundary
 exceptions/cancellation remain visible and are audited as unknown, never retried.
+Throwing audit callbacks follow the same failed-write contract; diagnostic log
+failures cannot change an action result or replace the original exception.
 These diagnostic rows are not lifecycle gate receipts or proof of process exit.
 No native boundary implementation or runtime caller ships in this cut. Current
 planners remain dry-run; wiring, durable episode deduplication/reconciliation,

@@ -30,8 +30,10 @@ internal sealed class SupervisorActionAdapter
         Action<string> log, ISupervisorActionBoundary? boundary = null)
     {
         this.settings = settings;
-        this.append = append;
-        this.log = log;
+        // Match AgentAuditLog's failure contract even when callbacks are supplied directly.
+        this.append = entry => { try { return append(entry); } catch (Exception) { return false; } };
+        // Diagnostics must not change an audited result or hide the original exception.
+        this.log = message => { try { log(message); } catch (Exception) { } };
         this.boundary = boundary;
     }
 

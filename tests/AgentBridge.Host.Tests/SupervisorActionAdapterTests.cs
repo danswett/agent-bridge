@@ -231,6 +231,68 @@ public sealed class SupervisorActionAdapterTests
         Assert.Equal(["attempted", "unknown"], receipts.Select(r => r.Outcome));
     }
 
+    [Theory]
+    [InlineData("settings", false)]
+    [InlineData("settings", true)]
+    [InlineData("boundary", false)]
+    [InlineData("boundary", true)]
+    [InlineData("cancellation", false)]
+    [InlineData("cancellation", true)]
+    public async Task Throwing_sinks_preserve_the_original_exception_and_available_receipts(string stage, bool throwAudit)
+    {
+        Exception original = stage == "cancellation" ? new OperationCanceledException() : new IOException();
+        var adapter = new SupervisorActionAdapter(
+            () => stage == "settings" ? throw original : new SessionReaperSettings { SupervisorActions = true },
+            entry => { if (throwAudit && (stage == "settings" || receipts.Count > 0)) throw new IOException(); receipts.Add(entry); return true; },
+            _ => throw new InvalidOperationException(),
+            new Boundary((_, _) => throw original));
+        var caught = await Record.ExceptionAsync(() => adapter.ExecuteAsync(Intent));
+        Assert.Same(original, caught);
+        string[] expected = stage == "settings" ? ["refused"] : ["attempted", "unknown"];
+        if (throwAudit) expected = expected[..^1];
+        Assert.Equal(expected, receipts.Select(row => row.Outcome));
+    }
+
+    [Theory]
+    [InlineData("disabled", "Refused", false)]
+    [InlineData("success", "Verified", true)]
+    [InlineData("intent", "Refused", false)]
+    [InlineData("terminal", "Unknown", false)]
+    public async Task A_throwing_log_does_not_change_the_action_result(
+        string stage, string outcome, bool receiptWritten)
+    {
+        var adapter = new SupervisorActionAdapter(
+            () => new SessionReaperSettings { SupervisorActions = stage != "disabled" },
+            entry => { receipts.Add(entry); return stage != "intent" && (stage != "terminal" || calls == 0); },
+            _ => throw new IOException(), new Boundary((_, _) =>
+            {
+                calls++;
+                return Task.FromResult(SupervisorActionOutcome.Verified);
+            }));
+        var result = await adapter.ExecuteAsync(Intent);
+        Assert.Equal(outcome, result.Outcome.ToString());
+        Assert.Equal(receiptWritten, result.ReceiptWritten);
+        Assert.Equal(stage is "success" or "terminal" ? 1 : 0, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_throwing_audit_sink_refuses_dispatch_or_preserves_terminal_uncertainty(bool terminal)
+    {
+        var adapter = new SupervisorActionAdapter(() => new SessionReaperSettings { SupervisorActions = true },
+            entry => { if (!terminal || calls > 0) throw new IOException("private-fixture"); receipts.Add(entry); return true; },
+            logs.Add, new Boundary((_, _) => { calls++; return Task.FromResult(SupervisorActionOutcome.Verified); }));
+        var result = await adapter.ExecuteAsync(Intent);
+        Assert.Equal(terminal ? SupervisorActionOutcome.Unknown : SupervisorActionOutcome.Refused, result.Outcome);
+        Assert.Equal("audit-unavailable", result.Reason);
+        Assert.False(result.ReceiptWritten);
+        Assert.Equal(terminal ? 1 : 0, calls);
+        Assert.Equal(terminal ? 1 : 0, receipts.Count);
+        Assert.Contains("audit-unavailable", Assert.Single(logs));
+        Assert.DoesNotContain(logs, line => line.Contains("private-fixture"));
+    }
+
     sealed class Boundary(Func<SupervisorActionIntent, CancellationToken, Task<SupervisorActionOutcome>> execute)
         : ISupervisorActionBoundary
     {
