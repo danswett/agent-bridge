@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
@@ -249,6 +250,96 @@ public sealed class FleetEndBatchTests : IDisposable
 
 public sealed partial class FleetStopTests
 {
+    JsonElement BatchData(Guid request, params string[] targets) => JsonSerializer.SerializeToElement(
+        new { version = 1, request, grant = Guid.Empty, sessions = targets }, ProtocolJson.Options);
+    async Task<JsonElement> ReceiveBatch(FleetStopCommands handler, JsonElement data) =>
+        JsonSerializer.SerializeToElement(await handler.HandleBatchRequestAsync(caller, data), ProtocolJson.Options);
+
+    [Fact]
+    public async Task Batch_contract_preserves_mixed_single_end_policy_results_and_durable_replay()
+    {
+        string busy = Guid.NewGuid().ToString("D"), lead = Guid.NewGuid().ToString("D"),
+            person = Guid.NewGuid().ToString("D"), unknown = Guid.NewGuid().ToString("D");
+        var events = f.CopilotSession(busy, 701);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        source.Sessions.Add(source.Sessions[0] with { Id = busy, ProcessId = 701, Status = SessionStatus.Working });
+        source.Sessions.Add(source.Sessions[0] with { Id = lead, ProcessId = 702 });
+        source.Sessions.Add(source.Sessions[0] with { Id = person, ProcessId = 703 });
+        foreach (var pid in new[] { 701, 702, 703 }) { f.Processes.Run(AgentKind.Copilot, pid, startedAt: started); }
+        source.Binding = session => new(session == busy ? 701 : session == lead ? 702 : session == person ? 703 : 700, started);
+        var data = BatchData(Guid.NewGuid(), busy, lead, person, unknown, id);
+        FleetStopCommands Receiver() => Provenance((session, _) => session != person && session != lead);
+        var result = await ReceiveBatch(Receiver(), data);
+        Assert.Equal(data.GetProperty("request").GetGuid(), result.GetProperty("request").GetGuid());
+        Assert.Equal([busy, lead, person, unknown, id], result.GetProperty("results").EnumerateArray().Select(r => r.GetProperty("session").GetString()));
+        var rows = result.GetProperty("results").Deserialize<AgentBridge.Protocol.FleetEndBatchResult[]>(ProtocolJson.Options)!;
+        Assert.Equal(["refused", "refused", "refused", "refused", "ended"], rows.Select(r => r.Outcome));
+        Assert.Equal(["person-required", "scope", "scope", "scope", null], rows.Select(r => r.Reason));
+        Assert.Equal(result.GetRawText(), (await ReceiveBatch(Receiver(), data)).GetRawText());
+        Assert.Equal(1, injector.Calls);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("too-many")]
+    [InlineData("duplicate")]
+    [InlineData("alias")]
+    [InlineData("zero")]
+    [InlineData("null")]
+    [InlineData("unknown")]
+    [InlineData("wrong-case")]
+    [InlineData("duplicate-field")]
+    [InlineData("version")]
+    [InlineData("string-version")]
+    [InlineData("zero-request")]
+    [InlineData("oversized")]
+    public async Task Batch_contract_refuses_malformed_input_before_reservation_or_dispatch(string invalid)
+    {
+        var request = Guid.NewGuid();
+        var data = BatchData(request, id).GetRawText();
+        data = invalid switch
+        {
+            "empty" => data.Replace($"[\"{id}\"]", "[]"),
+            "too-many" => BatchData(Guid.NewGuid(), Enumerable.Range(0, 201).Select(_ => Guid.NewGuid().ToString("D")).ToArray()).GetRawText(),
+            "duplicate" => BatchData(Guid.NewGuid(), id, id).GetRawText(),
+            "alias" => BatchData(Guid.NewGuid(), id, id.Replace("-", "")[..16]).GetRawText(),
+            "zero" => BatchData(Guid.NewGuid(), Guid.Empty.ToString("D")).GetRawText(),
+            "null" => data.Replace($"[\"{id}\"]", "null"),
+            "unknown" => data.Replace("\"version\":1", "\"version\":1,\"force\":true"),
+            "wrong-case" => data.Replace("\"sessions\"", "\"Sessions\""),
+            "duplicate-field" => data.Replace("\"version\":1", "\"version\":1,\"version\":1"),
+            "version" => data.Replace("\"version\":1", "\"version\":2"),
+            "string-version" => data.Replace("\"version\":1", "\"version\":\"1\""),
+            "zero-request" => data.Replace(request.ToString("D"), Guid.Empty.ToString("D")),
+            "oversized" => data.Replace("\"version\":1", "\"version\":1,\"target\":\"" + new string('a', 17000) + "\""),
+            _ => throw new InvalidOperationException()
+        };
+        using var parsed = JsonDocument.Parse(data);
+        var result = await ReceiveBatch(Provenance((_, _) => true), parsed.RootElement);
+        Assert.Equal("bad-argument", result.GetProperty("reason").GetString());
+        Assert.Empty(result.GetProperty("results").EnumerateArray());
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetEndBatch.Op);
+        Assert.Equal(0, injector.Calls);
+    }
+
+    [Fact]
+    public async Task Batch_contract_keeps_uncertainty_reasonless_on_the_wire_and_rechecks_standing_on_replay()
+    {
+        control.ExitOnTyping = false;
+        control.ExitOnTermination = false;
+        var data = BatchData(Guid.NewGuid(), id);
+        var result = await ReceiveBatch(Provenance((_, _) => true), data);
+        var row = result.GetProperty("results").Deserialize<AgentBridge.Protocol.FleetEndBatchResult[]>(ProtocolJson.Options)!.Single();
+        Assert.Equal("unproved", row.Outcome);
+        Assert.Null(row.Reason);
+        var calls = injector.Calls;
+        Assert.Equal(result.GetRawText(), (await ReceiveBatch(Provenance((_, _) => true), data)).GetRawText());
+        File.WriteAllText(Path.Combine(Folder, HostSettings.FileName),
+            JsonSerializer.Serialize(new { agents = new { enabled = false } }));
+        Assert.Equal("kill-switch", (await ReceiveBatch(Open(), data)).GetProperty("reason").GetString());
+        Assert.Equal(calls, injector.Calls);
+    }
+
     [Fact]
     public async Task A_receiving_batch_uses_real_single_end_provenance_idle_and_person_protection_gates()
     {

@@ -551,6 +551,26 @@ public sealed class RosterFieldsTests
         Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
     }
 
+    [Fact]
+    public async Task Screen_proof_and_a_launch_claim_share_the_same_registry_row()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
+        Assert.Contains(AgentBridge.Protocol.LaunchClaims.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(AgentBridge.Protocol.RosterScreenProof.RelayCapability, host.Relay.Capabilities);
+        var record = Record(host.Id);
+        var row = record["sessions"]![0]!;
+        row["claim"] = "agent-bridge#5793|builder";
+        row["screenIdle"] = true;
+        row["mainInputReady"] = false;
+        row["screenObservedAt"] = "2026-12-01T01:00:00.000Z";
+        await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        var published = Assert.Single(await host.Relay.RegistryGetAsync()).GetProperty("record").GetProperty("sessions")[0];
+        Assert.Equal("agent-bridge#5793|builder", published.GetProperty("claim").GetString());
+        Assert.Equal(new AgentBridge.Protocol.RosterScreenProof(true, false, DateTimeOffset.Parse("2026-12-01T01:00:00Z")),
+            AgentBridge.Protocol.RosterScreenProof.Read(published));
+    }
+
     // HA retirement row 30 (cross-machine session list), HA off (#1396): every host publishes its own sessions to the relay and one read on
     // any device of the account returns all of them, each machine's session count equal to what that host published.
     [Fact]
