@@ -799,6 +799,53 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    [Theory]
+    [InlineData("copilot", ReadinessState.Working)]
+    [InlineData("copilot", ReadinessState.Unknown)]
+    [InlineData("agency", ReadinessState.Working)]
+    [InlineData("agency", ReadinessState.Unknown)]
+    public async Task Healthy_Copilot_and_Agency_rows_offer_explicit_MCP_setup_without_changing_hook_readiness(string id, ReadinessState hooks)
+    {
+        await ConnectedWith(FakeHost.StatusOf() with { Agents = new(Make.T0, [Agent(id, id, hooks, setup: HookSetupState.Completed)
+            with { LastHookHandledAt = hooks == ReadinessState.Working ? Make.T0 : null }]) });
+        var row = settings.Agents.Single();
+        Assert.Null(row.SetUpVerb);
+        Assert.Equal(hooks == ReadinessState.Working ? "Ready" : "Not tested yet", row.Status);
+        Assert.True(row.ShowMcpSetup);
+        Assert.True(row.CanSetUpMcp);
+        Assert.Equal($"SetUpMcp_{id}", row.SetUpMcpId);
+        Assert.Equal($"Set up MCP for {row.Label}", row.SetUpMcpName);
+        Assert.Empty(host.Sent(HostOps.AgentsSetup));
+        host.On(HostOps.AgentsSetup, data =>
+        {
+            Assert.Equal(new(id, "install", RegisterMcp: true), data.Deserialize<AgentSetupRequest>(ProtocolJson.Options));
+            return new AgentSetupResult(true, "", false, new(@"C:\fixture\mcp-config.json", null, true));
+        });
+        host.On(HostOps.AgentsRefresh, _ => host.Status.Agents);
+        await settings.SetUpAgentAsync(id);
+        Assert.Single(host.Sent(HostOps.AgentsSetup));
+        Assert.Contains("Migrated agent-bridge to slipgates", settings.Agents.Single().Status);
+        Assert.DoesNotContain("Nothing changed", settings.Agents.Single().Status);
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Theory]
+    [InlineData("copilot", ReadinessState.Working, HookSetupState.Completed, false, true)]
+    [InlineData("copilot", ReadinessState.Working, HookSetupState.Unknown, true, false)]
+    [InlineData("copilot", ReadinessState.Blocked, HookSetupState.Completed, true, false)]
+    [InlineData("copilot", ReadinessState.Failed, HookSetupState.Completed, true, false)]
+    [InlineData("copilot", ReadinessState.NeedsAction, HookSetupState.Completed, true, false)]
+    [InlineData("copilot", ReadinessState.Missing, HookSetupState.NotSetUp, true, false)]
+    [InlineData("claude", ReadinessState.Working, HookSetupState.Completed, true, false)]
+    [InlineData("codex", ReadinessState.Working, HookSetupState.Completed, true, false)]
+    public void MCP_setup_keeps_management_ownership_and_agent_gates(string id, ReadinessState hooks, HookSetupState setup, bool canManage, bool visible)
+    {
+        var row = new AgentReadinessRow(Agent(id, id, hooks, setup: setup), canManage);
+        Assert.Equal(visible, row.ShowMcpSetup);
+        Assert.False(row.CanSetUpMcp);
+        Assert.False(new AgentReadinessRow(Agent(id, id, hooks, installation: ReadinessState.Missing, setup: setup), true).ShowMcpSetup);
+    }
+
     [Fact]
     public async Task Settings_setup_failures_keep_partial_work_visible_and_do_not_restart()
     {

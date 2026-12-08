@@ -189,9 +189,9 @@ public sealed partial class SettingsView : UserControl
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
+            Title = remove ? row.RemoveQuestion : row.ShowMcpSetup ? $"Set up MCP for {row.Label}?" : row.SetUpQuestion,
             Content = AgentWords.SetupConfirmation(id, remove),
-            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
+            PrimaryButtonText = remove ? "Remove connection" : row.ShowMcpSetup ? "Set up MCP" : row.SetUpVerb ?? "Set up",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };

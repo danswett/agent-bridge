@@ -107,6 +107,11 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     internal bool Keeps(AgentSetupNote note) => note.Removed && Setup == HookSetup.Incomplete;
     public bool ShowSetUp => SetUpVerb is not null && !Offered;
     public bool CanSetUp => canManage && ShowSetUp;
+    public bool ShowMcpSetup => HooksOf(Id) == "copilot" && Installed && !Blocked
+        && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool CanSetUpMcp => canManage && ShowMcpSetup;
+    public string SetUpMcpName => $"Set up MCP for {Label}";
+    public string SetUpMcpId => $"SetUpMcp_{Id}";
     public string SetUpName => $"{SetUpVerb ?? "Set up"} {Label}";
     public string SetUpId => $"SetUpAgent_{Id}";
     // Remove undoes this profile's own setup, so it needs the owned record the host's removal starts

@@ -1619,6 +1619,10 @@ The app writes no agent hook registrations itself. Its Settings agent rows ask t
 (`host.agents.setup`) to set up, repair or remove this profile's own Copilot CLI, Claude Code or
 Codex hooks; the host writes them (`StandaloneHooks`) beside a record of what it owns
 (`agent-bridge-owner.json`), so a removal takes only that.
+Healthy, completed Copilot CLI and Agency rows also offer **Set up MCP**
+(`SetUpMcp_<id>`, named "Set up MCP for <agent>"), without changing their
+Ready/Not tested yet hook status. It uses the same Cancel-default consent
+and owned setup backend; neither checking readiness nor dismissing consent writes config.
 Copilot setup also registers `agent-bridge-host.exe mcp` as `slipgates` in
 `mcp-config.json`. Its separate `agent-bridge-mcp.json` record contains only Bridge's
 definition and ownership, never other servers or credentials. Repair is idempotent and
