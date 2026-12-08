@@ -290,9 +290,20 @@ intentional storage tradeoff). Batch rows (any `action` letter case) without the
 read as incomplete and are never adopted. First-grant rotation refuses a profile containing batch
 bindings until a separate authenticated batch-history rebind lands; it must not reset those IDs.
 
-The records are internal, not wire DTOs. The unmerged
-[5582 contract](https://github.com/danswett/agent-bridge/issues/5582),
+The internal `FleetStopCommands.HandleBatchRequestAsync` adapter now uses the merged
+[5582 contract](https://github.com/danswett/agent-bridge/issues/5582) for target
+validation and closed per-session results. Its case-sensitive input is
+`{ version: 1, request, grant, sessions, target? }`, at most 16 KiB, with no unknown
+or duplicate fields. It validates before reserving, then uses the durable receiver
+above. Output contains the request, ordered protocol results and a separate nullable
+batch-refusal reason (including `caller` and `journal-full`); only per-session
+refusals have a reason in the protocol result. Uncertainty diagnostics remain in
+the durable audit, and replay uses the same projection without redispatch.
+
+The adapter remains internal and unwired: exposing the permanent journal to
+untrusted callers needs an admission/quota design, and the first-grant history
+rebind prerequisite above remains. This change adds no pipe operation or authority.
 [5584 CLI](https://github.com/danswett/agent-bridge/issues/5584) and
 [5585 remote routing](https://github.com/danswett/agent-bridge/issues/5585)
-remain separate integration prerequisites. No pipe operation, CLI flag, remote
-admission, role permission or live machine is enabled by this foundation.
+remain separate integration work. No CLI flag, remote admission, role permission,
+configuration change or live-machine activation is included.

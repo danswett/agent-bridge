@@ -83,7 +83,7 @@ unavailable sources. Empty/unavailable compares fall back to the commit subject,
 Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
 platform trailing newline. The renderer does not read GitHub.
 `release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE` adds read-only `gh` gathering (inherited `GH_TOKEN`/login), preserving null/unavailable and empty results for render; failed reads degrade and snapshot I/O fails with exit 2.
-`app-full.yml` and `ci.yml` build the Quality tool before gathering to `out/app/notes.snapshot.json` and rendering `out/app/notes.md`, checking both exits before packaging. The signing job builds the notes tool before Azure sign-in, never rebuilding the app. Publishing/signing admission is unchanged. `build/release-notes.ps1` remains for fake-read byte-parity and release-publisher regression fixtures; source removal is a separate cut.
+`app-full.yml` and `ci.yml` build the Quality tool before gathering to `out/app/notes.snapshot.json` and rendering `out/app/notes.md`, checking both exits before packaging. The signing job builds the notes tool before Azure sign-in, never rebuilding the app. Publishing/signing admission is unchanged. `build/release-notes.ps1` is retired; native fake-read tests pin package Markdown bytes, including ordering, overflow, Unicode and degraded fallbacks, without PowerShell.
 
 ### Native Pages rollback fence
 
