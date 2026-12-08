@@ -80,7 +80,13 @@ public sealed class CiAppJobTests
         var setup = steps.FindIndex(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true
             && Field((YamlMappingNode)step.Children[new YamlScalarNode("with")], "dotnet-version") != "8.0.x");
         Assert.True(setup >= 0);
-        var diagnostics = steps[setup + 1];
+        var preceding = setup;
+        if (job is "product" or "app")
+        {
+            preceding = steps.FindIndex(step => Field(step, "run")?.Contains("nuget-mirror-config --mode ab-ci", StringComparison.Ordinal) == true);
+            Assert.True(preceding > setup);
+        }
+        var diagnostics = steps[preceding + 1];
         Assert.Equal("SDK and runner image", Field(diagnostics, "name"));
         Assert.Equal("true", Field(diagnostics, "continue-on-error"));
         Assert.Equal(Field(steps[setup], "if"), Field(diagnostics, "if"));
@@ -113,6 +119,24 @@ public sealed class CiAppJobTests
         Assert.Contains("if ($packed -ne $wanted) { Write-Error \"the packed host is a $packed build; this run wants a $wanted build\"; exit 1 }", run);
         Assert.Contains("if ($release -ne 'release') { Write-Error \"-p:AgentBridgeRelease=true built a $release host\"; exit 1 }", run);
         Assert.DoesNotContain("host-identity.ps1", run);
+    }
+
+    [Fact]
+    public void Signing_builds_only_the_native_reader_before_Azure_sign_in_and_pack_only()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var signing = (YamlMappingNode)jobs.Children[new YamlScalarNode("sign")];
+        var steps = ((YamlSequenceNode)signing.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        Assert.Single(steps, s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var login = steps.FindIndex(s => Field(s, "uses")?.StartsWith("azure/login@", StringComparison.Ordinal) == true);
+        var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -PackOnly ", StringComparison.Ordinal) == true);
+        Assert.True(build >= 0 && login > build && pack > login);
+        Assert.Equal("env.APP_SIGNING == 'true'", Field(steps[build], "if"));
+        Assert.Null(Field(steps[build], "continue-on-error"));
+        Assert.DoesNotContain(steps, s => Field(s, "run")?.Contains("dotnet publish", StringComparison.Ordinal) == true);
     }
 
     [Fact]

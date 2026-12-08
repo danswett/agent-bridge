@@ -167,6 +167,11 @@ public sealed class LaunchServiceOptions
     public IWorktreeUsage? WorktreeUsage { get; init; }
     // The fleet route's limits in force now (null: not readable, so a fleet launch is refused); read fresh for each launch (#2770).
     public Func<FleetLimits?>? FleetAdmission { get; init; }
+    // Whether messageDelivery.mailbox covers a fleet-launched Copilot session now, so its prompt opens with FleetInboxPrompt (#5942);
+    // read fresh for each launch. Null: never.
+    public Func<bool>? FleetInboxRead { get; init; }
+    // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
+    public string HostProfile { get; init; } = "default";
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
     // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
@@ -694,7 +699,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (fromAgency.Count == 0 && copilotLauncher is not null) { kinds.Add("copilot"); }
         var stored = await Task.Run(() => resumable.Read(kinds), ct);
 
-        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency)
+        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
             .Concat(stored.Where(e => e.Agent == AgentKind.Copilot).Select(e => e with { Launcher = copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
@@ -703,7 +708,27 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return (candidates, pending);
     }
 
-    // One stored session by its id for a restore: among the candidates, else read by its id alone,
+    // Agency's updated_at can stay at launch time while a long-lived Copilot keeps appending.
+    // Read only the transcript's time, on each listing even when Agency's catalog is cached.
+    ResumeEntry WithCopilotActivity(ResumeEntry entry)
+    {
+        try
+        {
+            var events = Path.Combine(options.CopilotHome, "session-state", entry.Id, "events.jsonl");
+            if (File.Exists(events))
+            {
+                DateTimeOffset updated = File.GetLastWriteTimeUtc(events);
+                if (updated > (entry.Updated ?? DateTimeOffset.MinValue)) { return entry with { Updated = updated }; }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"launch.options: a Copilot transcript activity time could not be read: {e.GetType().Name}");
+        }
+        return entry;
+    }
+
+    // One stored session by its id: among the candidates, else read by its id alone,
     // whatever its age (ResumableStore.Find), under the launcher that resumes it here. Never one
     // whose agent's discovery is held.
     async Task<ResumeEntry?> FindAsync(IReadOnlyDictionary<string, string> executables, string id, CancellationToken ct)
@@ -996,16 +1021,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
             }
-            if (restoring && request.Resume is { } restoreId)
+            if (request.Resume is { } restoreId && (restoring || !fleet && !peer.StartsWith("agent:", StringComparison.Ordinal)))
             {
                 // Found among every stored session, not only the newest resumeCount; Settle and
                 // StartAsync still check its folder and that it is not running.
                 if (!resolved.Resumable.Any(e => string.Equals(e.Id, restoreId, StringComparison.OrdinalIgnoreCase))
+                    && source.Get(restoreId) is null && !Starting(restoreId)
                     && await FindAsync(resolved.Executables, restoreId, ct) is { } found)
                 {
                     resolved = resolved with { Resumable = [.. resolved.Resumable, found] };
                 }
-                request = StillOffered(request, resolved);
+                if (restoring) { request = StillOffered(request, resolved); }
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
@@ -1376,6 +1402,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // checked before it is installed, so a refusal leaves no copy behind.
             var newId = fetched is not null ? Guid.NewGuid().ToString() : null;
             var sessionId = newId ?? plan.Resume?.Id ?? (plan.Launcher.ChoosesOwnSessionId ? "" : Guid.NewGuid().ToString());
+            // A new fleet Copilot session the mailbox covers is told its id and asked for one inbox read (#5942); a restore never
+            // carries a prompt, and an empty prompt keeps the session idle.
+            if (fleet && !restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
+                && options.FleetInboxRead?.Invoke() == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
