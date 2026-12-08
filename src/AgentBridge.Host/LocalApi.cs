@@ -296,6 +296,14 @@ public static class LocalApi
             { throw Refuse(op, resuming, "fleet resume needs a live agent session credential", log); }
             return await fleetResume.HandleAsync(coordinator, data);
         }
+        if (op == EndSelfCommand.Op)
+        {
+            // #2908: only a live agent session credential ends, and only its own session; the handler checks the rest.
+            var leaving = callers.Classify(channel, fresh: true);
+            if (credentials is null || leaving.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } self)
+            { throw Refuse(op, leaving, "ending itself needs a live agent session credential", log); }
+            return await EndSelfCommand.HandleAsync(sessions, credentials, self, data, audit);
+        }
         if (grantLaunch is not null && op == LaunchProtocol.Launch && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
             && credentials is { } grantIssuer && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } granted
             && grantIssuer.Of(channel) is { Kind: "session" } grantee)

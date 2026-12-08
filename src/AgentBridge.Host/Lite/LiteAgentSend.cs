@@ -117,16 +117,16 @@ public static partial class LiteAgentSend
             }
             else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
         }
-        AppendTerminal(name);
+        AppendTerminal(name, name == "delivered" && AgentLiteSender.ValidRequest(outcome.Request) ? outcome.Request : null);
         // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
         // as unconfirmed unless this host vouches that nothing left it.
         bool? nothingSent = expects && outcome is { Kind: LiteKind.Refused, NothingSent: true } ? true : null;
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent);
 
-        void AppendTerminal(string terminal)
+        void AppendTerminal(string terminal, string? relay = null)
         {
             bool terminalWritten;
-            try { terminalWritten = appendAttempt?.Invoke(attempt with { Outcome = terminal }, text) == true; }
+            try { terminalWritten = appendAttempt?.Invoke(attempt with { Outcome = terminal, Relay = relay }, text) == true; }
             catch (Exception) { throw TerminalAuditUnavailable(); }
             if (!terminalWritten) { throw TerminalAuditUnavailable(); }
         }

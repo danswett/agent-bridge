@@ -128,6 +128,17 @@ public sealed class SessionService
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal SessionProcess? ProcessOf(string session) => source.ProcessOf(session);
+    // A lead (a launch role or a recorded lead session role) never ends itself (#2908); an unreadable record reads as a lead.
+    internal bool IsLead(string session)
+    {
+        try { return launcher?.LaunchRole(session) is not null || launcher?.SessionRoleOf(session, source.ProcessOf(session)) == SessionRoles.Lead; }
+        catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException) { return true; }
+    }
+    // session.endself's stop, after EndSelfCommand's checks: the audited stop, intent row first, as the agent.
+    internal async Task<StopResult> EndSelfAsync(StopRequest request, string principal, AgentAuditLog audit) =>
+        stops is StopService audited ? await StopAudit.StopAsync(audited, source, audit, request, "local", principal, actor: "agent")
+            : new StopResult(StopOutcome.Refused, "this host does not end sessions; end it at the machine");
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,

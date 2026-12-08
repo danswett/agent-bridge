@@ -24,6 +24,8 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
 {
     public string? Grant { get; init; }
     public FleetRoleAuthorizationAudit? RoleAuthorization { get; init; }
+    // The relay's request id for a delivered agent.send, on its terminal row only: the receipt session.endself verifies (#2908).
+    public string? Relay { get; init; }
 }
 
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
@@ -57,7 +59,8 @@ public sealed partial class AgentAuditLog
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateAuditMetadata? Gate = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Relay = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -129,7 +132,7 @@ public sealed partial class AgentAuditLog
             var line = new Line(now, Cap(entry.Direction, MaxField), Cap(entry.Request, MaxField), Cap(entry.Principal, MaxField), chain,
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
                 bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
-                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
+                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization, Relay: entry.Relay is null ? null : Cap(entry.Relay, MaxField));
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");

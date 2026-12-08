@@ -56,6 +56,19 @@ public sealed class LiteAgentSendTests : IDisposable
     }
 
     [Fact]
+    public async Task The_terminal_row_records_the_relay_receipt_and_the_attempt_does_not()
+    {
+        const string relay = "abcdefab-1234-4234-8234-abcdefabcdef";
+        sender.Next = new(LiteKind.Delivered, null, relay);
+        await Send(hello, Body);
+        sender.Next = new(LiteKind.Delivered, null, "not-a-uuid");
+        await Send(hello, Body);
+        var rows = GateAuditProjection.Load(root).Rows.Where(r => r.Action == LiteAgentSend.Op).ToArray();
+        (string, string?)[] expected = [("attempted", null), ("delivered", relay), ("attempted", null), ("delivered", null)];
+        Assert.Equal(expected, rows.Select(r => (r.Outcome, r.Relay)).ToArray());
+    }
+
+    [Fact]
     public async Task An_unwired_sender_reports_off_with_the_caller_id()
     {
         const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
