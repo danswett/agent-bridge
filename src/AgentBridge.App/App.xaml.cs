@@ -197,9 +197,9 @@ public partial class App : Application
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
-        window.CreateFeedbackDialog = () =>
+        FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
-            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(); }
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery); }
             var selected = feedbackMain.Selected;
             var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
             var sources = new AppFeedbackSources(
@@ -208,8 +208,10 @@ public partial class App : Application
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
                     : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct));
-            return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync);
-        };
+            return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
+        }
+        window.CreateFeedbackDialog = () => CreateFeedbackDialog();
+        if (options.SelfTest is null && !options.Demo) { window.OfferRecovery(Program.Marker?.Previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability); }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
         window.CloseRequested += OnWindowClosing;
@@ -244,6 +246,7 @@ public partial class App : Application
         timer.Tick += (_, _) =>
         {
             main.Tick();
+            window.TryShowRecovery();
             if (link is RelayFleetLink relay)
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
