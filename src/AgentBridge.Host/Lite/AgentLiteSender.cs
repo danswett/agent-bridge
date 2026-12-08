@@ -45,32 +45,43 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
-    // Each send that left binds its id to one target and text digest while its envelope could still arrive, so a reuse is refused (#3891);
-    // only unconfirmed or receiver-refused ones can be looked up (#3875). No text is kept.
-    sealed record Sent(string Credential, string Request, string Machine, string Session, string Digest, bool Lookup, DateTimeOffset Until);
+    // Ownership outlives evictable lookup records: an envelope can arrive late and leave a 150 s receipt.
+    sealed record Sent(string Credential, string Request, string Machine, string Session, string Digest, DateTimeOffset Until);
     static string Digest(string? text) => Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(text ?? "")));
     readonly object recordsGate = new();
     readonly List<Sent> records = [];
+    readonly Dictionary<(string Credential, string Request), Sent> bindings = [];
 
-    void Remember(AgentCredential caller, string request, LiteSendInput input, long issuedAt, bool lookup)
+    string? Remember(AgentCredential caller, string request, LiteSendInput input, long issuedAt, bool lookup = true)
     {
         lock (recordsGate)
         {
             var now = time.GetUtcNow(); records.RemoveAll(s => s.Until <= now);
             var until = DateTimeOffset.FromUnixTimeSeconds(issuedAt).AddSeconds(EnvelopeBody.MaxLifetimeSeconds);
-            if (until <= now) { return; }
+            var sent = new Sent(caller.Id, request, input.Machine, input.Session, Digest(input.Text), until);
+            if (!lookup)
+            {
+                foreach (var key in bindings.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { bindings.Remove(key); }
+                var id = (caller.Id, request);
+                if (bindings.TryGetValue(id, out var prior) && (prior.Machine != sent.Machine || prior.Session != sent.Session || prior.Digest != sent.Digest)) { return "requestReused"; }
+                if (!bindings.ContainsKey(id) && bindings.Count >= ReplayStore.Max) { return "requestCapacity"; }
+                bindings[id] = sent with { Until = until.AddSeconds(UnverifiedEnvelope.MaxSkewSeconds) + ReplayStore.Lifetime };
+                return null;
+            }
+            if (until <= now) { return null; }
             if (records.Count(s => s.Credential == caller.Id) >= MaxReceiptRecords) { records.RemoveAt(records.FindIndex(s => s.Credential == caller.Id)); }
             if (records.Count >= MaxTotalReceiptRecords) { records.RemoveAt(0); }
-            records.Add(new Sent(caller.Id, request, input.Machine, input.Session, Digest(input.Text), lookup, until));
+            records.Add(sent);
+            return null;
         }
     }
 
-    List<Sent> Recorded(AgentCredential caller, string request)
+    Sent? Recorded(AgentCredential caller, string request)
     {
         lock (recordsGate)
         {
             var now = time.GetUtcNow(); records.RemoveAll(s => s.Until <= now);
-            return records.Where(s => s.Credential == caller.Id && s.Request == request).ToList();
+            return records.FirstOrDefault(s => s.Credential == caller.Id && s.Request == request);
         }
     }
 
@@ -98,11 +109,10 @@ public sealed class AgentLiteSender(
         var request = input.Request ?? Guid.NewGuid().ToString("D");
         long issuedAt = 0;
         // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
-        LiteOutcome Out(LiteKind kind, string? code) { if (kind is LiteKind.Unconfirmed or LiteKind.Delivered or LiteKind.Pending or LiteKind.Queued) { Remember(caller, request, input, issuedAt, kind == LiteKind.Unconfirmed); } return new(kind, code, request) { NothingSent = kind == LiteKind.Refused }; }
+        LiteOutcome Out(LiteKind kind, string? code) { if (kind == LiteKind.Unconfirmed) { Remember(caller, request, input, issuedAt); } return new(kind, code, request) { NothingSent = kind == LiteKind.Refused }; }
         LiteOutcome ReceiverRefused(string code) { Remember(caller, request, input, issuedAt, true); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
 
         if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
-        if (input.Request is not null && Recorded(caller, input.Request).Any(s => s.Machine != input.Machine || s.Session != input.Session || s.Digest != Digest(input.Text))) { return Out(LiteKind.Refused, "requestReused"); } // one id, one target and text
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
@@ -133,6 +143,7 @@ public sealed class AgentLiteSender(
         issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
+        if (Remember(caller, request, input, issuedAt, lookup: false) is { } refusal) { return Out(LiteKind.Refused, refusal); }
 
         using var timeout = new CancellationTokenSource(ackTimeout, time);
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
@@ -177,10 +188,8 @@ public sealed class AgentLiteSender(
     // Only an answered receipt can say `refused`; any failure of the lookup itself is `unknown` ("lookup: ..."), so the send stays uncertain.
     public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
     {
-        var found = Recorded(caller, request);
-        if (found.FirstOrDefault(s => s.Lookup) is not { } sent) { return null; }
+        if (Recorded(caller, request) is not { } sent) { return null; }
         LiteReceiptReply Unknown(string? code) => new("unknown", code, request);
-        if (found.Any(s => s.Machine != sent.Machine || s.Session != sent.Session || s.Digest != sent.Digest)) { return Unknown("lookup: requestReused"); } // racing sends to two targets or texts: fail closed
         if (!mode.On) { return Unknown("lookup: off"); }
         var script = caller.Kind == "script";
         if ((script ? !AgentCredentials.ValidScript(caller, machine)

@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed partial class AgentLiteDeliveryTests
+public sealed class AgentLiteDeliveryTests
 {
     [Fact]
     public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
@@ -2542,6 +2542,15 @@ public sealed partial class AgentLiteDeliveryTests
         if (code == LiteCodes.Busy)
         { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }
+    // A refusal keeps its wire code, but only proven NoKeysSent permits a definitive refused receipt.
+    [Theory, InlineData(true, false, true)]
+    [InlineData(false, false, false), InlineData(true, true, false)]
+    public async Task A_refusal_is_marked_may_have_typed_unless_the_replier_proves_no_keys_were_sent(bool keysGo, bool injectorStops, bool mayHaveTyped)
+    {
+        var f = new Fixture { Outcome = AnswerOutcome.Busy, KeysGo = keysGo, InjectorStops = injectorStops }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.Busy) { MayHaveTyped = mayHaveTyped }, await Send(f));
+    }
+
     [Fact]
     public async Task A_seventh_message_inside_a_minute_is_refused_and_the_window_then_reopens()
     {

@@ -304,12 +304,15 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `in-flight`), `status: "receipt-refused"` with `code` the refusal code (a refusal not proven `NoKeysSent` is journaled `unconfirmed`,
    #3891), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
    original acknowledgement did not already, and exposes no session or text.
-4. **Sender B: a small record, not the envelope.** For each send that left, the sender's host keeps the request id, target machine, session, text digest
-   and credential in memory until signed `issuedAt` + 120 s; reuse with another target or text is `requestReused`, only `unconfirmed` ones look up (64 per credential, 256 total;
-   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serves `agent.receipt { request }`. Caller rules are
+4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
+   machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
+   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
+   Receiver-refused sends also retain records. Before dispatch, a separate atomic credential/request/target/text-digest binding refuses changed-target/text reuse as `requestReused`
+   for 390 s (120 s envelope + 120 s allowed clock skew + 150 s receiver journal), independently of lookup eviction.
+   At 4,096 live bindings, a new id is refused `requestCapacity`, never evicted; bindings are also memory-only.
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
    the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a `receipt-refused` answer (a); and for everything else

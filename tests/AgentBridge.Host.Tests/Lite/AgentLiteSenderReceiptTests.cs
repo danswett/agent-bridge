@@ -206,6 +206,9 @@ public partial class AgentLiteSenderTests
             time.Advance(TimeSpan.FromMilliseconds(500));
         }
         Assert.Null(await sender.ReceiptAsync(Caller, request, default));
+        var opened = r.Link.Opened;
+        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "changed", Request: request), default);
+        Assert.Equal((LiteKind.Refused, "requestReused", true, opened), (reused.Kind, reused.Code, reused.NothingSent, r.Link.Opened));
     }
 
     [Theory, InlineData(false), InlineData(true)]
@@ -232,6 +235,8 @@ public partial class AgentLiteSenderTests
         { last = await sender.SendAsync(Caller with { Id = "cred-" + i }, new LiteSendInput(Other, "agent-b2", "hello"), default); }
         Assert.Null(await sender.ReceiptAsync(Caller, request, default));
         Assert.NotNull(await sender.ReceiptAsync(Caller with { Id = "cred-256" }, last.Request, default));
+        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "changed", Request: request), default);
+        Assert.Equal((LiteKind.Refused, "requestReused", true), (reused.Kind, reused.Code, reused.NothingSent));
     }
 
     // A receiver from before #3891 answered `receipt` + `refused:<code>` even for a refusal that may have typed, so only the new status is trusted.
@@ -265,8 +270,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
-    [Theory]
-    [InlineData("delivered"), InlineData("pending"), InlineData("queued"), InlineData("unconfirmed"), InlineData("in-flight")]
+    [Theory, InlineData("delivered"), InlineData("pending"), InlineData("queued"), InlineData("unconfirmed"), InlineData("in-flight")]
     public async Task An_exact_canonical_non_refusal_receipt_preserves_the_recorded_outcome(string outcome)
     {
         using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
@@ -297,16 +301,16 @@ public partial class AgentLiteSenderTests
     }
 
     [Theory, InlineData("agent-c3", "hello"), InlineData("agent-b2", "changed")]
-    public async Task Racing_sends_of_one_request_id_to_different_targets_or_texts_make_the_lookup_fail_closed(string session, string text)
+    public async Task Racing_sends_of_one_request_id_to_different_targets_or_texts_are_refused_before_dispatch(string session, string text)
     {
         using var r = new Rig(); var calls = 0;
         var (first, sender, request) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), r.Sender(), Guid.NewGuid().ToString("D"));
         r.Link.Reply = async (_, _) => { if (++calls == 1) { await first.Task; return new LiteAck("delivered", null, request, 0); } throw new TimeoutException(); };
         var a = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
         var b = await sender.SendAsync(Caller, new LiteSendInput(Other, session, text, Request: request), default);
-        first.SetResult(); Assert.Equal((LiteKind.Delivered, LiteKind.Unconfirmed), ((await a).Kind, b.Kind));
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
-        Assert.Equal(new LiteReceiptReply("unknown", "lookup: requestReused", request), await sender.ReceiptAsync(Caller, request, default));
+        try { Assert.Equal((LiteKind.Refused, "requestReused", true, 1), (b.Kind, b.Code, b.NothingSent, calls)); Assert.Null(await sender.ReceiptAsync(Caller, request, default)); }
+        finally { first.TrySetResult(); }
+        Assert.Equal(LiteKind.Delivered, (await a).Kind);
     }
 
     [Fact]
@@ -320,5 +324,7 @@ public partial class AgentLiteSenderTests
         Assert.Null(await sender.ReceiptAsync(Caller, requests[0], default));
         Assert.NotNull(await sender.ReceiptAsync(Caller, requests[^1], default));
         Assert.NotNull(await sender.ReceiptAsync(Caller, requests[1], default));
+        var reused = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "changed", Request: requests[0]), default);
+        Assert.Equal((LiteKind.Refused, "requestReused", true), (reused.Kind, reused.Code, reused.NothingSent));
     }
 }
