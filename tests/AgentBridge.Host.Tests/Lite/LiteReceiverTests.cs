@@ -114,6 +114,24 @@ public class LiteReceiverTests
         Assert.Equal(Id("1"), ack.Request);
         Assert.Equal("hello", r.Deliver.Text);
         Assert.Contains("\"code\":null", JsonSerializer.Serialize(ack));
+        Assert.DoesNotContain("\"at\":", JsonSerializer.Serialize(ack));
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(true, LiteKind.Delivered)]
+    [InlineData(false, LiteKind.Refused)]
+    [InlineData(false, LiteKind.Pending)]
+    [InlineData(false, LiteKind.Queued)]
+    [InlineData(false, LiteKind.Unconfirmed)]
+    public async Task A_receiver_ack_for_a_delivered_request_serialises_At_and_omits_it_otherwise(bool typed, LiteKind? outcome)
+    {
+        var delivery = JsonSerializer.SerializeToElement(new { Typed = typed, Code = (string?)null, Outcome = outcome, At = Start })
+            .Deserialize<LiteDelivery>()!;
+        using var r = new Rig(delivery);
+        var json = JsonSerializer.SerializeToElement(await r.Send(r.Request()));
+        Assert.Equal(typed, json.TryGetProperty("at", out var at));
+        if (typed) { Assert.Equal(Start, at.GetDateTimeOffset()); }
     }
 
     sealed class Stopped(LiteDelivery? result) : ILiteDeliver, ILiteAttention

@@ -34,6 +34,21 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
     [Theory]
+    [InlineData(LiteKind.Delivered)]
+    [InlineData(LiteKind.Refused)]
+    [InlineData(LiteKind.Pending)]
+    [InlineData(LiteKind.Queued)]
+    [InlineData(LiteKind.Unconfirmed)]
+    public async Task Only_a_delivered_sender_outcome_carries_time_in_the_pipe_reply(LiteKind kind)
+    {
+        sender.Next = sender.Next with { Kind = kind, At = Started };
+        var reply = await Send(hello, Body);
+        var json = JsonSerializer.SerializeToElement(reply, ProtocolJson.Options);
+        Assert.Equal(kind == LiteKind.Delivered, json.TryGetProperty("at", out var at));
+        if (kind == LiteKind.Delivered) { Assert.Equal(Started, at.GetDateTimeOffset()); }
+    }
+
+    [Theory]
     [InlineData("null")]
     [InlineData("42")]
     [InlineData("\"\"")]

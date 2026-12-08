@@ -6,7 +6,11 @@ namespace AgentBridge.Host.Lite;
 public enum LiteKind { Delivered, Refused, Undeliverable, Unconfirmed, Off, Pending, Queued }
 // Code = receiver's refusal code when Refused; Attention = the receiver's lane-stopped note. NothingSent: the sending host refused
 // before anything left it, so a reply marker may be withdrawn; false (the default) means a receiver may have answered after keys were typed (#5910).
-public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, string? Attention = null) { public bool NothingSent { get; init; } }
+public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, string? Attention = null)
+{
+    public bool NothingSent { get; init; }
+    public DateTimeOffset? At { get; init; }
+}
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null); // Text max 4096 chars
 public interface ILiteMode { bool On { get; } long KillEpoch { get; } void TurnOff(string why); void RaiseEpoch(long epoch); } // wraps L1 settings; never turns itself ON from a peer
 public sealed record LitePeer(string DeviceId, byte[] SignPoint, string Name);           // SignPoint = peer's 65-byte P-256 agent signing point, pinned
@@ -14,6 +18,7 @@ public interface ILitePeers { bool TryFind(string deviceId, out LitePeer peer); 
 public sealed record LiteDelivery(bool Typed, string? Code)
 {
     public LiteKind? Outcome { get; init; }
+    public DateTimeOffset? At { get; init; }
 }
 internal interface ILiteReplayQuery
 {

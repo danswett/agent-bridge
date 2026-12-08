@@ -118,7 +118,7 @@ public sealed class AgentLiteSender(
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             return (ack.Status switch
             {
-                "delivered" => Out(LiteKind.Delivered, null),
+                "delivered" => Out(LiteKind.Delivered, null) with { At = ack.At?.ToUniversalTime() },
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),

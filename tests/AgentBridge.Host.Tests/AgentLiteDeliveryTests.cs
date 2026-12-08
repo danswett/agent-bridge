@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
@@ -1304,6 +1305,26 @@ public sealed class AgentLiteDeliveryTests
         public IEnumerable<DeliveryJournalRecord> Records => Disk.Select(bytes =>
             System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!);
         public void Dispose() => Journal.Dispose();
+    }
+
+    [Fact]
+    public async Task A_delivered_replay_carries_the_journals_delivery_time()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
+        f.Clock.Advance(TimeSpan.FromSeconds(7));
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        var at = r.Journal.Terminal(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.At;
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        var replay = await ((ILiteReplayQuery)r.Deliver).QueryAsync(Envelope("hi"), "hi", default);
+        Assert.Equal(LiteKind.Delivered, replay.Outcome);
+        Assert.Equal(at, JsonSerializer.SerializeToElement(replay, ProtocolJson.Options).GetProperty("at").GetDateTimeOffset());
+        using var recovered = new LaneRig(f, r.Records);
+        var afterRestart = await recovered.Send();
+        Assert.Equal(LiteKind.Delivered, afterRestart.Outcome);
+        Assert.Equal(at, JsonSerializer.SerializeToElement(afterRestart, ProtocolJson.Options).GetProperty("at").GetDateTimeOffset());
+        Assert.Single(f.Typed);
     }
 
     static string[] ComposerOf(int width, int height) => [.. Enumerable.Repeat("", height - 4), "\u257B" + new string('\u2584', width - 1), "\u2503",
