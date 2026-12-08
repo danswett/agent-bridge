@@ -421,7 +421,8 @@ public sealed partial class FleetListTests : IDisposable
         var machine = Assert.Single(reply.GetProperty("machines").EnumerateArray());
         Assert.True(machine.TryGetProperty("complete", out var value), "fleet.list machines must report complete");
         Assert.Equal(complete, value.GetBoolean());
-        Assert.Equal(["complete", "machine", "state"], machine.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(["appUpdate", "complete", "machine", "state"], machine.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal("unknown", machine.GetProperty("appUpdate").GetProperty("state").GetString());
     }
 
     [Theory]
@@ -561,7 +562,8 @@ public sealed partial class FleetListTests : IDisposable
         {
             var machine = machines[id];
             Assert.Equal("offline", machine.GetProperty("state").GetString());
-            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "state"], machine.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+            Assert.Equal(["appUpdate", "complete", "lastSeen", "machine", "machineName", "state"], machine.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+            Assert.Equal("unknown", machine.GetProperty("appUpdate").GetProperty("state").GetString());
             Assert.False(machine.TryGetProperty("node", out _));
         }
         Assert.Equal(Started.AddMinutes(-1), machines["expired"].GetProperty("lastSeen").GetDateTimeOffset());

@@ -153,13 +153,14 @@ public sealed class RosterAppUpdateTests
     }
 
     [Fact]
-    public void Unknown_version_is_not_invented_and_old_failure_codes_are_explicitly_unknown()
+    public void Unknown_version_and_failure_codes_stay_unknown_and_future_observations_are_rejected()
     {
         updates.Report(app, new UpdateReport(new UpdateState { Last = new() { Outcome = UpdateOutcome.Failed, At = Start, Code = "private path" } }));
         var facts = updates.RosterHealth(Start).AppUpdate!;
         Assert.Null(facts.Version);
         Assert.Equal("unknown", facts.Code);
         Assert.Equal("unknown", facts.Step);
+        Assert.NotNull(facts.Known(Start.AddDays(1)));
         Assert.Null(facts.Known(Start.AddMinutes(-2)));
     }
 
@@ -209,6 +210,32 @@ public sealed class RosterAppUpdateTests
         time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1));
         var snapshot = await reader.ReadScopedAsync(default);
         Assert.Equal("unknown", FleetList.Pack("expired", snapshot.Machines, false, time.GetUtcNow())[0].Machines[0].AppUpdate.State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Uncached_local_views_drop_app_facts_on_stale_admission_and_refresh_after_expiry(bool staleAtAdmission)
+    {
+        Report(downloaded: true);
+        await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true);
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
+            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
+        };
+        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
+        if (staleAtAdmission) { time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1)); }
+        reader.AttachRegistry(connection);
+        if (!staleAtAdmission)
+        {
+            Assert.Equal("staged", Assert.Single(await reader.ReadAsync(default)).Health?.AppUpdate?.State);
+            time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1));
+            connection.Registry();
+        }
+        var snapshot = await reader.ReadScopedAsync(default);
+        Assert.Null(Assert.Single(snapshot.Machines).Health);
+        Assert.Equal("unknown", FleetList.Pack("uncached", snapshot.Machines, false, time.GetUtcNow())[0].Machines[0].AppUpdate.State);
     }
 
     sealed class Chan : IProtocolChannel
