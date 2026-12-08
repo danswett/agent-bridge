@@ -114,6 +114,44 @@ test('canonical signing bytes match the existing C1 shared oracle', () => {
   }
 });
 
+test('model and context share native signing bytes and retain signed session rows', async (t) => {
+  for (const vector of oracle.modelContext) {
+    await t.test(vector.json, async () => {
+      const node = parseStrict(utf8(vector.json), 'record');
+      assert.deepEqual(registrySignedBytes(node), frame(utf8(oracle.context), utf8(vector.canonical)));
+      const s = await setup();
+      const row = { ...oracle.record.sessions[0], ...JSON.parse(vector.json).sessions[0] };
+      let text = canonical(s.make({ sessions: [row] }).record);
+      // Retain the oracle's numeric tokens rather than JSON.stringify's rounded values.
+      for (const [, name, raw] of vector.canonical.matchAll(/"(percent|windowTokens|usedTokens)":([^,}]+)/g)) {
+        text = text.replace(new RegExp(`"${name}":[^,}]+`), `"${name}":${raw}`);
+      }
+      const sig = base64Url(fromRaw(sign('sha256', frame(utf8(oracle.context), utf8(text)), { key: s.key, dsaEncoding: 'ieee-p1363' })));
+      const bytes = utf8(`{"machine":"${scenario.devices.H}","record":${text.slice(0, -1)},"sig":"${sig}"}}`);
+      assert.deepEqual(await s.reader.read([utf8(new TextDecoder().decode(bytes).replace('"working"', '"idle"'))]), []);
+      assert.deepEqual((await s.reader.read([bytes]))[0]?.sessions, [row]);
+    });
+  }
+});
+
+test('model and context fields remain bounded closed metadata', async () => {
+  const s = await setup();
+  const usage = { windowTokens: 200000, usedTokens: 50000, percent: 25.5, coverage: 'partial' };
+  for (const fields of [{ model: '' }, { model: 'x'.repeat(65) }, { model: 'bad model' }, { model: 'x\n' }, { model: 1 },
+    { contextUse: null }, { contextUse: { ...usage, extra: 1 } }, { contextUse: { ...usage, coverage: 'future' } },
+    ...['windowTokens', 'usedTokens', 'percent'].flatMap((key) => [{ contextUse: { ...usage, [key]: -1 } },
+      { contextUse: Object.fromEntries(Object.entries(usage).filter(([k]) => k !== key)) }]),
+    { contextUse: { ...usage, windowTokens: 1.5 } }, { contextUse: { ...usage, percent: 100.5 } }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...oracle.record.sessions[0], ...fields }] })), []);
+  }
+  for (const json of ['{"seq":25.5}', '{"sessions[].contextUse.percent":25.5}',
+    '{"sessions":{"[]":{"contextUse":{"percent":25.5}}}}',
+    '{"sessions":[{"contextUse":{"windowTokens":9223372036854775808}}]}',
+    ...['-0.5', '100.5', '1e400'].map((percent) => `{"sessions":[{"contextUse":{"percent":${percent}}}]}`)]) {
+    assert.throws(() => registrySignedBytes(parseStrict(utf8(json), 'record')), RangeError);
+  }
+});
+
 test('shared registry fields agree on optional process starts and count-relative totals', async () => {
   for (const vector of fields.validation) {
     const s = await setup();

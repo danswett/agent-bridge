@@ -342,7 +342,7 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   one heading, so a session sees one combined block per sender per read. Every message keeps its
   own UUID, frame and outcome. Nothing is rewritten, summarised or superseded.
 - **TTL** (#3574 backlog rule 1, **Q3**). An unread `agent` or `system` message older than
-  60 minutes (a host setting) since host acceptance expires, `urgent` included. Expiry is checked
+  60 minutes (host setting `messageDelivery.ttlMinutes`, 1 to 10080) since host acceptance expires, `urgent` included. Expiry is checked
   at ring, at read, and by a once-a-minute sweep, each as a committed batch. An expired message is
   never shown as live and is journaled `dropped reason=ttl`. A message already read never expires.
 - **Owner messages do not expire (owner ruling Dec 5, 20:04 PT).** A person's words wait
@@ -376,11 +376,16 @@ leaf qualifies Claude's reader and adds it.
 
 **Proven reader.** A session is mailbox-capable only with evidence from the actual reader in that
 session's incarnation: either a live attributed bridge MCP server that registered itself as a
-versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`), or a
+versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`; the
+[`inbox.register`](../protocol/local-pipe.md#inboxregister-6156) pipe op, #6156), or a
 successful `inbox read` from that incarnation (a read with nothing unread also counts). Host
 capability advertisement and launch configuration alone never qualify. In `fleet` mode the launch
 prompt gives the agent its session id, asks it to run `inbox read --session-id <id>` once at
-start, and says the `owner` section carries its user's own words. Evidence ends with the
+start, and says the `owner` section carries its user's own words. (Built, #5942: `FleetInboxPrompt`
+opens a new fleet Copilot launch's non-empty prompt under `fleet` or `all`, adding `--profile <name>` on a host
+serving a named profile; a restore types nothing,
+so a restored incarnation proves its reader only through MCP or an `inbox read` it runs itself.)
+Evidence ends with the
 incarnation or when the registered MCP connection closes; already-mailboxed messages stay. No
 evidence: typed route.
 
