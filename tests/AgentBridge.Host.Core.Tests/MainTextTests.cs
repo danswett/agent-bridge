@@ -48,6 +48,21 @@ public class MainTextTests
         public MainTextReadEntry Entry => Assert.IsType<MainTextReadEntry>(Issuer.Committed(Discovered.Id));
     }
 
+    // Another file for the session, or a row too long to read, may hold a prompt never matched.
+    [Theory]
+    [InlineData("file")]
+    [InlineData("drop")]
+    public void Tracker_discards_prompt_evidence_for_another_file_or_an_overlong_row(string loss)
+    {
+        using var f = new Fixture();
+        var p = new Tracked(f, options: new SessionSourceOptions { CopilotHome = f.CopilotHome, ClaudeHome = f.ClaudeHome, CodexHome = f.CodexHome, MaxLineBytes = 1000 });
+        p.Update(Copilot.User("go", 2));
+        Assert.False(p.Tracker.PromptsDiscarded);
+        if (loss == "drop") { p.Update(Copilot.Assistant(new string('x', 2000), 3)); }
+        else { var other = p.Discovered with { TranscriptPath = p.Path + ".copy" }; p.Tracker.Update(other); File.Copy(p.Path, other.TranscriptPath!); p.Tracker.Update(other); }
+        Assert.True(p.Tracker.PromptsDiscarded);
+    }
+
     [Theory]
     [InlineData("Copilot")]
     [InlineData("Claude")]

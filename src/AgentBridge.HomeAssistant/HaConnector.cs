@@ -252,7 +252,7 @@ public sealed partial class HaConnector : IAsyncDisposable
             set => Drive.PendingAt = value;
         }
 
-        public void ArmDriver(string driver, DateTimeOffset now, string? principal = null, string? words = null, bool wordsToCome = false) =>
+        public long ArmDriver(string driver, DateTimeOffset now, string? principal = null, string? words = null, bool wordsToCome = false) =>
             Drive.ArmDriver(driver, now, principal, words, wordsToCome);
 
         public void Answered(string driver, string? principal) => Drive.Answered(driver, principal);

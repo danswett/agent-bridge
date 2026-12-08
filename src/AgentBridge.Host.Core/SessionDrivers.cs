@@ -140,7 +140,14 @@ public sealed partial class SessionDriver
     public DateTimeOffset? PendingAt
     {
         get { lock (gate) { return pendingAt; } }
-        set { lock (gate) { pendingAt = value; } }
+        set
+        {
+            lock (gate)
+            {
+                pendingAt = value;
+                if (value is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
+            }
+        }
     }
 
     public (DriverKind? Kind, string? Principal) Shown
@@ -169,8 +176,8 @@ public sealed partial class SessionDriver
     // nothing to compare against. wordsToCome: they will be known later (Expect).
     // label: what the host's delivery knows of the sender from the verified envelope, shown as the
     // prompt's sender; without one it is the principal, as for the Home Assistant connector.
-    public void ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
-        Apply(by, now, agentPrincipal, null, false, words, wordsToCome, null, label);
+    public long ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
+        Swap(by, now, agentPrincipal, null, false, words, wordsToCome, null, label).Generation;
 
     // The whole launch, opening turn included, before anyone hears of it: a source told first
     // would observe an opening turn already here without spending the arm on it. Its words are
@@ -186,12 +193,25 @@ public sealed partial class SessionDriver
     internal void ApplyIf(string by, DateTimeOffset? pending, long generation) => Apply(by, pending, null, null, false, null, false, generation);
 
     // The words the reply armed for is being sent with, once they are known (a press of Send arms
-    // before the box is read). For the arm pending now; a later arm forgets them.
-    public void Expect(string text)
+    // before the box is read). Bind delayed words to their captured generation, not a newer arm.
+    public void Expect(string text, long? forGeneration = null)
     {
         lock (gate)
         {
-            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said) { (expected, wordsToCome) = (said, false); }
+            var target = forGeneration ?? generation;
+            if ((target != generation || pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
+            {
+                var index = expectedPrompts.FindIndex(p => p.Generation == target);
+                if (index >= 0)
+                {
+                    // A delayed box read must not rewrite a newer send's known words.
+                    if (expectedPrompts[index].Words is not null) { return; }
+                    expectedPrompts[index] = expectedPrompts[index] with { Words = said };
+                }
+                else if (target == generation && pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
+                { ExpectPrompt(generation, at, said, armedLabel); }
+                if (target == generation) { (expected, wordsToCome) = (said, false); }
+            }
         }
     }
 
@@ -213,11 +233,15 @@ public sealed partial class SessionDriver
             if (onlyAt is { } g && generation != g) { return default; }
             was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel);
             var before = ShownLocked();
-            expected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextExpected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            if (by == SessionDrivers.Agent && pending is { } at && opening is null && (nextExpected is not null || toCome))
+            { ExpectPrompt(generation + 1, at, nextExpected, nextLabel); }
+            expected = nextExpected;
             wordsToCome = toCome && expected is null;
             driver = by;
             principal = by == SessionDrivers.Agent ? agentPrincipal : null;
-            armedLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            armedLabel = nextLabel;
             pendingAt = pending;
             openingPrompt = opening;
             openingResumed = resumed;
@@ -254,6 +278,7 @@ public sealed partial class SessionDriver
         bool changed;
         lock (gate)
         {
+            expectedPrompts.RemoveAll(p => p.Generation == (onlyAt ?? generation));
             if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
             (awaitingAgentPrompt, awaitingLabel) = (false, null);
@@ -282,6 +307,7 @@ public sealed partial class SessionDriver
             : "\n" + full.Activity.UserMessage;
         lock (gate)
         {
+            if (!owner.SourceObserves) { expectedPrompts.Clear(); }
             var before = ShownLocked();
             var added = prompts is { } count && lastPrompts is { } was ? count - was : 0;
             var waited = awaitingAgentPrompt;
@@ -369,7 +395,7 @@ public sealed partial class SessionDriver
     // Whether a prompt shown is these words: exactly, or after the attachments delivery puts before
     // them ("@<path>" mentions, Codex's "[Image #n]" placeholders, which it runs together). Or,
     // where the shown prompt was cut to its limit, their start.
-    static bool Matches(string words, string? shown)
+    static bool Matches(string words, string? shown, bool truncated = true)
     {
         if (shown is null) { return false; }
         // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
@@ -378,7 +404,7 @@ public sealed partial class SessionDriver
         // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
         if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }
         // Cut to its limit, the shown prompt is the start of what was sent.
-        return System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
+        return truncated && System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
     }

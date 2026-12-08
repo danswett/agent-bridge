@@ -15,6 +15,9 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     string? _mainText;
     bool _completePrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
+    internal event Action<DriverPrompt>? PromptRead;
+    // A prompt may be in bytes that were never read or could not be parsed.
+    internal event Action? PromptsLost;
 
     public virtual void Reset()
     {
@@ -65,7 +68,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     // The id of the turn the record being read starts, for activity.turn.
     protected string? RecordId => _line.IsEmpty ? null : Conversation.TurnIds.Of(_line.Span);
-    protected void TurnStarts() => S.TurnId = RecordId;
+    protected void TurnStarts(UserMessageFrom? from = null)
+    {
+        S.TurnId = RecordId;
+        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from)); }
+    }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
     // without history.
@@ -77,18 +84,19 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // establishes it. History gives an unreadable prompt its own id, never the last prompt's.
     protected virtual void Unreadable(ReadOnlySpan<byte> line)
     {
-        if (MayStartTurn(line)) { UnreadableTurn(); }
+        if (MayStartTurn(line)) { PromptsLost?.Invoke(); UnreadableTurn(); }
     }
 
     protected virtual void UnreadableTurn() => S.TurnId = null;
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
-    // (HistoryReader.Examine), by that start alone.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
+    // (HistoryReader.Examine), by that start alone. Its start cannot rule out a prompt.
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); PromptsLost?.Invoke(); Unreadable(head); }
 
     void ILineSink.Skipped()
     {
         LoseProvenance();
+        PromptsLost?.Invoke();
         // The latest turn may have begun in the bytes never read: its id is not known, and the
         // last one the skim saw is not it.
         S.TurnId = null;
@@ -175,7 +183,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         S.UserMessageFrom = from;
         S.UserMessageLabel = label;
         S.UserMessageKey = key;
-        TurnStarts();
+        TurnStarts(from);
     }
 
     // from and label: who wrote it, when not the person (#489). injected: context the agent was
