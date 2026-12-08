@@ -342,7 +342,7 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
   one heading, so a session sees one combined block per sender per read. Every message keeps its
   own UUID, frame and outcome. Nothing is rewritten, summarised or superseded.
 - **TTL** (#3574 backlog rule 1, **Q3**). An unread `agent` or `system` message older than
-  60 minutes (a host setting) since host acceptance expires, `urgent` included. Expiry is checked
+  60 minutes (host setting `messageDelivery.ttlMinutes`, 1 to 10080) since host acceptance expires, `urgent` included. Expiry is checked
   at ring, at read, and by a once-a-minute sweep, each as a committed batch. An expired message is
   never shown as live and is journaled `dropped reason=ttl`. A message already read never expires.
 - **Owner messages do not expire (owner ruling Dec 5, 20:04 PT).** A person's words wait
