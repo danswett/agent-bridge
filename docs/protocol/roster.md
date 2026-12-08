@@ -298,6 +298,12 @@ the added field. No rollout or new action authority is claimed.
   resumes. The host sends it only when `ready` also advertises `rosterLaneDeliveryV1`, because older relays refuse an
   unknown health member; extra members or other values reject the record. `fleet.list` shows it as the machine's
   `attention`, `lane delivery stopped: <value> since <UTC time>`, under the same 60-second freshness rule.
+  Optional `devBoxKeepAwake` is `{value: "may-hibernate", observedAt}` after a failed/blocked
+  keep-awake pass or an uncertain stand-back, while keep-awake is enabled. It requires
+  `rosterDevBoxKeepAwakeV1` in `ready`; other values or extra fields reject the record.
+  It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
+  appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
+  Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
   With the additional `rosterAppUpdateV1` capability, signed health may contain `appUpdate`:
   `{version?, stagedVersion?, state, at, code?, step?}`. Versions use the bounded release syntax above;
   `version` is the app's reported running version, never inferred from `hostVersion`, and

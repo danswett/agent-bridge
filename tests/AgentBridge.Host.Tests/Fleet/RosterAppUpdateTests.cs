@@ -114,6 +114,24 @@ public sealed class RosterAppUpdateTests
         Assert.Empty(error.ToString());
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task App_update_and_keep_awake_negotiate_independently(bool appUpdate, bool keepAwake)
+    {
+        Report(downloaded: true);
+        var publication = new FleetPublication(new FleetPublisherTests.Source(), world.Id("H"), true, time: time,
+            health: now => updates.RosterHealth(now) with { DevBoxKeepAwake = new("may-hibernate", now) });
+        await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: appUpdate, relaySupportsDevBoxKeepAwake: keepAwake);
+        var health = sent.GetProperty("health");
+        Assert.Equal(appUpdate, health.TryGetProperty("appUpdate", out _));
+        Assert.Equal(keepAwake, health.TryGetProperty("devBoxKeepAwake", out _));
+        var read = Assert.IsType<MachineHealth>(MachineHealth.Read(health));
+        Assert.Equal(appUpdate, read.AppUpdate is not null);
+        Assert.Equal(keepAwake, read.DevBoxKeepAwake is not null);
+    }
+
     [Fact]
     public async Task Old_hosts_and_unverified_facts_are_unknown_without_breaking_the_list()
     {

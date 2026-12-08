@@ -880,6 +880,7 @@ async Task<int> ServeAsync(HostHandover handover)
         health: now => updates.RosterHealth(now) with
         {
             LaneDelivery = laneComposition?.DeliveryStopped is { } stop ? new(stop.Reason, stop.Since, now) : null,
+            DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
         });
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     updates.RosterChanged += fleetPublication.MetadataCommitted;
@@ -1303,6 +1304,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsLaneDelivery: relay.Capabilities.Contains(MachineHealth.LaneDeliveryCapability),
                 relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability),
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
+                relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsAppUpdate: relay.Capabilities.Contains(RosterAppUpdate.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));

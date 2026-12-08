@@ -200,7 +200,7 @@ public static partial class CopilotInputBoxReader
         return columns <= 0 || lines <= 0 ? null : text => text.Split('\n').Sum(line => Wrapped(line + " ", columns)) <= lines;
     }
 
-    static int Wrapped(string line, int columns)
+    internal static int Wrapped(string line, int columns)
     {
         int rows = 1, used = 0, word = 0;
         foreach (var c in line)
