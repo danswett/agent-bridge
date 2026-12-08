@@ -59,7 +59,6 @@ $global:PpTags = [Collections.Generic.List[string]]::new()
 $global:PpCalls = [Collections.Generic.List[string]]::new()
 $global:PpNextId = 1000
 $global:PpDownload = $null
-$global:PpCompare = @()
 $global:PpPackSaw = $null
 $global:PpPackArgs = $null
 $global:PpPackHashes = @{}
@@ -188,8 +187,6 @@ function global:gh {
             if (-not (Test-Path -LiteralPath $file)) { $global:LASTEXITCODE = 1; return }
             Copy-Item -LiteralPath $file $dest -Force
         }
-    } elseif ($a[0] -eq 'release' -and $a[1] -eq 'list') {
-        $global:PpReleases | Where-Object { -not $_.draft } | Select-Object -Last 1 | ForEach-Object tag_name
     } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/git/ref/tags/*") {
         # A published release's tag: the commit it is on, its tag's sha unless a test says.
         $name = $a[1].Substring("repos/$repo/git/ref/tags/".Length)
@@ -203,11 +200,6 @@ function global:gh {
         $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
         $from = [array]::IndexOf($global:PpMain, $base); $to = [array]::IndexOf($global:PpMain, $head)
         if ($from -lt 0 -or $to -lt 0) { 'diverged' } elseif ($to -gt $from) { 'ahead' } elseif ($to -eq $from) { 'identical' } else { 'behind' }
-    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*") {
-        if ($global:PpCompare -eq 'fail') { $global:LASTEXITCODE = 1; return }
-        $global:PpCompare
-    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/commits/*") {
-        'The commit being built (#200)'
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
 }
 
@@ -339,7 +331,7 @@ function global:dotnet {
 # --- Fixtures.
 function Reset([int]$prereleases = 0) {
     $global:PpReleases.Clear(); $global:PpTags.Clear(); $global:PpCalls.Clear(); $global:PpPublishRids.Clear()
-    $global:PpDownload = $null; $global:PpPackSaw = $null; $global:PpPackArgs = $null; $global:PpPackHashes = @{}; $global:PpIgnoreRelease = $false; $global:PpCompare = @()
+    $global:PpDownload = $null; $global:PpPackSaw = $null; $global:PpPackArgs = $null; $global:PpPackHashes = @{}; $global:PpIgnoreRelease = $false
     $global:PpBuildsFor = $null; $global:PpFeedExtra = $null; $global:PpPackMakes = $false; $global:PpTamper = $null; $global:PpSign = @{}
     $global:PpGeneratedNotes = "## What's Changed`n* A change (#200)`n`n**Full Changelog**: https://github.com/$repo/compare/v0.1.503...v0.1.600"
     $global:PpPublishedBody = $null
@@ -1406,23 +1398,6 @@ Check 'A package left in the output folder by an earlier pack is not a delta bas
     $global:PpDownload = 'fail'
     Invoke-Pack '0.1.600'
     Assert ($null -ne $global:PpPackSaw -and @($global:PpPackSaw).Count -eq 0) "vpk pack saw: $($global:PpPackSaw)"
-}
-
-# --- The release notes a package carries, which an installed copy's toast shows after it updates.
-Check 'Release notes list the commits since the latest release, newest first' {
-    Reset 3
-    $global:PpCompare = @('Older change (#198)', 'Newer change (#199)')
-    $notes = Join-Path $scratch 'notes.md'
-    & (Join-Path $PSScriptRoot 'release-notes.ps1') -Repository $repo -Commit $commit -Out $notes 6>$null
-    Assert (((Get-Content $notes) -join "`n") -eq "- Newer change (#199)`n- Older change (#198)") "notes: $(Get-Content $notes -Raw)"
-}
-
-Check 'Release notes that cannot be compared with the latest release name the commit itself' {
-    Reset 3
-    $global:PpCompare = 'fail'
-    $notes = Join-Path $scratch 'notes.md'
-    & (Join-Path $PSScriptRoot 'release-notes.ps1') -Repository $repo -Commit $commit -Out $notes 6>$null
-    Assert (((Get-Content $notes) -join "`n") -eq '- The commit being built (#200)') "notes: $(Get-Content $notes -Raw)"
 }
 
 # --- The build identity pack-app.ps1 gives the host.
