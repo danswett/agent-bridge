@@ -211,7 +211,7 @@ public sealed partial class SessionCardViewModel : Observable
     public bool Attributed => Voice.Attributed;
     public string Speaker => Attributed ? "Main agent" : AgentName;
     HistoryPart? HeldReply => stored?.ReplyFor(session.Activity.ResponseTurn ?? session.Activity.Turn);
-    public string Response => !string.IsNullOrEmpty(session.Activity.ResponseId) && stored is not null
+    public string Response => (!string.IsNullOrEmpty(session.Activity.ResponseId) || !string.IsNullOrEmpty(session.Activity.ResponseRef)) && stored is not null
         ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
         : Voice.Response ?? HeldReply?.Text ?? "";
     public bool HasResponse => Response.Length > 0;
