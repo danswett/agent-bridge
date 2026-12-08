@@ -46,6 +46,7 @@ public sealed class ApproveViewModel : Observable
 
     public ApproveViewModel(EnrollmentApprover approver, PendingDevice pending, IPresenceProof proof, Func<ApprovalRequest, bool> sign, TimeProvider? time = null)
     {
+        if (!Codec.IsId(pending.Id)) { throw new ArgumentException("The pending device id must be 32 lowercase hex characters.", nameof(pending)); }
         this.approver = approver;
         Pending = pending;
         this.proof = proof;
@@ -59,7 +60,7 @@ public sealed class ApproveViewModel : Observable
     public string StatusText { get => statusText; private set => Set(ref statusText, value); }
     public string Name { get => name; private set => Set(ref name, value); }
     public bool CanApprove => proof.Kind is Presence.Key or Presence.WebAuthn;
-    public string IdShown => EnrollmentTexts.Groups(Pending.Id[..Math.Min(16, Pending.Id.Length)]);
+    public string IdShown => EnrollmentTexts.Groups(Pending.Id[..16]);
 
     public string Banner => $"A new device wants to join: {HiddenText.Reveal(Pending.Name, rightToLeft: true).Replace("\n", "\\u000A").Replace("\t", "\\u0009")}, says it is {ApproveTexts.KindText(Pending.Kind, Pending.Platform)}, id {IdShown}, "
         + $"signed in {ApproveTexts.Ago(time.GetUtcNow() - Pending.SignedInAt)}";

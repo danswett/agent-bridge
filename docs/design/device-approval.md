@@ -1046,7 +1046,9 @@ The other direction exists for a phone. The desktop app shows **"Add a phone"** 
 the phone scans it (§4.3), and the person confirms on both.
 
 The source-only Windows approver view model escapes hidden characters, line breaks and tabs
-in the claimed name. It validates initial and edited names alike: an invalid Unicode,
+in the claimed name. It rejects a pending id unless it is 32 lowercase hex characters, so
+only a canonical 16-character prefix reaches the banner.
+It validates initial and edited names alike: an invalid Unicode,
 hidden/control-containing, empty or overlong name is not signed. Rather than silently
 renaming the device, it requires the person to supply a valid name. Only ordinary spaces
 are trimmed at either end; boundary controls and hidden whitespace are rejected.

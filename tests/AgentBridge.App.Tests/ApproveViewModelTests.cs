@@ -95,6 +95,21 @@ public sealed class ApproveViewModelTests
     }
 
     [Fact]
+    public void The_banner_rejects_malformed_device_ids_instead_of_showing_untrusted_or_truncated_text()
+    {
+        foreach (var id in new[]
+        {
+            "", "123", new string('a', 31), new string('a', 33), new string('A', 32),
+            new string('a', 15) + "\u202E" + new string('b', 16),
+            new string('a', 15) + "\uD800" + new string('b', 16),
+        })
+        {
+            var error = Assert.Throws<ArgumentException>(() => new Setup(id: id));
+            Assert.Equal("pending", error.ParamName);
+        }
+    }
+
+    [Fact]
     public void With_no_presence_proof_approving_ends_in_CannotApprove_and_never_signs_or_asks_the_proof()
     {
         var s = new Setup(Presence.None);
