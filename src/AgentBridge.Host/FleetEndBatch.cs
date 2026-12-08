@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
-internal sealed record FleetEndBatchResult(string Session, string Outcome, string? Reason);
+internal sealed record FleetEndBatchResult(string Session, string Outcome, string? Reason = null);
 internal sealed record FleetEndBatchReceipt(Guid Request, IReadOnlyList<FleetEndBatchResult> Results, string? Reason = null);
 
 internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
