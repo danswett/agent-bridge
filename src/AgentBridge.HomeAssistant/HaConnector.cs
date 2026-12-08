@@ -89,6 +89,8 @@ public sealed record HaConnectorOptions
     // How often the launch card's choices are asked of the host's launcher again, and its
     // selectors kept on a usable default (the daemon's reconcile).
     public TimeSpan LaunchRefresh { get; init; } = TimeSpan.FromSeconds(30);
+    // Bounds the connector's busy turn, including a stalled launch or outcome publication.
+    public TimeSpan LaunchHolderTimeout { get; init; } = TimeSpan.FromMinutes(10);
     // Phone notifications through Home Assistant (homeAssistant.notifications and answerButtons).
     public HaNotifySettings Notify { get; init; } = HaNotifySettings.Default;
     // How long after an answer-button notification reached no phone it is tried again (the daemon
@@ -296,6 +298,7 @@ public sealed partial class HaConnector : IAsyncDisposable
         HaLauncher? launch = null, IHostUpdates? updates = null,
         Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.LaunchHolderTimeout, TimeSpan.Zero);
         this.load = load;
         this.options = options;
         drivers = options.Drivers ?? new SessionDrivers { Arm = options.DriverArm };
