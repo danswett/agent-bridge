@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -1151,6 +1152,99 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    [Fact]
+    public async Task Unconfirmed_launch_logs_exact_counters()
+    {
+        screens.Unreadable = _ => screens.Reads == 4;
+        var line = await UnconfirmedLogAsync([["working"], ["working"], ["working"], null, null]);
+
+        Assert.Equal("launch unconfirmed: reads=5 unreadable=2 lastReadAgeMs=15000 everReady=False footer=False inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task Unconfirmed_launch_without_a_readable_screen_logs_an_invariant_age()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        var culture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        culture.NumberFormat.NegativeSign = "\u2212";
+        try
+        {
+            CultureInfo.CurrentCulture = culture;
+            var line = await UnconfirmedLogAsync([null, null, null, null]);
+
+            Assert.Equal("launch unconfirmed: reads=4 unreadable=4 lastReadAgeMs=-1 everReady=False footer=False inputBox=False", line);
+        }
+        finally { CultureInfo.CurrentCulture = previous; }
+    }
+
+    [Fact]
+    public async Task The_log_distinguishes_a_footer_seen_on_a_later_row()
+    {
+        var line = await UnconfirmedLogAsync([["", "", "", "", "", "", "", "  footer / commands "], null, null, null, null]);
+
+        Assert.Equal("launch unconfirmed: reads=5 unreadable=4 lastReadAgeMs=20000 everReady=True footer=True inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task The_log_distinguishes_an_input_box_seen_on_later_adjacent_rows()
+    {
+        var line = await UnconfirmedLogAsync([["", "", "", "", "", "", "", "  \u257B", "  \u2503"], null, null, null, null]);
+
+        Assert.EndsWith("everReady=True footer=False inputBox=True", line);
+    }
+
+    [Fact]
+    public async Task Ready_seen_then_lost_logs_everReady_true()
+    {
+        var line = await UnconfirmedLogAsync([CopilotReady, ["\u257B", "not adjacent", "\u2503"], null, null, null]);
+
+        Assert.EndsWith("everReady=True footer=False inputBox=False", line);
+    }
+
+    [Fact]
+    public async Task The_log_line_contains_no_screen_text()
+    {
+        const string sentinel = "private-screen-sentinel-6239";
+        await UnconfirmedLogAsync([[sentinel], [sentinel], [sentinel], null, null]);
+
+        Assert.DoesNotContain(logged, line => line.Contains(sentinel, StringComparison.Ordinal));
+    }
+
+    async Task<string> UnconfirmedLogAsync(IReadOnlyList<string>?[] frames)
+    {
+        var time = new LaunchLogClock();
+        screens.Screen = () => new ConsoleScreen(frames.ElementAtOrDefault(screens.Reads - 1), null);
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMinutes(1), readyWait: TimeSpan.FromSeconds(20),
+            follow: TimeSpan.FromSeconds(20), time: time);
+        var launch = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" }, "phone");
+
+        for (var i = 0; i < 4; i++) { await time.TickAsync(); }
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launch.WaitAsync(Patience)).Outcome);
+        await WaitForLogAsync("stopped watching");
+        Assert.Empty(screens.Typed);
+        return Assert.Single(logged, line => line.StartsWith("launch unconfirmed:", StringComparison.Ordinal));
+    }
+
+    sealed class LaunchLogClock : TimeProvider
+    {
+        readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider time = new(DateTimeOffset.UtcNow);
+        readonly SemaphoreSlim polls = new(0);
+
+        public override DateTimeOffset GetUtcNow() => time.GetUtcNow();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = time.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromMilliseconds(25)) { polls.Release(); }
+            return timer;
+        }
+
+        public async Task TickAsync()
+        {
+            Assert.True(await polls.WaitAsync(Patience), "the launch never armed its next poll");
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
+    }
+
     // #780: registered is started, as far as the restore record goes, whether or not its window is
     // ever seen ready: what it was launched with is kept for it.
     [Fact]
@@ -1776,11 +1870,13 @@ public abstract partial class LaunchFlowFixture
 
         // A window that cannot be read: one whose process has gone.
         public Func<int, bool>? Unreadable;
+        public Func<ConsoleScreen>? Screen;
 
         public async Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref Reads);
             if (Unreadable?.Invoke(processId) == true) { throw new IOException($"no console for pid {processId}"); }
+            if (Screen is { } screen) { return screen(); }
             // The window as it is when the read begins, returned once the read is done.
             var rows = Rows ?? [];
             if (Reading is { } reading) { await reading(); }

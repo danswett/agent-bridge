@@ -97,7 +97,7 @@ public static partial class LiteAgentSend
             }
         }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");

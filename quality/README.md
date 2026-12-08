@@ -27,6 +27,22 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### PowerShell retirement ratchet
+
+`agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
+`.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
+`quality/powershell-ceiling.txt` is one integer line, currently 85 at integrated main
+`61662db92466d3e5f8187d5d161c31c84963b7cb`. Stage script deletions and the lowered
+ceiling together: both the script count and ceiling come from the Git index, so
+unstaged ceiling edits or deletion do not affect the result. Counts above or below
+the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
+(default `origin/main`). A base without a ceiling uses its actual tracked count.
+Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
+failure, and 2 is invalid arguments. The command only reads local git and files:
+no fetch, script execution, workflow wiring or required-check change.
+Each Git child enforces `GIT_NO_LAZY_FETCH=1`, so missing objects in partial/blobless
+clones fail instead of being fetched implicitly, regardless of the caller's setting.
+
 ### Offline complete product-shard evidence
 
 `agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
@@ -1351,18 +1367,17 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
-  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
-  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
-  required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
+  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by native `ProductOsPin`.
+  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses its Roslyn dependency:
+  it parses, never executes, the target; missing/unreadable source or unsupported syntax fails
   closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
   append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
   helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
   outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
-  The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
-  native byte-oracle tests still need `plan.ps1`. CI's four planner callers are native;
-  script retirement remains deferred.
-  Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
+  The PowerShell parser and its process adapter are retired. `CiRunnerResolutionTests`' legacy-map check and
+  native byte-oracle tests still need `plan.ps1`; that script's retirement remains deferred. CI's four planner callers are native.
+  The source lint catches accidents and plain-text edits, not deliberately obfuscated code by an author who can also
   edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
 

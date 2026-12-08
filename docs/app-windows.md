@@ -117,14 +117,19 @@ The ping reads it on the UI thread, the only one that may touch the XAML, and a 
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
 the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
-the detection time and stalled duration in the owned run marker, once per freeze. A failed marker write
-is logged by exception type and does not prevent the dump. This wiring collects no diagnostic text;
-the existing local logs and dumps remain local. If the run then ends uncleanly, the next start's
+the detection time, stalled duration and most recent 40 diagnostic log lines in the owned run marker,
+once per freeze. The in-memory log snapshot is redacted before bounding each line to 2048 characters;
+it needs no disk read and never waits on the disk log's write lock. Failed disk logging still leaves
+the memory snapshot available. A failed marker write is logged by exception type and does not prevent
+the dump. These diagnostic lines and dumps remain local, excluded from feedback. If the run then ends uncleanly, the next start's
 recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+New crash markers retain the outer exception's typed HResult for the structured preview
+and encrypted report. Legacy markers without that field report null; diagnostic text
+is never parsed to recover an HResult.
 After an unclean previous run, the real app offers the existing feedback dialog once
 the window is ready and brought to the foreground (a background start stays hidden).
 It waits while the configured sender's relay is not ready or another popup is open;
