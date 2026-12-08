@@ -54,6 +54,13 @@ internal sealed partial class DeliveryLaneScheduler
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.");
             }
+            // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
+            // A colliding offer is refused unrecorded, as a journaled collision is, before any exit that records a refusal
+            // (authority, admission, size, priority, mailbox, save): a Refused record bound to the collision would answer the
+            // original's own reoffer as another offer, so it could never recover.
+            if (durable is not null && QueueStore is { } payloads && payloads.Exists(request) &&
+                payloads.TryLoad(request) is { } saved && saved with { At = durable.At } != durable)
+            { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
@@ -124,15 +131,7 @@ internal sealed partial class DeliveryLaneScheduler
             }
             if (QueueStore is not null && durable is not null)
             {
-                if (!QueueStore.Save(durable))
-                {
-                    // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
-                    // A colliding offer is refused unrecorded, as a journaled collision is: a Refused record bound to the collision
-                    // would answer the original's own reoffer as another offer, so it could never recover.
-                    if (QueueStore.TryLoad(request) is not null)
-                    { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
-                    return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable");
-                }
+                if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);

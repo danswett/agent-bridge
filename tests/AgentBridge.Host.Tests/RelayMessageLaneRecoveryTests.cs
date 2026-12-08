@@ -116,11 +116,14 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
     }
 
     // After payload, before journal: the saved payload is the only proof of the original, so a conflict that arrives first
-    // must not bind the UUID to itself with a Refused record, or the original could never recover.
+    // must not bind the UUID to itself with a Refused record, or the original could never recover. A stale conflict (its
+    // fence no longer current) once took the authorityChanged exit, which recorded that refusal before the payload was read.
     [WindowsTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_conflicting_reoffer_that_arrives_first_after_the_payload_was_saved_leaves_the_original_to_queue_and_type_once(bool impostor)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_conflicting_reoffer_that_arrives_first_after_the_payload_was_saved_leaves_the_original_to_queue_and_type_once(bool impostor, bool stale)
     {
         var sender = new DeliverySender("agent:sender");
         var message = Message(sender, "the original body");
@@ -134,6 +137,7 @@ public sealed class RelayMessageLaneRecoveryTests : IDisposable
 
         var (host, lane) = Start();
         var conflict = impostor ? Message(new("agent:impostor"), message.Body, message.Request) : Message(sender, "a changed body", message.Request);
+        if (stale) { conflict = conflict with { Current = () => false }; }
         relay.Queued.Add(conflict);
         Assert.Equal(new RelayLaneTick(true, 1, 0, 1), await lane.TickAsync(CancellationToken.None));
         Assert.Same(conflict, Assert.Single(relay.Queued));
