@@ -114,6 +114,7 @@ public sealed class KeepAwakeService : IAsyncDisposable
     DateTimeOffset? next;
     bool isDevBox;
     string? identityProblem;
+    bool mayHibernate;
 
     public KeepAwakeService(KeepAwakeOptions options, Action<string>? log = null)
     {
@@ -150,7 +151,7 @@ public sealed class KeepAwakeService : IAsyncDisposable
     // What the app and status show: whether this is a Dev Box at all, the last pass and the next.
     public KeepAwakeState State
     {
-        get { lock (sync) { return new KeepAwakeState(isDevBox, identityProblem, enabled, options.Settings.IntervalMinutes, last?.At, last?.Result, enabled ? next : null); } }
+        get { lock (sync) { return new KeepAwakeState(isDevBox, identityProblem, enabled, options.Settings.IntervalMinutes, last?.At, last?.Result, enabled ? next : null) { MayHibernate = enabled && isDevBox && mayHibernate }; } }
     }
 
     public void Start()
@@ -303,7 +304,12 @@ public sealed class KeepAwakeService : IAsyncDisposable
         lock (sync) { repeated = !dryRun && result.Outcome == KeepAwakeResult.NotADevBox && last?.Result == result; }
         if (!repeated) { log(result.Alarming ? $"{line} -- THIS DEV BOX MAY HIBERNATE WHEN DISCONNECTED" : line); }
         if (dryRun) { return result; }
-        lock (sync) { last = (options.Time.GetUtcNow(), result); }
+        lock (sync)
+        {
+            last = (options.Time.GetUtcNow(), result);
+            // A competing pass has not established safety; only a completed pass clears an alarm.
+            if (result.Outcome != KeepAwakeResult.Busy) { mayHibernate = result.Alarming; }
+        }
         Changed?.Invoke();
         return result;
     }
@@ -324,7 +330,10 @@ public sealed class KeepAwakeService : IAsyncDisposable
 
 // The keep-awake's state for the host's status (HostStatus.DevBox). IsDevBox: the Dev Box agent's
 // settings file is here, usable or not, so the app shows the setting and any alarm.
-public sealed record KeepAwakeState(bool IsDevBox, string? Problem, bool Enabled, int IntervalMinutes, DateTimeOffset? LastAt, KeepAwakeResult? Last, DateTimeOffset? NextAt);
+public sealed record KeepAwakeState(bool IsDevBox, string? Problem, bool Enabled, int IntervalMinutes, DateTimeOffset? LastAt, KeepAwakeResult? Last, DateTimeOffset? NextAt)
+{
+    public bool MayHibernate { get; init; }
+}
 
 // Who keeps this Dev Box awake instead of the host: agent-ha-bridge's own keep-awake. Known: there
 // is positive evidence (its task enabled or running, a pass of it holding its mutex); false when

@@ -395,9 +395,9 @@ when the setting is off, the session lacks a proven reader, or only the mailbox-
 unavailable (index folder, lock). If the shared payload store or journal fails, or `storeFull`
 applies, both routes refuse or hold exactly as today; fallback never bypasses a cap or a closed
 journal. Typed fallback is today's typed path with today's limits and framing, owner messages
-included. It has no TTL or per-sender
-backlog merge yet: those are the separate "4791 backlog policy" follow-up named in PR #5527 and
-#3574 rules 1-2, a prerequisite for fallback-heavy fleets, not delivered by these leaves. If the
+included. Its backlog policy (fyi/normal TTL, per-sender topic supersede and a summary line) is the
+typed route's own (#6158, [message-delivery.md](../message-delivery.md) Hygiene); #3574 rules 1-2 remain
+a prerequisite for fallback-heavy fleets beyond that. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
 Damaged mailbox history refuses a new agent or system UUID to an unrepaired session with
 `mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
