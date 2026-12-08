@@ -79,7 +79,7 @@ public sealed class CardTests : IAsyncLifetime
         card.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         try
         {
-            Assert.Equal("", await card.RenameAsync("  Saved title  "));
+            Assert.Equal("", await card.RenameAsync("  Saved title  ", card.Title));
             var sent = Assert.Single(host.Sent(DisplayTitles.Op));
             Assert.Equal(card.Id, sent.GetProperty("id").GetString());
             Assert.Equal("Saved title", sent.GetProperty("title").GetString());
@@ -101,7 +101,7 @@ public sealed class CardTests : IAsyncLifetime
         var card = new SessionCardViewModel(session, Context());
         try
         {
-            Assert.Equal("", await card.RenameAsync(title));
+            Assert.Equal("", await card.RenameAsync(title, "Saved title"));
             Assert.Equal("", Assert.Single(host.Sent(DisplayTitles.Op)).GetProperty("title").GetString());
             Assert.Null(card.Session.DisplayTitle);
             Assert.Equal(session.Title, card.Title);
@@ -170,6 +170,60 @@ public sealed class CardTests : IAsyncLifetime
             Assert.Single(host.Sent(DisplayTitles.Op));
         }
         finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData("Old display title", "A session")]
+    [InlineData(null, "Old agent title")]
+    [InlineData(null, "")]
+    public async Task Rename_untouched_dialog_sends_nothing_after_a_newer_title_patch(string? displayTitle, string agentTitle)
+    {
+        host.On(DisplayTitles.Op, data => new { id = "s1", displayTitle = data.GetProperty("title").GetString() });
+        var session = Make.Session() with { DisplayTitle = displayTitle, Title = agentTitle };
+        var card = new SessionCardViewModel(session, Context());
+        var initialTitle = card.Title;
+        try
+        {
+            card.Update(session with { DisplayTitle = "Newer shared title" });
+            Assert.Equal("", await card.RenameAsync(initialTitle, initialTitle));
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Empty(host.Sent(DisplayTitles.Op));
+            Assert.Equal("Newer shared title", card.Title);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData("Remote title", false, "Remote title")]
+    [InlineData(null, false, null)]
+    [InlineData("Remote title", true, "Old title")]
+    [InlineData("Old title", false, "Saved title")]
+    public async Task Rename_response_applies_only_without_an_intervening_display_title_change(
+        string? patchedTitle, bool returnToOriginal, string? expectedTitle)
+    {
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(DisplayTitles.Op, async _ =>
+        {
+            received.SetResult();
+            await response.Task.WaitAsync(FakeHost.Patience);
+            return new { id = "s1", displayTitle = "Saved title" };
+        });
+        var session = Make.Session() with { DisplayTitle = "Old title" };
+        var card = new SessionCardViewModel(session, Context());
+        try
+        {
+            var rename = card.RenameAsync("Saved title", card.Title);
+            await received.Task.WaitAsync(FakeHost.Patience);
+            card.Update(session with { DisplayTitle = patchedTitle, Title = "Updated agent title" });
+            if (returnToOriginal) { card.Update(session); }
+            response.SetResult();
+            Assert.Equal("", await rename.WaitAsync(FakeHost.Patience));
+            Assert.Single(host.Sent(DisplayTitles.Op));
+            Assert.Equal(expectedTitle, card.Session.DisplayTitle);
+            Assert.Equal(expectedTitle ?? "Updated agent title", card.Title);
+        }
+        finally { response.TrySetResult(); card.Detach(); }
     }
 
     [Theory]

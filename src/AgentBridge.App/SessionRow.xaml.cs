@@ -233,6 +233,7 @@ public sealed partial class SessionRow : UserControl
     {
         if (Card is not { } card) { return; }
         var box = new TextBox { Text = card.Title, AcceptsReturn = false, MaxLength = 120 };
+        var initialTitle = box.Text;
         AutomationProperties.SetName(box, "Session title");
         box.SelectAll();
         var note = new TextBlock { Text = "Up to 120 characters. Leave blank to use the original title.", TextWrapping = TextWrapping.Wrap };
@@ -245,20 +246,20 @@ public sealed partial class SessionRow : UserControl
             Content = new StackPanel { Spacing = 8, Children = { box, note, reset } },
         };
         var pending = false;
-        async Task Save(string title)
+        async Task Save(string title, string? unchangedTitle = null)
         {
             if (pending) { return; }
             pending = true;
             box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = false;
             try
             {
-                note.Text = await card.RenameAsync(title);
+                note.Text = await card.RenameAsync(title, unchangedTitle);
                 if (note.Text.Length == 0) { dialog.Hide(); }
                 else { FrameworkElementAutomationPeer.CreatePeerForElement(note)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
             }
             finally { pending = false; box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = true; }
         }
-        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await Save(box.Text); };
+        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await Save(box.Text, initialTitle); };
         reset.Click += async (_, _) => await Save("");
         await dialog.ShowAsync();
     }
