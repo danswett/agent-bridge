@@ -176,7 +176,7 @@ Malformed, duplicate, unknown or unbound fields reject the whole record.
 Legacy rows without the object remain readable, with unknown field observation times.
 
 Times identify the host's first snapshot observation of the current value/binding,
-not its publication heartbeat or the source event's time. State also tracks `since`.
+not its publication heartbeat or the source event's time. State also tracks `since` and an open form.
 Unchanged fields retain their own times; clears remove optional values and stamps,
 and a changed process binding resets them. A failed put retains the measurement for
 retry. Source/name/role commits use the existing fixed 75 ms publication window.
@@ -199,10 +199,20 @@ the added field. No rollout or new action authority is claimed.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`;
+  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
+  A pending question form publishes `awaitingAnswer`, with `since` equal to its `askedAt`,
+  only when this connection's `ready.capabilities` includes `rosterAwaitingAnswer`.
+  Older relays receive `waiting`, never `working` or `idle` for that pending form.
+  Ending retains precedence; ordinary states and approval waits are unchanged.
+  Answering the form restores the underlying session state on the next publication.
+  No question text, fields or answers are included. Display-role discovery accepts the
+  same closed state vocabulary, including exact `awaitingAnswer` filtering.
+  ID/name matching also treats it as live, and optional roster snapshots preserve it.
+  Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
+  older reader hosts can omit unfamiliar states from their ID/name matching.
   Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
@@ -238,6 +248,16 @@ the added field. No rollout or new action authority is claimed.
   transcript byte count is never converted into token use. This slice adds the optional
   host measurement seam, not a token-measurement producer, full per-field freshness envelopes
   or fleet-list projection. With no measurement producer, context use remains absent.
+  Optional `claim` is a claimed launch's opaque key, such as `agent-bridge#5073|builder`
+  ([native launcher](../design/native-launcher.md#44-claims-on-the-host-not-in-a-shared-file)): 1 to 200
+  printable ASCII characters with no space. A nonstring, empty, longer or other value refuses the record; the
+  relay checks only that shape, never the key's grammar. Hosts send it only when this connection's `ready`
+  advertises `rosterClaimV1`, and omit a key that does not fit. It is a label that may refuse a duplicate
+  launch; it never grants, routes or ends anything. A representative fixture of 64 rows with the longest
+  claims, names and roles fits the 96 KiB record cap, but no fit is guaranteed: the cap counts the record's
+  serialized UTF-8 JSON as sent, escapes included (a default-encoded `<` is `\u003C`, six bytes), and
+  `SessionRegistry.Put` refuses a record over it as `too-large`. This slice is relay ingress only; hosts
+  start publishing it with claimed admission (native launcher S9).
   Session `metadata` now admits only R1's `o` and `displayRole` group from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
   `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
