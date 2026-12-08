@@ -23,6 +23,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public string Box { get; private set; } = "";
     public string HostTyped { get; private set; } = "";
     public List<string> Recorded { get; } = [];
+    public List<SubmitKey> Submits { get; } = [];
     // #6110, as Copilot CLI 1.0.122 draws: Lag screen reads after each paste show only part of it.
     public int Lag { get; set; }
 
@@ -34,6 +35,13 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     // The person's own words in the box (Draft(Foreign)), or the box cleared (Draft("")); never host-typed.
     public void Draft(string words) => Box = words;
+
+    // A Copilot turn running until the next safe point: the transcript starts it and the footer shows it (#6154).
+    public void Work()
+    {
+        working = true;
+        Fixture.Append(transcript, Copilot.TurnStart(second++));
+    }
 
     // The next reads show the box half drawn, as a redraw after a turn does.
     public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
@@ -156,6 +164,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     void Submit(SubmitKey key)
     {
+        Submits.Add(key);
         // An open picker takes Enter or Tab as "select": the highlighted item replaces what was typed from the '#', so the
         // box no longer holds the host's words and nothing is recorded. A swallowed Enter leaves the box as it was.
         if (picker && key is SubmitKey.Enter or SubmitKey.Tab)
@@ -173,6 +182,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             AgentKind.Claude => ClaudePrompt(Box, second++),
             AgentKind.Codex => Codex.Event(new { type = "item_completed", item = new { type = "UserMessage",
                 content = new object[] { new { type = "text", text = Box, text_elements = Array.Empty<object>() } } } }, second++),
+            // Copilot CLI records a Ctrl+Q prompt as queued (docs/host-replies.md).
+            _ when key == SubmitKey.Queue => Copilot.Event("user.message", new { content = Box, attachments = Array.Empty<object>(), delivery = "queued" }, second++),
             _ => Copilot.User(Box, second++),
         });
         Box = "";
