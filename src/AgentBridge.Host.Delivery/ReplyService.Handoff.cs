@@ -132,7 +132,9 @@ public sealed partial class ReplyService
                     {
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, ours alone is taken back out of the box: one drawn row, exactly ours, no Enter, never ESC.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly || !Exact(box, owned))
+                        // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly || !Exact(box, owned)
+                            || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
                         { return Refuse("busy", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
                             ? null : "recovery authority changed";
@@ -144,8 +146,13 @@ public sealed partial class ReplyService
                             new(footer + 1, ScreenCheck.BlankFrom, []),
                             new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                         ])]) { Proceed = Fenced, Final = Fenced };
-                        var length = owned.Length; owned = null;
-                        if ((await injector.InjectAsync(session.ProcessId!.Value, clear)).Status != InjectionStatus.Typed) { return Refuse("fence"); }
+                        var held = owned; owned = null;
+                        var cleared = await injector.InjectAsync(session.ProcessId!.Value, clear);
+                        // Nothing reached the console, so ours is still exactly in the box for the next safe look; any other
+                        // failure may have sent part of the keys, and ownership is gone.
+                        if (cleared.Status == InjectionStatus.NothingTyped) { owned = held; return Refuse("fence", keep: true); }
+                        if (cleared.Status != InjectionStatus.Typed) { return Refuse("fence"); }
+                        var length = held.Length;
                         log($"lane resume {request.Request} removed {length} owned characters");
                         return reason;
                     }
