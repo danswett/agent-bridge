@@ -91,6 +91,25 @@ as `composerNotEmpty`
 The variable wins over a person's `promptSuggestionEnabled` setting. A Claude session the host
 did not start keeps the person's own setting.
 
+## Home Assistant launch busy holder
+
+The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
+(10 minutes by default, longer than the normal 60-second registration answer).
+On its first launch pass at or after that age it releases a stuck turn exactly once.
+A normal completion gets one pass of publication grace; failed control refresh or
+outcome-note publication cannot hold the gate forever. A late completion retains its own outcome but cannot
+release a newer holder or overwrite that holder's Starting note.
+Each busy refusal and each expiry writes one `host.log` line naming the holding request
+id, agent, configured folder label and monotonic age in seconds; no prompt, credentials,
+full working directory or session text is added.
+
+This releases only the connector's busy turn: it does not cancel or retry the underlying
+launch, prove it failed, answer a trust question, or change the launcher's start lock.
+Existing busy answers, press ordering and launch-request deduplication are unchanged.
+`LaunchStartQueue` remains unwired; its waiter `queue-timeout` is not changed here.
+Fleet launches still pass through the HA launch route; its retirement is tracked in
+[HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
+
 ## Terminal process isolation
 
 For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).

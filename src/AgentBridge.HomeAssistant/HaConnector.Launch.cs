@@ -47,10 +47,11 @@ public sealed partial class HaConnector
     DateTimeOffset launchDefaultsRetry;
     bool launchPressBaselined;
     string? launchPressHandled;
-    bool launchBusy;
+    LaunchHolder? launchHolder;
+    bool launchBusy => launchHolder is not null;
     bool launchOutcomesRestored;
     // The request whose launch is under way, if an agent's.
-    string? launchInFlight;
+    string? launchInFlight => launchHolder?.RequestId;
     // The press whose launch request could not be read, said once.
     string? launchPayloadUnreadable;
     int launchTouched;
@@ -67,7 +68,12 @@ public sealed partial class HaConnector
     // Sessions an agent's press launched, to show as the agent's from the moment they appear.
     readonly Dictionary<string, (DateTimeOffset At, string? Prompt, bool Resumed, string? Principal)> launchedByAgent = new(StringComparer.Ordinal);
 
-    sealed record LaunchDone(LaunchRequest Request, string? RequestId, string Pressed, string Driver, string? Principal, JsonObject? Launched, Consumed? Prompt, LaunchResult Result);
+    sealed record LaunchHolder(string RequestId, string Agent, string Folder, long At)
+    {
+        public bool CompletionGraceUsed;
+    }
+
+    sealed record LaunchDone(LaunchHolder Holder, LaunchRequest Request, string? RequestId, string Pressed, string Driver, string? Principal, JsonObject? Launched, Consumed? Prompt, LaunchResult Result);
 
     // What a card launch took its prompt from: the box as it read, and the payload's at stamp.
     sealed record Consumed(string? Box, string? PayloadAt);
@@ -94,6 +100,7 @@ public sealed partial class HaConnector
     async Task LaunchAsync(DateTimeOffset now, CancellationToken ct)
     {
         if (!launchServing) { return; }
+        ExpireLaunchHolder();
         var agentMoved = Interlocked.Exchange(ref launchAgentTouched, 0) == 1;
         if (launchOptions is null || agentMoved || now - launchOptionsAt >= options.LaunchRefresh)
         {
@@ -326,7 +333,7 @@ public sealed partial class HaConnector
             }
             if (launchBusy)
             {
-                log("Home Assistant connector: Launch pressed while a launch is still starting; nothing more launched");
+                LogLaunchHolder("busy", launchHolder!);
                 return;
             }
             // An agent's request may ask for less than the card allows, so its press launches from
@@ -361,6 +368,7 @@ public sealed partial class HaConnector
         }
         if (refusal.Length == 0 && launchBusy)
         {
+            LogLaunchHolder("busy", launchHolder!);
             refusal = "Busy: another launch on this machine is still starting, so nothing was launched. Try again in a moment.";
             await OutcomeAsync(id, "busy", refusal, ct: ct);
             return;
@@ -832,9 +840,13 @@ public sealed partial class HaConnector
     // The launch, beside the passes: the host follows it to registration, up to a minute.
     void Dispatch(LaunchRequest request, string? requestId, string pressed, string driver, string? principal, JsonObject? launched, Consumed? prompt)
     {
-        launchBusy = true;
-        launchInFlight = requestId;
-        if (requestId is not null) { launcher!.PublishStatus?.Invoke(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed)); }
+        var folder = request.Resume is { } resume
+            ? launchOptions?.Resumable.FirstOrDefault(r => r.Id == resume)?.Workspace ?? "(resumed folder)"
+            : launched?["workspace"]?.GetValue<string>();
+        var holder = new LaunchHolder(requestId ?? request.Request, request.Agent ?? launchOptions?.Defaults.Agent ?? "default",
+            LaunchProtocol.Flatten(folder), time.GetTimestamp());
+        launchHolder = holder;
+        if (requestId is not null) { PublishLaunchStatus(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed)); }
         var cancel = replyStop.Token;
         log($"Home Assistant connector: launch {request.Request[..8]} handed to the host ({request.Agent ?? "default agent"}{(request.Resume is null ? $" in {request.Workspace ?? "the default workspace"}" : ", resuming")})");
         Track(Task.Run(async () =>
@@ -843,10 +855,35 @@ public sealed partial class HaConnector
             try { result = await launcher!.Launch(request, cancel); }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { result = new LaunchResult(LaunchOutcome.Unconfirmed, "the host stopped while the launch was starting; check the machine"); }
             catch (Exception e) { result = new LaunchResult(LaunchOutcome.Failed, $"Launch failed: {e.GetType().Name}"); }
-            if (requestId is not null) { launcher!.PublishStatus?.Invoke(requestId, request, result); }
-            launchesDone.Enqueue(new LaunchDone(request, requestId, pressed, driver, principal, launched, prompt, result));
+            if (requestId is not null) { PublishLaunchStatus(requestId, request, result); }
+            launchesDone.Enqueue(new LaunchDone(holder, request, requestId, pressed, driver, principal, launched, prompt, result));
         }, CancellationToken.None));
     }
+
+    void PublishLaunchStatus(string id, LaunchRequest request, LaunchResult result)
+    {
+        try { launcher!.PublishStatus?.Invoke(id, request, result); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"Home Assistant connector: launch status publication failed for {id}: {e.GetType().Name}");
+        }
+    }
+
+    void ExpireLaunchHolder()
+    {
+        if (launchHolder is not { } held || time.GetElapsedTime(held.At) < options.LaunchHolderTimeout) { return; }
+        // Give a queued completion one publication pass, not unbounded grace if that pass fails.
+        if (!held.CompletionGraceUsed && launchesDone.Any(d => ReferenceEquals(d.Holder, held)))
+        {
+            held.CompletionGraceUsed = true;
+            return;
+        }
+        launchHolder = null;
+        LogLaunchHolder("expired", held);
+    }
+
+    void LogLaunchHolder(string reason, LaunchHolder held) =>
+        log(FormattableString.Invariant($"Home Assistant connector: launch holder {reason} request={held.RequestId} agent={held.Agent} folder={held.Folder} ageSeconds={time.GetElapsedTime(held.At).TotalSeconds:0.#}"));
 
     // The card's note and the request's published outcome note for a finished launch: only the reason reaches
     // Home Assistant, never the result's code. Started: the note goes, as it does once the daemon sees the session register.
@@ -884,7 +921,9 @@ public sealed partial class HaConnector
                 };
             }
             var note = LaunchNote(result);
-            await LaunchNoteAsync(note, ct, strict: true);
+            done.Holder.CompletionGraceUsed = true;
+            // A late result still gets its own outcome, not the next holder's card note or turn.
+            if (launchHolder is null || ReferenceEquals(launchHolder, done.Holder)) { await LaunchNoteAsync(note, ct, strict: true); }
             if (done.RequestId is { } id)
             {
                 await OutcomeAsync(id, outcome, note, session: result.Session ?? "", launched: launched, ct: ct);
@@ -899,8 +938,7 @@ public sealed partial class HaConnector
                 if (done.Driver == "agent" && result.Session is { Length: > 0 } session) { ArmLaunchedDriver(session, now, done.Request, done.Principal); }
             }
             launchesDone.TryDequeue(out _);
-            launchBusy = false;
-            launchInFlight = null;
+            if (ReferenceEquals(launchHolder, done.Holder)) { launchHolder = null; }
             log($"Home Assistant connector: launch {done.Request.Request[..8]} {outcome}{(result.Session is { } sid ? $" as {sid[..Math.Min(8, sid.Length)]}" : "")}{(note.Length > 0 ? $": {note}" : "")}");
         }
     }
