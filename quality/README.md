@@ -1161,16 +1161,20 @@ $env:AGENT_BRIDGE_NUGET_SOURCE = 'https://<mirror>/nuget/v3/index.json'
 pwsh quality/run.ps1 -Explain
 ```
 
-run.ps1 then writes `tools/AgentBridge.Quality/obj/nuget.mirror.config` (git ignores `obj/`),
+run.ps1 then uses the package-free native Quality bootstrap to write a new
+`tools/AgentBridge.Quality/obj/nuget.mirror.<unique-id>.config` (git ignores `obj/`),
 with the mirror as the only package source and the only audit source, and every restore it does
 uses that file: the selector's build and each suite's. NuGet's vulnerability audit stays on and
 reads the mirror. Overriding only the package sources (`--source`) isn't enough: audit still
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
-changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
+changes, and the committed `nuget.config`, which CI uses, keeps nuget.org. The local
+runner deletes its generated config on exit, including failure; native/build diagnostics
+are shown on failure without leaking the source into arguments.
 
-**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
-[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
-fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+**Offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE | --source-env AGENT_BRIDGE_NUGET_SOURCE]` reads source
+text verbatim from stdin, a fixture file or the allow-listed environment variable,
+never a source-valued argument. It writes only a new, explicitly supplied
 owned output, refusing overwrite; it does not apply settings or restore packages.
 Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
 `ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
@@ -1181,8 +1185,10 @@ Quality delivery action verifies the signed executable for the exact checked-out
 Source-build fallback is forbidden there: a restore cannot bootstrap the tool before its
 mirror config exists. A missing/invalid signed artifact fails the smoke; it must be available
 from that commit's `quality-tool.yml` main push before running the self-hosted smoke.
-Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` still use the retained
-PowerShell builders; their callers and the legacy parity tests remain active.
+Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` use the dependency-free
+`tools/AgentBridge.QualityBootstrap` project, which compiles the same native generator
+before package restore. The legacy mirror script is deleted; in-process native tests
+retain its package/audit/signature assertions and bootstrap byte-parity cases.
 
 ### CI: speed, runners and what gates main
 
@@ -1429,7 +1435,7 @@ adapter evidence only.
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
   (set, with the PATH the jobs need, by the owner's `setup/fix-abci-env.ps1`, #4104). On a self-hosted leg only,
-  `ci.yml`'s product writes its restore config with `New-AbCiNuGetConfig` (`quality/nuget-mirror.ps1`,
+  `ci.yml`'s product writes its restore config with native `nuget-mirror-config --mode ab-ci` (Quality bootstrap,
   `NuGetMirrorTests`, `CiNuGetMirrorTests`):
   - that host alone, https, with no user info, port or query, as the only package and audit source;
   - no fallback folder;

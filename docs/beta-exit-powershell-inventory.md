@@ -18,6 +18,10 @@ remain. No repository workflow or script calls the removed source.
 The counts, path rows and states below retain their pinned snapshot; this note
 does not claim a merged retirement receipt or installed-copy cleanup.
 The retired source-pin parser row is omitted; its baseline counts remain unchanged and its guard/adapter are native.
+The mirror retirement slice [5811](https://github.com/danswett/agent-bridge/issues/5811)
+also removes `quality/nuget-mirror.ps1` after the last local runner caller moves
+to the package-free native bootstrap. Native policy/output tests remain; the
+pinned counts are unchanged and closure still requires the merged PR receipt.
 
 ## Scope, counts and closure
 
@@ -167,7 +171,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
 | `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow/helper cutover remains | [4956][i4956] | not started |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
-| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1`; legacy parity tests retained | `nuget-mirror-config` [PR 5010][p5010]; `ab-ci-smoke.yml` uses the signed exact-commit tool, no source-build fallback | [4956][i4956] | smoke caller cutover; other callers remain |
+| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1` use the package-free native bootstrap; `ab-ci-smoke.yml` uses the signed exact-commit tool | `nuget-mirror-config` [PR 5010][p5010]; native output/policy and bootstrap byte-parity tests | [4956][i4956] | source deleted in [5811](https://github.com/danswett/agent-bridge/issues/5811); merged receipt pending |
 | `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | `pages.yml`, gate fixtures | QA native candidate selection; FULL lookup alone is insufficient | [4956][i4956] | not started |
 | `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | `pages-gate` evaluator [PR 5181][p5181]; caller/removal remain | [4956][i4956] | not started |
 | `quality/plan.ps1` | Project selector output into CI job outputs | CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294], script retirement remains | [4956][i4956] | not started |
