@@ -362,11 +362,11 @@ public class RelayMessageHandlersTests
                 principal = "principal", capsule = "AQID", account }));
         await Send(Sender, "a"); await Send(null, "b"); await Send(null, "c"); await Send(Host, "a", "8");
         await Send(123, "a"); await Send(null, "a", 8);
-        roster.Fail = true; await Send(Host, "a");
+        roster.Fail = true; await Send(Host, "a"); store.FailRead = true; await Send("not-a-host", "a"); store.FailRead = false;
         Assert.Equal(new (string?, string?)[]
         {
             (Sender, "target-unknown"), (null, "target-ambiguous"), (null, "target-other-account"),
-            (Host, "target-other-account"), (null, "bad-request"), (null, "bad-request"), (Host, "unavailable")
+            (Host, "target-other-account"), (null, "bad-request"), (null, "bad-request"), (Host, "unavailable"), (null, "bad-request")
         }, peer.Replies.Select(reply => (reply.GetProperty("host").GetString(), reply.GetProperty("error").GetString())));
         Assert.Empty(store.Inner.Names);
         roster.Fail = false; await Send(null, "a");
@@ -406,14 +406,14 @@ public class RelayMessageHandlersTests
     {
         var store = new Store(); var peer = new Peer(Sender); var request = Guid.NewGuid();
         var roster = new RelayMessageTargetResolverTests.FakeRoster(new RelayMessageTargetEntry("7", Host, "a"));
-        Task Send(string capsule = "AQID") => new RelayMessageHandlers(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance,
+        Task Send(string capsule = "AQID", string session = "a") => new RelayMessageHandlers(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance,
             targets: RelayMessageTargetResolverTests.Resolver(roster)).HandleAsync(JsonSerializer.SerializeToElement(
-            new { t = "message-put", request, host = Host, session = "a", principal = "principal", capsule }));
+            new { t = "message-put", request, host = Host, session, principal = "principal", capsule }));
         await Send(); await Queue(store).AcknowledgeAsync("7", Host, request);
         roster.Entries = []; await Send(); roster.Entries = [new("8", Host, "a")]; await Send();
-        roster.Fail = true; await Send(); await Send("CQ==");
+        roster.Fail = true; await Send(); await Send("CQ=="); roster.Fail = false; roster.Entries = []; await Send(session: "b");
         Assert.Equal(new (string?, string?)[] { ("queued", null), ("delivered-to-host", null), ("delivered-to-host", null),
-            ("delivered-to-host", null), (null, "request-conflict") },
+            ("delivered-to-host", null), (null, "request-conflict"), (null, "request-conflict") },
             peer.Replies.Select(r => (r.GetProperty("state").GetString(), r.GetProperty("error").GetString())));
     }
 

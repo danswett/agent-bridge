@@ -140,6 +140,7 @@ public class RelayMessageQueueTests
             System.Text.Encoding.UTF8.GetBytes("7\n" + Host))), [1], null, default);
         Assert.Equal((Sender, queued), await Queue(store).AcceptHostlessAsync("7", Host, offer));
         Assert.Equal((Sender, queued), (await Queue(store).BoundAsync("7", offer))!.Value);
+        await Code("migration-required", () => Queue(store).BoundAsync("7", offer with { Request = Guid.NewGuid() }, host: Host));
     }
 
     [Theory]

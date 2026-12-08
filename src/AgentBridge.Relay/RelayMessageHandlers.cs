@@ -52,7 +52,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
                         capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
                     { throw new RelayQueueException("bad-request"); }
-                    if (resolve && (NotText(message, "host") || NotText(message, "account")))
+                    if (resolve && (NotText(message, "host") || NotText(message, "account") || (target is not null && host is null)))
                     { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session!, Convert.FromBase64String(capsule));

@@ -46,8 +46,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         return (bound.Value!, receipt);
     }
 
-    // Read-only: the host and receipt a host-less request (or, given a host, that host's entry) is already bound to,
-    // so a retry the roster can no longer resolve still returns its committed receipt.
+    // Read-only: the host and receipt a host-less request (or, given a host, its entry by request id) is already
+    // bound to, so a retry the roster can't resolve returns its receipt, request-conflict or migration-required.
     public Task<(string Host, Receipt Receipt)?> BoundAsync(string account, Offer offer, CancellationToken ct = default,
         string? host = null)
     {
@@ -55,8 +55,10 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         return RunAsync<(string Host, Receipt Receipt)?>(async token =>
         {
             var (_, document) = await ReadAsync(Name(account), token);
-            if (document.Entries.Find(e => Binds(e, bind, host)) is not { } e) { return null; }
-            if (e.Digest != digest) { throw new RelayQueueException("request-conflict"); }
+            if (document.Entries.Find(e => host is null ? Binds(e, bind) :
+                e.TargetHost == host.ToLowerInvariant() && e.Request == bind.Request) is not { } e)
+            { if (host is not null) { await CheckLegacyAsync(account, host, token); } return null; }
+            if (e.Digest != digest || !Binds(e, bind, host)) { throw new RelayQueueException("request-conflict"); }
             await CheckLegacyAsync(account, e.TargetHost, token);
             return (e.TargetHost, ReceiptFor(e));
         }, ct);
