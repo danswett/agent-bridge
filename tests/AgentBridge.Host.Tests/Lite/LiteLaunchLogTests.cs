@@ -98,15 +98,48 @@ public sealed class LiteLaunchLogTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void A_changed_pid_or_reused_pid_is_refused_and_pruned_across_restarts(bool reuse)
+    public void A_verified_exited_or_reused_process_is_refused_and_pruned_across_restarts(bool reuse)
     {
         var launches = Open(); Launch(launches);
         var original = process;
         process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) } : process! with { Id = 43 };
+        ended = true;
         Assert.Null(launches.PermissionsOf(Id));
         Assert.Null(Open().PermissionsOf(Id));
-        process = original;
+        process = original; ended = false;
         Assert.Null(Open().PermissionsOf(Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reopening_the_original_id_cannot_erase_or_inherit_the_resumed_process_launch(bool restart)
+    {
+        const string resumed = "22222222-2222-2222-2222-222222222222";
+        var bound = process!;
+        var live = new Dictionary<string, SessionProcess> { [Id] = bound };
+        LiteLaunchLog Reopen() => new(id => live.GetValueOrDefault(id), root, key, log.Add, p => p == bound && ended);
+        var launches = Reopen(); Launch(launches, LaunchProtocol.AllowAll);
+        var settings = Enabled with { AllowAllLaunchedTargets = false, AllowAllTargets = true, AllowAllTargetSessions = [Id] };
+        var oldFence = LiteComposition.TargetFence(launches, () => settings, () => true)(Id);
+        live.Remove(Id); live[resumed] = bound;
+        var resumedFence = LiteComposition.TargetFence(launches, () => settings, () => true)(resumed);
+        var evidence = File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName));
+        live[Id] = new(43, bound.StartedAt!.Value.AddMinutes(1));
+        launches.Prune();
+        if (restart) { launches = Reopen(); }
+        Assert.Equal(evidence, File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName)));
+        Assert.True((await new AllowlistedAllTargetsGate(launches, () => settings).CheckAsync(null!, resumed)).Allowed);
+        Assert.Equal(Id, launches.LaunchSessionOf(resumed));
+        Assert.True(resumedFence());
+        Assert.False(oldFence());
+        Assert.Null(launches.Capture(Id));
+        Assert.False((await All(launches, settings)).Allowed);
+        Assert.False((await All(launches, Enabled)).Allowed);
+        ended = true; launches.Prune();
+        Assert.False(resumedFence());
+        ended = false;
+        Assert.Null(Reopen().Capture(resumed));
     }
 
     [Theory]

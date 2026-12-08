@@ -80,9 +80,9 @@ public sealed class LiteLaunchLog : ILiteLaunches
     {
         lock (gate)
         {
-            // Unknown discovery retains authenticated evidence, but Capture never grants it authority.
-            var dead = entries.Where(e => process(e.Key) is { Id: > 0, StartedAt: not null } current && current != e.Value.Process
-                || ended?.Invoke(e.Value.Process) == true).Select(e => e.Key).ToArray();
+            // A reused session ID can belong to another live process after /resume.
+            // Only verified exit or PID reuse invalidates the recorded process's lineage.
+            var dead = entries.Where(e => ended?.Invoke(e.Value.Process) == true).Select(e => e.Key).ToArray();
             foreach (var id in dead) { entries.Remove(id); }
             if (dead.Length > 0) { Save(); }
         }
