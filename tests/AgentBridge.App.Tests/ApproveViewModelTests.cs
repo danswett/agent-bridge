@@ -195,20 +195,24 @@ public sealed class ApproveViewModelTests
         Assert.Contains(@"bad\u202E\u000A\u0009\uD800name", s.Approve.Banner);
     }
 
-    [Fact]
-    public void Code_2_notifies_bindings_when_it_appears_and_when_an_observed_expiry_hides_it()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Code_2_notifies_bindings_when_it_appears_and_when_an_observed_expiry_hides_it(bool joinerOk)
     {
         var s = new Setup();
         var values = new List<string?>();
         s.Approve.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(ApproveViewModel.Code2)) { values.Add(s.Approve.Code2); } };
         s.Approve.EnterCode1(s.Pair.Join.Code1);
         Assert.Equal(s.Approve.Code2, Assert.Single(values));
-        s.Approve.OnJoinerOk();
+        if (joinerOk) { s.Approve.OnJoinerOk(); }
         s.Pair.Time.Now += TimeSpan.FromMinutes(5);
         Assert.Equal(ApproveResult.Failed, s.Approve.Approve());
-        Assert.Equal(ApproveState.Ended, s.Approve.State);
+        Assert.Equal((ApproveState.Ended, EnrollmentTexts.Ended), (s.Approve.State, s.Approve.StatusText));
         Assert.Equal(2, values.Count);
         Assert.Null(values[1]);
+        Assert.Empty(s.Signed);
+        Assert.Equal(0, s.Proof.Signs);
     }
 
     [Fact]

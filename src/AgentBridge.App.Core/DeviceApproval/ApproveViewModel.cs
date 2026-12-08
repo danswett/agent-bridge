@@ -96,8 +96,9 @@ public sealed class ApproveViewModel : Observable
     {
         if (signing || State is ApproveState.Approved or ApproveState.Ended or ApproveState.Locked) { return ApproveResult.NotReady; }
         if (!CanApprove) { State = ApproveState.CannotApprove; StatusText = ApproveTexts.CannotApprove; return ApproveResult.CannotApprove; }
-        if (State != ApproveState.ReadyToApprove) { return ApproveResult.NotReady; }
+        if (State is not (ApproveState.Code2Shown or ApproveState.ReadyToApprove)) { return ApproveResult.NotReady; }
         if (approver.TranscriptToSign is not { } transcript) { State = ApproveState.Ended; StatusText = EnrollmentTexts.Ended; Raise(nameof(Code2)); return ApproveResult.Failed; }
+        if (State != ApproveState.ReadyToApprove) { return ApproveResult.NotReady; }
         if (Name.Length == 0) { StatusText = EnrollmentTexts.Generic; return ApproveResult.Failed; }
         signing = true;
         try
