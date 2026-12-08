@@ -602,6 +602,41 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(2, runtime.Descriptions);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_package_change_between_preparation_and_command_keeps_the_prepared_runtime(bool manifest)
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using var prepared = runtime.Image.Prepare();
+        var executable = runtime.Image.Get().Executable;
+        File.WriteAllText(Path.Combine(runtime.Source, "agent-bridge-host.dll"), "updated host");
+        if (manifest) { runtime.ManifestStamp = new(runtime.ManifestStamp.Length + 1, runtime.ManifestStamp.LastWriteTicks); }
+        else { runtime.AssemblyStamp = new(2, 2); }
+
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
+            "fixture-pipe", true, out var problem, new SessionJobCaps(), () => prepared.Executable);
+
+        Assert.Null(problem);
+        Assert.NotNull(plan);
+        var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+        Assert.Equal(WindowsCommandLine.For(conhost,
+            ["-ForceNoHandoff", "--", executable, "--session-console", "fixture-pipe"], out _)!.Value.CommandLine,
+            plan.Console.CommandLine);
+        Assert.True(File.Exists(executable));
+        Assert.Equal(1, runtime.Descriptions);
+        using var next = runtime.Image.Prepare();
+        Assert.NotEqual(executable, runtime.Image.Executable);
+        Assert.True(File.Exists(executable));
+        Assert.True(File.Exists(runtime.Image.Executable));
+        prepared.Dispose();
+        if (OperatingSystem.IsWindows())
+        {
+            SessionConsoleImage.Prune(runtime.Image.Get());
+            Assert.False(File.Exists(executable));
+        }
+    }
+
     sealed class CachedConsoleRuntime
     {
         public string Source { get; }

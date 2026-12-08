@@ -41,15 +41,26 @@ internal static class SessionConsoleImage
         }
 
         public string Executable => Get().Executable;
-        public FileStream Prepare() => SessionConsoleImage.Prepare(Get());
+        public Prepared Prepare()
+        {
+            var image = Get();
+            return new(image, SessionConsoleImage.Prepare(image));
+        }
     }
+
+    internal sealed class Prepared(Snapshot image, FileStream lease) : IDisposable
+    {
+        public string Executable => image.Executable;
+        public void Dispose() => lease.Dispose();
+    }
+
     internal sealed record Snapshot(string Source, string Folder, string[] Files)
     {
         public string Executable => Path.Combine(Folder, Host + ".exe");
     }
 
     public static string Executable => Current.Executable;
-    public static FileStream Prepare() => Current.Prepare();
+    public static Prepared Prepare() => Current.Prepare();
 
     internal static Snapshot Describe(string source, string cache)
     {

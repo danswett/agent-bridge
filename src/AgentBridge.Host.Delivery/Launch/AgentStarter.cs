@@ -117,7 +117,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     {
         using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
+        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps, image is null ? null : () => image.Executable)
+            ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
