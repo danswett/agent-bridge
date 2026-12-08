@@ -1055,7 +1055,7 @@ are trimmed at either end; boundary controls and hidden whitespace are rejected.
 This is a conservative subset of the signing-name rules in §3.2; no screen or signing
 adapter is wired here.
 Code-2 bindings are notified when the code is revealed or approval observes expiry,
-even while waiting for the joiner's confirmation.
+even while waiting for the joiner's confirmation or refusing an unsupported presence proof.
 Ended, locked and approved attempts stay terminal; a signing callback cannot reenter
 approval, and an exception still propagates while releasing the in-flight guard.
 

@@ -211,19 +211,24 @@ public sealed class ApproveViewModelTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Code_2_notifies_bindings_when_it_appears_and_when_an_observed_expiry_hides_it(bool joinerOk)
+    [InlineData(false, Presence.Key)]
+    [InlineData(true, Presence.Key)]
+    [InlineData(false, Presence.None)]
+    [InlineData(true, Presence.None)]
+    public void Code_2_notifies_bindings_when_it_appears_and_when_an_observed_expiry_hides_it(bool joinerOk, string presence)
     {
-        var s = new Setup();
+        var s = new Setup(presence);
         var values = new List<string?>();
         s.Approve.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(ApproveViewModel.Code2)) { values.Add(s.Approve.Code2); } };
         s.Approve.EnterCode1(s.Pair.Join.Code1);
+        Assert.NotNull(s.Approve.Code2);
         Assert.Equal(s.Approve.Code2, Assert.Single(values));
         if (joinerOk) { s.Approve.OnJoinerOk(); }
         s.Pair.Time.Now += TimeSpan.FromMinutes(5);
-        Assert.Equal(ApproveResult.Failed, s.Approve.Approve());
-        Assert.Equal((ApproveState.Ended, EnrollmentTexts.Ended), (s.Approve.State, s.Approve.StatusText));
+        var noPresence = presence == Presence.None;
+        Assert.Equal(noPresence ? ApproveResult.CannotApprove : ApproveResult.Failed, s.Approve.Approve());
+        Assert.Equal(noPresence ? (ApproveState.CannotApprove, ApproveTexts.CannotApprove) : (ApproveState.Ended, EnrollmentTexts.Ended),
+            (s.Approve.State, s.Approve.StatusText));
         Assert.Equal(2, values.Count);
         Assert.Null(values[1]);
         Assert.Empty(s.Signed);
