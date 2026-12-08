@@ -19,6 +19,7 @@ public sealed class LiteLaunchLog : ILiteLaunches
     readonly P256KeyPair? key;
     readonly Action<string> log;
     internal sealed record Entry(string Permissions, SessionProcess Process);
+    internal sealed record CapturedLaunch(string Session, string Permissions, SessionProcess Process);
 
     public LiteLaunchLog(Func<string, SessionProcess?> process, string? folder = null, P256KeyPair? key = null, Action<string>? log = null, Func<SessionProcess, bool>? ended = null)
     {
@@ -60,10 +61,19 @@ public sealed class LiteLaunchLog : ILiteLaunches
     }
 
     public string? PermissionsOf(string session) => Capture(session)?.Permissions;
+    public string? LaunchSessionOf(string session) => Capture(session)?.Session;
 
-    internal Entry? Capture(string session)
+    internal CapturedLaunch? Capture(string session)
     {
-        lock (gate) { Prune(); return entries.TryGetValue(session, out var entry) && process(session) == entry.Process ? entry : null; }
+        lock (gate)
+        {
+            Prune();
+            if (process(session) is not { Id: > 0, StartedAt: not null } bound) { return null; }
+            // /resume changes the discovered session ID, not the launched process. Keep the
+            // authenticated launch ID for exact owner grants; never infer a new launch.
+            var matches = entries.Where(e => e.Value.Process == bound).Take(2).ToArray();
+            return matches.Length == 1 ? new(matches[0].Key, matches[0].Value.Permissions, bound) : null;
+        }
     }
 
     public void Prune()

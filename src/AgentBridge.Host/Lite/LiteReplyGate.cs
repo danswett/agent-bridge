@@ -43,6 +43,7 @@ public interface IReplyTargetGate
 public interface ILiteLaunches
 {
     string? PermissionsOf(string session);
+    string? LaunchSessionOf(string session) => null;
     // Permission text is not proof: only a live, verified isolation implementation may opt in.
     bool HasForcedAskProof(string session) => false;
 }
@@ -142,6 +143,8 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
         var settings = currentSettings();
         return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
             && settings.RemoteEnabled
-            && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets && settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)));
+            && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets
+                && (settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)
+                    || launches.LaunchSessionOf(targetSession) is { } original && settings.AllowAllTargetSessions.Contains(original, StringComparer.Ordinal))));
     }
 }

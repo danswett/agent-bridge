@@ -17,10 +17,11 @@ public sealed class LiteLaunchLogTests : IDisposable
     readonly P256KeyPair key = P256KeyPair.Generate();
     readonly List<string> log = [];
     SessionProcess? process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567));
+    string active = Id;
     bool ended;
     public LiteLaunchLogTests() => Directory.CreateDirectory(root);
     public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
-    LiteLaunchLog Open() => new(id => id == Id ? process : null, root, key, log.Add, _ => ended);
+    LiteLaunchLog Open() => new(id => id == active ? process : null, root, key, log.Add, _ => ended);
     static void Launch(LiteLaunchLog launches, string mode = LaunchProtocol.Ask) =>
         launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = mode });
     static Task<GateDecision> All(LiteLaunchLog launches, AgentMessagingSettings settings) =>
@@ -42,6 +43,19 @@ public sealed class LiteLaunchLogTests : IDisposable
         var refused = await new ForcedAskGate(launches).CheckAsync(null!, Id);
         Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), refused);
         Assert.Single(Directory.GetFiles(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_in_process_resume_preserves_ask_mode_without_inventing_isolation_proof(bool restart)
+    {
+        var launches = Open(); Launch(launches);
+        active = "22222222-2222-2222-2222-222222222222";
+        if (restart) { launches = Open(); }
+        Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(active));
+        Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), await new ForcedAskGate(launches).CheckAsync(null!, active));
+        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(active)());
     }
 
     [Theory]
@@ -93,6 +107,32 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.Null(Open().PermissionsOf(Id));
         process = original;
         Assert.Null(Open().PermissionsOf(Id));
+    }
+
+    [Theory]
+    [InlineData("unknown")]
+    [InlineData("unknown-start")]
+    [InlineData("pid")]
+    [InlineData("start")]
+    [InlineData("ended")]
+    [InlineData("ambiguous")]
+    public void A_resumed_id_never_substitutes_for_exact_unambiguous_live_process_evidence(string change)
+    {
+        var current = Id;
+        var launches = new LiteLaunchLog(id => id == current ? process : null, root, key, log.Add, _ => ended);
+        Launch(launches, LaunchProtocol.AllowAll);
+        current = "22222222-2222-2222-2222-222222222222";
+        Assert.Equal(LaunchProtocol.AllowAll, launches.PermissionsOf(current));
+        switch (change)
+        {
+            case "unknown": process = null; break;
+            case "unknown-start": process = process! with { StartedAt = null }; break;
+            case "pid": process = process! with { Id = 43 }; break;
+            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) }; break;
+            case "ended": ended = true; break;
+            case "ambiguous": launches.Launched(current, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll }); break;
+        }
+        Assert.Null(launches.PermissionsOf(current));
     }
 
     [Theory]
