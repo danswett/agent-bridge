@@ -29,6 +29,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly SemaphoreSlim _pass = new(1, 1);
     readonly Lock _gate = new();
     readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    readonly Dictionary<string, long> _removed = new(StringComparer.Ordinal);
     readonly List<SessionSubscription> _subscribers = [];
     readonly Channel<SessionChange> _changes = Channel.CreateUnbounded<SessionChange>(new UnboundedChannelOptions { SingleReader = true });
     readonly Channel<bool> _wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
@@ -173,6 +174,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public static SessionSource ForCurrentUser() => new(SessionSourceOptions.ForCurrentUser());
 
     public long Revision { get { lock (_gate) { return _revision; } } }
+    public long? RemovalRevision(string id) { lock (_gate) { return _removed.GetValueOrDefault(id); } }
 
     public event EventHandler<SessionChange>? Changed;
 
@@ -1627,6 +1629,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.Timer = null;
             if (keepRow) { return; }
             _revision++;
+            _removed[id] = _revision;
             var mark = Watermark();
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.SessionRemove, new SessionRemoved(id), mark)); }
             _changes.Writer.TryWrite(new SessionChange(SessionChangeKind.Removed, id, null, _revision));

@@ -59,7 +59,7 @@ public static class LiteComposition
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
         // Only the host raises FleetTargetStarted, from its own launch path; nothing a caller or session sends sets it.
-        var fleet = new FleetTargets(id => LiveProcess(source, id), launcher.OwnsFleetTarget);
+        var fleet = new FleetTargets(id => LiveProcess(source, id), launcher.OwnsFleetTarget, source.RemovalRevision);
         launcher.FleetTargetStarted += fleet.Launched;
         source.Changed += (_, change) => { if (change.Kind == SessionChangeKind.Removed) { fleet.Forget(change.Id, change.Revision); } };
         var fleetGate = new FleetTargetGate(fleet, roster ?? (() => null));
@@ -157,7 +157,7 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
 // in memory only. An entry is the exact session id and the process LaunchService started (or one under it: an npm shim's cmd.exe) at its
 // exact creation time; unreadable refuses and keeps it, a known other process ends it. Only a newer LaunchService generation replaces an
 // entry; ended and removed entries stay as a floor until a restart, so a late note never brings an ended launch back.
-public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Started, Started, bool?> owns)
+public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Started, Started, bool?> owns, Func<string, long?>? removal = null)
 {
     sealed record Entry(Started? Live, long Generation, long Seen, long Removed);
     readonly ConcurrentDictionary<string, Entry> entries = new(StringComparer.Ordinal);
@@ -172,15 +172,27 @@ public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Starte
         _ => new(null, 0, 0, revision),
         (_, held) => held with { Live = held.Seen >= revision ? held.Live : null, Removed = Math.Max(held.Removed, revision) });
 
+    Entry? Read(string session)
+    {
+        if (removal is not null)
+        {
+            if (removal(session) is not { } revision) { return null; }
+            Forget(session, revision);
+        }
+        return entries.GetValueOrDefault(session);
+    }
+
+    internal bool Retired(string session, Started admitted) => Read(session) is { } held && held.Live != admitted;
+
     internal Started? Capture(string session)
     {
-        if (!entries.TryGetValue(session, out var held) || held.Live is not { } launched) { return null; }
+        if (Read(session) is not { } held || held.Live is not { } launched) { return null; }
         var own = live(session) is { StartedAt: { } at } process ? owns(launched, new(process.Id, at)) : null;
         // Only this entry, never a newer launch's; retried so a concurrent removal's tombstone cannot drop the ending.
         while (own == false && entries.TryGetValue(session, out var seen) && seen.Generation == held.Generation && seen.Live == launched &&
             !entries.TryUpdate(session, seen with { Live = null }, seen)) { }
         // A removal or newer launch during the walk wins: only the entry still holding this launch admits.
-        return own == true && entries.TryGetValue(session, out var now) && now.Generation == held.Generation && now.Live == launched ? launched : null;
+        return own == true && Read(session) is { } now && now.Generation == held.Generation && now.Live == launched ? launched : null;
     }
 }
 
@@ -199,11 +211,12 @@ public sealed class FleetTargetGate(FleetTargets targets, Func<RosterVerifier?> 
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
         Task.FromResult(targets.Capture(targetSession) is not null && Serves(env.Body.Principal.Machine) == true ? GateDecision.Allow() : GateDecision.Refuse(Reason));
 
-    // Rechecked at the typing turn: same process, sender still serving. Removed: a readable roster proves it gone (an unreadable one holds).
+    // Unknown ownership/roster holds; a proven launch retirement or sender removal revokes.
     internal (Func<bool> Current, Func<bool> Removed) Fence(string session, string machine, Func<bool> on)
     {
         var admitted = targets.Capture(session);
-        return (() => on() && admitted is not null && targets.Capture(session) == admitted && Serves(machine) == true, () => Serves(machine) == false);
+        return (() => on() && admitted is not null && targets.Capture(session) == admitted && Serves(machine) == true,
+            () => admitted is not null && targets.Retired(session, admitted) || Serves(machine) == false);
     }
 
     bool? Serves(string machine)

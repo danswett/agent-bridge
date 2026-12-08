@@ -9,6 +9,8 @@ public interface ISessionSource : IAsyncDisposable
 {
     // Goes up by one for every change to any session (an upsert or a removal).
     long Revision { get; }
+    // Synchronous removal floor; null means this source cannot prove a session's lifetime.
+    long? RemovalRevision(string id) => null;
 
     // Raised once per coalesced upsert (at most one per session per CoalesceInterval,
     // carrying the latest state) and once per removal. Sessions are in list form, without

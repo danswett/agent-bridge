@@ -8,8 +8,6 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// Relay A (owner, Nov 20 12:37 PT): a session this host launched for Home Assistant or an agent is a reply target only for a sender
-// the pinned, verified device roster serves as a host, by its exact session id, while it is the process its launch started.
 public sealed class FleetTargetGateTests
 {
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -17,6 +15,7 @@ public sealed class FleetTargetGateTests
     readonly World world = new();
     readonly RosterVerifier signed;
     readonly FleetTargets targets;
+    long? removalRevision = 0;
     SessionProcess? current = new(42, At); bool unreadable; Action? duringOwns;
     public FleetTargetGateTests()
     {
@@ -24,12 +23,11 @@ public sealed class FleetTargetGateTests
         {
             var during = duringOwns; duringOwns = null; during?.Invoke();
             return unreadable ? null : process.ProcessId == 42 && process.StartedAt == started.StartedAt;
-        });
+        }, _ => removalRevision);
         (signed, _) = Serving(world); world.Add("Q", "P", "Q", "H");
         Assert.All(world.Feed(signed, "Q"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
     }
 
-    // A roster with one serving host, H.
     internal static (RosterVerifier Signed, string Host) Serving(World world)
     {
         world.Genesis("P"); world.Add("H", "P", "H", "G", kind: "host");
@@ -44,6 +42,37 @@ public sealed class FleetTargetGateTests
     async Task<bool> Allowed(Func<RosterVerifier?>? roster = null, string target = Target, string? sender = null) =>
         (await new FleetTargetGate(targets, roster ?? (() => signed)).CheckAsync(From(sender ?? world.Id("H")), target)).Allowed;
     void Note(DateTimeOffset at, long generation = 1, long seen = 0) => targets.Launched(Target, new(new(42, at), generation, seen));
+
+    [Fact]
+    public async Task Removing_and_rediscovering_the_same_process_refuses_before_changed_dispatch()
+    {
+        using var f = new global::Fixture();
+        f.CopilotSession(Target, 42); f.Processes.Run(AgentKind.Copilot, 42);
+        await using var source = f.Source();
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.Changed += (_, _) => { blocked.TrySetResult(); release.Wait(TimeSpan.FromSeconds(30)); };
+        try
+        {
+            await source.RefreshAsync(); await blocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var process = source.ProcessOf(Target)!;
+            var registry = new FleetTargets(source.ProcessOf, (a, b) => a == b, source.RemovalRevision);
+            registry.Launched(Target, new(new(process.Id, process.StartedAt!.Value), 1, source.Revision));
+            var gate = new FleetTargetGate(registry, () => signed);
+            var fence = gate.Fence(Target, world.Id("H"), () => true);
+            Assert.True(fence.Current());
+            f.Processes.Exit(AgentKind.Copilot, 42); await source.RefreshAsync();
+            Assert.Null(source.Get(Target));
+            f.Processes.Run(AgentKind.Copilot, 42); await source.RefreshAsync();
+            Assert.Equal(process, source.ProcessOf(Target));
+            Assert.False(fence.Current());
+            Assert.True(fence.Removed());
+            Assert.False((await gate.CheckAsync(From(world.Id("H")), Target)).Allowed);
+            registry.Launched(Target, new(new(process.Id, process.StartedAt.Value), 2, source.Revision));
+            Assert.True((await gate.CheckAsync(From(world.Id("H")), Target)).Allowed);
+        }
+        finally { release.Set(); }
+    }
 
     [Fact]
     public async Task A_session_not_launched_as_a_fleet_target_since_the_restart_is_refused()
@@ -74,11 +103,10 @@ public sealed class FleetTargetGateTests
         unreadable = false; current = null; Assert.False(await Allowed());
         current = new(42, At); Assert.True(await Allowed());
         current = new(42, At.AddTicks(1)); Assert.False(await Allowed()); // the same id and pid, another process
-        current = new(42, At); Assert.False(await Allowed());
+        current = new(42, At); Assert.False(await Allowed()); Note(At); Assert.False(await Allowed());
         Note(At, 2); targets.Forget(Target, 1); Assert.False(await Allowed());
     }
 
-    // Launches are ordered by the host's own generation, never by a process start time, which can tie or run backwards.
     [Theory, InlineData(1), InlineData(0), InlineData(-1)]
     public async Task A_late_note_from_an_older_launch_never_replaces_a_newer_one(int minutes)
     {
@@ -86,7 +114,6 @@ public sealed class FleetTargetGateTests
         Assert.True(await Allowed());
     }
 
-    // A note made from a look before a removal, even the launch's first, never brings the target back; a later launch's does.
     [Fact]
     public async Task A_note_seen_before_a_removal_never_restores_the_target()
     {
@@ -96,7 +123,6 @@ public sealed class FleetTargetGateTests
         Assert.False(await Allowed());
     }
 
-    // Removals arrive later, on another thread: an older one must not end a launch seen after it.
     [Fact]
     public async Task A_queued_older_removal_never_ends_a_newer_launch()
     {
@@ -104,20 +130,11 @@ public sealed class FleetTargetGateTests
         Assert.True(await Allowed());
     }
 
-    // An entry another process ended stays ended: a late note of the same launch never revives it.
-    [Fact]
-    public async Task A_late_note_after_another_process_took_the_id_never_restores_the_launch()
+    [Theory, InlineData(2, false, false), InlineData(0, true, false), InlineData(2, false, true)]
+    public async Task A_removal_during_the_ownership_check_counts_against_that_check(long removedAt, bool allowed, bool synchronous)
     {
-        Note(At); current = new(42, At.AddTicks(1)); Assert.False(await Allowed());
-        current = new(42, At); Note(At); Assert.False(await Allowed());
-    }
-
-    // The ownership walk is slow: a removal that lands during it ends that admission, even with the same process back under the id,
-    // while a queued older removal still leaves a launch seen after it.
-    [Theory, InlineData(2, false), InlineData(0, true)]
-    public async Task A_removal_during_the_ownership_check_counts_against_that_check(long removedAt, bool allowed)
-    {
-        Note(At, seen: 1); duringOwns = () => targets.Forget(Target, removedAt);
+        Note(At, seen: 1);
+        duringOwns = () => { if (synchronous) { removalRevision = removedAt; } else { targets.Forget(Target, removedAt); } };
         Assert.Equal(allowed, await Allowed()); Assert.Equal(allowed, await Allowed());
     }
     [Fact]
@@ -131,8 +148,7 @@ public sealed class FleetTargetGateTests
     public void Only_a_host_refreshing_its_roster_supplies_one_to_the_fleet_gate(string mode, bool supplied) =>
         Assert.Equal(supplied ? signed : null, FleetTargetGate.Refreshed(() => mode, () => signed)());
 
-    // The recheck once the typing turn has come: the process admitted, a sender still serving, the switches still on.
-    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced"), InlineData("off"), InlineData("removed")]
+    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced"), InlineData("off"), InlineData("removed"), InlineData("unreadable"), InlineData("source-unknown")]
     public void The_fence_holds_only_while_the_same_process_and_a_serving_sender_remain(string change)
     {
         Note(At);
@@ -140,7 +156,9 @@ public sealed class FleetTargetGateTests
         var (fence, removed) = new FleetTargetGate(targets, () => roster).Fence(Target, world.Id("H"), () => on);
         if (change == "dropped") { roster = null; } if (change == "off") { on = false; }
         if (change == "replaced") { current = new(42, At.AddTicks(1)); }
+        if (change == "unreadable") { unreadable = true; }
+        if (change == "source-unknown") { removalRevision = null; }
         if (change == "removed") { world.Remove("-H", "P", "H", "H"); world.Feed(signed, "-H"); }
-        Assert.Equal((change == "unchanged", change == "removed"), (fence(), removed()));
+        Assert.Equal((change == "unchanged", change is "removed" or "replaced"), (fence(), removed()));
     }
 }
