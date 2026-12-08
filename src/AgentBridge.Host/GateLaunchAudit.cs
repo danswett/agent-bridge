@@ -75,7 +75,9 @@ internal static class GateLaunchAudit
             }
             return session =>
             {
-                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session ? target.ProcessInstance : null;
+                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session
+                    && launcher.FirstRegisteredLaunch(id, session, new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt))
+                    ? target.ProcessInstance : null;
                 terminalWritten = audit.Append(intent with { Target = session, Outcome = "started",
                     Gate = gate with { Phase = "terminal", LaunchProcess = process } });
                 if (terminalWritten == true) { confirmed?.Invoke(session); }

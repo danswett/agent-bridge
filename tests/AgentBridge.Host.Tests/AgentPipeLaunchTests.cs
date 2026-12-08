@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
@@ -379,6 +380,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         (LaunchRequestStore?, string?)? launchStore = null)
     {
         var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: grantOnly, source: source, store: launchStore);
+        if (source is not null) { launcher.ProcessOf = source.ProcessOf; }
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         var now = DateTimeOffset.UtcNow;
         var scope = new GrantScope([new('a', 32)], ["App"], ["claude"], ["small"], ["default"], ["medium"], ["default"],
@@ -823,6 +825,40 @@ public sealed class AgentPipeLaunchTests : IDisposable
             File.ReadAllText(path).Replace("\"launchesPerOriginPerHour\":3", "\"launchesPerOriginPerHour\":1"));
         Assert.Equal("grant-exhausted", (await GrantedLaunch(pipe, GrantBody(grant))).Reason);
         Assert.Equal(0, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(false, "ask")]
+    [InlineData(false, null)]
+    [InlineData(true, "ask")]
+    [InlineData(true, null)]
+    public async Task A_legacy_started_replay_without_caps_keeps_its_session_and_recorded_permission(bool exited, string? permissions)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var (pipe, grant, store) = Granted(key, source: source);
+        RegistrationEvidence(pipe, source);
+        var first = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal(LaunchOutcome.Started, first.Result.Outcome);
+        Assert.True(store.Transaction(state =>
+            (GrantStore.Next(state with { Counters = state.Counters! with
+                { Reservations = state.Counters.Reservations.Select(r => r with
+                    { Caps = null, Permissions = permissions, State = exited ? GrantReservationState.Exited : GrantReservationState.Committed,
+                        FinishedAt = exited ? r.AdmittedAt : null }).ToArray() } },
+                grant.Id, "grant.update"), new(GrantStoreProblem.None)), false).Usable);
+        Assert.True(store.Revoke(grant.Id, 1).Usable);
+
+        var replay = await GrantedLaunch(pipe, GrantBody(grant));
+
+        Assert.Equal(LaunchOutcome.Started, replay.Result.Outcome);
+        Assert.Equal(first.Result.Session, replay.Result.Session);
+        Assert.Equal(permissions, replay.Permissions);
+        Assert.Equal(permissions is not null, replay.Registered);
+        Assert.Null(replay.Caps);
+        Assert.Equal("policy", replay.Reason);
+        Assert.Equal(exited ? 0 : 1, replay.Usage!.Live);
+        Assert.Equal(1, launcher.Launches);
+        Assert.Equal("duplicate-id", (await GrantedLaunch(pipe, GrantBody(grant, prompt: "different"))).Reason);
     }
 
     [Theory]
@@ -1593,6 +1629,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public List<LaunchStatus> Statuses { get; } = [];
         public IReadOnlyList<LaunchStatus> LaunchStatuses() => Statuses;
         public Action<LaunchRequest, string, string>? BeforeTerminal, AfterTerminal;
+        public Func<string, SessionProcess?>? ProcessOf;
+        (Guid Request, string Session, SessionProcess? Process)? registration;
+        public bool RegisteredLaunch(Guid request, string session, SessionProcess? process) =>
+            registration is { } seen && seen.Request == request && seen.Session == session
+            && process is { Id: > 0, StartedAt: not null } && seen.Process == process;
+        public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => RegisteredLaunch(request, session, process);
         public bool SkipTerminal;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
         { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] }],
@@ -1620,9 +1662,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
                 { Statuses.Add(new(request.Request!, "started", session, request.Permissions, true, DateTimeOffset.UtcNow) { Principal = peer }); }
                 BeforeTerminal?.Invoke(request, peer, session);
                 using var held = TerminalFailure?.Invoke();
-                if (!SkipTerminal) { registered(session); }
-                AfterTerminal?.Invoke(request, peer, session);
-                if (RegisteredSession is not null) { RequestRegistered?.Invoke(Guid.Parse(request.Request), session); }
+                registration = (Guid.Parse(request.Request), session, ProcessOf?.Invoke(session));
+                try
+                {
+                    if (!SkipTerminal) { registered(session); }
+                    AfterTerminal?.Invoke(request, peer, session);
+                    if (RegisteredSession is not null) { RequestRegistered?.Invoke(Guid.Parse(request.Request), session); }
+                }
+                finally { registration = null; }
             }
             if (LateRegistration)
             {

@@ -93,6 +93,14 @@ error too, so an ordinary end never terminates a parked lane.
 - The only reason to resend an id is to ask again about the **same** operation
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
+- A grant's Started evidence binds the process generation observed at the first
+  accepted registration, before readiness. Missing or changed identity cannot be
+  upgraded by a later discovery read; the grant remains unconfirmed.
+- A legacy Started record without a cap snapshot still replays its recorded
+  session and permissions, including null permissions, with `reason: policy`.
+  Caps remain null; current policy supplies no replacements and replay never
+  launches again, including after revocation. Failed/refused/unconfirmed records
+  retain their outcomes.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
   Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
   refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding.

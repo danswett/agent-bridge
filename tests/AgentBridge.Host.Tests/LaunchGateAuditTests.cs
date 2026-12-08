@@ -280,6 +280,59 @@ public sealed class LaunchGateAuditTests : LaunchFlowFixture
         Assert.Equal("intent", Assert.Single(LaunchAuditRows()).GetProperty("gate").GetProperty("phase").GetString());
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_grant_terminal_never_authenticates_a_process_first_seen_after_registration(bool known, bool replaced)
+    {
+        var discovery = new FleetPublisherTests.Source();
+        SessionProcess? first = null, current = null;
+        starter.AfterStart = started =>
+        {
+            var args = starter.Specs.Single().Arguments.ToList();
+            var session = args[args.IndexOf("--session-id") + 1];
+            discovery.Sessions.Add(discovery.Sessions[0] with { Id = session, Agent = AgentKind.Copilot });
+            first = known ? new(started.ProcessId, started.StartedAt) : null;
+            current = first;
+            discovery.Binding = id => id == session ? current : null;
+        };
+        screens.Reading = () =>
+        {
+            var pid = starter.Pids.Single();
+            current = new(pid, first?.StartedAt ?? clock.GetUtcNow());
+            if (replaced) { current = current with { StartedAt = current.StartedAt!.Value.AddSeconds(1) }; }
+            return Task.CompletedTask;
+        };
+        var launcher = Launcher(Config(), discovery: discovery);
+        var namingEvidence = false;
+        launcher.RequestRegistered += (id, session) => namingEvidence = launcher.RegisteredLaunch(id, session, discovery.ProcessOf(session));
+        var service = new SessionService(discovery, new("host-id", machineName, "windows", "0.1.0"), launcher: launcher);
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Permissions = "ask" };
+        var ingress = new GateLaunchIngress("local", "agent", "fixture", null, Guid.NewGuid().ToString("D"));
+
+        var result = await GateLaunchAudit.LaunchAsync(launcher, request, ingress.Principal,
+            new AgentAuditLog(GateProfile, clock, logged.Enqueue), ingress, registeredTarget: service.GrantTarget);
+
+        var terminal = Assert.Single(GateAuditProjection.Load(GateProfile).Rows, row => row.Gate?.Phase == "terminal");
+        if (known && !replaced)
+        {
+            Assert.NotNull(terminal.Gate!.LaunchProcess);
+            Assert.Equal(first!.Id, terminal.Gate.LaunchProcess.Pid);
+            Assert.Equal(first.StartedAt, terminal.Gate.LaunchProcess.StartedAt);
+        }
+        else
+        {
+            Assert.Null(terminal.Gate!.LaunchProcess);
+            Assert.Null(GateLaunchAudit.Started(GateProfile, request.Request, ingress.Principal, ingress.Grant!, Assert.IsType<string>(terminal.Target)));
+        }
+        Assert.True(namingEvidence);
+        Assert.True(launcher.LaunchedSession(Assert.IsType<string>(terminal.Target), current));
+        Assert.Single(starter.Specs);
+        Assert.Empty(screens.Typed);
+    }
+
     sealed class GateAuditChannel : IProtocolChannel
     {
         public string PeerId => "local-app";
