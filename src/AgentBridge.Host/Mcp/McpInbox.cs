@@ -45,6 +45,14 @@ public static class McpInbox
         catch (Exception e) when (e is not OperationCanceledException) { }
     }
 
+    // Design section 5 (#6156): this server serves read_inbox, so it proves its session's reader to the host, which holds
+    // the proof until this connection closes. A refusal or an older host only leaves the session on the typed route.
+    public static async Task RegisterAsync(IMcpCalls host, string session, CancellationToken ct = default)
+    {
+        try { await host.CallAsync(InboxReadOps.Register, new JsonObject { ["session"] = session, ["reader"] = ProvenReaderGate.Capability, ["verbs"] = new JsonArray("read") }, ct: ct); }
+        catch (McpToolException) { }
+    }
+
     static McpToolException Refused(string? reason) =>
         new($"read_inbox refused: {(reason is not null && Reasons.Contains(reason) ? reason : "refused")}", McpFailure.Refused);
 }
