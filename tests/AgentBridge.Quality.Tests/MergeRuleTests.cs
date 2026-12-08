@@ -1493,11 +1493,12 @@ public partial class MergeRuleTests
     //   Full red                    workflow_run, completed Full on main only (Full is itself a workflow_run of CI on main), the same reason.
     //   Signed Quality tool         push to main only, no dispatch; every run sits on a main commit,
     //                               never a pull request's head.
+    //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Full red", "Main red", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1575,7 +1576,7 @@ public partial class MergeRuleTests
                 Assert.All(jobs.Children.Values.Cast<YamlMappingNode>(),
                     job => Assert.Contains("refs/heads/main", job.Children[new YamlScalarNode("if")].ToString(), StringComparison.Ordinal));
             }
-            else if (name == "Signed Quality tool")
+            else if (name is "Signed Quality tool" or "Playwright browser cache")
             {
                 RequirePushToMainOnly(on);
             }
@@ -1601,11 +1602,13 @@ public partial class MergeRuleTests
         }
     }
 
-    [Fact]
-    public void The_main_push_only_exclusion_rejects_an_unguarded_dispatch()
+    [Theory]
+    [InlineData("quality-tool.yml")]
+    [InlineData("playwright-browser-cache.yml")]
+    public void The_main_push_only_exclusion_rejects_an_unguarded_dispatch(string workflow)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var on = (YamlMappingNode)LoadWorkflow(Path.Combine(root, ".github", "workflows", "quality-tool.yml")).Children[new YamlScalarNode("on")];
+        var on = (YamlMappingNode)LoadWorkflow(Path.Combine(root, ".github", "workflows", workflow)).Children[new YamlScalarNode("on")];
         RequirePushToMainOnly(on);
 
         on.Add("workflow_dispatch", new YamlMappingNode());
