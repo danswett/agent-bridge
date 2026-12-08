@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // HA retirement row 19 ("agent started this session" marker and attribution of writes to the agent), HA off (#1396): the functional half of
@@ -34,8 +35,10 @@ public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
 
     static JsonElement Body(LaunchRequest request) => JsonSerializer.SerializeToElement(request, ProtocolJson.Options);
 
-    [Fact]
-    public async Task An_agents_launch_through_the_pipe_with_every_Home_Assistant_variable_absent_starts_and_the_audit_row_names_the_agent()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_agents_launch_through_the_pipe_with_every_Home_Assistant_variable_absent_starts_and_the_audit_row_names_the_agent(bool crossesMidnight)
     {
         var removed = Environment.GetEnvironmentVariables().Cast<DictionaryEntry>().Where(e => HomeAssistant.IsMatch((string)e.Key)).ToList();
         foreach (var e in removed) { Environment.SetEnvironmentVariable((string)e.Key, null); }
@@ -63,7 +66,9 @@ public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
             credentials.Accept(channel, credentials.Check(token,
                 new AgentBridge.Local.ProcessAncestry([new AgentBridge.Local.PeerProcess(100, started, "agent.exe")], true)).Accepted!);
             var service = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
-            var audit = new AgentAuditLog(f.Root);
+            var auditClock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 8, 23, 59, 59, TimeSpan.Zero));
+            if (crossesMidnight) { starter.BeforeStart = () => auditClock.Advance(TimeSpan.FromSeconds(2)); }
+            var audit = new AgentAuditLog(f.Root, auditClock);
             var (requests, problem) = LaunchRequestStore.Open(f.Root, TimeProvider.System);
             var agentLaunch = new AgentPipeLaunch(f.Root, credentials, service, audit, requests, problem);
             var handle = LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
@@ -75,8 +80,9 @@ public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
             Assert.Equal(LaunchOutcome.Started, result.Outcome);
             var spec = Assert.Single(starter.Specs);
             Assert.DoesNotContain(spec.Environment!.Keys, k => HomeAssistant.IsMatch(k));
-            var file = Assert.Single(Directory.GetFiles(Path.Combine(f.Root, AgentAuditLog.FolderName), "launches-*.jsonl"));
-            var rows = File.ReadAllLines(file).Skip(1).Select(l => JsonSerializer.Deserialize<JsonElement>(l)).ToList();
+            var files = Directory.GetFiles(Path.Combine(f.Root, AgentAuditLog.FolderName), "launches-*.jsonl").Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal(crossesMidnight ? 2 : 1, files.Length);
+            var rows = files.SelectMany(file => File.ReadAllLines(file).Skip(1)).Select(l => JsonSerializer.Deserialize<JsonElement>(l)).ToList();
             // The row's request is the launch id the host derives from the agent's principal and request id, so the row is found by who and what.
             // A launch is audited twice, reserved then started; both rows name the same agent and the same launch.
             var mine = rows.Where(r => r.GetProperty("action").GetString() == "session.launch" && r.GetProperty("principal").GetString() == Principal).ToList();
