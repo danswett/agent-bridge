@@ -896,7 +896,7 @@ public sealed class AutoUpdater
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: the host restart check failed: {e.Message}"); }
     }
 
-    async Task TickOnceAsync()
+    (bool? WasOpen, InstallWindow Window, bool Open, bool Opened) ObserveWindow()
     {
         var wasOpen = observedWindowOpen;
         var window = Window;
@@ -915,6 +915,12 @@ public sealed class AutoUpdater
         observedWindowOpen = open;
         observedWindowDate = windowDate;
         if (opened || !BetweenTurns || Pending is null) { ResetStatusReadRetry(); }
+        return (wasOpen, window, open, opened);
+    }
+
+    async Task TickOnceAsync()
+    {
+        var (wasOpen, window, open, opened) = ObserveWindow();
         var openingLogged = false;
         string? tickFailure = null;
         try
@@ -1125,6 +1131,7 @@ public sealed class AutoUpdater
 
         void LogInstalling()
         {
+            opened |= ObserveWindow().Opened;
             if (!opened || openingLogged) { return; }
             windowDecision = $"installing {Pending}";
             log($"auto-update: update window opened ({window.Label}): {windowDecision}");
@@ -1257,9 +1264,10 @@ public sealed class AutoUpdater
     // anything else (a development copy, the host gone or its status unreadable) unavailable.
     async Task<(string? Why, string? Code)> VetAsync(bool asked = false, bool local = false)
     {
-        var retry = !asked && !local && BetweenTurns && Pending is not null && InUpdateWindow(time.GetUtcNow());
+        var retry = !asked && !local && BetweenTurns && Pending is not null;
         if (retry)
         {
+            if (!InUpdateWindow(time.GetUtcNow())) { throw new StatusReadDeferredException(); }
             if (statusReadFailures >= StatusReadAttempts)
             {
                 if (Window.AllDay && statusReadExhaustedAt is { } exhausted && time.GetUtcNow() - exhausted >= CheckEvery) { ResetStatusReadRetry(); }
