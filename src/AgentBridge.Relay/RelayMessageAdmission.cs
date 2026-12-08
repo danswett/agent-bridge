@@ -16,6 +16,14 @@ public sealed record RelayMessageAdmissionRecord(string Account, string SenderDe
     public string Key => RelayMessageAdmission.Key(Reason);
 }
 
+// What the relay itself authenticated for a queued put, kept in the same conditional write as the
+// capsule: the host socket's account and device, admitted because the enforced roster approved both
+// hosts. Never the capsule's inner sender claim; O1's verifiable proof package is not modelled here.
+public sealed record RelayMessageEvidence(string Account, string Device, string Profile)
+{
+    public const string HostSocketRoster = "host-socket+roster-enforce/1";
+}
+
 // Called once per put after its outcome is final. Implementations must not throw or block.
 public interface IRelayMessageAdmissionLog
 {

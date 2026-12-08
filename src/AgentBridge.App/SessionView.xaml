@@ -207,6 +207,7 @@
             <SelectorBarItem x:Name="ConversationTab" Text="Conversation" Tag="Conversation" IsSelected="True" />
             <SelectorBarItem x:Name="DelegatesTab" Text="Delegates" Tag="Delegates" Visibility="{x:Bind local:Ui.Show(Layout.ShowDelegatesTab), Mode=OneWay, FallbackValue=Collapsed}" />
             <SelectorBarItem x:Name="ToolsTab" Text="Tools" Tag="Tools" Visibility="{x:Bind local:Ui.Show(Layout.ShowToolsTab), Mode=OneWay, FallbackValue=Collapsed}" />
+            <SelectorBarItem x:Name="QueueTab" Text="Queue" Tag="Queue" />
         </SelectorBar>
 
         <!-- The delegate strip (§6.3), at three panes, where the tabs are not: one item per delegate
@@ -926,6 +927,9 @@
 
             <ScrollViewer AutomationProperties.AutomationId="ToolsPanel" Visibility="{x:Bind local:Ui.Show(Layout.ShowTools), Mode=OneWay}">
                 <local:ToolList x:Name="ToolsTabList" Padding="24,8,24,24" />
+            </ScrollViewer>
+            <ScrollViewer AutomationProperties.AutomationId="QueuePanel" Visibility="{x:Bind local:Ui.Show(Layout.ShowQueue), Mode=OneWay}">
+                <local:SessionQueueView Padding="24,8,24,24" Card="{x:Bind Card, Mode=OneWay}" />
             </ScrollViewer>
         </Grid>
 
