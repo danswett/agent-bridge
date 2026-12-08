@@ -80,7 +80,13 @@ public sealed class CiAppJobTests
         var setup = steps.FindIndex(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true
             && Field((YamlMappingNode)step.Children[new YamlScalarNode("with")], "dotnet-version") != "8.0.x");
         Assert.True(setup >= 0);
-        var diagnostics = steps[setup + 1];
+        var preceding = setup;
+        if (job is "product" or "app")
+        {
+            preceding = steps.FindIndex(step => Field(step, "run")?.Contains("nuget-mirror-config --mode ab-ci", StringComparison.Ordinal) == true);
+            Assert.True(preceding > setup);
+        }
+        var diagnostics = steps[preceding + 1];
         Assert.Equal("SDK and runner image", Field(diagnostics, "name"));
         Assert.Equal("true", Field(diagnostics, "continue-on-error"));
         Assert.Equal(Field(steps[setup], "if"), Field(diagnostics, "if"));
