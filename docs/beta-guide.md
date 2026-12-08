@@ -216,8 +216,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    This is the same host-authorized, same-person send, not `reply_to_agent_session`.
 
    **Set up / Repair registers the Slipgates MCP server for Copilot (also Agency).**
-   If hooks are already healthy or registered, choose **Set up MCP** on either
-   Settings row; no removal/reinstallation is needed. Cancel leaves config unchanged.
+   For non-migrated profiles with healthy or registered hooks, choose **Set up MCP**
+   on either Settings row; no removal/reinstallation is needed. Cancel changes nothing.
    It migrates an owned `agent-bridge` entry once, backs up an existing config before
    changing it in an owner-only file, and shows a notice; repeated repair leaves a correct entry unchanged.
    Settings confirms the user-wide read scope first, then shows the registration or migration

@@ -846,6 +846,18 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(new AgentReadinessRow(Agent(id, id, hooks, installation: ReadinessState.Missing, setup: setup), true).ShowMcpSetup);
     }
 
+    [Theory]
+    [InlineData("copilot")]
+    [InlineData("agency")]
+    public void Migrated_Copilot_and_Agency_hooks_have_no_standalone_MCP_setup(string id)
+    {
+        var row = new AgentReadinessRow(Agent(id, id, ReadinessState.Unknown, setup: HookSetupState.Completed)
+            with { HookMigrated = true }, canManage: true);
+        Assert.False(row.ShowMcpSetup);
+        Assert.False(row.CanSetUpMcp);
+        Assert.Null(row.SetUpVerb);
+    }
+
     [Fact]
     public async Task Settings_setup_failures_keep_partial_work_visible_and_do_not_restart()
     {

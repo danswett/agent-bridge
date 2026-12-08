@@ -108,7 +108,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public bool ShowSetUp => SetUpVerb is not null && !Offered;
     public bool CanSetUp => canManage && ShowSetUp;
     public bool ShowMcpSetup => HooksOf(Id) == "copilot" && Installed && !Blocked
-        && Setup == HookSetup.Completed && SetUpVerb is null;
+        && !agent.HookMigrated && Setup == HookSetup.Completed && SetUpVerb is null;
     public bool CanSetUpMcp => canManage && ShowMcpSetup;
     public string SetUpMcpName => $"Set up MCP for {Label}";
     public string SetUpMcpId => $"SetUpMcp_{Id}";
