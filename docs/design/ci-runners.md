@@ -53,6 +53,92 @@ To take a runner out of rotation, the owner/SRE removes its `ab-ci` label with
 Both the capacity check and job labels require it. Keep the pool labels disjoint
 when returning a runner. No machine is hardcoded; the inventory is GitHub's.
 
+## Owner enablement and rollback checklist
+
+This is a manual checklist for
+[the enablement slice](https://github.com/danswett/agent-bridge/issues/5534),
+not automation or permission to change infrastructure. Reading or merging it
+changes no runner, secret or variable. Only the owner and separately authorized
+SRE perform the configuration steps; builders do not provision credentials,
+change permissions or activate pools. No live enablement or qualification is
+claimed here.
+
+1. **Record the baseline before any change.** The owner records the current
+   repository-variable values of `AB_CI_RUNNER_POOLS`, `AB_CI_SELF_HOSTED` and
+   `AB_CI_PR_SHARDS`, including unset values, plus runner pool-label membership.
+   Record the intended reservation, responsible SRE/CI owner and rollback
+   decision in the operational record with a Pacific-time timestamp. Record
+   secret presence and approved App/installation identity, never key or token
+   values. If pools are already enabled, treat changes as a separate approved
+   reconfiguration, not a first enablement.
+
+2. **Label the pools under the owner's authorization.** SRE assigns
+   `ab-ci-main` to the reserved main runners and `ab-ci-pr` to the PR runners.
+   Every participating runner must also have `self-hosted`, `windows`, `x64`
+   and `ab-ci`; no runner may carry both pool labels. Verify the complete
+   inventory, not just its first page. Only online, idle, fully labelled
+   runners count as currently eligible; registration alone proves no capacity.
+   Leave unrelated runners and their labels unchanged.
+
+3. **Provision the repository secret through SRE's approved route.** SRE adds
+   `AB_CI_AUTOMATION_APP_PRIVATE_KEY` for automation App 6005029 and verifies
+   that its installation covers this repository with administration read.
+   Do not retrieve, print, copy into a worktree or send its key/token in a
+   report. Preserve the isolated hosted `runner-pool` job described above:
+   its token must never enter a checkout or a job that executes PR code.
+   Missing secret or denied inventory access means not ready, not permission
+   to widen access or bypass a refusal.
+
+4. **Have the owner enable only the approved switch.** After the label and
+   credential checks, the owner sets repository variable `AB_CI_RUNNER_POOLS`
+   to the exact value `true`. Self-hosted admission also requires
+   `AB_CI_SELF_HOSTED=true`; do not silently enable it. Preserve the approved
+   `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
+   shards 3-4 to the PR pool. Forks, draft PRs and the other hosted jobs stay
+   hosted. A missing prerequisite stops activation pending owner/SRE action.
+
+5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
+   main product push and, if PR shards are enabled, a same-repository,
+   non-draft PR product run. Inspect the `Runner pool:` summary, selected
+   shards and actual job labels: main uses `ab-ci-main`, PR shards 3-4 use
+   `ab-ci-pr`, and excess or unavailable capacity selects hosted Windows.
+   `unknown` inventory is not zero or passing capacity evidence. Record any
+   fallback reason; do not force a push or rerun merely to manufacture proof.
+   A snapshot is not a lease and cannot guarantee that a job starts at once.
+
+6. **Measure three continuous days after enablement.** The CI owner records
+   the window's offset-qualified start/end clocks and complete run/job
+   evidence, including pagination and attempt provenance, under the approved
+   read budget; builders do not poll. Use saved snapshots with the
+   [offline queue-window report](#offline-queue-window-report).
+   Hosted-capacity attestations must independently cover the relevant wait
+   intervals; runner counts or missing observations cannot stand in for them.
+   The [read-only collector](ci-queue-collection.md) supplies paginated run/job
+   evidence and attempt provenance; historical hosted-capacity attestations
+   remain caller-supplied. Neither mode infers them or claims live qualification.
+
+7. **Record the qualification decision.** Main queue p95 must be strictly
+   below two minutes, and no measured PR Windows leg may wait more than ten
+   minutes while compatible hosted Windows capacity is idle. Keep the window,
+   report and supporting evidence with the owner's decision. A breach fails
+   qualification; incomplete evidence is unknown, never a pass. Misrouting,
+   overlapping labels or persistent unavailable inventory also require
+   owner/SRE investigation and an explicit retain-or-rollback decision.
+
+8. **Roll back through the owner, then verify new routing.** The owner sets
+   `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
+   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
+   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
+   crowded main, the owner explicitly decides whether to disable
+   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   operation is needed, the owner separately authorizes setting
+   `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
+   labels and the secret unchanged unless separately authorized. Existing
+   queued jobs and reruns retain their original `runs-on`; the switch does
+   not move or cancel them. The CI owner verifies the next ordinary qualifying
+   run, records the rollback time/reason and resets the three-day window for
+   any separately approved re-enablement.
+
 ## Offline queue-window report
 
 `agent-bridge-quality ci-queue --snapshot FILE` reports the reservation's queue
