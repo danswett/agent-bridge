@@ -2813,6 +2813,23 @@ public partial class MergeRuleTests
     }
 
     [Fact]
+    public void Main_plan_fallback_freezes_the_actual_tip_and_history_across_reliance_walks()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRunsAged(MainNow, (9, "completed", "startup_failure", 1, 10), (8, "completed", "success", 1, 30), (7, "completed", "success", 1, 60)),
+            jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8, 7), planRecords: new Dictionary<long, string> { [8] = Relies(7), [7] = RelyNone });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config], new StringWriter(), github, OnMain, utcNow: () => MainNow));
+            Assert.Single(github.RestPaths, path => path.Contains("/git/ref/heads/main", StringComparison.Ordinal));
+            Assert.Single(github.RestPaths, path => path.Contains("/commits?", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
     public void Main_plan_fallback_requires_the_triggering_jobless_run_to_belong_to_main_history()
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head), mainHead: Sha(120),
