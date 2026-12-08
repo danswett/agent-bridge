@@ -125,6 +125,13 @@ cutover also [4952][i4952]. Reuse the existing self-registering
 `post-receipt`, `red-minutes`, `rerun-known-flakes`, `revert-culprit`,
 `merge-rule-backstop` and `pages-gate`.
 Pure evaluators are not whole gather/publish/execute parity.
+The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
+which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
+generate the strict, byte-identical config before package restore without
+downloading a tool or weakening package/audit/signature policy. The retained
+mirror script's other callers and the signed-tool delivery boundary are unchanged.
+The allow-listed environment input keeps the source in memory and avoids stdin
+encoding/newline changes; its value is never a command-line argument.
 [PR 5359][p5359] owns the known-flake workflow caller, not deletion of its
 retained script/tests. [PR 5264][p5264] owns preparatory public-result predicates,
 not the whole stager. Proposed remaining work: native runners, adapters,

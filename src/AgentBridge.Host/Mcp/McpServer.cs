@@ -14,7 +14,7 @@ public interface IMcpConnection : IMcpCalls
 }
 
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
-// speaks it. It lists only the tools the host's capabilities name, and the acting ones only for an accepted agent principal; it sends the
+// speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
 {
@@ -39,7 +39,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label."},"profile":{"type":"string","description":"Agency profile."},"resume":{"type":"string","description":"Id of a resumable session."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"]},"role":{"type":"string","description":"Worker role (letters, digits, hyphens). Omitted: default. Cost/context control, not a security boundary. Null or blank roles are rejected."}}}"""),
         ("read_launch_result", "sessions.launch", false, "What a launch made through this server came to.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Ignored."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
-        ("get_launch_options", "sessions.launch", false, "What launch_agent_session can name on this machine.",
+        ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored."}}}"""),
         ("read_agent_usage", "usage", false, "Read this host's last usage report, including allowance windows, sources, reading times and errors. Requires an accepted agent principal and the usage capability; no shared or remote reads.",
             """{"type":"object","properties":{},"additionalProperties":false}"""),

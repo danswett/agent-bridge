@@ -840,6 +840,19 @@ public sealed class LaunchPieceTests : IDisposable
 
     [Fact]
     [Trait("Category", "Process")]
+    public void A_session_folder_outside_any_repository_is_not_in_a_worktree_and_git_is_never_started_to_say_so()
+    {
+        var work = Repo();
+        var outside = Directory.CreateDirectory(Path.Combine(root, "cases", "20261019-023600")).FullName;
+        IReadOnlyList<WorkspaceConfig> ws = [new("Work", work, true)];
+
+        var before = AgentBridge.Host.Delivery.Launch.Git.RunsOnThisThread;
+        Assert.Null(Worktrees.Managed(ws, outside));
+        Assert.Equal(before, AgentBridge.Host.Delivery.Launch.Git.RunsOnThisThread);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
     public void A_session_in_one_of_agent_ha_bridges_worktrees_is_resumable_there_but_the_worktree_is_never_this_hosts_to_lock()
     {
         var work = Repo();
