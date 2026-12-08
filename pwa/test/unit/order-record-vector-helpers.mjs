@@ -46,14 +46,31 @@ export function generateMarkerVectors() {
   };
 }
 
-// Only record-seal.test.mjs publishes this shared fixture, with both generated sections.
+export function generateWriterVectors() {
+  return { about: 'Section 5. Build merge state with h\\nsNNNN rows, ascending four-digit fractional keys, one device tag of 32 zeros; memberships are null, groups have zero-padded UUIDs. Long sessions append 123 U+10000 code points. Today is 100; tombstone days are supplied for each map. Expected counts and omitted row numbers refer to the unchanged local input.',
+    fit: [
+      { name: 'empty', rows: 0, kept: 0 },
+      { name: 'aging applies even below size limit; future and day 30 stay', rows: 1, days: [69, 70, 100, 101], kept: 1, keptDays: [70, 100, 101] },
+      { name: 'exact live caps and forty Unicode characters', rows: 500, memberships: 500, groups: 32, nameCharacters: 40, kept: 500 },
+      { name: 'row 501 and its membership stay local', rows: 501, memberships: 501, kept: 500, omitted: [500] },
+      { name: '33 groups cannot be dropped', rows: 1, groups: 33, kept: null, reason: 'limit' },
+      { name: '501 rowless memberships cannot be dropped', rows: 0, memberships: 501, kept: null, reason: 'limit' },
+      { name: '41-character group name cannot be truncated', rows: 1, groups: 1, nameCharacters: 41, kept: null, reason: 'range' },
+      { name: 'oversize without ended rows stays local', rows: 125, long: true, memberships: 125, kept: null, reason: 'too-large' },
+      { name: 'ended oldest first with memberships; live rows untouched', rows: 125, long: true, memberships: 125, ended: [2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69], kept: 63 },
+      { name: 'ended removals insufficient; no output and no other pruning', rows: 125, long: true, memberships: 125, ended: [2], kept: null, reason: 'too-large' },
+    ],
+  };
+}
+
+// Only record-seal.test.mjs publishes this shared fixture, with all generated sections.
 export function writeOrderRecordVectors(file, sealed) {
   const original = readFileSync(file, 'utf8');
   const newline = original.includes('\r\n') ? '\r\n' : '\n';
   const source = original.replace(/\r\n/g, '\n');
-  const start = source.search(/\n "(?:sealed|marker)": /);
+  const start = source.search(/\n "(?:sealed|marker|writer)": /);
   const prefix = (start < 0 ? source.trimEnd().slice(0, -1) : source.slice(0, start)).trimEnd().replace(/,$/, '');
-  const sections = Object.entries({ sealed, marker: generateMarkerVectors() }).map(([section, generated]) => {
+  const sections = Object.entries({ sealed, marker: generateMarkerVectors(), writer: generateWriterVectors() }).map(([section, generated]) => {
     const formatted = Object.entries(generated).map(([key, value]) => `  ${JSON.stringify(key)}: ${Array.isArray(value)
       ? `[\n${value.map((c) => `   ${JSON.stringify(c)}`).join(',\n')}\n  ]` : JSON.stringify(value)}`).join(',\n');
     return ` "${section}": {\n${formatted}\n }`;

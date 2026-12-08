@@ -126,6 +126,104 @@ public sealed class RelayRegistryStreamTests
     }
 
     [Theory]
+    [InlineData(false, "count")]
+    [InlineData(true, "count")]
+    [InlineData(false, "bytes")]
+    [InlineData(true, "bytes")]
+    [InlineData(false, "gap")]
+    [InlineData(true, "gap")]
+    public async Task An_interrupted_baseline_refetches_once_without_resubscribing(bool replacement, string interruption)
+    {
+        var f = new Fixture();
+        try
+        {
+            f.Stream.Start(true);
+            if (replacement)
+            {
+                (await f.NextRead()).SetResult([End()]);
+                Assert.NotNull(await f.NextUpdate());
+                f.Stream.ApplyChanged(Delta(2));
+                Assert.Null(await f.NextUpdate());
+            }
+            var baseline = await f.NextRead();
+            var revision = replacement ? 2 : 0;
+            var count = interruption == "count" ? 257 : interruption == "bytes" ? 17 : 1;
+            for (var i = 1; i <= count; i++)
+            {
+                var frame = Delta(revision + i + (interruption == "gap" ? 1 : 0));
+                if (interruption == "bytes")
+                {
+                    var json = frame.GetRawText();
+                    frame = Json(json.Insert(1, new string(' ', AgentBridge.Protocol.RegistryStreamProtocol.MaxFrameBytes - json.Length)));
+                }
+                f.Stream.ApplyChanged(frame);
+            }
+            baseline.SetResult([End(revision)]);
+            var retry = await f.NextRead();
+            Assert.Null(f.Stream.Snapshot);
+            Assert.False(f.Failed.Task.IsCompleted);
+            var recoveredRevision = revision + count + 2;
+            f.Stream.ApplyChanged(Delta(recoveredRevision + 1));
+            retry.SetResult([End(recoveredRevision)]);
+            Assert.Equal(recoveredRevision + 1, (await f.NextUpdate())!.Revision);
+            Assert.Null(f.Stream.Error);
+            Assert.Equal(replacement ? 3 : 2, f.Gets);
+            Assert.Equal(1, f.Subscriptions);
+        }
+        finally { await f.Stop(); }
+    }
+
+    [Fact]
+    public async Task A_second_interrupted_baseline_fails_explicitly_instead_of_fetching_forever()
+    {
+        var f = new Fixture();
+        try
+        {
+            f.Stream.Start(true);
+            var baseline = await f.NextRead();
+            for (var i = 1; i <= 257; i++) { f.Stream.ApplyChanged(Delta(i)); }
+            baseline.SetResult([End()]);
+            var retry = await f.NextRead();
+            f.Stream.ApplyChanged(Delta(3));
+            retry.SetResult([End(1)]);
+            Assert.Equal("registry baseline interrupted repeatedly", await f.Failed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            await f.Stream.Completion;
+            Assert.Null(f.Stream.Snapshot);
+            Assert.Equal(2, f.Gets);
+            Assert.Equal(1, f.Subscriptions);
+        }
+        finally { await f.Stop(); }
+    }
+
+    [Fact]
+    public async Task A_delayed_resync_notification_cannot_invalidate_a_recovered_baseline()
+    {
+        var f = new Fixture();
+        try
+        {
+            var cache = Assert.IsType<RelayRegistryCache>(typeof(RelayRegistryStream)
+                .GetField("cache", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(f.Stream));
+            var delayedSignal = Assert.IsType<Action>(typeof(RelayRegistryCache)
+                .GetField(nameof(RelayRegistryCache.ResyncNeeded), BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache));
+            f.Stream.Start(true);
+            var baseline = await f.NextRead();
+            for (var i = 1; i <= 257; i++) { f.Stream.ApplyChanged(Delta(i)); }
+            baseline.SetResult([End()]);
+            (await f.NextRead()).SetResult([End(257)]);
+            var recovered = await f.NextUpdate();
+
+            // The cache raises this outside its lock, so it may arrive after recovery.
+            delayedSignal();
+            Assert.Null(f.Stream.Error);
+            Assert.Same(recovered, f.Stream.Snapshot);
+            f.Stream.ApplyChanged(Delta(258));
+            Assert.Equal(258, (await f.NextUpdate())!.Revision);
+            Assert.Equal(2, f.Gets);
+        }
+        finally { await f.Stop(); }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Unsupported_relays_do_not_fetch_and_bad_baselines_fail_explicitly(bool malformed)
@@ -139,6 +237,7 @@ public sealed class RelayRegistryStreamTests
                 (await f.NextRead()).SetResult([]);
                 Assert.Contains("invalid registry baseline", await f.Failed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
                 await f.Stream.Completion;
+                Assert.Equal(1, f.Gets);
             }
             else { Assert.Equal("unsupported", f.Stream.Error); Assert.Equal(0, f.Gets); }
             Assert.Null(f.Stream.Snapshot);
@@ -149,16 +248,18 @@ public sealed class RelayRegistryStreamTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Baseline_accumulation_is_bounded_by_count_and_UTF8_bytes(bool bytes)
+    public async Task Oversized_replies_fail_only_the_read_and_release_partial_frames(bool bytes)
     {
         var reply = new RegistryReply(true);
         var frame = bytes ? Json(JsonSerializer.Serialize(new string('\u00e9', 1_500_000))) : End();
-        if (bytes) { Assert.Throws<InvalidOperationException>(() => reply.Add(frame)); }
-        else
-        {
-            for (var i = 0; i < 256; i++) { reply.Add(frame); }
-            Assert.Throws<InvalidOperationException>(() => reply.Add(frame));
-        }
+        if (!bytes) { for (var i = 0; i < 256; i++) { reply.Add(frame); } }
+        Assert.Null(Record.Exception(() => reply.Add(frame)));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => reply.Done.Task);
+        Assert.Equal("registry baseline too large", failure.Message);
+        Assert.Empty(reply.Machines);
+        reply.Add(End());
+        Assert.False(reply.Done.TrySetResult(reply.Machines));
+        Assert.Empty(reply.Machines);
     }
 
     [Fact]

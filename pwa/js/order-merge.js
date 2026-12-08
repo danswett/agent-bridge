@@ -30,7 +30,9 @@ function cleanRegister(r) {
   if (r === null || typeof r !== 'object') { return null; }
   const deviceTag = tagOf(r.deviceTag);
   if (deviceTag === null || !Number.isSafeInteger(r.counter) || r.counter < 0) { return null; }
-  if (r.tombstone === true) { return { tombstone: true, counter: r.counter, deviceTag }; }
+  if (r.tombstone === true) {
+    return { tombstone: true, counter: r.counter, deviceTag, ...(r.day === undefined ? {} : { day: r.day }) };
+  }
   return { value: r.value ?? null, counter: r.counter, deviceTag };
 }
 
@@ -46,7 +48,14 @@ export function mergeRegisters(a, b) {
   const x = cleanRegister(a);
   const y = cleanRegister(b);
   if (x === null || y === null) { return x ?? y; }
-  return compareRegisters(x, y) >= 0 ? x : y;
+  const compared = compareRegisters(x, y);
+  if (compared === 0 && x.tombstone && y.tombstone) {
+    if (x.day !== undefined && y.day !== undefined && x.day !== y.day) {
+      throw new TypeError('Conflicting tombstone metadata');
+    }
+    return x.day === undefined ? y : x;
+  }
+  return compared >= 0 ? x : y;
 }
 
 function mergeMaps(a, b) {
