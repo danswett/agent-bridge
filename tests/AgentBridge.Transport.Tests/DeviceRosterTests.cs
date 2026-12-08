@@ -234,6 +234,7 @@ public class DeviceRosterTests
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(1)]
     [InlineData(4)]
     public async Task Maximum_removals_with_unstored_ancestors_reach_the_reserve_over_the_socket(int ancestors)
@@ -274,6 +275,7 @@ public class DeviceRosterTests
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData("roster-append", 108 * 1024 + 1)]
     [InlineData("roster-append\",\"t\":\"roster-get", Transport.Wire.MaxFrame + 1)]
     [InlineData("records.put\",\"t\":\"roster-append", 108 * 1024 + 1)]
