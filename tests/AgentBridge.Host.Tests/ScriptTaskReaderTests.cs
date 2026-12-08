@@ -209,6 +209,20 @@ public class ScriptTaskReaderTests
         Assert.NotEqual(ScriptTaskXml.Definition(value), ScriptTaskXml.Definition(attribute));
     }
 
+    [Theory]
+    [InlineData("&lt;")]
+    [InlineData("unchanged")]
+    public void Legacy_hashes_are_not_reused_by_the_escaped_definition_format(string arguments)
+    {
+        var legacyCanonical = "<Triggers/>\n<Principals/>\n<Actions><Exec><Arguments>" + arguments + "</Arguments></Exec></Actions>";
+        var legacyHash = Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(legacyCanonical)));
+        var xml = "<Task><Actions><Exec><Arguments>" + arguments + "</Arguments></Exec></Actions></Task>";
+        var hash = ScriptTaskXml.Definition(xml);
+
+        Assert.NotNull(hash);
+        Assert.NotEqual(legacyHash, hash);
+    }
+
     public sealed record RunningTask(string Path, object EnginePID);
 
     [Theory]

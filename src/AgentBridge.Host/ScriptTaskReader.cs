@@ -45,7 +45,8 @@ internal static class ScriptTaskXml
     {
         if (Root(xml) is not { } task) { return null; }
         var parts = new[] { "Triggers", "Principals", "Actions" }.Select(n => Part(task, n) is { } part ? Canon(part) : $"<{n}/>");
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', parts))));
+        // Old unescaped definitions must never match this escaped format, even after a task edit.
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("script-task-definition-v2\n" + string.Join('\n', parts))));
     }
 
     // The files the task's one program action runs, the program first. An allow-list: only a locked, fully qualified program on its own, or
