@@ -115,6 +115,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int Width = 100;
         public bool Current = true;
         public int Submits;
+        public string? Footer;
         public Action? AfterPaste;
         public Action? BeforeInject, AfterInject, Attached;
         bool pasted;
@@ -127,8 +128,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                 .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
-                working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
-                    ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
+                Footer ?? (working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
+                    ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
             return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
         }
         public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
@@ -152,6 +153,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                 if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
                     || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                     return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
+                // Ctrl+E, Ctrl+U: to the line's end, then delete back to its start.
+                if (send.Text == "\u0005\u0015") { Text = ""; continue; }
                 Text += send.Text;
                 if (InterruptPaste && send.Text.Length > 0)
                 {   InterruptPaste = false; Text = send.Text[..12]; return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")

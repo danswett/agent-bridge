@@ -127,10 +127,30 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
-                    if (box.Working || !Current(true)) { return Refuse("busy", keep: true); }
+                    var footer = box.Rows[^1].Row + 1;
+                    if (box.Working || !Current(true))
+                    {
+                        // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
+                        // generates, ours alone is taken back out of the box: one drawn row, exactly ours, no Enter, never ESC.
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly || !Exact(box, owned))
+                        { return Refuse("busy", keep: true); }
+                        string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
+                            ? null : "recovery authority changed";
+                        var clear = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, box.Rows,
+                        [
+                            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+                            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                            .. SubmitGuard.IdleChecks(box, footer, held: true),
+                            new(footer + 1, ScreenCheck.BlankFrom, []),
+                            new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
+                        ])]) { Proceed = Fenced, Final = Fenced };
+                        var length = owned.Length; owned = null;
+                        if ((await injector.InjectAsync(session.ProcessId!.Value, clear)).Status != InjectionStatus.Typed) { return Refuse("fence"); }
+                        log($"lane resume {request.Request} removed {length} owned characters");
+                        return reason;
+                    }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
                     string? Fence() => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
-                    var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
                         new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
