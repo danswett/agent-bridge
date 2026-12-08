@@ -48,6 +48,12 @@ A restart recovers authenticated never-handed-off payloads after rechecking acco
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+When a lane records delivery, its terminal journal time travels as optional `at`
+through the receiver acknowledgement, local `agent.send` reply and CLI JSON result.
+It is UTC ISO 8601 and remains the original delivery time on a reoffer or after restart.
+Other outcomes, older hosts and deliveries without a recorded time omit it; no layer
+substitutes its own clock. Older consumers may ignore the additive field.
+
 ## Native expected-reply foundation (S12a; https://github.com/danswett/agent-bridge/issues/5292)
 `ReplyExpectations` is an unwired durable engine, not completed S12 or an idle-reaper
 permission. It records a fresh correlation, account, full local sender session,
