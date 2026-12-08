@@ -205,6 +205,7 @@ public sealed class ScriptCallerTests : IDisposable
     [InlineData("session.reply")]
     [InlineData("session.stop")]
     [InlineData("session.rename")]
+    [InlineData("session.title")]
     [InlineData("session.history")]
     [InlineData("sessions.list")]
     [InlineData("load.get")]
