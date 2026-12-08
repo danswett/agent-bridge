@@ -213,20 +213,20 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
-    int ttl = 60; bool laneOn = true; DeliveryJournal? journal; readonly List<string> logs = []; MailboxReader? opened;
+    int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
 
     // The lane with the host's mailbox, and its pump; `reader` proves the first incarnation before any offer.
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false)
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true)
     {
-        var gate = new DeliveryGate(time);
+        gate = new DeliveryGate(time);
         var adverts = new InboxReaderAdverts(source);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery)
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery)
         {
-            OpenMailbox = LiteComposition.Mailbox(source, console, folder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
-                () => readOnly ? "read-only" : null),
+            OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, folder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
+                (_, _) => true, () => readOnly ? "read-only" : null),
         };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status);
         if (reader) { adverts.Read(First); }
@@ -328,5 +328,52 @@ public sealed partial class MailboxActivationTests : IDisposable
         var swept = logs.Count; Assert.EndsWith("mailboxed", State());
         lane.Dispose(); time.Advance(TimeSpan.FromMinutes(5));
         Assert.EndsWith("mailboxed", State()); Assert.Equal(swept, logs.Count);
+    }
+
+    // #6191: a journaled pending ring keeps typing fenced though the mailbox that would settle it did not open.
+    [Fact]
+    public async Task A_pending_ring_fences_typed_delivery_when_the_mailbox_does_not_open()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true, mailbox: false); using var owned = lane; await using var pumping = pump;
+        journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
+        await Send(lane, pump, "private words");
+        Assert.Empty(typed.Sent);
+    }
+
+    // #6191: a failed inbox commit or sweep append latches the host's delivery gate before it returns.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_failed_inbox_commit_or_sweep_append_latches_the_delivery_gate(bool commit)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        ttl = 2;
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        ProcessAncestry caller = new([new PeerProcess(42, Started, "node.exe")], true);
+        var page = commit ? opened!.Read(S, caller).Page : null;
+        failing = true;
+        if (commit) { Assert.Throws<IOException>(() => opened!.Commit(S, caller, page!)); } else { time.Advance(TimeSpan.FromMinutes(2)); }
+        Assert.True(journal!.Uncertain);
+        Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(1), out var blocker)); Assert.Equal(DeliveryGate.Blocker.JournalUncertain, blocker);
+    }
+
+    sealed class Guard : ITargetGuard { public string? Refusal; public string? Refuse(int processId) => Refusal; }
+
+    // #6191: each key, the recovery Enter too, holds the reply path's final effect fence: the target guard passes the bound process
+    // and a fresh read of its transcript is readable with nothing asking. With no guard nothing is keyed.
+    [Theory]
+    [InlineData("ok", "Submitted"), InlineData("guard", "NotTyped"), InlineData("no-guard", "NotTyped"), InlineData("no-transcript", "NotTyped")]
+    [InlineData("gone-after-paste", "Interrupted"), InlineData("guard-after-paste", "Interrupted"), InlineData("recovery", "Interrupted")]
+    public void Each_doorbell_key_holds_the_target_guard_and_a_fresh_readable_transcript(string why, string keys)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        if (why != "no-transcript") { File.WriteAllText(transcript, ""); }
+        var guard = new Guard { Refusal = why == "guard" ? "elevated" : null };
+        console.AfterPaste = () => { if (why == "gone-after-paste") { File.Delete(transcript); } if (why == "guard-after-paste") { guard.Refusal = "elevated"; } };
+        var composer = new CopilotDoorbellComposer(source.Get, source.ProcessOf, console, null, LiteComposition.KeyFence(folder, why == "no-guard" ? null : guard));
+        Assert.Equal(keys, "" + composer.Type(S, Ring, () => true, () => why != "recovery"));
+        if (why == "recovery") { File.Delete(transcript); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        Assert.Equal(why == "ok", console.Sent.Any(s => s.Enter));
     }
 }

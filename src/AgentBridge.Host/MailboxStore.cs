@@ -127,7 +127,10 @@ internal sealed partial class MailboxStore
     internal void Trim() { lock (store) { Trim(0); } }
 
     // A reader's fences, page and commit run under the session lock that every mailbox transition takes.
-    internal T Locked<T>(string session, Func<T> read) { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } }
+    internal T Locked<T>(string session, Func<T> read) { try { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } } finally { Doubt(); } }
+    // #6191: the reader's and the sweep's journal writes latch the host's delivery gate before they return, as the lane's do.
+    internal Action? Doubted { get; init; }
+    void Doubt() { if (journal.Uncertain) { Doubted?.Invoke(); } }
 
     // Retained terminal blobs go after 7 days, or earlier, oldest first, while over the store cap.
     // Unread blobs are never removed to make room; journal metadata always stays.

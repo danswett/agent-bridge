@@ -112,6 +112,7 @@ internal sealed partial class MailboxStore
         try { Sweep(); }
         catch (Exception x) when (x is not OutOfMemoryException)
         { log($"mailbox expiry sweep failed ({x.GetType().Name}); it runs again next minute"); }
+        finally { Doubt(); }
     }, null, SweepPeriod, SweepPeriod);
 
     // Expiries closed after `since`. The read verb passes back the Through of the summary it served (not its

@@ -3,6 +3,7 @@ using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -51,7 +52,7 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -73,7 +74,8 @@ public static class LiteComposition
                 recovery: recovery)
             {
                 ReceivingAccount = account,
-                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log, readOnly),
+                OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log,
+                    KeyFence(copilotHome, guard), readOnly),
             };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
@@ -88,15 +90,15 @@ public static class LiteComposition
     // that fails to open leaves the lane on the typed route. A ring's position is the transcript's turn count when it rang.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
-        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string?>? readOnly = null) => (journal, on) =>
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, int, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         try
         {
             var queue = new DeliveryQueueStore(folder);
-            var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings()));
+            var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings())) { Doubted = gate.MarkJournalUncertain };
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => Writable() && on()); // #6191: and the lane's switch
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => Writable() && on(), keys); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
             var delivery = new MailboxDelivery(() => Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
                 store, ringer, journal, s => source.Get(s) is { } now ? Consumed(now) : 0,
@@ -123,6 +125,15 @@ public static class LiteComposition
 
     // #6191: turns the session has taken, counting a working one (TurnCount leaves it out until it ends) that is not a notice.
     static long Consumed(Session s) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && s.Activity is { Notice: null } ? 1 : 0);
+
+    // #6191: the reply path's final effect fence (ReplyService.FinalEffect) for each doorbell key: the target guard passes the bound
+    // process and a fresh read of its transcript is readable with nothing asking. Without a home or a guard nothing is keyed.
+    internal static Func<string, int, bool> KeyFence(string? copilotHome, ITargetGuard? guard) => (session, pid) =>
+    {
+        if (copilotHome is null || guard is null || !Guid.TryParseExact(session, "D", out _) || guard.Refuse(pid) is not null) { return false; }
+        try { return new CopilotInput(Path.Combine(copilotHome, "session-state", session, "events.jsonl")).Read() is { Readable: true, Asking: false, Resumed: false }; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    };
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>

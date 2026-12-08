@@ -285,7 +285,8 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 using var snapshot = BeginFence?.Invoke();
                 if (!uncertain) { DropRefused(session); }
-                if (admission is null || uncertain || dispatching.Contains(session) || Mailbox?.Ringing(session) == true || Head(session) is not { } head ||
+                // #6191: a journaled pending ring fences typing even when the mailbox did not open to settle it.
+                if (admission is null || uncertain || dispatching.Contains(session) || journal.Rings(session).Any(r => r.Pending) || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
                 if (authority.Revoked())
