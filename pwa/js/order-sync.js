@@ -1,4 +1,4 @@
-import { compareRegisters, mergeOrder } from './order-merge.js';
+import { mergeOrder } from './order-merge.js';
 import { canonical, fromMergeForm, LIMITS, parseOrder, toMergeForm } from './order-record.js';
 
 // Unwired C1 boundary (session-order-roaming.md §§4-7). All dependencies are explicit:
@@ -11,18 +11,6 @@ import { canonical, fromMergeForm, LIMITS, parseOrder, toMergeForm } from './ord
 function mergeText(local, remote) {
   const a = toMergeForm(parseOrder(local)), b = toMergeForm(parseOrder(remote));
   const merged = mergeOrder(a, b);
-  // The existing merge drops tombstone metadata. Keep its winning register's original
-  // day verbatim; this engine never ages, prunes or manufactures tombstones.
-  for (const map of ['rows', 'membership', 'groups']) {
-    for (const [key, reg] of Object.entries(merged[map])) {
-      if (!reg.tombstone) { continue; }
-      const x = a[map][key], y = b[map][key];
-      if (x?.tombstone && y?.tombstone && compareRegisters(x, y) === 0 && x.day !== y.day) {
-        throw new TypeError('Conflicting tombstone metadata');
-      }
-      reg.day = (!x ? y : !y || compareRegisters(x, y) >= 0 ? x : y).day;
-    }
-  }
   const text = canonical(fromMergeForm(merged, { nowDay: 0 }));
   parseOrder(text);
   return text;

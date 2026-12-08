@@ -262,6 +262,17 @@ This changes only the host-owned fleet-name setting, not `Session.title`.
 See [local-pipe.md](local-pipe.md#person-set-fleet-names-sessionrename-1777) for the exact CLI
 commands, ASCII filter, storage and remaining #1777 work. No registry name is published by this slice.
 
+### `session.title`
+
+`{ "id": "<listed session id>", "title": "<display title>" }` sets a host-held display title;
+empty/blank clears it. Result: `{ "id", "displayTitle" }` (`displayTitle: null` when cleared).
+The local app or person-invoked host CLI may call it, with fresh caller classification,
+as may a relay device with a current person pin. Agents, MCP children and script principals cannot.
+After a durable save in `session-titles.json` beside `fleet-names.json`, `updatedAt` advances and
+normal session upserts/patches reach every subscriber; `sessions.list` includes it after reconnect
+or host restart. It is never read from agent files or published to the fleet registry:
+the fleet name and the display title are separate.
+
 ### `hello`
 
 Request `data`: `{}`, or `{ "changes": true }` to be told when what hello says changes (below). Result:
@@ -2111,6 +2122,7 @@ is for disposable evaluation, not production service enrollment.
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
 | `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
+| `displayTitle` | string? | Person-set host-held display text, 1 to 120 UTF-16 code units; spaces allowed, otherwise no `Invisible.Is` characters. Invalid/non-string reads as absent. Clients show `displayTitle ?? title`; `title` is unchanged. Clearing removes the override. No transfer/resume carry or notification-text change in this slice |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |
@@ -2483,6 +2495,7 @@ to be the owner's answer. The next known assistant cycle reestablishes attributi
 | `turn` | string? | **New (#292).** The id of the latest turn, which `userMessage`, `reasoning`, `currentTool` and `question` belong to: the same id [`session.history`](v1-history.md#live-turns-and-history) gives it, so a client merging live activity with history pages draws it once. Absent before the first prompt, when the host could not read where the latest turn began, and after a record that may have started a turn but could not be read, until the next readable prompt. Never trimmed by the session budget |
 | `responseTurn` | string? | **New (#292).** The id of the turn the main agent's own latest reply (`own.response`, else `response`) was written in: `turn` once the latest turn has replied, an earlier turn's until then, so a client never draws the last turn's reply under a new prompt ([v1-history.md](v1-history.md#live-turns-and-history)). Absent with no such reply or when its turn is not known. Never trimmed |
 | `responseId` | string? | Optional (#2667, #3649), Copilot and unambiguous Claude/Codex replies: the latest main reply's `session.history` response-part id (record hash plus part index). Different ids retain successive replies within one turn; the same id updates one streaming slot. Stored parts replace that slot by id, without duplicating it. A Claude reply whose text grew across a thinking block, a tool or a notice (one message) keeps its first part's id. Absent with no known reply or ambiguous identity, such as the first message of a window that opens mid-turn ([rules](v1-history.md#live-turns-and-history)); unidentified Codex records and older hosts keep the legacy single-live-reply fallback, which updates only an id-less last part: a reply with no id after an identified one starts a new part on the client and never rewrites that one (#3649). Older clients ignore this field and keep reading `response`/`own.response` unchanged |
+| `responseRef` | string? | Optional (#4245; #2667, #3649), Claude: an opaque token derived from the latest main reply's message identity, so a host restart or bounded reread inside a composite gives the same ref even when its first record is outside the window. Without a message identity, it is derived from the record alone, independent of tool/question deduplication and history-part indices. Its form is a 16-character base64url hash (only `A-Z a-z 0-9 - _`), or, when neither identity is available, a random 32-character hex token that is not stable across a host restart (the same reply could then show twice, never be lost). A client treats it as opaque and compares it for equality only. It is equal only across updates of one reply (one that grew across a thinking block, a tool or a notice keeps its first ref) and different for the next reply, **whether or not `responseId` is present**: the host cannot always say which history part a reply is (an unreadable record, a skipped head, the first message of a window that opens mid-turn) and then sends no `responseId`. A client with no `responseId` uses it only to tell a new reply (a new live part) from an update of the last one (that part, in place); it reads nothing else in it and never infers a boundary from the text (#2667). Equality only. An id always wins. A client that sees no `responseRef` (an older host, or an agent that does not send one) keeps the legacy single-live-reply fallback exactly as described for `responseId`; older clients ignore the field |
 | `turnCount` | number? | User prompts whose turn has finished: the prompts sent, less one while a turn is still in progress (`working` or `waiting`). Not the agent's own model rounds: Copilot writes `assistant.turn_end` after every round of tool calls, and those are not counted |
 | `compactions` | number? | Context compactions so far |
 | `background` | Background? | Work the session started that is still running after its own turn. Absent when there is none |
