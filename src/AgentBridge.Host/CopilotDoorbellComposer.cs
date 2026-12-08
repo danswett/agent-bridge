@@ -27,9 +27,9 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
         owned.TryRemove(session, out _);
-        // #6191: a pointer the box cannot show whole (CopilotInputBoxReader.Fit, as the handoff sizes it) is never typed.
+        // Submit proves only one row, so the ASCII pointer and cursor must fit that row before paste.
         if (Bound(session) is not ({ } now, { } p) || Read(p.Id) is not { Box: { } box, State: { } state } || !SubmitGuard.Ready(now, state)
-            || CopilotInputBoxReader.Fit(box)?.Invoke(text) != true)
+            || text.Length + 5 > box.Rows[^1].Text.TrimEnd().Length || CopilotInputBoxReader.Fit(box)?.Invoke(text) != true)
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
         var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, state, paste, paste: true));

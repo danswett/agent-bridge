@@ -23,14 +23,13 @@ public sealed partial class MailboxActivationTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
-    // Copilot CLI 1.0.105's rail box (ReplyFlowTests.CopilotIdle), `cells` wide, empty or holding `line`, and its footer then.
-    static List<string> Box(string line = "", int width = 999, int cells = 120) =>
+    static List<string> Box(string line = "", int width = 177, int cells = 180) =>
         ["\u25CF Done.", "", "\u257B" + new string('\u2584', cells), .. line.Length == 0 ? ["\u2503"] : System.Text.RegularExpressions.Regex.Matches(line, $"(.{{1,{width}}})(?: |$)").Select(m => $"\u2503 {m.Groups[1].Value}"), "\u2579" + new string('\u2580', cells),
             line.Length == 0 ? " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab" : " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
 
     sealed class Sessions : ISessionSource
     {
-        public SessionProcess? Process = new(42, Started); public Activity Activity = new(); public SessionStatus Status = SessionStatus.Idle;
+        public SessionProcess? Process = new(42, Started); public Activity Activity = new() { Turn = "before" }; public SessionStatus Status = SessionStatus.Idle;
         public SessionStatus? DeliveryStatus; public Question? DeliveryQuestion;
         public bool Transcript = true, Whole = true; // read, and not skimmed
         public SessionStopSafetySnapshot? CaptureStopSafety() => new(1, null, [.. Snapshot().Select(s => new SessionStopSafety(s, Process, Transcript, Whole))]);
@@ -43,11 +42,10 @@ public sealed partial class MailboxActivationTests : IDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    // As the worker: a failing fence, a moved expected row or a failing check types nothing; a paste then shows in the box.
     sealed class Console : IConsoleInjector
     {
         public volatile List<string> Rows = Box(); public readonly List<KeySend> Sent = []; public Action? AfterPaste; public Action<KeySend, bool>? BeforeFence; public InjectionResult? PasteResult;
-        public (int Width, InjectionStatus? Enter) Next = (999, null); public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
+        public (int Width, InjectionStatus? Enter) Next = (177, null); public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         { var screen = new ConsoleScreen(Rows, null); if (Frames.TryDequeue(out var next)) { Rows = next; } return Task.FromResult(screen); }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
@@ -61,14 +59,13 @@ public sealed partial class MailboxActivationTests : IDisposable
             if (plan.Final?.Invoke() is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
-            Rows = send.Enter ? Box() : Box(send.Text, Next.Width);
+            Rows = send.Enter ? Box() : Box(send.Text, Next.Width, Next.Width + 3);
             if (!send.Enter) { AfterPaste?.Invoke(); }
             if (!send.Enter && PasteResult is { } pasted) { return Task.FromResult(pasted); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok") { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text) });
         }
     }
 
-    // Enter follows only a fresh exact read, with only background agents or drawn over frames.
     [Theory, InlineData("plain"), InlineData("background"), InlineData("frames")]
     public void The_Copilot_composer_pastes_into_an_empty_idle_box_and_presses_Enter_only_on_a_fresh_read_of_exactly_its_text(string box)
     {
@@ -122,7 +119,6 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(phase == "paste" ? 0 : 1, console.Sent.Count); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
-    // Recovery Enter, only on this composer's write evidence: a refusal before the key keeps it; a landed, lost or interrupted Enter spends it.
     [Theory, InlineData(null, true), InlineData(InjectionStatus.Interrupted, null), InlineData(InjectionStatus.NothingTyped, false)]
     public void The_recovery_Enter_reports_unknown_when_its_key_may_have_landed(InjectionStatus? enter, bool? keyed)
     {
@@ -132,11 +128,9 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Next = (999, null); Assert.Equal(keyed == false, composer.SubmitOwnPrefix(S, Ring, () => true));
     }
 
-    // A composer whose paste landed and whose Enter fence refused, so only recovery may submit it.
     CopilotDoorbellComposer Interrupted()
     { var composer = Composer(); Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false)); return composer; }
 
-    // #6191: the doorbell's shape is never proof: its exact text with no write evidence for this incarnation is never submitted.
     [Fact]
     public void Recovery_never_submits_text_this_composer_did_not_write_into_this_incarnation()
     {
@@ -146,7 +140,6 @@ public sealed partial class MailboxActivationTests : IDisposable
         source.Process = new(42, Started); Assert.False(Composer().SubmitOwnPrefix(S, Ring, () => true)); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
-    // #6191: recovery owns only its text read back exactly on one drawn row; a wrapped or gapped box spends it, as the handoff.
     [Theory, InlineData(false), InlineData(true)]
     public void Recovery_spends_its_ownership_on_a_box_not_read_back_exactly(bool gap)
     {
@@ -155,7 +148,6 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
-    // #6191: a recovery read catching the paste still drawing keeps ownership; the next exact look takes the Enter.
     [Fact]
     public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
     {
@@ -252,7 +244,6 @@ public sealed partial class MailboxActivationTests : IDisposable
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
 
-    // The lane with the host's mailbox, and its pump; `reader` proves the first incarnation before any offer.
     (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default")
     {
         var profileFolder = Path.Combine(root, profile);
@@ -298,32 +289,39 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Single(console.Sent); Assert.DoesNotContain(console.Sent, s => s.Enter); Assert.True(Assert.Single(journal!.Rings(S)).Pending);
     }
 
-    // E2E: a proven reader's mail is filed, one doorbell keyed and served (else typed); the ring fences typing until settled or 120 s clear.
     [Theory]
     [InlineData("proven", MessageDeliverySettings.All, ""), InlineData("unproven", MessageDeliverySettings.All, ""), InlineData("proven", MessageDeliverySettings.Off, "")]
     [InlineData("proven", MessageDeliverySettings.All, "read-only"), InlineData("proven", MessageDeliverySettings.All, "settled"), InlineData("proven", MessageDeliverySettings.All, "lane-clear")]
     [InlineData("proven", MessageDeliverySettings.All, "unsettled"), InlineData("proven", MessageDeliverySettings.All, "settled-working"), InlineData("proven", MessageDeliverySettings.All, "unreadable")]
-    [InlineData("proven", MessageDeliverySettings.All, "skimmed"), InlineData("proven", MessageDeliverySettings.All, "clear-broken")]
+    [InlineData("proven", MessageDeliverySettings.All, "skimmed"), InlineData("proven", MessageDeliverySettings.All, "clear-broken"), InlineData("proven", MessageDeliverySettings.All, "narrow")]
+    [InlineData("proven", MessageDeliverySettings.All, "notice-working"), InlineData("proven", MessageDeliverySettings.All, "notice-only")]
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
+        if (then == "narrow") { console.Rows = Box(cells: 120); console.Next = (117, null); }
+        if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
         if (reader != "proven" || setting == MessageDeliverySettings.Off || then == "read-only") { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
+        if (then == "narrow") { Assert.Empty(console.Sent); Assert.DoesNotContain(journal!.Rings(S), r => r.Pending);
+            Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+            Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);
+            mode = MessageDeliverySettings.Off; await Send("typed words"); Assert.Equal([S], typed.Sent); return; }
         Assert.Empty(typed.Sent); var ring = Doorbell.Format(new(0, 1, 1, 1, S))!;
         Assert.Equal<(string, bool)>([(ring, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
         var page = opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true), null);
         Assert.Null(page.Refused); Assert.Contains("private words", page.Text);
         if (then == "") { return; }
         mode = MessageDeliverySettings.Off;
-        // #6191: a working turn has taken its message (TurnCount leaves it out); an unreadable transcript is unknown.
-        source.Activity = new() { UserMessage = then is "settled" or "settled-working" or "unreadable" or "skimmed" ? ring : "a person's words", TurnCount = then is "settled-working" ? null : 1 };
-        (source.Status, source.Transcript, source.Whole) = (then is "settled-working" ? SessionStatus.Working : SessionStatus.Idle, then is not "unreadable", then is not "skimmed");
+        var working = then is "settled-working" or "notice-working" or "notice-only";
+        source.Activity = new() { UserMessage = then is "settled" or "settled-working" or "unreadable" or "skimmed" or "notice-working" or "notice-only" ? ring : "a person's words", TurnCount = working ? null : 1,
+            Turn = then == "notice-only" ? "before" : "after", Notice = then.StartsWith("notice", StringComparison.Ordinal) ? new() { Id = "notice", At = Started } : null };
+        (source.Status, source.Transcript, source.Whole) = (working ? SessionStatus.Working : SessionStatus.Idle, then is not "unreadable", then is not "skimmed");
         await Send("typed words");
-        if (then is "lane-clear") { Assert.Empty(typed.Sent); time.Advance(TimeSpan.FromSeconds(121)); await Send("more typed words"); }
+        if (then is "lane-clear") { Assert.Empty(typed.Sent); time.Advance(TimeSpan.FromSeconds(121)); await pump.WhenIdleAsync(); }
         if (then is "clear-broken") // #6191: an unknown incarnation breaks the clear window, which starts again
         { time.Advance(TimeSpan.FromSeconds(100)); source.Process = new(42, null); await this.Send(lane, pump, "words", new(42, Started)); source.Process = new(42, Started); time.Advance(TimeSpan.FromSeconds(21)); await Send("more words"); }
-        Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" ? [] : [S], typed.Sent);
+        Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
     // #6191: a recovery Enter needs the transcript, read again, to show another message last, and is given up after a later prompt.

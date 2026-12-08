@@ -95,15 +95,16 @@ public static class LiteComposition
             var queue = new DeliveryQueueStore(folder);
             var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings())) { Doubted = gate.MarkJournalUncertain };
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
+            var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
             var delivery = new MailboxDelivery(() => defaultProfile && Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
-                store, ringer, journal, s => source.Get(s) is { } now ? Consumed(now) : 0,
+                store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
                 // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
                 Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
-                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s)) : null,
+                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation,
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
@@ -118,8 +119,8 @@ public static class LiteComposition
         }
     };
 
-    // #6191: turns the session has taken, counting a working one (TurnCount leaves it out until it ends) that is not a notice.
-    static long Consumed(Session s) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && s.Activity is { Notice: null } ? 1 : 0);
+    // A changed prompt identity proves a working user turn even when Activity retains an older notice.
+    static long Consumed(Session s, bool prompted = false) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && (s.Activity is { Notice: null } || prompted) ? 1 : 0);
 
     // #6191: ReplyService.FinalEffect per doorbell key: guard passes, the OS runs that incarnation, its transcript (the file read all along) is readable
     // with nothing asking. Later keys also need no person's prompt since the paste and, as ReplyService.Unchanged, the paste's file still ending exactly
