@@ -9,6 +9,7 @@ using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Core.Processes;
 
 namespace AgentBridge.App.Core;
 
@@ -946,23 +947,10 @@ public sealed class HostManager
                 && !string.Equals(Path.GetFullPath(d), Path.GetFullPath(layout.AppDataFolder), StringComparison.OrdinalIgnoreCase));
     }
 
-    HashSet<int> HostsFromApp()
-    {
-        var root = Path.GetFullPath(layout.AppFolder);
-        var hosts = new HashSet<int>();
-        foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(layout.HostExe)))
-        {
-            using (p)
-            {
-                string? path;
-                try { path = p.MainModule?.FileName; }
-                catch (InvalidOperationException) { continue; }
-                catch (System.ComponentModel.Win32Exception) { path = null; }
-                if (path is null || path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { hosts.Add(p.Id); }
-            }
-        }
-        return hosts;
-    }
+    HashSet<int> HostsFromApp() => HostsFromApp(layout.AppFolder, NativeHostProcesses.Running());
+
+    internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
+        NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
     async Task<int?> OwnPidAsync()
     {
