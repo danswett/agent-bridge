@@ -46,13 +46,87 @@ public sealed class McpToolsTests
         var host = new FakeHost
         {
             Answer = (op, d) => d?["cursor"] is null
-                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["next"] = "c2", ["discoveryHeld"] = true }
+                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["next"] = "c2", ["discoveryHeld"] = new JsonObject { ["reason"] = "capacity", ["agents"] = new JsonArray("copilot") } }
                 : new JsonObject { ["sessions"] = new JsonArray(Session("b")) },
         };
         var result = await McpTools.ListSessionsAsync(host, false);
         Assert.Equal(["a", "b"], result["sessions"]!.AsArray().Select(s => (string?)s!["id"]));
-        Assert.True((bool?)result["discoveryHeld"]);
+        Assert.Equal("capacity", (string?)result["discoveryHeld"]?["reason"]);
+        Assert.Equal("copilot", (string?)result["discoveryHeld"]?["agents"]?[0]);
         Assert.Equal("c2", (string?)host.Calls[1].Data!["cursor"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_list_over_five_hundred_sessions_reads_every_remaining_page(bool content)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Enumerable.Range(0, 500).Select(i => (JsonNode)Session($"s{i}")).ToArray()), ["next"] = "remaining" }
+                : new JsonObject { ["sessions"] = new JsonArray(Session("s500")) },
+        };
+        var result = await McpTools.ListSessionsAsync(host, content);
+        Assert.Equal(501, result["sessions"]!.AsArray().Count);
+        Assert.Equal("s500", (string?)result["sessions"]![500]!["id"]);
+        Assert.Equal("remaining", (string?)host.Calls[1].Data!["cursor"]);
+        Assert.All(host.Calls, call => Assert.Equal("sessions.list", call.Op));
+        Assert.Equal(content, result["sessions"]![500]!["cwd"] is not null);
+    }
+
+    [Theory]
+    [InlineData("""{"sessions":[],"next":"again"}""")]
+    [InlineData("""{"sessions":[],"next":42}""")]
+    [InlineData("""{"sessions":[],"next":""}""")]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("""{"sessions":[null]}""")]
+    [InlineData("""{"sessions":[],"discoveryHeld":true}""")]
+    public async Task A_bad_continuation_never_becomes_a_successful_partial_list(string continuation)
+    {
+        var hostCalls = 0;
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session()), ["next"] = "again" }
+                : hostCalls++ == 0 ? JsonNode.Parse(continuation) : throw new McpToolException("cursor replay"),
+        };
+        await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Equal(2, host.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData(McpFailure.Refused)]
+    [InlineData(McpFailure.Unavailable)]
+    public async Task A_failed_later_page_does_not_return_the_sessions_already_read(McpFailure failure)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session()), ["next"] = "expired" }
+                : throw new McpToolException("page unavailable", failure),
+        };
+        var error = await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Equal(failure, error.Kind);
+        Assert.Equal(2, host.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("revision")]
+    [InlineData("hold")]
+    public async Task Pages_with_changed_snapshot_evidence_are_not_reported_as_one_complete_list(string changed)
+    {
+        var host = new FakeHost
+        {
+            Answer = (_, data) => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(Session("a")), ["revision"] = 1, ["next"] = "changed", ["discoveryHeld"] = JsonNode.Parse("""{"reason":"capacity","agents":["copilot"]}""") }
+                : new JsonObject { ["sessions"] = new JsonArray(Session("b")), ["revision"] = changed == "revision" ? 2 : 1,
+                    ["discoveryHeld"] = JsonNode.Parse(changed == "hold" ? """{"reason":"changed","agents":["codex"]}""" : """{"reason":"capacity","agents":["copilot"]}""") },
+        };
+        var error = await Assert.ThrowsAsync<McpToolException>(() => McpTools.ListSessionsAsync(host, false));
+        Assert.Contains("incomplete", error.Message);
+        Assert.Equal(2, host.Calls.Count);
     }
 
     [Fact]
