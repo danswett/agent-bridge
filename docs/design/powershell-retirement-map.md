@@ -156,7 +156,9 @@ Native admission gates alone do not replace the harness or its negative tests.
 
 ### `tools/agents`: messaging and wake callers (3)
 
-`reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+At the pinned cut: `reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+The wake script is removed in [5567](https://github.com/danswett/agent-bridge/issues/5567);
+native Quality `wake-watch` and its parity tests remain.
 
 The first two paths and their catalog caller are retired by [5568](https://github.com/danswett/agent-bridge/issues/5568);
 the counts above remain the pinned December 5 inventory, not current installed state.
