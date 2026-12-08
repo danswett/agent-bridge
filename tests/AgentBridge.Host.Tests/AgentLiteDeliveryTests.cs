@@ -169,18 +169,18 @@ public sealed partial class AgentLiteDeliveryTests
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
 
     // Relay A: a fleet target's message is authorized again once the typing slot is held: a sender dropped from the roster or a replaced
-    // target process while it waited types nothing. No launch-log entry here, so only the fleet gate and its fence can admit it.
-    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced")]
+    // target process while it waited types nothing. "withdrawn": an allow-all grant admits a legacy Claude, then is withdrawn; the fleet fence never takes over (r4832711786).
+    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced"), InlineData("withdrawn")]
     public async Task A_waiting_fleet_message_is_authorized_again_just_before_keys_go(string change)
     {
         var (signed, host) = FleetTargetGateTests.Serving(new World());
-        var f = new Fixture(); var roster = signed;
+        var f = change == "withdrawn" ? new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }         : new Fixture(); var roster = signed; if (change == "withdrawn") { f.LaunchGranted(); }
         var targets = new FleetTargets(f.ProcessOf, (started, process) => process.StartedAt == started.StartedAt);
         targets.Launched(Target, new(new(f.ProcessId, f.ProcessAt), 1, 0));
-        f.OnWait = _ => { if (change == "dropped") { roster = null; } else if (change == "replaced") { f.ProcessAt = f.ProcessAt.AddTicks(1); } };
+        f.OnWait = _ => { if (change == "dropped") { roster = null; } else if (change == "replaced") { f.ProcessAt = f.ProcessAt.AddTicks(1); } else { f.FenceCurrent = change != "withdrawn"; } };
         var sent = await f.Build(fleet: new FleetTargetGate(targets, () => roster)).DeliverAsync(Envelope("hi", sender: host), "hi", default);
         Assert.Equal((change == "unchanged", change == "unchanged" ? 1 : 0), (sent.Typed, f.Typed.Count));
-        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await f.Build().DeliverAsync(Envelope("hi", Guid.NewGuid().ToString(), sender: host), "hi", default));
+        if (change != "withdrawn") { Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await f.Build().DeliverAsync(Envelope("hi", Guid.NewGuid().ToString(), sender: host), "hi", default)); }
     }
     // A Claude admitted only as a fleet target, with the lane and busy queue off, is typed only into a positively empty box, checked again by the replier.
     [Theory, InlineData("> ", true), InlineData("> Try \"fix lint errors\"", false), InlineData("> half a thought", false)]
