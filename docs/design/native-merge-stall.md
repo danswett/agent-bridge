@@ -63,9 +63,19 @@ on each invocation, never names, cached node IDs or an owner-page target. The ho
 the exact session and enforces the existing messaging safeguards; repo-side code owns PR policy.
 It does not authenticate role ownership or discover holders.
 
+All messages are constructed and checked against the host send limit of 4,096 UTF-16
+characters **before** claiming the warning. A fitting alarm remains one unchanged message.
+Oversized alarms become numbered parts; every part repeats the repository, alarm and
+not-merge-authority warning. The first carries blocker counts, and the complete ordered
+`number@full-head` list spans all parts without splitting identities or truncating entries.
+All parts are required: a partial batch is not complete evidence. If fixed context or one
+entry cannot fit, HOLD precedes any claim or send. Each holder receives the same parts,
+Quality first, with per-role `Part`, `Parts` and `Outcome` in the output.
+
 Send exit 0 means delivered; exit 6 means queued, not delivered. A refused, uncertain or
 failed send stops with HOLD/2 and preserves the claim, without retry, alternate routing
-or rollback. A crash between claim and send, or a failed/queued delivery, can therefore
+or rollback, even after earlier parts reached either holder; later parts/holders are not
+attempted. A crash between claim and send, or a failed/queued delivery, can therefore
 lose a warning inside that 60-minute window; this is at-most-once notification, not a
 durable delivery outbox. The command can run on any caller node sharing the same explicit
 state file; moving nodes requires preserving that file. No scheduler/caller cutover,

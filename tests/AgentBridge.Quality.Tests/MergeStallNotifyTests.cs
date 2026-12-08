@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using AgentBridge.Quality;
 
 namespace AgentBridge.Quality.Tests;
@@ -14,13 +15,13 @@ public sealed class MergeStallNotifyTests
         public DateTimeOffset Now = Start;
         public override DateTimeOffset GetUtcNow() => Now;
     }
-    sealed class Store : IAlarmStateStore
+    sealed class Store(string repository = "example/repo") : IAlarmStateStore
     {
         public AlarmWindow? Window;
         public bool Fail;
         public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow? State, T Result)> change)
         {
-            Assert.Equal("example/repo/merge-stall", key);
+            Assert.Equal(repository + "/merge-stall", key);
             if (Fail) throw new IOException("unavailable");
             var next = change(Window);
             if (next.State is not null) Window = next.State;
@@ -173,6 +174,74 @@ public sealed class MergeStallNotifyTests
 
     static void WritePrs(Files files, bool ready, params object[] prs) => File.WriteAllText(files.Snapshot,
         JsonSerializer.Serialize(new { Repository = "example/repo", MergeReady = ready, LastMergeAt = Start.AddHours(-2), PullRequests = prs }));
+
+    [Theory]
+    [InlineData(79, 0, 1)]
+    [InlineData(79, 43, 1)]
+    [InlineData(79, 44, 2)]
+    [InlineData(80, 0, 2)]
+    public void Transport_boundary_preserves_every_exact_head_in_order_for_both_holders(int count, int padding, int parts)
+    {
+        using var files = new Files(); var calls = new List<string[]>();
+        WritePrs(files, true, Enumerable.Range(1000, count).Reverse().Select(n => Pr(n, ready: true)).ToArray());
+        var snapshot = JsonNode.Parse(File.ReadAllText(files.Snapshot))!;
+        var repository = "example/repo" + new string('x', padding);
+        snapshot["Repository"] = repository; File.WriteAllText(files.Snapshot, snapshot.ToJsonString());
+        var store = new Store(repository); using var output = new StringWriter();
+        Assert.Equal(0, MergeStallNotifyCommand.Run(files.Args, output, args =>
+        {
+            Assert.Equal(Start, store.Window!.LastWarningAt);
+            calls.Add(args.ToArray());
+            return args[4].Length > 4096 ? 1 : calls.Count % 2 == 1 ? 6 : 0;
+        }, new Clock(), store));
+        Assert.Equal(parts * 2, calls.Count);
+        foreach (var holder in new[] { Quality, Chief })
+        {
+            var messages = calls.Where(c => c[2] == holder).Select(c => c[4]).ToArray();
+            Assert.Equal(parts, messages.Length);
+            Assert.All(messages, m => Assert.InRange(m.Length, 1, 4096));
+            Assert.All(messages, m => Assert.Contains("not merge authority", m, StringComparison.Ordinal));
+            Assert.Contains("threads=0; missing receipt family=0; CI red=0; conflicts=0; hold=0", messages[0], StringComparison.Ordinal);
+            Assert.Equal(Enumerable.Range(1000, count).Select(n => $"{n}@{new string('a', 40)}"),
+                messages.SelectMany(m => Regex.Matches(m, @"\b\d+@[a-f0-9]{40}\b").Select(match => match.Value)));
+            if (parts > 1)
+                for (var i = 0; i < parts; i++) Assert.Contains($"part {i + 1}/{parts}", messages[i], StringComparison.Ordinal);
+        }
+        Assert.Equal(calls.Take(parts).Select(c => c[4]), calls.Skip(parts).Select(c => c[4]));
+        if (padding == 43) Assert.Equal(4096, calls[0][4].Length);
+    }
+
+    [Fact]
+    public void An_unsplittable_payload_is_HOLD_before_consuming_the_warning()
+    {
+        using var files = new Files(); var repository = new string('x', 4096) + "/repo";
+        File.WriteAllText(files.Snapshot, JsonSerializer.Serialize(new { Repository = repository, MergeReady = true, LastMergeAt = Start.AddHours(-2) }));
+        var store = new Store(repository); using var output = new StringWriter();
+        Assert.Equal(2, MergeStallNotifyCommand.Run(files.Args, output, _ => 1, new Clock(), store));
+        Assert.Null(store.Window);
+        Assert.Contains("HOLD", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Partial_batches_stop_at_the_failed_part_and_retain_the_claim_without_resending(int failedCall)
+    {
+        using var files = new Files(); var store = new Store(); var calls = 0;
+        WritePrs(files, true, Enumerable.Range(1000, 80).Select(n => Pr(n, ready: true)).ToArray());
+        using var output = new StringWriter();
+        Assert.Equal(2, MergeStallNotifyCommand.Run(files.Args, output, _ => ++calls == failedCall ? 1 : 0, new Clock(), store));
+        Assert.Equal(failedCall, calls);
+        Assert.Equal(Start, store.Window!.LastWarningAt);
+        using var result = JsonDocument.Parse(output.ToString());
+        var notifications = result.RootElement.GetProperty("Notifications");
+        Assert.Equal(failedCall, notifications.GetArrayLength());
+        Assert.Equal(failedCall == 2 ? 2 : 1, notifications[failedCall - 1].GetProperty("Part").GetInt32());
+        Assert.Equal(2, notifications[failedCall - 1].GetProperty("Parts").GetInt32());
+        Assert.Equal("refused", notifications[failedCall - 1].GetProperty("Outcome").GetString());
+        Assert.Equal(0, MergeStallNotifyCommand.Run(files.Args, new StringWriter(),
+            _ => throw new Exception("must not resend"), new Clock(), store));
+    }
 
     [Fact]
     public void Alarm_names_overlapping_blocker_PR_counts_and_only_ready_unarmed_exact_heads()

@@ -14,9 +14,39 @@ static class MergeStallNotifyCommand
               Refused/uncertain sends exit 2/HOLD without retry, fallback or claim rollback.
               No GitHub reads, watcher activation, owner paging, receipts, arm or merge.
               Optional snapshot PullRequests names blocker PR counts and ready/unarmed heads.
+              Validates all <=4096-character parts before claim; all parts are required.
 
         """;
-    sealed record Notification(string Role, string Outcome);
+    const int MaxText = 4096; // agent-bridge-host send's UTF-16 character limit.
+    sealed record Notification(string Role, int Part, int Parts, string Outcome);
+
+    static string[] Messages(MergeStallCommand.Snapshot snapshot)
+    {
+        var prefix = $"Merge-stall alarm: https://github.com/{snapshot.Repository}/pulls has merge-ready work " +
+            "but no merge for at least 60 minutes. ";
+        const string suffix = " Quality/Chief: independently recheck the current heads and evidence; this is not merge authority.";
+        var details = MergeStallCommand.Describe(snapshot);
+        var message = prefix + details + suffix;
+        if (message.Length <= MaxText) return [message];
+        // Reserve the largest possible part numbers before packing indivisible number@head entries.
+        var capacity = MaxText - prefix.Length - suffix.Length - "(part 2147483647/2147483647; all parts required) ".Length;
+        var chunks = new List<string>(); var current = "";
+        foreach (var entry in details.Split(", ", StringSplitOptions.None))
+        {
+            if (entry.Length > capacity) throw new InvalidDataException("Alarm part exceeds the host send limit.");
+            if (current.Length > 0 && current.Length + 2 + entry.Length > capacity)
+            {
+                chunks.Add(current); current = "";
+            }
+            current = current.Length == 0 ? entry : current + ", " + entry;
+        }
+        chunks.Add(current);
+        var messages = chunks.Select((chunk, i) =>
+            $"{prefix}(part {i + 1}/{chunks.Count}; all parts required) {chunk}{suffix}").ToArray();
+        if (messages.Any(part => part.Length > MaxText))
+            throw new InvalidDataException("Alarm part exceeds the host send limit.");
+        return messages;
+    }
 
     [QualityCommand("merge-stall-notify", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, Send);
@@ -41,31 +71,30 @@ static class MergeStallNotifyCommand
             if (!SessionId(quality) || !SessionId(chief) || quality == chief)
                 throw new ArgumentException();
             var snapshot = MergeStallCommand.ReadSnapshot(options["--snapshot"]);
-            var details = MergeStallCommand.Describe(snapshot);
+            var messages = Messages(snapshot);
             var decision = new MergeStallAlarm(store ?? new FileAlarmStateStore(options["--state"]), clock ?? TimeProvider.System)
                 .Evaluate(snapshot.Repository, snapshot.MergeReady, snapshot.LastMergeAt);
             if (decision.Warn)
             {
-                var message = $"Merge-stall alarm: https://github.com/{snapshot.Repository}/pulls has merge-ready work " +
-                    $"but no merge for at least 60 minutes. {details} " +
-                    "Quality/Chief: independently recheck the current heads and evidence; this is not merge authority.";
                 foreach (var (role, session) in new[] { ("Quality", quality), ("Chief", chief) })
-                {
-                    var exit = send(["send", "--session-id", session, "--text", message]);
-                    notifications.Add(new(role, exit switch { 0 => "delivered", 6 => "queued", 1 => "refused", _ => "unconfirmed" }));
-                    if (exit is not (0 or 6))
+                    for (var part = 0; part < messages.Length; part++)
                     {
-                        output.WriteLine(JsonSerializer.Serialize(new
+                        var exit = send(["send", "--session-id", session, "--text", messages[part]]);
+                        notifications.Add(new(role, part + 1, messages.Length,
+                            exit switch { 0 => "delivered", 6 => "queued", 1 => "refused", _ => "unconfirmed" }));
+                        if (exit is not (0 or 6))
                         {
-                            Hold = true,
-                            Reason = "HOLD: send refused or uncertain; do not resend. Warning claim retained.",
-                            decision.Warn,
-                            decision.State,
-                            Notifications = notifications
-                        }));
-                        return 2;
+                            output.WriteLine(JsonSerializer.Serialize(new
+                            {
+                                Hold = true,
+                                Reason = "HOLD: send refused or uncertain; do not resend. Warning claim retained.",
+                                decision.Warn,
+                                decision.State,
+                                Notifications = notifications
+                            }));
+                            return 2;
+                        }
                     }
-                }
             }
             output.WriteLine(JsonSerializer.Serialize(new { decision.Warn, decision.State, Notifications = notifications }));
             return 0;
