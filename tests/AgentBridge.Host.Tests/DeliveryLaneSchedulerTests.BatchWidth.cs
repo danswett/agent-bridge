@@ -13,35 +13,36 @@ public sealed partial class DeliveryLaneSchedulerTests
     static readonly AgentPrincipal Peer = new("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
     const string MaxSeq = "q9223372036854775807";
 
-    // The budget the real reader gives an empty idle Copilot box at this width, in a viewport this many screen rows tall.
-    static int Composer(int width, int height)
+    // The fit the real reader gives an empty idle Copilot box at this width, in a viewport this many screen rows tall (#6110).
+    static Func<string, bool> Composer(int width, int height)
     {
         string[] box = ["\u257B" + new string('\u2584', width - 1), "\u2503 ", "\u2579" + new string('\u2580', width - 1),
             " Interactive \u00B7 / commands \u00B7 ? help"];
         var (read, problem, _, _) = CopilotInputBoxReader.Read([.. Enumerable.Repeat("", height - box.Length), .. box]);
         Assert.Null(problem);
-        return CopilotInputBoxReader.Budget(read!);
+        return CopilotInputBoxReader.Fit(read!)!;
     }
 
+    // A frame's header is one unbroken word, wrapped hard at the width: two frames need two rows at 160 columns but four at 100.
     [Theory]
     [InlineData(100, 4, 0)]
-    [InlineData(100, 6, 2)]
+    [InlineData(100, 5, 1)]
+    [InlineData(100, 6, 1)]
+    [InlineData(100, 12, 2)]
     [InlineData(160, 4, 1)]
     [InlineData(160, 6, 2)]
     [InlineData(200, 4, 1)]
     [InlineData(200, 6, 2)]
     public async Task Journal_batching_types_only_the_frames_the_launch_width_composer_fits_and_keeps_the_rest_queued(int width, int height, int fits)
     {
-        var budget = Composer(width, height);
-        Assert.Equal((width - 4) * (height - 3), budget);
-        using var f = new Fake(dispatch: true, batch: true) { ComposerBudget = budget };
+        var fit = Composer(width, height);
+        using var f = new Fake(dispatch: true, batch: true) { ComposerFit = fit };
         var agent = new DeliverySender("agent");
         Guid[] ids = [Guid.NewGuid(), Guid.NewGuid()];
         foreach (var id in ids) { Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(id, "target", agent, "x", () => true).State); }
         // Each member is sized as its own journal frame with the longest sequence stamp, plus the two-space separator.
-        var frames = ids.Select(id => Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
-            new(agent.From, id.ToString("D"), MaxSeq, f.Clock.GetUtcNow(), "normal", 0), "x"))).ToArray();
-        Assert.Equal(fits, frames[0] > budget ? 0 : frames[0] + 2 + frames[1] > budget ? 1 : 2);
+        var frames = ids.Select(id => DeliveryEnvelope.Format(new(agent.From, id.ToString("D"), MaxSeq, f.Clock.GetUtcNow(), "normal", 0), "x")).ToArray();
+        Assert.Equal(fits, !fit(frames[0]) ? 0 : !fit(frames[0] + "  " + frames[1]) ? 1 : 2);
         var result = await f.Next();
         if (fits == 0)
         {
@@ -55,7 +56,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         }
         Assert.Equal(LaneResult.HandedOff, result);
         Assert.Equal(ids.Take(fits).Select(id => id.ToString("D")), f.Sent.Select(h => h.Id));
-        Assert.True(Encoding.UTF8.GetByteCount(f.LastFrame!) <= budget);
+        Assert.True(fit(f.LastFrame!));
         if (fits == 1)
         {
             // The one-message-per-boundary symptom: the second offer waits, whole, for the next idle boundary.
