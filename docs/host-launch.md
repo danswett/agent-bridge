@@ -204,9 +204,12 @@ wait for a scan (its cap is 20 s), unless one was waited for within the last min
 validated against the list held then, the one `launch.options` answers with (#4104).
 Background scans can overlap scans that resumes wait for. The held list is from the successful
 scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
-newer successful result. With `launch.resumeCount` 0 there is no resume list: only a resume the host
-runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by id,
-waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+newer successful result. Agency Copilot candidates are ranked by the later of Agency's `updated_at`
+and the local `events.jsonl` last-write time, read anew even when the catalog is cached: a long-lived
+session's transcript activity need not update its workspace metadata. With `launch.resumeCount` 0
+there is no resume picker list, but a person's explicit session id, like a resume the host runs itself
+(a restore, `fleet.resume`, the deaf-session resume), is looked up beyond that limit and waits for a
+scan. A hand-over still requires its session on the list. While no
 scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
 scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
 resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
@@ -427,8 +430,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
-   launcher installed; a resume on the resume list (built only for a resume, above; the session of a
-   resume the host runs itself is also looked up by its id, past `launch.resumeCount`), its
+   launcher installed; a resume on the resume list (built only for a resume, above), or a person's
+   explicit id or host-run resume found by id past `launch.resumeCount`, its
    launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
    profile, model, effort and context among those offered, the machine's default for each left
    out; permissions (`refused`, naming what is offered).
@@ -479,8 +482,9 @@ be slow on a loaded machine (its 60 s budget bounds only the resume folder check
 therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
 while it asks again in the background (#1527). The kept copy is only for display: the host checks a
 launch's agent, workspace and settings against what it offers then, so a stale choice of those is
-refused there, never launched. A resume is checked against the host's resume list, which can itself
-be old while Agency's scans fail (above).
+refused there, never launched. A person's resume is found in the host's resume list or looked up by
+id in the held catalog or local store, still checked for an approved folder and a non-live session.
+The catalog can itself be old while Agency's scans fail (above).
 
 ## Isolation
 
