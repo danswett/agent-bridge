@@ -106,6 +106,13 @@ receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or c
 (exit 2) and is not retried. With `--expects-reply`, any receiver refusal the host does not vouch
 `nothingSent` for reads `unconfirmed` (exit 2) the same way.
 
+The authenticated local `agent.send` pipe data also accepts optional `request`,
+a nonempty lowercase UUID in D format. The sender preserves it verbatim in the signed
+envelope and returned outcome, including an `off` outcome when messaging is off or
+unwired and a local `senderRate` refusal; omission still generates a fresh UUID. A present
+null, wrong type or malformed UUID refuses as `badRequest` before auditing or
+sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
+
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified

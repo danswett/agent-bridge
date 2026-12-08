@@ -214,13 +214,200 @@ public class RelayMessageIngressTests
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
     }
 
+    [Theory]
+    [InlineData("oversize", "host", true, "frame-too-large")]
+    [InlineData("json", "host", true, "bad-request")]
+    [InlineData("put", "app", true, "not-approved")]
+    [InlineData("put", "host", false, "not-approved")]
+    public async Task Message_socket_refuses_oversize_and_unauthenticated_frames_before_queuing(
+        string frame, string kind, bool approved, string code)
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H"), kind, approved);
+        await using (var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer))
+        {
+            var put = JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid()));
+            byte[] bytes = frame switch
+            {
+                "oversize" => [.. put[..^1], .. ",\"pad\":\""u8, .. Enumerable.Repeat((byte)'x', Wire.MaxFrame), .. "\"}"u8],
+                "json" => "{\"t\":\"message-put\""u8.ToArray(),
+                _ => put
+            };
+            await socket.HandleAsync(bytes);
+            Refused(await peer.Next(), code);
+            Assert.Equal(frame == "put" && kind == "host" ? 1 : 0, peer.Approvals);
+        }
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_puts_only_through_ingress_admission_and_subscribed_target_drains_same_store()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var sockets = app.Services.GetRequiredService<RelayMessageSockets>();
+        var sender = new Peer(World.Id("H")); var target = new Peer(World.Id("T")); var request = Guid.NewGuid();
+        await using (var socket = sockets.Attach(sender))
+        {
+            // The inert handlers' own put path would accept both; only ingress admission refuses them.
+            var unframed = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unframed["capsule"] = Convert.ToBase64String(new byte[200]);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unframed));
+            Refused(await sender.Next(), "bad-request");
+            var unapproved = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unapproved["host"] = World.Id("G");
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unapproved));
+            Refused(await sender.Next(), "not-approved");
+            Assert.Empty(store.Inner.Names);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+            Assert.Equal("queued", (await sender.Next()).GetProperty("state").GetString());
+        }
+        var host = sockets.Attach(target);
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        var deliver = await target.Next("message-deliver");
+        Assert.Equal(request, deliver.GetProperty("request").GetGuid());
+        Assert.Null((await target.Next()).GetProperty("error").GetString());
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
+        Assert.Equal(RelayMessageQueue.DeliveredToHost, (await target.Next()).GetProperty("state").GetString());
+        Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
+        target.Disconnect.Cancel();
+        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_subscribe_without_a_worker()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T"));
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        Refused(await peer.Next(), "unsupported");
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_put_and_ack_without_waiting_for_approval_and_keeps_correlation()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), "unsupported", request);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(
+            new { t = "message-ack", request, host = World.Id("T").ToUpperInvariant(), session = "a" }));
+        Correlated(await peer.Next(), "unsupported", request);
+        Assert.Equal(0, peer.Approvals);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_approval_failure_refuses_a_parsed_put_with_its_correlation_but_not_an_unparsed_frame()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+        Correlated(await peer.Next(), "unavailable", request);
+        await socket.HandleAsync("{\"t\":\"message-put\""u8.ToArray());
+        var unparsed = await peer.Next();
+        Refused(unparsed, "bad-request");
+        Assert.Equal(Guid.Empty, unparsed.GetProperty("request").GetGuid());
+        Assert.Equal(JsonValueKind.Null, unparsed.GetProperty("host").ValueKind);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Theory]
+    [InlineData("message-subscribe")]
+    [InlineData("message-ack")]
+    public async Task Message_socket_approval_failure_on_subscribe_or_ack_replies_unavailable_instead_of_escaping(string t)
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("T")) { Fail = new TimeoutException() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t, request, host = World.Id("T"), session = "a" }));
+        Correlated(await peer.Next(), "unavailable", request);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static void Correlated(JsonElement reply, string code, Guid request)
+    {
+        Refused(reply, code);
+        Assert.Equal(request, reply.GetProperty("request").GetGuid());
+        Assert.Equal(World.Id("T").ToLowerInvariant(), reply.GetProperty("host").GetString());
+    }
+
+    [Fact]
+    public async Task Message_socket_disconnect_during_token_ignoring_approval_ends_the_put_without_custody()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var pending = socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid())));
+        peer.Disconnect.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        peer.Hold.SetResult(true);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    sealed class Peer(string device, string kind = "host", bool approved = true) : IRelayMessagePeer
+    {
+        readonly Channel<JsonElement> sent = Channel.CreateUnbounded<JsonElement>();
+        public readonly CancellationTokenSource Disconnect = new();
+        public int Approvals;
+        public TaskCompletionSource<bool>? Hold;
+        public Exception? Fail;
+        public string Account => "7";
+        public string Device => device;
+        public string Kind => kind;
+        public CancellationToken Disconnected => Disconnect.Token;
+        public Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref Approvals);
+            return Fail is { } e ? Task.FromException<bool>(e) : Hold?.Task ?? Task.FromResult(approved);
+        }
+        public Task SendAsync(object control, CancellationToken ct)
+        { sent.Writer.TryWrite(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
+        // A worker tick may re-offer the head; callers name the control they expect next.
+        public async Task<JsonElement> Next(string t = "message-result")
+        {
+            while (true)
+            {
+                var m = await sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                if (m.GetProperty("t").GetString() == t) { return m; }
+            }
+        }
+    }
+
     sealed class Evidence : IRelayMessageAdmissionLog
     {
         public readonly List<RelayMessageAdmissionRecord> Records = [];
         public void Record(RelayMessageAdmissionRecord record) { lock (Records) { Records.Add(record); } }
     }
 
-    static RelayMessageIngress Ingress(WebApplication app, Store store, Evidence evidence) =>
+    [Theory]
+    [InlineData(true, RelayMessageAdmissionReason.Unsupported)]
+    [InlineData(false, RelayMessageAdmissionReason.Unavailable)]
+    public async Task Message_socket_put_refused_before_admission_still_records_one_correlated_reason(
+        bool disabled, RelayMessageAdmissionReason reason)
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store, enabled: !disabled);
+        var custody = disabled ? null : store;
+        var sockets = new RelayMessageSockets(Ingress(app, custody, evidence), custody,
+            NullLoggerFactory.Instance, TimeProvider.System);
+        // Disabled messaging must not wait on approval; an enabled socket fails the approval check.
+        var peer = disabled ? new Peer(World.Id("H")) { Hold = new() } : new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = sockets.Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), RelayMessageAdmission.Key(reason), request);
+        var record = Assert.Single(evidence.Records);
+        Assert.Equal(("7", World.Id("H"), World.Id("T").ToLowerInvariant(), request),
+            (record.Account, record.SenderDevice, record.TargetHost, record.Request));
+        Reason(record, reason, RelayMessageAdmission.Key(reason), admitted: false);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
         new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence);
 
