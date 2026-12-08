@@ -271,8 +271,13 @@ public sealed partial class SlotPreparationTests
     {
         MakePackage(omit: "agent-bridge-host.exe", extra: "lib/app/Agent-Bridge-Host.exe");
         ReplaceEntry("AgentBridge.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Agent-Bridge-Host.exe":{}}}}}}"""));
+        ReplaceEntry("agent-bridge-hostw.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Dependency.dll":{}}}}}}"""));
+        File.WriteAllText(Path.Combine(temp, "case-probe"), "");
+        if (!File.Exists(Path.Combine(temp, "CASE-PROBE"))) { Assert.Throws<InvalidDataException>(() => Prepare()); return; }
         Prepare();
         Assert.Contains("agent-bridge-host.exe", Directory.GetFiles(Slot).Select(Path.GetFileName));
+        Assert.Contains("dependency.dll", Directory.GetFiles(Slot).Select(Path.GetFileName));
+        Assert.Equal(Prepare(), Prepare());
     }
 
     [Fact]
