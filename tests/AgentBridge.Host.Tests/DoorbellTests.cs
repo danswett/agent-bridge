@@ -25,10 +25,10 @@ public sealed class DoorbellTests : IDisposable
         public readonly List<string> Typed = [];
         public int Asked, Entered;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public bool Proof;
+        public bool Proof, Unknown;
         public Action? Before, Pressed;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
-        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
 
     DeliveryQueueItem Item(bool owner = false) => new(Guid.NewGuid(), S, S, new("peer", Owner: owner), "private words",
@@ -164,6 +164,16 @@ public sealed class DoorbellTests : IDisposable
         using var damaged = Journal(lines.Select(l => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(l).Replace("\"ring\"", "\"ring-settled\""))));
         var (_, blind) = Open(damaged);
         Assert.Equal(("doorbell-parked", "doorbell-parked", 1), (blind.Ring(target, 8), blind.Check(target, Clear(default)), composer.Typed.Count));
+    }
+
+    // A recovery Enter whose key may have landed (lost or interrupted) is spent like a landed one and never pressed again.
+    [Fact]
+    public void An_unknown_recovery_Enter_is_never_pressed_again()
+    {
+        (composer.Keys, composer.Unknown) = (DoorbellKeys.Interrupted, true);
+        using var journal = Journal();
+        var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+        Assert.Equal(("doorbell-parked", "doorbell-parked", "doorbell-parked", 1), (ringer.Ring(target, 5), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Asked));
     }
 
     [Fact]

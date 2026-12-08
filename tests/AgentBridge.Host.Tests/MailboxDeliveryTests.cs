@@ -57,7 +57,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             Holding = false;
             return DoorbellKeys.Submitted;
         }
-        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter)
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
         {
             Prefixed++;
             OnProof?.Invoke();

@@ -43,7 +43,7 @@ internal interface IDoorbellComposer
     // claim and the typing slot.
     DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
     // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
-    bool SubmitOwnPrefix(string session, string text, Func<bool> enter);
+    bool? SubmitOwnPrefix(string session, string text, Func<bool> enter);
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
@@ -163,9 +163,10 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                 {
                     if (unsure.TryRemove(ring.Id, out _))
                     {
-                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) { submitted[ring.Id] = 0; } }
-                        finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
+                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) == true) { submitted[ring.Id] = 0; } }
+                        // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent.
+                        finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }
                 }
                 finally { gate.DoneTyping(); gate.Release(target.Session, claim); }

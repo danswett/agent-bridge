@@ -21,8 +21,8 @@ public sealed class MailboxActivationTests : IDisposable
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
     // Copilot CLI 1.0.105's rail box (ReplyFlowTests.CopilotIdle), empty or holding `line`, and its footer then.
-    static List<string> Box(string line = "") =>
-        ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", line.Length == 0 ? "\u2503" : $"\u2503 {line}", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
+    static List<string> Box(string line = "", int width = 999) =>
+        ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", .. line.Length == 0 ? ["\u2503"] : System.Text.RegularExpressions.Regex.Matches(line, $"(.{{1,{width}}})(?: |$)").Select(m => $"\u2503 {m.Groups[1].Value}"), "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
             line.Length == 0 ? " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab" : " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
 
     sealed class Sessions : ISessionSource
@@ -48,6 +48,7 @@ public sealed class MailboxActivationTests : IDisposable
         public volatile List<string> Rows = Box();
         public readonly List<KeySend> Sent = [];
         public Action? AfterPaste;
+        public (int Width, InjectionStatus? Enter) Next = (999, null);
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows, null));
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -56,7 +57,8 @@ public sealed class MailboxActivationTests : IDisposable
                 send.Expect?.Any(e => e.Row >= Rows.Count || Worker.Read(Rows[e.Row]) != Worker.Read(e.Text)) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
-            Rows = send.Enter ? Box() : Box(send.Text);
+            if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
+            Rows = send.Enter ? Box() : Box(send.Text, Next.Width);
             if (!send.Enter) { AfterPaste?.Invoke(); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok"));
         }
@@ -68,6 +70,33 @@ public sealed class MailboxActivationTests : IDisposable
         var text = Doorbell.Format(new(1, 1, 1, 1, S))!;
         Assert.Equal(DoorbellKeys.Submitted, new CopilotDoorbellComposer(_ => 42, console).Type(S, text, () => true, () => true));
         Assert.Equal([(text, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
+    }
+
+    // A doorbell wider than the window wraps over rows; the box still holds exactly its text, so Enter follows.
+    [Fact]
+    public void A_wrapped_doorbell_is_still_its_own_text_and_takes_Enter()
+    {
+        console.Next = (60, null);
+        Assert.Equal(DoorbellKeys.Submitted, new CopilotDoorbellComposer(_ => 42, console).Type(S, Doorbell.Format(new(1, 1, 1, 1, S))!, () => true, () => true));
+    }
+
+    // Recovery Enter: a refusal before the key is false (it may be retried); a lost or interrupted Enter is unknown (spent).
+    [Theory, InlineData(null, true), InlineData(InjectionStatus.Interrupted, null), InlineData(InjectionStatus.NothingTyped, false)]
+    public void The_recovery_Enter_reports_unknown_when_its_key_may_have_landed(InjectionStatus? enter, bool? keyed)
+    {
+        var text = Doorbell.Format(new(1, 1, 1, 1, S))!;
+        (console.Rows, console.Next) = (Box(text), (999, enter));
+        Assert.Equal(keyed, new CopilotDoorbellComposer(_ => 42, console).SubmitOwnPrefix(S, text, () => true));
+        Assert.False(new CopilotDoorbellComposer(_ => 42, console).SubmitOwnPrefix(S, "other", () => true));
+        console.Rows = [.. Box(text, 60).Take(4), "\u2503", .. Box(text, 60).Skip(4)]; Assert.False(new CopilotDoorbellComposer(_ => 42, console).SubmitOwnPrefix(S, text, () => true));
+    }
+
+    [Fact]
+    public void A_host_turning_read_only_after_the_paste_presses_no_Enter()
+    {
+        var writable = true; console.AfterPaste = () => writable = false;
+        Assert.Equal(DoorbellKeys.Interrupted, new CopilotDoorbellComposer(_ => 42, console, () => writable).Type(S, Doorbell.Format(new(1, 1, 1, 1, S))!, () => true, () => true));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
     [Theory]
