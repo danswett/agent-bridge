@@ -289,7 +289,7 @@ public sealed class LiteDeliver(
             else if (result.Outcome == AnswerOutcome.Unconfirmed || result.KeyDisposition != ReplyKeyDisposition.NoKeysSent)
             {
                 claim.Settle(false);
-                if (result.Outcome != AnswerOutcome.Unconfirmed) { return Unconfirmed(); }
+                return Unconfirmed();
             }
             else { claim.KeysOut = false; }
         }

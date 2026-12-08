@@ -2032,7 +2032,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(outcome switch
         {
             AnswerOutcome.Delivered => new LiteDelivery(true, null),
-            AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
+            AnswerOutcome.Unconfirmed => ClaimUnconfirmed,
             _ => keysGo ? ClaimUnconfirmed : new LiteDelivery(false, LiteCodes.NotReplyTarget),
         }, await Send(f));
         f.Outcome = AnswerOutcome.Delivered; f.KeysGo = true;
@@ -2078,6 +2078,33 @@ public sealed class AgentLiteDeliveryTests
         f = new Fixture { Claims = claims.Open(sync: _ => { if (f?.Typed.Count > 0) { throw new IOException("fixture"); } }) }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(ClaimUnconfirmed, await Send(f));
         Assert.Equal(new LiteDelivery(false, LiteCodes.ClaimUnavailable), await Send(f));
+        Assert.Single(f.Typed);
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_claimed_request_that_throws_releases_only_before_keys_and_survives_reopening(bool keysGo, bool cancelled)
+    {
+        using var claims = new Claimed();
+        Exception failure = cancelled ? new OperationCanceledException() : new IOException("fixture");
+        var f = new Fixture { Claims = claims.Open(), ThrowAfterKeys = keysGo ? failure : null };
+        if (!keysGo) { f.OnReply = () => throw failure; }
+        f.Launch(LaunchProtocol.Ask);
+        Assert.Same(failure, await Record.ExceptionAsync(() => Send(f)));
+        f.OnReply = null; f.ThrowAfterKeys = null; f.Claims = claims.Open();
+        Assert.Equal(keysGo ? ClaimUnconfirmed : new LiteDelivery(true, null), await Send(f));
+        Assert.Single(f.Typed);
+    }
+    [Fact]
+    public async Task A_queued_claude_claim_stays_unconfirmed_after_reopening_and_never_types_again()
+    {
+        using var claims = new Claimed();
+        var f = BusyClaude(ReplyStage.Queued); f.Claims = claims.Open();
+        Assert.Equal(new LiteDelivery(false, null) { Outcome = LiteKind.Queued }, await Send(f));
+        f.Claims = claims.Open();
+        Assert.Equal(ClaimUnconfirmed, await Send(f));
         Assert.Single(f.Typed);
     }
     // D2b: with the flag on, a reply that only reached Claude's queue is reported queued, not delivered; flag off is unchanged.

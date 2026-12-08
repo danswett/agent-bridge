@@ -347,11 +347,11 @@ delivery that throws after keys may have gone also settles the claim `unconfirme
 `deliveryFailed` acknowledgement. Within the 150 s replay memory a same-id resend is still refused `replay` before the
 ledger, as above; the ledger answers resends after it. Lane deliveries and Home Assistant do not claim yet (cut 4).
 
-The ledger journal is bounded (8 MiB). Before an append would cross the bound, the host compacts it: it rewrites only
+The ledger journal is bounded (8 MiB). At compaction pressure, when superseded history can be reclaimed, the host rewrites only
 live claims (not released or expired, and under 24 hours old) behind an authenticated snapshot frame that links to the
-prior chain tip and commits to its live-claim count, then atomically replaces the journal. A restored older journal still
+prior chain tip and commits to its live-claim count, verifies the replacement, then atomically replaces the journal. A restored older journal still
 fails the high-water marker, a snapshot missing any committed claim is refused, and
-the ledger holds (`claimUnavailable`) if live claims alone would fill half the bound. Binaries from before compaction
+the ledger holds (`claimUnavailable`) if an append cannot fit within the bound. Binaries from before compaction
 cannot read a compacted journal and hold rather than reuse claims.
 
 ### Durable lane terminal prerequisite
