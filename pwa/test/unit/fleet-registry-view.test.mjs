@@ -63,8 +63,8 @@ test('an offline change keeps the last copy stale; known-only presence cannot re
   assert.equal(gone.live, false);
   assert.equal(gone.online, false);
   assert.notEqual(gone.record, null);
-  const replies = [[part(record({ seq: 2 }), { online: false }), false], [{ known: [{ machine: M, online: true }] }, false], [part(record({ seq: 2 })), true]];
-  for (const [frame, live] of replies) { view.applyGet([frame, known()]); assert.equal(only().live, live); }
+  const replies = [[2, false, false], [null, true, false], [2, true, true], [2, false, false], [1, true, false], [2, true, true]];
+  for (const [seq, online, live] of replies) { view.applyGet([seq === null ? { known: [{ machine: M, online }] } : part(record({ seq }), { online }), known()]); assert.equal(only().live, live); }
 });
 
 test('removed purges the machine and its history so a reconnecting machine is accepted at any epoch', () => {

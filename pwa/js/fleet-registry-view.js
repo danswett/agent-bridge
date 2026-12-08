@@ -30,7 +30,7 @@ export class FleetRegistryView {
       e.listed = true;
       e.name = text(f, 'name') ?? e.name;
       e.lastSeen = timeOf(f, 'lastSeen') ?? e.lastSeen;
-      e.online = flag(f, 'online');
+      e.online = flag(f, 'online'); if (!e.online && e.held) { e.held.live = false; }
       if (e.online && 'record' in f) { this.#accept(id, e, f.record); }
     }
     // A machine's own frame wins; known-only presence never validates a cached record.
