@@ -58,7 +58,8 @@ Invalid input is refused before writing CSV files. A refused or failed write is 
 error with no report printed, though a runs CSV written before a failed days CSV
 remains.
 
-The pinned offline fixture in `CiSpeedCommandTests` compares the summary and both
-CSV files directly against the unchanged `quality/ci-speed.ps1`. JSON remains the
-default; existing script caller cutover remains separate work. This command
-makes no runner reservation, performance or acceptance claim.
+The five pinned offline cases in `CiSpeedCommandTests` compare the summary and both
+CSV files against checked-in `CiSpeedGolden/*.json` outputs captured once from the
+unchanged `quality/ci-speed.ps1`; the tests no longer require PowerShell. JSON
+remains the default; existing script caller cutover remains separate work. This
+command makes no runner reservation, performance or acceptance claim.
