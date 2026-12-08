@@ -60,6 +60,7 @@ remains.
 
 The five pinned offline cases in `CiSpeedCommandTests` compare the summary and both
 CSV files against checked-in `CiSpeedGolden/*.json` outputs captured once from the
-unchanged `quality/ci-speed.ps1`; the tests no longer require PowerShell. JSON
+unchanged `quality/ci-speed.ps1`. The goldens are copied to the test output and
+loaded in-process; these five cases require neither PowerShell nor Git. JSON
 remains the default; existing script caller cutover remains separate work. This
 command makes no runner reservation, performance or acceptance claim.

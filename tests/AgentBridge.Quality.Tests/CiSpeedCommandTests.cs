@@ -79,11 +79,13 @@ public sealed class CiSpeedCommandTests
     [InlineData("^(product|quality-gate)( \\(|$)", 100, "full", "full")]
     [InlineData("^product", 100, "full", "product")]
     [InlineData("^product", 100, "midpoint", "midpoint")]
-    public void Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, string fixture, string golden)
+    public void Summary_and_both_CSV_files_match_the_pinned_legacy_fixture_without_external_tools(string pattern, int count, string fixture, string golden)
     {
         var folder = Fixture.ScratchFolder();
+        var savedPath = Environment.GetEnvironmentVariable("PATH");
         try
         {
+            Environment.SetEnvironmentVariable("PATH", folder);
             var runs = Path.Combine(folder, "runs.json");
             var jobs = Path.Combine(folder, "jobs.json");
             // One red in sixteen is 6.25%: the script prints the raw overall ratio (6.3%) but rounded days (6.2%).
@@ -130,8 +132,7 @@ public sealed class CiSpeedCommandTests
                     }))) : Jobs);
             }
             var expected = JsonNode.Parse(File.ReadAllText(Path.Combine(
-                ChangedFiles.RepoRoot(AppContext.BaseDirectory), "tests", "AgentBridge.Quality.Tests",
-                "CiSpeedGolden", golden + ".json")))!;
+                AppContext.BaseDirectory, "CiSpeedGolden", golden + ".json")))!;
             using var output = new StringWriter();
             Assert.Equal(0, Program.Run(["ci-speed", "--runs-file", runs, "--jobs-file", jobs,
                 "--format", "summary", "--gate-pattern", pattern, "--runs", count.ToString(),
@@ -142,7 +143,11 @@ public sealed class CiSpeedCommandTests
                         .GetValue<string>().ReplaceLineEndings(Environment.NewLine)),
                     File.ReadAllBytes(Path.Combine(folder, "native" + suffix)));
         }
-        finally { Fixture.Delete(folder); }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", savedPath);
+            Fixture.Delete(folder);
+        }
     }
 
     [Fact]
