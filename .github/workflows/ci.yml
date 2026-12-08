@@ -1214,8 +1214,9 @@ jobs:
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
     # holds the signing identity: the app jobs build and run the source, and publish writes to the
-    # repository, and neither can sign. This job builds only the repo-side notes tool, before
-    # Azure sign-in, never the app: it packs the publish folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # repository, and neither can sign. This job builds the repo-side Quality tool for notes
+    # and metadata checks before Azure sign-in, never the app or host. It packs the publish
+    # folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
