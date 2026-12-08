@@ -423,7 +423,9 @@ mail already overdue in the mailbox expires first, and the move waits a millisec
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
 `inbox.read` proves that session's reader, and the Copilot CLI doorbell composer types the pointer.
-Without the setting, a proven reader or a Copilot CLI session, items stay typed. Still to come: the
+Only the `default` profile activates mailbox routing and doorbells: the bounded pointer's read command
+addresses that profile. Named profiles stay typed, even with a proven reader; already accepted mail
+remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed. Still to come: the
 migration batch, `inbox.person`, fleet-launch detection, launch prompt text and other CLIs' composers.
 
 ## 6. Person-only inbox commands

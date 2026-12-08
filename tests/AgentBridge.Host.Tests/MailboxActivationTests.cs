@@ -11,16 +11,17 @@ using Xunit;
 public sealed partial class MailboxActivationTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
-    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-activation-" + Guid.NewGuid().ToString("N"));
+    readonly string root = Path.Combine(Path.GetTempPath(), "ab-mailbox-activation-" + Guid.NewGuid().ToString("N"));
+    string folder => Path.Combine(root, "default");
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 5, 20, 0, 0, TimeSpan.Zero));
     readonly Sessions source = new();
     readonly Console console = new();
     static readonly DateTimeOffset Started = new(2026, 12, 5, 19, 0, 0, TimeSpan.Zero);
     static readonly DoorbellTarget First = new(S, 42, Started.UtcTicks);
     static readonly string Ring = Doorbell.Format(new(1, 1, 1, 1, S))!;
-    CopilotDoorbellComposer Composer(Func<bool>? live = null) => new(source.Get, source.ProcessOf, console, live);
+    CopilotDoorbellComposer Composer(Func<bool>? live = null) => new(source.GetForDelivery, source.ProcessOf, console, live);
 
-    public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
     // Copilot CLI 1.0.105's rail box (ReplyFlowTests.CopilotIdle), `cells` wide, empty or holding `line`, and its footer then.
     static List<string> Box(string line = "", int width = 999, int cells = 120) =>
@@ -30,10 +31,12 @@ public sealed partial class MailboxActivationTests : IDisposable
     sealed class Sessions : ISessionSource
     {
         public SessionProcess? Process = new(42, Started); public Activity Activity = new(); public SessionStatus Status = SessionStatus.Idle;
+        public SessionStatus? DeliveryStatus; public Question? DeliveryQuestion;
         public bool Transcript = true, Whole = true; // read, and not skimmed
         public SessionStopSafetySnapshot? CaptureStopSafety() => new(1, null, [.. Snapshot().Select(s => new SessionStopSafety(s, Process, Transcript, Whole))]);
         public long Revision => 0; public event EventHandler<SessionChange>? Changed; public void Change() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, S, null, 1));
         public SessionProcess? ProcessOf(string id) => id == S ? Process : null; public Session? Get(string id) => Snapshot().FirstOrDefault(s => s.Id == id);
+        public Session? GetForDelivery(string id) => Get(id) is { } live ? live with { Status = DeliveryStatus ?? live.Status, Question = DeliveryQuestion } : null;
         public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id }];
         public SessionList List(string? cursor = null) => throw new NotSupportedException(); public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask; public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -43,16 +46,19 @@ public sealed partial class MailboxActivationTests : IDisposable
     // As the worker: a failing fence, a moved expected row or a failing check types nothing; a paste then shows in the box.
     sealed class Console : IConsoleInjector
     {
-        public volatile List<string> Rows = Box(); public readonly List<KeySend> Sent = []; public Action? AfterPaste;
+        public volatile List<string> Rows = Box(); public readonly List<KeySend> Sent = []; public Action? AfterPaste; public Action<KeySend, bool>? BeforeFence;
         public (int Width, InjectionStatus? Enter) Next = (999, null); public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         { var screen = new ConsoleScreen(Rows, null); if (Frames.TryDequeue(out var next)) { Rows = next; } return Task.FromResult(screen); }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var send = plan.Sends[0];
-            if ((plan.Proceed?.Invoke() ?? plan.Final?.Invoke()) is not null || send.Checks?.Any(c => !c.Passes(Rows)) == true ||
+            BeforeFence?.Invoke(send, false);
+            if (plan.Proceed?.Invoke() is not null || send.Checks?.Any(c => !c.Passes(Rows)) == true ||
                 send.Expect?.Any(e => e.Row >= Rows.Count || Worker.Read(Rows[e.Row]) != Worker.Read(e.Text)) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
+            BeforeFence?.Invoke(send, true);
+            if (plan.Final?.Invoke() is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
             Rows = send.Enter ? Box() : Box(send.Text, Next.Width);
@@ -125,6 +131,43 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(DoorbellKeys.Interrupted, Composer(() => writable).Type(S, Ring, () => true, () => true)); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
+    [Theory]
+    [InlineData("paste", false), InlineData("paste", true), InlineData("enter", false), InlineData("enter", true)]
+    [InlineData("recovery", false), InlineData("recovery", true)]
+    public void Every_doorbell_key_rechecks_a_host_only_Ending_override_at_both_worker_fences(string phase, bool final)
+    {
+        var composer = phase == "recovery" ? Interrupted() : Composer();
+        console.BeforeFence = (send, last) =>
+        {
+            if (last == final && send.Enter == (phase != "paste")) { source.DeliveryStatus = SessionStatus.Ending; }
+        };
+        if (phase == "recovery") { Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        else { Assert.Equal(phase == "paste" ? DoorbellKeys.NotTyped : DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true)); }
+        Assert.Equal(SessionStatus.Idle, source.Get(S)!.Status);
+        Assert.Equal(phase == "paste" ? 0 : 1, console.Sent.Count);
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    [Theory, InlineData("question"), InlineData("working"), InlineData("waiting"), InlineData("errored")]
+    public void A_fresh_delivery_state_that_is_not_ready_never_submits_the_pasted_pointer(string state)
+    {
+        console.AfterPaste = () =>
+        {
+            source.DeliveryStatus = state switch { "working" => SessionStatus.Working, "waiting" => SessionStatus.Waiting, "errored" => SessionStatus.Errored, _ => SessionStatus.Idle };
+            if (state == "question") { source.DeliveryQuestion = new() { Id = "q", Kind = QuestionKind.Approval, Message = "Allow?", AskedAt = Started }; }
+        };
+        Assert.Equal(DoorbellKeys.Interrupted, Composer().Type(S, Ring, () => true, () => true));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    [Fact]
+    public void A_fresh_Working_delivery_override_with_a_verified_background_wait_can_still_submit()
+    {
+        source.Activity = new() { Background = new() { Agents = 1 } };
+        console.AfterPaste = () => { source.DeliveryStatus = SessionStatus.Working; console.Rows[^1] += " Waiting for background agents ctrl+c clear input"; };
+        Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
+    }
+
     [Theory, InlineData(""), InlineData("someone else's words")]
     public void Ownership_ends_once_the_box_is_seen_without_its_text(string seen)
     {
@@ -170,13 +213,14 @@ public sealed partial class MailboxActivationTests : IDisposable
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
 
     // The lane with the host's mailbox, and its pump; `reader` proves the first incarnation before any offer.
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true)
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default")
     {
+        var profileFolder = Path.Combine(root, profile);
         gate = new DeliveryGate(time); var adverts = new InboxReaderAdverts(source);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
-            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, folder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
+            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), profileFolder, _ => { }, time,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
                 (_, _, _) => true, () => readOnly ? "read-only" : null) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
         return (lane, new DeliveryDispatchPump(lane, source, _ => { }));
@@ -187,6 +231,31 @@ public sealed partial class MailboxActivationTests : IDisposable
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
         var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
         Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State); await pump.WhenIdleAsync();
+    }
+
+    [Fact]
+    public async Task A_proven_reader_on_a_named_profile_stays_typed_instead_of_ringing_the_default_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true, profile: "named"); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); Assert.Empty(journal!.Mailbox(S));
+        var profileFolder = Path.Combine(root, "named");
+        var store = new MailboxStore(profileFolder, journal, new DeliveryQueueStore(profileFolder), logs.Add, time);
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(new(Guid.NewGuid(), S, S, new("peer"), "previously accepted", "account", source.Process!, time.GetUtcNow()), "agent", "normal"));
+        var page = opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true));
+        Assert.Null(page.Refused); Assert.Contains("previously accepted", page.Text);
+    }
+
+    [Fact]
+    public async Task The_production_mailbox_composer_reads_the_delivery_Ending_override_after_paste()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        console.AfterPaste = () => source.DeliveryStatus = SessionStatus.Ending;
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        Assert.Equal(SessionStatus.Idle, source.Get(S)!.Status);
+        Assert.Single(console.Sent); Assert.DoesNotContain(console.Sent, s => s.Enter); Assert.True(Assert.Single(journal!.Rings(S)).Pending);
     }
 
     // E2E: a proven reader's mail is filed, one doorbell keyed and served (else typed); the ring fences typing until settled or 120 s clear.

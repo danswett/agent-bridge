@@ -20,8 +20,9 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     // #6191: the session's bound process with a known start; every key holds it up to the key.
     (Session, SessionProcess)? Bound(string session) => target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
 
-    // #6191: each key also holds `effect`, the reply path's final effect fence; `paste` marks the key that starts a ring.
-    Func<bool> Held(string session, SessionProcess p, Func<bool> fence, bool paste = false) => () => fence() && process(session) == p && (effect?.Invoke(session, p, paste) ?? true);
+    // #6191: each key freshly holds delivery-visible readiness and `effect`, the reply path's final effect fence.
+    Func<bool> Held(string session, SessionProcess p, CopilotInputBoxState state, Func<bool> fence, bool paste = false) => () => fence() && process(session) == p &&
+        target(session) is { } now && now.ProcessId == p.Id && SubmitGuard.Ready(now, state) && (effect?.Invoke(session, p, paste) ?? true);
 
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
@@ -31,10 +32,10 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
             || CopilotInputBoxReader.Fit(box)?.Invoke(text) != true)
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
-        var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, paste, paste: true));
+        var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, state, paste, paste: true));
         if (typed?.Status != InjectionStatus.Typed)
         { return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
-        var sent = Submit(now, p.Id, text, Held(session, p, enter), recovery: false);
+        var sent = Submit(session, p, text, enter, recovery: false);
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (p, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
@@ -43,25 +44,25 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     // A sure refusal keeps the evidence for a later try; a landed or unknown Enter, or a box not read back exactly, spends it.
     public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
     {
-        if (Bound(session) is not ({ } now, { } p) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
-        var sent = Submit(now, p.Id, text, Held(session, p, enter), recovery: true);
+        if (Bound(session) is not (_, { } p) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var sent = Submit(session, p, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 
     // Unheld: no Enter sent; null is unknown. #6191: a box drawing a start of the text is read again up to Redraw; recovery reads once,
     // needs it exactly on one row, keeps ownership while a start is drawn ("incomplete") and spends it on any other box.
-    InjectionResult? Submit(Session session, int id, string text, Func<bool> enter, bool recovery)
+    InjectionResult? Submit(string session, SessionProcess p, string text, Func<bool> enter, bool recovery)
     {
         var started = Stopwatch.GetTimestamp(); CopilotInputBoxState? state;
-        while ((state = Read(id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
+        while ((state = Read(p.Id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
             && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
         if (state is not { Main: true, Complete: true, Shell: false }) { return recovery ? Lost : Unheld; }
         var inexact = recovery && !Exact(state, text);
-        if (inexact || !SubmitGuard.Ready(session, state) || Left(state.Content, text) != 0)
+        if (inexact || Left(state.Content, text) != 0)
         { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= (inexact ? 1 : 0) && left < text.Length ? Unheld : Lost; }
-        var footer = state.Rows[^1].Row + 1; return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
-            [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), enter);
+        var footer = state.Rows[^1].Row + 1; return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
+            [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), Held(session, p, state, enter));
     }
 
     // How much of `words` wrapped rows have yet to show: 0 all, -1 anything else or a blank row (ReplyService.Left).

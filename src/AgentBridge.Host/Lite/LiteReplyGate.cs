@@ -89,14 +89,15 @@ public static class LiteComposition
         InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
+        var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
         try
         {
             var queue = new DeliveryQueueStore(folder);
             var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings())) { Doubted = gate.MarkJournalUncertain };
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => Writable() && on(), keys); // #6191: and the lane's switch
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
-            var delivery = new MailboxDelivery(() => Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
+            var delivery = new MailboxDelivery(() => defaultProfile && Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
                 store, ringer, journal, s => source.Get(s) is { } now ? Consumed(now) : 0,
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
