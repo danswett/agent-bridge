@@ -65,6 +65,7 @@ public sealed class RosterSideReadCensusTests
         Assert.NotEqual(Read("source.Snapshot();"), Read("source.Snapshot(); source.Snapshot();"));
         Assert.Equal(Read("source.Snapshot();"), Read("source.Snapshot(); /* source.Get(\"ignored\"); */"));
         Assert.NotEqual(Read("_ = dir.GetDirectories()[0];"), Read("_ = dir.GetDirectories()[0].GetDirectories();"));
+        Assert.Empty(Read("dir.MoveTo(\"elsewhere\");"));
     }
 
     [Theory]
@@ -87,13 +88,30 @@ public sealed class RosterSideReadCensusTests
     [InlineData("ha.ReadAsync();", "IDaemonHomeAssistant.ReadAsync"), InlineData("cachedHa.ReadAsync();", "CachedDaemonHomeAssistant.ReadAsync"), InlineData("daemonHa.ReadAsync();", "DaemonHaReader.ReadAsync")]
     [InlineData("store.Get(\"request\");", "LaunchRequestStore.Get"), InlineData("store.All();", "LaunchRequestStore.All"), InlineData("store.WatchAsync(\"request\", default);", "LaunchRequestStore.WatchAsync"), InlineData("owners.OwnerOf(\"session\");", "LaunchOwnerLog.OwnerOf")]
     [InlineData("socket.ReceiveAsync(new ArraySegment<byte>(buffer), default);", "WebSocket.ReceiveAsync"), InlineData("clientSocket.ReceiveAsync(new ArraySegment<byte>(buffer), default);", "ClientWebSocket.ReceiveAsync")]
+    [InlineData("_ = xml[\"state\"];", "XmlReader.this[]"), InlineData("_ = xml?[\"state\"];", "XmlReader.this[]")]
+    [InlineData("xml.MoveToContent();", "XmlReader.MoveToContent"), InlineData("xml.MoveToContentAsync();", "XmlReader.MoveToContentAsync"), InlineData("xml.Skip();", "XmlReader.Skip"), InlineData("xml.SkipAsync();", "XmlReader.SkipAsync")]
+    [InlineData("xml.MoveToAttribute(\"state\");", "XmlReader.MoveToAttribute"), InlineData("xml.MoveToElement();", "XmlReader.MoveToElement"), InlineData("xml.MoveToFirstAttribute();", "XmlReader.MoveToFirstAttribute"), InlineData("xml.MoveToNextAttribute();", "XmlReader.MoveToNextAttribute")]
+    [InlineData("xml.IsStartElement();", "XmlReader.IsStartElement"), InlineData("xml.ResolveEntity();", "XmlReader.ResolveEntity")]
+    [InlineData("_ = sessions.All;", "SessionStore.All"), InlineData("_ = sessions.Get(\"one\");", "SessionStore.Get"), InlineData("_ = sessions.Complete;", "SessionStore.Complete"), InlineData("_ = sessions.Unsure;", "SessionStore.Unsure")]
+    [InlineData("_ = sessions.Held;", "SessionStore.Held"), InlineData("sessions.Upserted += _ => { };", "SessionStore.Upserted"), InlineData("_ = sessions.ResumeFrom(null);", "SessionStore.ResumeFrom")]
+    [InlineData("info.GetAccessControl();", "FileSystemAclExtensions.GetAccessControl"), InlineData("FileSystemAclExtensions.GetAccessControl(info);", "FileSystemAclExtensions.GetAccessControl")]
+    [InlineData("new AgentBridge.Transport.EarlyRequest(\"session.get\");", "wire:session.get"), InlineData("new AgentBridge.Transport.EarlyRequest(Op: \"session.get\");", "wire:session.get"), InlineData("new AgentBridge.Transport.EarlyRequest(indirectOp);", "wire:<indirect>")]
     public void Supplied_handles_link_metadata_and_request_delegates_cannot_hide_an_added_read(string body, string api)
     {
         string[] Read(string calls) => Census([("src/Probe.cs",
             "using System; using System.IO; using System.Net.Http.Json; using System.Threading.Tasks; class Probe : Sdk.Client { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel, Stream stream, StreamReader reader, FileSystemWatcher watcher, FileSystemEventArgs change, SuppliedReader derived, SuppliedFile derivedFile, System.Xml.XmlReader xml, AgentBridge.Host.Mcp.McpTools.LaunchLedger ledger, AgentBridge.Host.Delivery.Launch.LaunchStatusLedger status, System.Net.WebSockets.WebSocket socket, System.Net.WebSockets.ClientWebSocket clientSocket, AgentBridge.Host.Shadow.IDaemonHomeAssistant ha, AgentBridge.Host.Shadow.CachedDaemonHomeAssistant cachedHa, AgentBridge.Host.Shadow.DaemonHaReader daemonHa, AgentBridge.Host.Core.Launch.LaunchRequestStore store, AgentBridge.Host.LaunchOwnerLog owners, System.Net.Http.HttpContent content) { " + calls +
-            " } } abstract class ReaderBase : StreamReader { } abstract class SuppliedReader : ReaderBase { public override int Read() => 0; } abstract class SuppliedFile : FileStream { public override int Read(byte[] b, int o, int n) => 0; } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; } namespace AgentBridge.Host.Mcp { static class McpTools { public class LaunchLedger { public object Read(string request) => null!; } } } namespace AgentBridge.Host.Delivery.Launch { class LaunchStatusLedger { public object Read() => null!; } } namespace AgentBridge.Host.Shadow { interface IDaemonHomeAssistant { Task<object> ReadAsync(); } class CachedDaemonHomeAssistant : IDaemonHomeAssistant { public Task<object> ReadAsync() => null!; } class DaemonHaReader { public Task<object> ReadAsync() => null!; } } namespace AgentBridge.Host { class LaunchOwnerLog { public string OwnerOf(string session) => null!; } }")]);
+            " } AgentBridge.App.Core.SessionStore sessions = null!; string indirectOp = null!; } abstract class ReaderBase : StreamReader { } abstract class SuppliedReader : ReaderBase { public override int Read() => 0; } abstract class SuppliedFile : FileStream { public override int Read(byte[] b, int o, int n) => 0; } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; } namespace AgentBridge.Host.Mcp { static class McpTools { public class LaunchLedger { public object Read(string request) => null!; } } } namespace AgentBridge.Host.Delivery.Launch { class LaunchStatusLedger { public object Read() => null!; } } namespace AgentBridge.Host.Shadow { interface IDaemonHomeAssistant { Task<object> ReadAsync(); } class CachedDaemonHomeAssistant : IDaemonHomeAssistant { public Task<object> ReadAsync() => null!; } class DaemonHaReader { public Task<object> ReadAsync() => null!; } } namespace AgentBridge.Host { class LaunchOwnerLog { public string OwnerOf(string session) => null!; } } namespace AgentBridge.App.Core { class SessionStore { public object All => null!; public object Get(string id) => null!; public object Held => null!; public bool Complete => true; public bool Unsure => false; public event Action<object> Upserted; public object ResumeFrom(string instance) => null!; } } namespace AgentBridge.Transport { public sealed record EarlyRequest(string Op, object Data = null); }")]);
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
+    }
+
+    [Fact]
+    public void An_awaited_opaque_property_cannot_hide_a_second_read()
+    {
+        string[] Read(string body) => Census([("src/Probe.cs",
+            "class Probe : Sdk.Client { async System.Threading.Tasks.Task Decide() { " + body + " } }")]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:CurrentSession x1"], Read("await CurrentSession;"));
+        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:CurrentSession x2"], Read("await CurrentSession; await CurrentSession;"));
     }
 
     [Fact]
@@ -176,7 +194,7 @@ public sealed class RosterSideReadCensusTests
                 var model = compilation.GetSemanticModel(tree);
                 foreach (var node in tree.GetRoot().DescendantNodes())
                 {
-                    if (node is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or IdentifierNameSyntax or GenericNameSyntax)
+                    if (node is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or ElementAccessExpressionSyntax or ElementBindingExpressionSyntax or IdentifierNameSyntax or GenericNameSyntax)
                     {
                         if (node is SimpleNameSyntax id && id.Parent is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax)
                             continue;
@@ -192,7 +210,7 @@ public sealed class RosterSideReadCensusTests
                                 MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText,
                                 SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" ||
                                     simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } ||
-                                    parent is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or IsPatternExpressionSyntax or PrefixUnaryExpressionSyntax or SwitchStatementSyntax or SwitchExpressionSyntax ||
+                                    parent is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax or AwaitExpressionSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or IsPatternExpressionSyntax or PrefixUnaryExpressionSyntax or SwitchStatementSyntax or SwitchExpressionSyntax ||
                                     parent is CommonForEachStatementSyntax each && each.Expression.Span.Contains(simple.Span) || parent is ElementAccessExpressionSyntax element && element.Expression.Span.Contains(simple.Span) ||
                                     parent is BinaryExpressionSyntax binary && (binary.Left.Span.Contains(simple.Span) || !binary.IsKind(SyntaxKind.IsExpression) && !binary.IsKind(SyntaxKind.AsExpression)) ||
                                     parent is AssignmentExpressionSyntax assignment && !assignment.Left.Span.Contains(simple.Span) ||
@@ -210,13 +228,17 @@ public sealed class RosterSideReadCensusTests
                                 type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource")) &&
                                 SourceReads.Contains(member.Name))
                                 Add(node, "ISessionSource." + member.Name);
+                            else if (type?.ToDisplayString() == "AgentBridge.App.Core.SessionStore" &&
+                                (member is IPropertySymbol or IEventSymbol || member.Name is "Get" or "ResumeFrom"))
+                                Add(node, "SessionStore." + member.Name);
                             else if (Hierarchy(type).Any(baseType => baseType.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or
                                 "System.IO.Stream" or "System.IO.TextReader" or "System.IO.BinaryReader" or "System.Xml.XmlReader" or "System.Net.WebSockets.WebSocket" or
                                 "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs"))
                             {
                                 if (member.Name.Contains("Read", StringComparison.Ordinal) || member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
                                     member.Name.StartsWith("Get", StringComparison.Ordinal) || member is IPropertySymbol or IEventSymbol || member.Name == "Create" && type?.ToDisplayString() == "System.Xml.XmlReader" ||
-                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name is "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
+                                    Hierarchy(type).Any(baseType => baseType.ToDisplayString() == "System.Xml.XmlReader") && (member.Name.StartsWith("MoveTo", StringComparison.Ordinal) || member.Name is "IsStartElement" or "ResolveEntity") ||
+                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name is "Skip" or "SkipAsync" or "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
                                     Add(node, type!.Name + "." + member.Name);
                             }
                             else if (member is IMethodSymbol parse && !parse.Name.StartsWith("Serialize", StringComparison.Ordinal) && parse.ContainingNamespace.ToDisplayString() is var space &&
@@ -237,7 +259,9 @@ public sealed class RosterSideReadCensusTests
                                 member is IMethodSymbol or IPropertySymbol)
                                 Add(node, type.Name + "." + member.Name);
                             else if (member is IMethodSymbol { IsExtensionMethod: true } extension &&
-                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type.ToDisplayString() is "System.Net.Http.HttpClient" or "System.Net.Http.HttpContent")
+                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type is INamedTypeSymbol receiverType &&
+                                (receiverType.ToDisplayString() is "System.Net.Http.HttpClient" or "System.Net.Http.HttpContent" ||
+                                extension.Name.StartsWith("Get", StringComparison.Ordinal) && Hierarchy(receiverType).Any(t => t.ToDisplayString() is "System.IO.FileSystemInfo" or "System.IO.Stream")))
                                 Add(node, type!.Name + "." + member.Name);
                             else if (member is IMethodSymbol native && native.GetAttributes().Any(attribute =>
                                 attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DllImportAttribute" or "System.Runtime.InteropServices.LibraryImportAttribute"))
@@ -253,13 +277,15 @@ public sealed class RosterSideReadCensusTests
                         else if (createdType.ToDisplayString() == "System.Diagnostics.ProcessStartInfo") { Add(node, "open:ProcessStartInfo"); }
                         else if (createdType.TypeKind == TypeKind.Error) { Add(node, "open:unresolved:" + createdType.Name); }
                     }
-                    if (node is InvocationExpressionSyntax || node is (MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or SimpleNameSyntax) && model.GetOperation(node) is IMethodReferenceOperation)
+                    if (node is InvocationExpressionSyntax || node is BaseObjectCreationExpressionSyntax && model.GetTypeInfo(node).Type?.ToDisplayString() == "AgentBridge.Transport.EarlyRequest" ||
+                        node is (MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or SimpleNameSyntax) && model.GetOperation(node) is IMethodReferenceOperation)
                     {
                         var call = node as InvocationExpressionSyntax;
                         var name = (call?.Expression ?? node) switch { MemberAccessExpressionSyntax access => access.Name, MemberBindingExpressionSyntax access => access.Name, SimpleNameSyntax simple => simple, _ => null };
                         var binding = model.GetSymbolInfo(node);
                         var method = binding.Symbol as IMethodSymbol ?? binding.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
-                        var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op") ??
+                        var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op" ||
+                            method.ContainingType.ToDisplayString() == "AgentBridge.Transport.EarlyRequest" && parameter.Name == "Op") ??
                             (method is { MethodKind: MethodKind.DelegateInvoke } && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Object)
                                 ? method.Parameters.FirstOrDefault(p => p.Type.SpecialType == SpecialType.System_String) : null);
                         var wireCall = operation is not null || name?.Identifier.ValueText is "CallAsync" or "CallOrderedAsync" or "RequestAsync" or "RequestOrderedAsync" or "ExtraAsync" ||
@@ -267,9 +293,11 @@ public sealed class RosterSideReadCensusTests
                         if (!wireCall && name?.Identifier.ValueText == "HelloAsync") { Add(node, "wire:hello"); }
                         if (wireCall)
                         {
-                            var mapped = (model.GetOperation(node) as IInvocationOperation)?.Arguments.FirstOrDefault(arg => operation is not null && arg.Parameter?.Name == operation.Name);
-                            SyntaxNode argument = mapped?.Syntax ?? call?.ArgumentList.Arguments.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.ValueText == (operation?.Name ?? "op")) ??
-                                (operation is not null ? call?.ArgumentList.Arguments.ElementAtOrDefault(operation.Ordinal) : call?.ArgumentList.Arguments.FirstOrDefault()) ?? node;
+                            var arguments = node is BaseObjectCreationExpressionSyntax creation ? creation.ArgumentList?.Arguments : call?.ArgumentList.Arguments;
+                            var mapped = (model.GetOperation(node) switch { IInvocationOperation invocation => invocation.Arguments, IObjectCreationOperation construction => construction.Arguments, _ => [] })
+                                .FirstOrDefault(arg => operation is not null && arg.Parameter?.Name == operation.Name);
+                            SyntaxNode argument = mapped?.Syntax ?? arguments?.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.ValueText == (operation?.Name ?? "op")) ??
+                                (operation is not null ? arguments?.ElementAtOrDefault(operation.Ordinal) : arguments?.FirstOrDefault()) ?? node;
                             var constant = argument is ArgumentSyntax explicitArgument ? model.GetConstantValue(explicitArgument.Expression) : mapped?.Value.ConstantValue ?? default;
                             var op = constant is { HasValue: true, Value: string value } ? value : "<indirect>";
                             if (op is not ("fleet.list" or "fleet.find")) { Add(argument, "wire:" + op); }
