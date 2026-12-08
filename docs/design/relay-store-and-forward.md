@@ -69,15 +69,12 @@ refusals surface as `key-unavailable`; a caller-supplied original composition is
 reused only for the unchanged binding/body, never resealed on retry. It adds no
 admission, durable sender retention or runtime caller.
 An inert `RelayMessageTargetResolver` may resolve a `message-put` target from the
-trusted roster's rows for the authenticated account: a named host must list the
-session, and a host-less put resolves only when exactly one host does. Unknown,
-ambiguous and other-account targets (including an optional `account` naming
-another account) fail as `target-unknown`, `target-ambiguous` and
-`target-other-account`; an unreadable roster is `unavailable`. None is rerouted.
-A host-less put binds its request id, sender, principal and session to the first
-accepting host with an explicit flag in the same atomic account-document write
-(named-host entries never bind), so a retry returns that host's receipt, checking
-only that host's legacy mailbox, even after the session moves or the roster stops listing it.
+trusted roster's rows for the authenticated account: the named host must list the
+session. Unknown and other-account targets (including an optional `account`
+naming another account) fail as `target-unknown` and `target-other-account`; an
+unreadable or late (5 s) roster is `unavailable`. None is rerouted. An identical
+retry returns that host's committed receipt before the roster is read. With a
+resolver, a put naming no host stays `bad-request` until host-less binding lands.
 No production roster adapter or caller configures it yet.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.

@@ -25,7 +25,8 @@ public sealed record RelayMessageTargetResolution(string? Host, string? Session,
 }
 
 // Inert: resolves a sender's target to exactly one roster host/session or a typed failure, never a guess.
-public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster, ILogger<RelayMessageTargetResolver> log)
+public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster, ILogger<RelayMessageTargetResolver> log,
+    TimeProvider? time = null)
 {
     static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
@@ -46,8 +47,8 @@ public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster,
         if (requestedAccount is not null && requestedAccount != account) { return Fail(RelayMessageTargetProblem.OtherAccount); }
         ct.ThrowIfCancellationRequested();
         IReadOnlyList<RelayMessageTargetEntry> rows;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(Deadline);
+        using var timeout = new CancellationTokenSource(Deadline, time ?? TimeProvider.System);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
         {
             rows = await roster.EntriesAsync(account, deadline.Token).WaitAsync(deadline.Token) ??

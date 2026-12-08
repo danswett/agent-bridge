@@ -1,5 +1,6 @@
 using AgentBridge.Relay;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -14,9 +15,12 @@ public class RelayMessageTargetResolverTests
         public Action? During;
         public bool Fail;
         public int Reads;
+        public TaskCompletionSource<IReadOnlyList<RelayMessageTargetEntry>>? Hold;
+        public CancellationToken Token;
         public Task<IReadOnlyList<RelayMessageTargetEntry>> EntriesAsync(string account, CancellationToken ct)
         {
-            Reads++; During?.Invoke();
+            Reads++; During?.Invoke(); Token = ct;
+            if (Hold is not null) { return Hold.Task; }
             return Fail ? throw new IOException() : Task.FromResult<IReadOnlyList<RelayMessageTargetEntry>>(Entries);
         }
     }
@@ -134,5 +138,19 @@ public class RelayMessageTargetResolverTests
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             Resolver(new FakeRoster(new RelayMessageTargetEntry("7", A, "s1"))).ResolveAsync("7", null, A, "s1", cancelled.Token));
+    }
+
+    [Fact]
+    public async Task A_roster_read_still_pending_at_the_deadline_is_unavailable_and_its_token_is_cancelled()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var roster = new FakeRoster(new RelayMessageTargetEntry("7", A, "s1")) { Hold = new() };
+        var resolving = new RelayMessageTargetResolver(roster, NullLogger<RelayMessageTargetResolver>.Instance, time)
+            .ResolveAsync("7", null, A, "s1");
+        time.Advance(TimeSpan.FromSeconds(5) - TimeSpan.FromTicks(1));
+        Assert.False(resolving.IsCompleted || roster.Token.IsCancellationRequested);
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.True(roster.Token.IsCancellationRequested);
+        Assert.Equal(RelayMessageTargetProblem.Unavailable, (await resolving).Problem);
     }
 }

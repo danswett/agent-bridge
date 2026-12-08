@@ -106,67 +106,6 @@ public class RelayMessageQueueTests
         Assert.Equal(2, store.Inner.Writes);
     }
 
-    [Fact]
-    public async Task Racing_hostless_accepts_resolved_to_two_hosts_bind_the_request_to_one_host_and_one_entry()
-    {
-        var store = new RaceStore(); var offer = Offer();
-        var results = await Task.WhenAll(Queue(store).AcceptHostlessAsync("7", Host, offer),
-            Queue(store).AcceptHostlessAsync("7", Sender.ToUpperInvariant(), offer));
-        Assert.Equal(results[0], results[1]);
-        Assert.Equal((1, 1), (store.Inner.Writes, store.RejectedWrites));
-        Assert.Single((await Queue(store).PendingAsync("7", Host)).Concat(await Queue(store).PendingAsync("7", Sender)));
-        Assert.Equal(results[0], await Queue(store).AcceptHostlessAsync("7", Host, offer));
-        await Code("request-conflict", () => Queue(store).AcceptHostlessAsync("7", Sender, offer with { Capsule = [9] }));
-        var other = results[0].Host == Host ? Sender : Host;
-        await Code("request-conflict", () => Queue(store).BoundAsync("7", offer with { Capsule = [9] }));
-        await Assert.ThrowsAsync<ArgumentException>(() => Queue(store).BoundAsync("7", offer with { Capsule = [] }));
-        Assert.Null(await Queue(store).BoundAsync("7", offer with { Principal = "other" }));
-        await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes("7\n" + results[0].Host))), [1], null, default);
-        await Code("migration-required", () => Queue(store).BoundAsync("7", offer));
-        await Code("migration-required", () => Queue(store).AcceptHostlessAsync("7", other, offer));
-        Assert.Equal("queued", (await Queue(store).AcceptAsync("7", other, offer)).State);
-    }
-
-    [Fact]
-    public async Task Named_entries_never_bind_a_hostless_put_and_its_retry_checks_only_the_bound_hosts_legacy_mailbox()
-    {
-        var store = new Store(); var offer = Offer(); var queued = new RelayMessageQueue.Receipt(offer.Request, "queued");
-        await Queue(store).AcceptAsync("7", Host, offer); await Queue(store).AcknowledgeAsync("7", Host, offer.Request);
-        await Queue(store).AcceptAsync("7", Sender, offer);
-        Assert.Null(await Queue(store).BoundAsync("7", offer));
-        Assert.Equal((Sender, queued), await Queue(store).AcceptHostlessAsync("7", Sender, offer));
-        await store.Inner.WriteAsync("messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes("7\n" + Host))), [1], null, default);
-        Assert.Equal((Sender, queued), await Queue(store).AcceptHostlessAsync("7", Host, offer));
-        Assert.Equal((Sender, queued), (await Queue(store).BoundAsync("7", offer))!.Value);
-        await Code("migration-required", () => Queue(store).BoundAsync("7", offer with { Request = Guid.NewGuid() }, host: Host));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_hostless_binding_is_fenced_from_previous_relays_that_would_rewrite_it_away(bool promoted)
-    {
-        var store = new Store(); var offer = Offer();
-        if (promoted) { await Queue(store).AcceptAsync("7", Host, offer); }
-        await Queue(store).AcceptHostlessAsync("7", Host, offer);
-        var name = Assert.Single(store.Inner.Names);
-        async Task<System.Text.Json.Nodes.JsonNode> Stored() =>
-            System.Text.Json.Nodes.JsonNode.Parse((await store.Inner.ReadAsync(name, default))!.Body)!;
-        // Previous relays read versions 2 and 3 only, and their entry has no Hostless member.
-        Assert.Equal(4, (await Stored())["Version"]!.GetValue<int>());
-        await Queue(store).AcknowledgeAsync("7", Host, offer.Request);
-        Assert.Equal(4, (await Stored())["Version"]!.GetValue<int>());
-        Assert.Equal((Host, new RelayMessageQueue.Receipt(offer.Request, "delivered-to-host")),
-            await Queue(store).AcceptHostlessAsync("7", Sender, offer));
-
-        // An unfenced host-less binding is not custody a retry can trust.
-        var stored = (await store.Inner.ReadAsync(name, default))!; var document = await Stored(); document["Version"] = 3;
-        await store.Inner.WriteAsync(name, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(document), stored.ETag, default);
-        await Code("unavailable", () => Queue(store).BoundAsync("7", offer));
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
