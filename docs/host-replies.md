@@ -53,6 +53,18 @@ no ownership or keys survive its uncertain receipt. Logs never contain reply tex
 The cleanup key sequence has fake-injector regression coverage only; there is no
 live-CLI proof yet.
 
+**Interrupted lane handoffs ([#6266](https://github.com/danswett/agent-bridge/issues/6266)).**
+An interrupted Ctrl+Q attempt now offers clear-only recovery at safe points. Native
+count/hash proof that no submit key went is still required: uncertain submission
+or a person's edited draft gets no recovery key. A proven partial paste is cleared
+even after the session becomes idle, never submitted as a truncated message.
+Only a complete paste from the Enter path remains eligible for a recovery Enter.
+Removal uses the existing fenced Ctrl+End, Ctrl+U path, with the same exact-own-text,
+visible-row-cap, footer, authority, question and worker checks; a generating turn
+waits. Nothing is retyped, and the original send stays unconfirmed unless recorded.
+Fake-console tests verify that a following person reply is no longer refused as
+occupied after the owned text is removed; no live-host test or restart is claimed.
+
 Ported from agent-ha-bridge (`hooks/decision-inject.ps1`, `Send-CopilotSessionPrompt`):
 the words as one burst, 300 ms, then a submit key of its own. The CLI takes a burst
 as a paste. Enter submits as before; #2468's queue path uses Ctrl+Q while working.
@@ -612,7 +624,7 @@ tracks legacy lookup reconciliation. The AP5-lite wire target forms and refusal 
 defined by [agent-lite.md](protocol/agent-lite.md#the-plain-limits); that runbook's historical
 HA-fallback wording does not authorize a fallback for ID-first messaging.
 
-`LiteDeliver` types a verified lite message into one idle Copilot session (or one in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllLaunchedTargets` (on when absent, #5884) is on or `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the same guarded background-only wait also counts as ready) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no queue and no retry. Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
+`LiteDeliver` types a verified lite message into one idle Copilot session (or one in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllLaunchedTargets` (on when absent, #5884) is on or `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the same guarded background-only wait also counts as ready) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no retry; queueing into a working Copilot session (Ctrl+Q, confirmed only by `delivery:"queued"`) happens only on the delivery lane behind `agentMessaging.copilotBusyQueue` ([busy-session delivery](design/busy-session-delivery.md), #6154). Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
 
 An `ask` launch mode is not verified forced-ask isolation. The current launch log cannot
 provide that proof, so this route now refuses `notReplyTarget` with gate reason
@@ -624,7 +636,7 @@ Each evaluated gate also logs its name, decision and refusal reason with the tar
 never message text. An allowed gate ends evaluation; otherwise every refusal is recorded.
 
 That is the unchanged AP5-lite contract, not the mode-capable queue-reply v1 path.
-#2468's Q35 supersession does not remove `RequireIdle` or add queueing to Lite.
+#2468's Q35 supersession does not remove `RequireIdle`; Lite queueing exists only behind `agentMessaging.copilotBusyQueue` (#6154).
 
 
 ## Agent replies (#720 slice 4, #1335)
