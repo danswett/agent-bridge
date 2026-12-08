@@ -34,10 +34,9 @@ public sealed partial class SessionView
     void SyncConversationAnchoring()
     {
         if (ConversationList.ItemsPanelRoot is not ItemsStackPanel panel) { return; }
-        // IsIntermediate also belongs to SDK layout, not just reader input.
-        var mode = pinEnd && !follow.Gripped && !panning && keyTarget is null
-            && scrollbarPointers.Count == 0 && navigationPending is null && ConversationList.IsLoaded
-            ? ItemsUpdatingScrollMode.KeepLastItemInView : ItemsUpdatingScrollMode.KeepItemsInView;
+        // Native end anchoring can cycle while remeasuring variable-height content (#3782,
+        // microsoft/microsoft-ui-xaml#11128). The deferred FollowPinnedEnd owns the end instead.
+        const ItemsUpdatingScrollMode mode = ItemsUpdatingScrollMode.KeepItemsInView;
         if (panel.ItemsUpdatingScrollMode != mode)
         {
             DuringConversationLayout(() => { panel.ItemsUpdatingScrollMode = mode; return 0; });
@@ -280,7 +279,7 @@ public sealed partial class SessionView
     // After a layout under a still view, the block across the top edge back where it was (ui.md §6.4).
     // Not while the person pans, holds a scrollbar part or a scroll is under way, nor while a correction of ours
     // is on its way: a thumb drag's steps are final view changes, and a ChangeView under it bounced the bar (#1756).
-    void KeepAnchoredBlock()
+    void KeepAnchoredBlock(bool widthChanged = false)
     {
         if (anchoring is not null || anchor is not { } a || ConversationScroll is not { } scroll || !ConversationList.IsLoaded
             || ConversationList.ContainerFromIndex(a.Index) is not FrameworkElement c) { return; }
@@ -291,7 +290,10 @@ public sealed partial class SessionView
         if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return; }
         if (ReaderScrolling || keyTarget is not null) { return; }
         if (anchorHeld) { anchorHeld = false; anchor = new(a.Index, Top(c, scroll)); anchorAt = scroll.VerticalOffset; return; }
-        if (a.Correction(anchorAt, scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight) is { } to) { Anchoring(scroll, to); }
+        var correction = widthChanged
+            ? a.OffsetFor(scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight)
+            : a.Correction(anchorAt, scroll.VerticalOffset, Top(c, scroll), scroll.ScrollableHeight);
+        if (correction is { } to && Math.Abs(to - scroll.VerticalOffset) >= 0.5) { Anchoring(scroll, to); }
     }
     // Set when the person held the view through a layout; a fresh anchor (TakeAnchor) clears it.
     bool anchorHeld;
