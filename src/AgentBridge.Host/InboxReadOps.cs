@@ -13,9 +13,8 @@ public sealed class InboxReadOps
     readonly Func<MailboxReader?> reader;
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
-    // #5865: the host's reader opens with the lane's journal, after the pipe is up; until then reads are unavailable.
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
-    // A successful read proves the session's reader (InboxReaderAdverts).
+    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the session's reader.
     internal Action<string>? ReadBy { get; init; }
 
     // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
@@ -50,7 +49,7 @@ public sealed class InboxReadOps
         return new { registered = true };
     }
 
-    // ops is null when the mailbox is not wired on this host; a relay channel has no ancestry.
+    // ops is null until the mailbox is wired on this host (activation is #5865); a relay channel has no ancestry.
     internal static InboxReply Handle(InboxReadOps? ops, IProtocolChannel channel, string op, JsonElement data, Action<string>? log)
     {
         if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
@@ -68,8 +67,7 @@ public sealed class InboxReadOps
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
-        var reply = reader.Read(session, caller, through);
-        if (reply.Refused is null && session is not null) { ops.ReadBy?.Invoke(session); }
+        if (reader.Read(session, caller, through) is var reply && reply.Refused is null && session is not null) { ops.ReadBy?.Invoke(session); }
         return reply;
     }
 
