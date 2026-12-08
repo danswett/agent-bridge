@@ -301,17 +301,17 @@ public static class ProtocolVectors
     // its result, and the check applies it to the session (held from the event at seq) and must give
     // the result exactly. The recorded sequences are in session-patches.json.
     static readonly Subagent Third = new() { Id = "agent-3", Kind = SubagentKind.Background, Name = "Check the docs", Status = SubagentStatus.Working, StartedAt = T1, CurrentTool = Running with { Id = "call_9" }, Shells = 0 };
-    static readonly Session Working = FullSession.WithoutHistory() with { Status = SessionStatus.Working, Question = null, Subagents = [Delegate, Nested, Third] };
+    static readonly Session Working = FullSession.WithoutHistory() with { DisplayTitle = "Shared title", Status = SessionStatus.Working, Question = null, Subagents = [Delegate, Nested, Third] };
 
     static void Patches(VectorFileBuilder f)
     {
         var ended = Working with
         {
-            Status = SessionStatus.Idle, StatusSince = T1.AddSeconds(30), UpdatedAt = T1.AddSeconds(30),
+            DisplayTitle = null, Status = SessionStatus.Idle, StatusSince = T1.AddSeconds(30), UpdatedAt = T1.AddSeconds(30),
             Activity = Working.Activity with { CurrentTool = null, TurnCount = 5, Response = Working.Activity.Response + " The docs build too." },
             Subagents = [Third, Delegate with { Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, EndedAt = T1.AddSeconds(30), CurrentTool = null, Shells = 0 }],
         };
-        var asked = Working with { Status = SessionStatus.Waiting, StatusSince = T1.AddSeconds(5), UpdatedAt = T1.AddSeconds(5), Question = Approval };
+        var asked = Working with { DisplayTitle = "Another title", Status = SessionStatus.Waiting, StatusSince = T1.AddSeconds(5), UpdatedAt = T1.AddSeconds(5), Question = Approval };
         var added = Working with { UpdatedAt = T1.AddSeconds(9), Subagents = [.. Working.Subagents!, new Subagent { Id = "agent-4", Kind = SubagentKind.Task, Parent = "agent-3", Status = SubagentStatus.Working, StartedAt = T1.AddSeconds(9) }] };
 
         var retuned = Working with { Effort = "xhigh", UpdatedAt = T1.AddSeconds(12) };
@@ -481,8 +481,9 @@ public static class ProtocolVectors
             .Valid("measured-partial", new ContextWindowUse(long.MaxValue, 1, 25.5, "partial"))
             .Valid("unknown-coverage", new ContextWindowUse(0, 0, 0, "unknown"));
         f.Record<Session>(Host)
-            .Valid("full", FullSession)
+            .Valid("full", FullSession with { DisplayTitle = "Shared title" })
             .Valid("minimal", MinimalSession)
+            .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
