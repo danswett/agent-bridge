@@ -144,10 +144,12 @@ sat in progress for hours were runs that never started (jobs queued, no runner),
 
 The token's budget is 1,000 GraphQL points an hour for the repository, shared by every workflow. One **full**
 (`--all`) judgement costs about 115 points (R8b, quoted), so at most about 8 an hour fit even if nothing else
-reads. **Proposed constraint, not enacted by this note:** a full judgement starts only when main's CI state changed (a CI push run on main completed, red
-or fixes-main flips) or from the 30-minute backstop or sweep cron. Other events would remain **scoped** to their
-heads without widening; enforcing that constraint requires separate work. PR 4022 only makes non-widened scoped
-runs cheaper and does not enact this restriction.
+reads. **Proposed constraint, not enacted by this note:** reserve full judgements for changes to effective main
+evidence (including completion and rerun-start invalidation), changes to red-main exemptions, and the 30-minute
+backstop or manual dispatch. Other events would remain **scoped** to their heads without widening; enforcing that
+constraint requires separate work. Completion-only triggers are not sufficient: starting a rerun can change which
+main evidence the evaluator selects, as described below. PR 4022 only makes non-widened scoped runs cheaper and
+does not enact this restriction.
 
 ### Last 24 hours (Nov 22 14:28Z to Nov 23 14:28Z), runs API counts
 
@@ -181,10 +183,19 @@ widened and non-widened scoped executions inside those 1,703 is unmeasured, and 
 1. **CI's push run on main, on both `in_progress` and `completed`.** The `workflow_run` list now keeps CI, and
    admission lets only CI's push run on main through for the main branch, which sweeps. CI push runs on main
    were **105** in 24 hours (4.4 an hour, exact from the workflow's runs API). Both the start and the finish
-   trigger, so up to about 8.8 full judgements an hour, about **1,000 points an hour**: the whole budget, from this
-   one source. The rule asks for the completed run only; the start does not change main's state, so it is the
-   obvious next cut (halves this to about 4.4 an hour, about 500 points). Runs waiting in the group coalesce
-   some of them, so this is an upper bound.
+   trigger: one start and one finish per run would imply about 8.8 full judgements an hour, about **1,000 points
+   an hour** at the quoted 115 points each, before coalescing and excluding rerun attempts. This is not measured
+   consumption or an upper bound on demand including reruns.
+
+   **Keep rerun-start invalidation.** The pinned evaluator's `CompletedMain` selects each named job's latest
+   attempt and passes over a run with unfinished required jobs; `ReadMain` chooses the newest usable evidence.
+   If the selected green run is rerun, its unfinished latest required-job attempts can make it unusable and
+   expose an older red run (or leave no usable evidence, which fails closed). Dropping every `in_progress`
+   trigger could leave earlier success statuses standing until completion or another event. A new unfinished
+   run may leave the selected evidence unchanged, but that does not make every start redundant. Preserve the
+   rerun-start trigger or prove an equivalent invalidation event before cutting any starts; `requested` is not
+   equivalent because it is not emitted for reruns, as the pinned workflow notes. No 50-percent saving is
+   established: savings depend on demonstrably redundant starts, rerun frequency and admission coalescing.
 2. **The 30-minute cron and manual dispatch:** the cron has 2 slots an hour, about 230 points an hour at most
    (115 each); dispatch is manual.
 3. **Any scoped run when main is not green.** The evaluator widens a scoped run to every open pull request when
@@ -197,17 +208,22 @@ widened and non-widened scoped executions inside those 1,703 is unmeasured, and 
 4. **`FLEET_MERGERULE=off`:** every event sweeps. Not the normal state.
 
 So, yes: events other than a main CI completion still start `--all`, through items 1's start event and 3's
-widening. Dropping the `in_progress` start of CI's push run on main and making widening cheaper are separate
-candidate reductions; PR 4022 does neither. Fewer API points do not by themselves establish whether API budget
-or serial lock throughput binds. Post-cut measurements must compare admitted demand with measured service
-capacity and weighted API consumption before concluding whether Option 2 suffices or Option 1 is needed.
+widening. Suppressing only starts proved redundant while preserving rerun-start invalidation, and making
+widening cheaper, are separate candidate reductions; PR 4022 does neither. Before a trigger cut, deterministic
+fixtures must show a selected green run rerunning over older red evidence invalidates earlier successes at start,
+without waiting for completion, and distinguish a new unfinished run that leaves selected evidence unchanged.
+These are future implementation tests, not tests run by this note. Fewer API points do not by themselves
+establish whether API budget or serial lock throughput binds. Post-cut measurements must compare admitted demand
+with measured service capacity and weighted API consumption before concluding whether Option 2 suffices or
+Option 1 is needed.
 
 ## Recommendation
 
 Prefer measured Option 2 reductions while retaining the shared global writer lock. Option 1 remains conditional
 on the shared same-head publication boundary (or a proven atomic fence), cancellation safety and deterministic
-interleaving tests above; a main reread alone is insufficient. Revalidate this historical proposal against current
-main before implementing it. Do not remove `queue: max` or replace the global group on the strength of this note.
+interleaving tests above; a main reread alone is insufficient. Preserve rerun-start invalidation; a completion-only
+trigger cut is not safe without a proven equivalent. Revalidate this historical proposal against current main
+before implementing it. Do not remove `queue: max` or replace the global group on the strength of this note.
 Do not use `cancel-in-progress: true` on `evaluate`: it can cancel a job after it has begun posting, and job-level
 `false` alone does not protect against enclosing workflow cancellation.
 
