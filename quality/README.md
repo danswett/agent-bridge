@@ -422,7 +422,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
    `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
    command with the same job outputs, narrowing, platform exclusions and failure propagation.
-   `quality/plan.ps1` remains only as the legacy parity oracle; it is no longer called by CI.
+   `quality/plan.ps1` is retired. Native changed-file and workflow tests retain its cases;
+   frozen output/summary fingerprints preserve the legacy parity oracle without executing PowerShell.
 
    **Main: finish the running push, replace only the pending push.** First attempts share
    `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
@@ -1375,8 +1376,12 @@ start within about a minute; a queue that grows is the signal to add runners or 
   helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
   outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
-  The PowerShell parser and its process adapter are retired. `CiRunnerResolutionTests`' legacy-map check and
-  native byte-oracle tests still need `plan.ps1`; that script's retirement remains deferred. CI's four planner callers are native.
+  The PowerShell parser, process adapter and `plan.ps1` are retired. `CiRunnerResolutionTests` checks the native
+  source pin; `PlanCommandTests` compares outputs and summaries with frozen legacy fingerprints.
+  Those fingerprints normalize only platform line endings and the independently checked fixture merge-base hash.
+  `PlanParity.tsv` pins SHA-256(outputs + NUL + summary), captured from the unchanged script at
+  [82524e6c](https://github.com/danswett/agent-bridge/commit/82524e6cdc9cb139895512388304b4ddb59f9bba).
+  CI's four planner callers are native.
   The source lint catches accidents and plain-text edits, not deliberately obfuscated code by an author who can also
   edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
