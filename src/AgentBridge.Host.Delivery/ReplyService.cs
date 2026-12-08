@@ -618,7 +618,7 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is { } handoff)
             {
                 if (keys.Proceed?.Invoke() is { } changed) { return Done(Stale(changed)); }
-                if (request.LimitHandoff?.Invoke(CopilotInputBoxReader.Budget(box)) == false)
+                if (request.LimitHandoff?.Invoke(CopilotInputBoxReader.Fit(box)) == false)
                 { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
                 keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };
@@ -638,7 +638,7 @@ public sealed partial class ReplyService : ISessionReplier
             finally { timeline.InjectEnd(); }
             if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
-                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable")) }, null, KeysWent: true);
+                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded()) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {
@@ -684,7 +684,18 @@ public sealed partial class ReplyService : ISessionReplier
             || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
             || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
-            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Unrecorded() && !seen.Advanced) };
+            : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Recorded(seen), () => Unrecorded() && !seen.Advanced) };
+        // #6110: the lane's own words recorded since `from`, whichever Enter sent them: a parked send the agent took is delivered.
+        // Prompts are recorded in order, so another prompt first, the session's end or an unreadable transcript means never.
+        bool? Recorded(Seen? latch = null)
+        {
+            var since = CopilotPrompts.Since(transcript, from);
+            // MSGREL-4A: whatever this scan saw past `from` gives up the whole handoff's Enter before Unrecorded() measures,
+            // so a file put back between the two still relinquishes (r4831281962); ScannedTo stops before an unfinished line.
+            if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || (latch is not null && Jsonl.Length(transcript) != from)) { latch?.Advance(); }
+            return FirstOf(since.Prompts, p => Matches(p.Content), p => p.At).Found
+                ? true : since.Prompts.Count > 0 || since.SessionEnded || !since.Readable ? false : null;
+        }
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
         bool Unrecorded() => Unchanged(hook: true);
