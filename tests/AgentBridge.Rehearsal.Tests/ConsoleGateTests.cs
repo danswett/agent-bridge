@@ -37,6 +37,16 @@ public class ConsoleGateTests
         _ => draft.Length == 0 ? Codex("") : ["", .. draft.Split('\n').Select((line, i) => (i == 0 ? "› " : "") + line), "", "  GPT-6.1-Sol default · ~\\gate", "  1 warning · f2 to view"],
     };
 
+    static string Prompt(AgentKind agent) => agent switch { AgentKind.Copilot => "❯ ", AgentKind.Claude => "> ", _ => "› " };
+
+    static async Task<GateSession> SentSession(AgentKind agent, FakeConsole console, string text, string previous = "")
+    {
+        console.Render = (_, draft) => [previous, .. Screen(agent, draft ?? "")];
+        var session = new GateSession(agent, 42, console);
+        Assert.Equal(InjectionStatus.Typed, (await session.SendAsync(text)).Status);
+        return session;
+    }
+
     [Theory]
     [InlineData(AgentKind.Copilot, false)]
     [InlineData(AgentKind.Copilot, true)]
@@ -237,8 +247,9 @@ public class ConsoleGateTests
     [Fact]
     public async Task Words_still_in_the_box_are_not_submitted_and_words_drawn_above_an_empty_box_are()
     {
-        var console = new FakeConsole();
-        var copilot = new GateSession(AgentKind.Copilot, 42, console);
+        var console = new FakeConsole { Render = (_, _) => Copilot("❯ hello gate", "") };
+        Assert.False((await new GateSession(AgentKind.Copilot, 42, console).SubmittedAsync("hello gate")).Pass);
+        var copilot = await SentSession(AgentKind.Copilot, console, "hello gate");
         console.Render = (_, _) => Copilot("● Done.", "hello gate");
         Assert.False((await copilot.SubmittedAsync("hello gate")).Pass);
         Assert.False((await copilot.InputBoxEmptyAsync()).Pass);
@@ -249,10 +260,13 @@ public class ConsoleGateTests
         console.Render = (_, _) => Copilot("● Done.", "");
         Assert.False((await copilot.SubmittedAsync("hello gate")).Pass);
 
-        console.Render = (_, _) => Claude("> hello gate");
-        Assert.True((await new GateSession(AgentKind.Claude, 42, console).SubmittedAsync("hello gate")).Pass);
-        console.Render = (_, _) => Codex("› hello gate");
-        Assert.True((await new GateSession(AgentKind.Codex, 42, console).SubmittedAsync("hello gate")).Pass);
+        foreach (var agent in new[] { AgentKind.Claude, AgentKind.Codex })
+        {
+            console = new();
+            var session = await SentSession(agent, console, "hello gate");
+            console.Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)];
+            Assert.True((await session.SubmittedAsync("hello gate")).Pass);
+        }
     }
 
     [Fact]
@@ -274,22 +288,84 @@ public class ConsoleGateTests
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
     [InlineData(AgentKind.Codex)]
-    public async Task Submission_requires_the_complete_expected_text_even_when_it_wraps(AgentKind agent)
+    [InlineData(AgentKind.Copilot, true)]
+    [InlineData(AgentKind.Claude, true)]
+    [InlineData(AgentKind.Codex, true)]
+    [InlineData(AgentKind.Copilot, false, true)]
+    [InlineData(AgentKind.Claude, false, true)]
+    [InlineData(AgentKind.Codex, false, true)]
+    [InlineData(AgentKind.Copilot, false, true, "\u23bf")]
+    [InlineData(AgentKind.Claude, false, true, "\u23bf")]
+    [InlineData(AgentKind.Codex, false, true, "\u23bf")]
+    public async Task Submission_requires_the_complete_expected_text_even_when_it_wraps(AgentKind agent, bool oldEcho = false, bool indentedAssistant = false, string glyph = "●")
     {
-        const string expected = "0123456789ab console gate self-test, reply only OK";
-        string[] Screen(string text) => agent switch
+        var expected = "0123456789ab console gate self-test, reply only " + glyph + " OK";
+        var console = new FakeConsole();
+        var session = await SentSession(agent, console, expected, oldEcho ? Prompt(agent) + expected : "");
+        if (oldEcho)
         {
-            AgentKind.Copilot => Copilot(text, ""),
-            AgentKind.Claude => Claude(text),
-            _ => Codex(text),
-        };
-        var console = new FakeConsole { Render = (_, _) => Screen(expected[..^1]) };
-        var session = new GateSession(agent, 42, console);
+            console.Render = (_, _) => [Prompt(agent) + expected, .. Screen(agent)];
+            Assert.False((await session.SubmittedAsync(expected)).Pass);
+            console.Render = (_, _) => [Prompt(agent) + expected, "", Prompt(agent) + expected, .. Screen(agent)];
+            Assert.True((await session.SubmittedAsync(expected)).Pass);
+            console.Render = (_, _) => ["changed prefix", Prompt(agent) + expected, .. Screen(agent)];
+            Assert.False((await session.SubmittedAsync(expected)).Pass);
+            return;
+        }
+        console.Render = (_, _) => [Prompt(agent) + expected[..^1], .. Screen(agent)];
         Assert.False((await session.SubmittedAsync(expected)).Pass);
-        console.Render = (_, _) => Screen(expected[..27]);
+        console.Render = (_, _) => [Prompt(agent) + expected[..27], .. Screen(agent)];
         Assert.False((await session.SubmittedAsync(expected)).Pass);
-        console.Render = (_, _) => [expected[..27], .. Screen(expected[27..])];
+        console.Render = (_, _) => [Prompt(agent) + expected[..^4], (indentedAssistant ? "  " : "") + glyph + " OK", .. Screen(agent)];
+        Assert.False((await session.SubmittedAsync(expected)).Pass);
+        console.Render = (_, _) => [Prompt(agent) + expected[..27], "  " + expected[27..], .. Screen(agent)];
         Assert.True((await session.SubmittedAsync(expected)).Pass);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Submission_compares_the_sanitized_payload_and_requires_a_send(AgentKind agent)
+    {
+        const string text = "hello\u001b\u0007gate\ud800";
+        var console = new FakeConsole { Render = (_, _) => [Prompt(agent) + InjectableText.Collapse(text), .. Screen(agent)] };
+        Assert.False((await new GateSession(agent, 42, console).SubmittedAsync(text)).Pass);
+        var session = await SentSession(agent, console, text);
+        console.Render = (_, _) => [Prompt(agent) + InjectableText.Collapse(text), .. Screen(agent)];
+        Assert.True((await session.SubmittedAsync(text)).Pass);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_complete_visible_twenty_row_paste_can_be_submitted(AgentKind agent)
+    {
+        var console = new FakeConsole { Render = (_, text) => Screen(agent, text is null ? "" : string.Join('\n', Enumerable.Repeat("hello", 20))) };
+        Assert.Equal(InjectionStatus.Typed, (await new GateSession(agent, 42, console).SendAsync(string.Concat(Enumerable.Repeat("hello", 20)))).Status);
+        Assert.Contains(42, console.Submitted);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public async Task Spinner_only_redraws_do_not_stop_either_write_but_unsafe_modes_do(int changedWrite, bool unsafeMode = false)
+    {
+        var tick = false;
+        var console = new FakeConsole { Render = (_, text) =>
+        {
+            var rows = Copilot("", text ?? "").Select(r => r.Replace(new string('▄', 40), new string('▄', 100), StringComparison.Ordinal)
+                .Replace(new string('▀', 40), new string('▀', 100), StringComparison.Ordinal)).ToArray();
+            rows[^1] = $" {(tick && unsafeMode ? "Shell" : "Interactive")} · {(tick ? "◐" : "●")} Working · esc interrupt";
+            return rows;
+        } };
+        var writes = 0;
+        console.BeforeInject = () => { if (++writes == changedWrite) { tick = true; } };
+        Assert.Equal(!unsafeMode ? InjectionStatus.Typed : changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted,
+            (await new GateSession(AgentKind.Copilot, 42, console).SendAsync("hello gate")).Status);
+        Assert.Equal(!unsafeMode, console.Submitted.Contains(42));
     }
 
     [Theory]
@@ -328,13 +404,13 @@ public class ConsoleGateTests
     {
         var starter = new FakeStarter();
         var console = new FakeConsole();
-        console.Render = (pid, sent) => sent is not null && !console.Submitted.Contains(pid)
+        console.Render = (pid, sent) => ["● Ready.", .. (sent is not null && !console.Submitted.Contains(pid)
             ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
             {
-                1 => Copilot(sent is null ? "● Ready." : "❯ " + sent, ""),
-                2 => Claude(sent is null ? "● Ready." : "> " + sent),
-                _ => Codex(sent is null ? "● Ready." : "› " + sent),
-            };
+                1 => Copilot(sent is null ? "" : "❯ " + sent, ""),
+                2 => Claude(sent is null ? "" : "> " + sent),
+                _ => Codex(sent is null ? "" : "› " + sent),
+            })];
 
         var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromSeconds(5), CancellationToken.None);
 
@@ -351,13 +427,13 @@ public class ConsoleGateTests
     {
         var starter = new FakeStarter();
         var console = new FakeConsole();
-        console.Render = (pid, sent) => sent is not null && !console.Submitted.Contains(pid)
+        console.Render = (pid, sent) => ["● Ready.", .. (sent is not null && !console.Submitted.Contains(pid)
             ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
             {
-                1 => Copilot(sent is null ? "● Ready." : "❯ " + sent, ""),
-                2 => Claude("● Ready.", sent ?? ""),
-                _ => Codex(sent is null ? "● Ready." : "› " + sent),
-            };
+                1 => Copilot(sent is null ? "" : "❯ " + sent, ""),
+                2 => Claude("", sent ?? ""),
+                _ => Codex(sent is null ? "" : "› " + sent),
+            })];
 
         var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromMilliseconds(50), CancellationToken.None);
 

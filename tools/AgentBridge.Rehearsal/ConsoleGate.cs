@@ -89,34 +89,52 @@ internal sealed record ConsoleCheck(bool Pass, string Detail, int? RowCount = nu
 // One started agent console: what scenarios send through and check against.
 internal sealed class GateSession(AgentKind agent, int processId, IConsoleInjector console)
 {
+    (string Text, string[] Rows)? submission;
     public AgentKind Agent => agent;
     public int ProcessId => processId;
 
     public async Task<InjectionResult> SendAsync(string text, SubmitKey submit = SubmitKey.Enter, CancellationToken ct = default)
     {
+        submission = null;
         ct.ThrowIfCancellationRequested();
         var words = InjectableText.Collapse(text);
         if (string.IsNullOrWhiteSpace(words)) { return new(InjectionStatus.NothingTyped, "expected text must not be empty or whitespace"); }
         var (box, rows, _) = await BoxAsync(ct);
         if (box is not { Empty: true } || rows is null) { return new(InjectionStatus.NothingTyped, "no reader-certified empty input box; nothing typed"); }
+        var before = rows.Take(box.Rows[0].Row).Select(r => r.TrimEnd(' ')).ToArray();
+        var end = before.Length;
+        while (end > 0 && string.IsNullOrWhiteSpace(before[end - 1])) { end--; }
+        before = before[..end];
         // Paste and submit are separate worker writes. Each holds the whole composer and footer,
         // not just its borders, so a draft, dialog or mode change cannot inherit the Enter.
-        var pasted = await InjectAsync(new(words, SubmitKey.None, 0, 400, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
+        var pasted = await InjectAsync(Held(words, SubmitKey.None, 400, box, rows));
         ct.ThrowIfCancellationRequested();
         if (pasted.Status != InjectionStatus.Typed || submit == SubmitKey.None) { return pasted; }
         (box, rows, _) = await BoxAsync(ct, reserved: words);
         if (box is null || rows is null || box.Empty || !box.Holds(words))
         { return pasted with { Status = InjectionStatus.Interrupted, Detail = "the complete pasted text is not in a safe input box; no submit attempted" }; }
-        var sent = await InjectAsync(new("", submit, 0, 200, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
+        var sent = await InjectAsync(Held("", submit, 200, box, rows));
         ct.ThrowIfCancellationRequested();
+        if (sent.Status == InjectionStatus.Typed) { submission = (words, before); }
         return sent.Status == InjectionStatus.Typed ? sent : sent with
         { Status = InjectionStatus.Interrupted, Detail = "the submit was stopped or is uncertain after pasting; no further keys will be sent" };
 
         Task<InjectionResult> InjectAsync(KeySend send) => console.InjectAsync(processId,
             new KeyPlan([send]) { Proceed = Fence, Final = Fence }, ct);
         string? Fence() => ct.IsCancellationRequested ? "console gate cancelled" : null;
-        static ScreenRow[] Snapshot(Composer box, IReadOnlyList<string> rows) =>
-            [.. rows.Select((text, row) => new ScreenRow(row, text.TrimEnd(' '))).Skip(box.Rows[0].Row)];
+        KeySend Held(string text, SubmitKey key, int pause, Composer box, IReadOnlyList<string> rows)
+        {
+            if (agent != AgentKind.Copilot) { return new(text, key, 0, pause,
+                [.. rows.Select((t, r) => new ScreenRow(r, t.TrimEnd(' '))).Skip(box.Rows[0].Row)], [new(rows.Count, ScreenCheck.BlankFrom, [])]); }
+            var footer = box.Rows[^1].Row + 1;
+            return new(text, key, 0, pause, box.Rows,
+            [
+                new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+                new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                .. CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)) ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
+                new(footer + 1, ScreenCheck.BlankFrom, []),
+            ]);
+        }
     }
 
     public async Task<ConsoleCheck> InputBoxEmptyAsync(CancellationToken ct = default)
@@ -130,12 +148,24 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
     // alone is not enough: words dropped on the floor leave it empty too.
     public async Task<ConsoleCheck> SubmittedAsync(string text, CancellationToken ct = default)
     {
-        var expected = Dense(text);
+        var expected = Dense(InjectableText.Collapse(text));
         if (expected.Length == 0) { return new(false, "expected text must not be empty or whitespace"); }
         var (box, rows, problem) = await BoxAsync(ct);
         if (box is null || rows is null) { return new(false, problem, rows?.Count); }
         if (!box.Empty) { return new(false, $"{agent}'s input box is not empty", rows?.Count); }
-        return Dense(string.Concat(rows.Take(box.Rows[0].Row))).Contains(expected, StringComparison.Ordinal)
+        if (submission is not { } sent || Dense(sent.Text) != expected)
+        { return new(false, "a matching successful send is required before checking submission", rows.Count); }
+        var transcript = rows.Take(box.Rows[0].Row).Select(r => r.TrimEnd(' ')).ToArray();
+        // A redraw or scroll that loses the pre-send prefix cannot prove a new echo.
+        if (!transcript.Take(sent.Rows.Length).SequenceEqual(sent.Rows, StringComparer.Ordinal))
+        { return new(false, "the pre-send transcript boundary is no longer visible", rows.Count); }
+        var added = transcript.Skip(sent.Rows.Length).ToArray();
+        var start = Array.FindLastIndex(added, r => r.Length >= 2 && r[1] is ' ' or '\u00a0' && (agent switch
+        { AgentKind.Copilot => r[0] == '❯', AgentKind.Claude => r[0] is '>' or '❯', _ => r[0] == '›' }));
+        var block = start < 0 ? "" : added[start][2..] + string.Concat(added.Skip(start + 1)
+            .TakeWhile(r => r.StartsWith("  ", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(r)
+                && !"●•❯>›\u23fa\u23bf\u273b·".Contains(r.TrimStart()[0])));
+        return Dense(block) == expected
             ? new(true, $"{agent} drew the complete expected text above its empty input box", rows.Count)
             : new(false, $"{agent} did not draw the complete expected text above its empty input box", rows.Count);
     }
@@ -147,8 +177,8 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         Composer? box = agent switch
         {
             AgentKind.Copilot => CopilotBox(),
-            AgentKind.Claude => ClaudeComposer.Find(rows, reserved: reserved),
-            AgentKind.Codex => CodexComposer.Find(rows) ?? (reserved is null ? null : CodexComposer.Find(rows, reserved: reserved)),
+            AgentKind.Claude => ClaudeComposer.Find(rows, maxInputRows: reserved is null ? null : rows.Count, reserved: reserved),
+            AgentKind.Codex => CodexComposer.Find(rows) ?? (reserved is null ? null : CodexComposer.Find(rows, maxRowsBelow: rows.Count, reserved: reserved)),
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");

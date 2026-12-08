@@ -40,13 +40,17 @@ SRE-attested; the guest independently checks its reported host name.
 
 `ConsoleGateHarness.StartAsync` gives a `GateSession` once the agent's input box is on screen and
 empty. It offers `SendAsync` (Enter by default), `SubmittedAsync` (the entire nonempty expected
-text is visible above an explicitly empty box) and `InputBoxEmptyAsync`. Submission compares all
-non-whitespace characters, joining wrapped screen rows; a dropped ending fails. A collapsed or
-off-screen payload cannot prove submission and fails closed. Emptiness follows each host reader's
+text is visible above an explicitly empty box) and `InputBoxEmptyAsync`. Submission requires a
+matching successful `SendAsync` and a new user-message block beyond the preserved pre-send screen
+prefix. It compares all normalized non-whitespace characters within that block, including indented
+wrapped rows; assistant entries cannot supply a missing ending, and an old identical echo fails.
+Entry-like glyphs at a continuation's start also refuse; these layout assumptions still need real-VM qualification.
+A collapsed payload, lost prefix, scroll or ambiguous layout fails closed. Emptiness follows each host reader's
 own verdict, including Codex's footer, not trimmed content. Each check returns only a fixed
 diagnostic and row count, never screen rows, box text, or provider error messages.
 `SendAsync` rereads the certified empty composer before pasting, then rereads the complete pasted
-text before a separate submit. Each worker write pins the composer and footer rows; changed drafts,
+text before a separate submit, allowing complete visible Claude/Codex pastes up to the viewport.
+Each worker write pins the composer; Copilot footer/mode checks allow spinner animation, while changed drafts,
 dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
 A complete paste may wrap and contain dialog-like words; dialogs outside it and incomplete pastes still refuse without submitting or clearing it.
 `Stop` ends only the console the harness started.
