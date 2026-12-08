@@ -165,6 +165,13 @@ Port size: see section 6. Its PRs come before PR3's registration step and are se
 | PR5 | Pairing-Notify | MCP fleet list and remote reply (section 4), in the .NET server | PR2, the .NET server |
 | PR6 to PR8 | Pairing-Notify | The .NET server as a subcommand of the host binary: PR6 pipe client and `agent.hello` (about 380 lines); PR7 tool surface and stdio server (about 390, with `end_agent_session`); PR8 the shared contract tests against Node (about 390). Then a delete-Node PR, deletions only. Estimate about 1,400 whole lines in all | Section 5 |
 
+PR3's Copilot registration core is preparatory: no setup command or Settings action calls it yet.
+It plans byte-preserving JSONC edits, owns only this profile's entry, backs up existing bytes
+privately before a change, and migrates an owned or exact manual native `agent-bridge` entry
+to `slipgates`. Removal preserves later user edits and retains backups. Wiring waits for
+the process/update safeguards, person-visible scope consent and structured change notice;
+remote hook repair must remain hooks-only. Claude registration remains a follow-up.
+
 Each slice ships off or behind its gate and is under the 400-line cap against its parent; if PR7 (the eighth tool) runs over, it splits
 into the tool surface and the stdio server. PR4 can start once this design merges. **PR3 registers a server in the agent CLIs' own
 configuration**, which changes what every agent session can do and edits files those CLIs own, so it waits for the Chief's or owner's

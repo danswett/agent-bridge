@@ -114,7 +114,25 @@ public sealed class McpHostTests : IDisposable
         await using var host = await McpHost.OpenAsync(server.Endpoint, "secret-token", TimeSpan.FromSeconds(5));
         Assert.Equal("agent:m/s", host.Principal);
         Assert.Equal("secret-token", sent);
-        Assert.Equal(["hello", "agent.hello"], seen);
+        Assert.Equal(["hello", "agent.hello", "inbox.register"], seen);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attributed_server_that_serves_read_inbox_registers_inbox_reader_v1_and_a_refusal_still_opens()
+    {
+        var seen = new List<string>();
+        string? registered = null;
+        await using var server = Serve((op, data) =>
+        {
+            if (op == "inbox.register") { registered = data.GetRawText(); }
+            return Normal(op, data);
+        }, seen);
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5));
+        Assert.Equal(["hello", "agent.hello", "inbox.register"], seen);
+        Assert.Equal("""{"session":"s","reader":"inbox-reader v1","verbs":["read"]}""", registered);
+        Assert.True(host.IsOpen);
+        Assert.Equal("agent:m/s", host.Principal);
     }
 
     [Theory]
@@ -146,7 +164,7 @@ public sealed class McpHostTests : IDisposable
         foreach (var name in new[] { "launch_agent_session", "end_agent_session", "read_launch_result" })
         { Assert.Equal(launch, names.Contains(name)); }
         Assert.DoesNotContain("reply_to_agent_session", names);
-        Assert.Equal(["hello", AgentProtocol.Hello], seen);
+        Assert.Equal(inbox ? ["hello", AgentProtocol.Hello, "inbox.register"] : ["hello", AgentProtocol.Hello], seen);
         Assert.Equal(["sessions.read", "usage"], host.Hello.Capabilities);
     }
 
@@ -171,7 +189,7 @@ public sealed class McpHostTests : IDisposable
 
         Assert.True((bool?)result["isError"]);
         Assert.Contains("launch disabled", (string?)result["content"]![0]!["text"]);
-        Assert.Equal(["hello", AgentProtocol.Hello, "launch.options"], seen);
+        Assert.Equal(["hello", AgentProtocol.Hello, "inbox.register", "launch.options"], seen);
     }
 
     [Fact]
