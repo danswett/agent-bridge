@@ -849,6 +849,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A nonempty job list missing `plan` remains malformed and errors; a relied-on parent
      with no usable evidence is never made green by this discovery fallback. A jobless run
      whose creation time is missing or invalid still errors, even with readable older CI.
+     Its status must explicitly be the string `completed`; a missing, null, unknown or
+     non-string status keeps `CI job list has no plan` rather than using older evidence.
      **A remaining completed run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the

@@ -2977,6 +2977,29 @@ public partial class MergeRuleTests
         Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(null, "success")]
+    [InlineData("null", "success")]
+    [InlineData("\"mystery\"", "success")]
+    [InlineData("42", "success")]
+    [InlineData(null, "startup_failure")]
+    [InlineData("null", "startup_failure")]
+    [InlineData("\"mystery\"", "startup_failure")]
+    [InlineData("42", "startup_failure")]
+    public void Main_plan_fallback_requires_an_explicit_completed_status(string? status, string conclusion)
+    {
+        var runs = System.Text.Json.Nodes.JsonNode.Parse(MainRunsRaw(MainNow, 9, null, conclusion, 10, 8, "completed", "success"))!;
+        if (status is not null) { runs["workflow_runs"]![0]!["status"] = System.Text.Json.Nodes.JsonNode.Parse(status); }
+
+        var (posted, output) = JudgeMain(runs.ToJsonString(), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8));
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("using CI plan from commit", output, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_main_tip_with_a_plan_never_reads_fallback_commit_history()
     {
