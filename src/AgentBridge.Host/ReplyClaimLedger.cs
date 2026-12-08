@@ -13,7 +13,7 @@ public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Release
 public sealed record ReplyClaimResult(ReplyClaimState State, Guid Generation = default);
 
 // Immediate local reply authority only: no payload, queue, injector evidence or network state.
-public sealed class ReplyClaimLedger
+public sealed partial class ReplyClaimLedger
 {
     public const string FolderName = "reply-claims", JournalName = "journal.bin",
         MarkerName = "reply-claims-marker.bin", MigrationName = "reply-claims-migration.bin";
@@ -25,23 +25,29 @@ public sealed class ReplyClaimLedger
     sealed record Control(int V, string Profile, string Phase, long Sequence, string Hash);
     sealed record Row(int V, long Sequence, string Previous, string Session, string Request, string Text,
         string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State);
-    sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip);
+    sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip, int Frames = 0, long Length = 0, bool HasSnapshot = false);
     readonly object gate = new();
     readonly string profile, folder, path, markerPath, migrationPath, binding;
     readonly P256KeyPair key;
     readonly Action<string> log;
     readonly Action<string, byte[]> write;
     readonly Action<string> sync;
+    readonly Action<string, string, string> replace;
     readonly TimeProvider time;
-    readonly int maxClaims;
+    readonly int maxClaims, maxBytes;
+    readonly long compactBytes;
     byte[]? frameKey;
     bool failed;
 
     public ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time = null)
         : this(profileFolder, key, log, time, null) { }
     internal ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time,
-        Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null)
+        Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null, long compactBytes = MaxBytes / 2,
+        Action<string, string, string>? replace = null, int maxBytes = MaxBytes)
     {
+        if (maxBytes is < 1 or > MaxBytes) { throw new ArgumentOutOfRangeException(nameof(maxBytes)); }
+        this.maxBytes = maxBytes;
+        this.compactBytes = compactBytes; this.replace = replace ?? ((source, target, backup) => File.Replace(source, target, backup));
         if (maxClaims is < 1 or > 4096) { throw new ArgumentOutOfRangeException(nameof(maxClaims)); }
         profile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder)); folder = Path.Combine(profile, FolderName);
         path = Path.Combine(folder, JournalName); markerPath = Path.Combine(profile, MarkerName);
@@ -134,7 +140,7 @@ public sealed class ReplyClaimLedger
     {
         if (ReadControl(migrationPath)?.Phase != "complete" || ReadControl(markerPath) is not { Phase: "active" } marker)
         { throw new InvalidDataException("migration not complete"); }
-        return change(Load(marker));
+        return change(Compacted(Load(marker)));
     }, unavailable ?? new(ReplyClaimState.Unavailable));
 
     T Run<T>(Func<T> operation, T unavailable)
@@ -149,23 +155,37 @@ public sealed class ReplyClaimLedger
         }
     }
 
-    Replay Load(Control marker)
+    Replay Load(Control marker, string? file = null)
     {
-        CheckPrivate(path); CheckPrivate(folder);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
-        if (stream.Length > MaxBytes) { throw new InvalidDataException("journal bound"); }
+        file ??= path; CheckPrivate(file); CheckPrivate(folder);
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
+        if (stream.Length > maxBytes) { throw new InvalidDataException("journal bound"); }
         var tip = marker with { Sequence = 0, Hash = Genesis };
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
         Dictionary<(string, string), Row> rows = [];
-        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        int frames = 0, owed = 0;
+        var hasSnapshot = false;
         while (stream.Position < stream.Length)
         {
-            var length = reader.ReadInt32();
-            if (length is < 1 or > 8192) { throw new InvalidDataException("frame length"); }
-            var bytes = new byte[length]; stream.ReadExactly(bytes);
-            var tag = new byte[32]; stream.ReadExactly(tag);
-            if (!CryptographicOperations.FixedTimeEquals(tag, FrameTag(bytes)))
-            { throw new InvalidDataException("frame authentication"); }
+            var start = stream.Position;
+            if (ReadFrame(stream) is not { } bytes)
+            {
+                // A crashed append leaves at most one cut frame at EOF, never one the marker or a snapshot vouched for.
+                // Genesis appends nothing, so any bytes there are unexplained.
+                if (!covered || owed > 0 || marker.Phase != "active") { throw new InvalidDataException("incomplete frame"); }
+                stream.SetLength(start); stream.Flush(true); log("reply claim journal torn tail dropped"); break;
+            }
+            if (frames++ == 0 && IsSnapshot(bytes))
+            {
+                var snapshot = JsonSerializer.Deserialize<Snapshot>(bytes, Json) ?? throw new InvalidDataException("missing snapshot");
+                if (snapshot.V != 1 || snapshot.Sequence < 1 || !Digest(snapshot.Previous) || snapshot.Claims < 0)
+                { throw new InvalidDataException("invalid snapshot"); }
+                hasSnapshot = true;
+                covered |= snapshot.Sequence - 1 == marker.Sequence && snapshot.Previous == marker.Hash;
+                tip = tip with { Sequence = snapshot.Sequence, Hash = Hash(bytes) }; owed = snapshot.Claims;
+                if (tip.Sequence == marker.Sequence && tip.Hash == marker.Hash) { covered = true; }
+                continue;
+            }
             var row = JsonSerializer.Deserialize<Row>(bytes, Json) ?? throw new InvalidDataException("missing row");
             if (row.V != 1 || row.Sequence != tip.Sequence + 1 || row.Previous != tip.Hash
                 || string.IsNullOrWhiteSpace(row.Session) || row.Session.Length > 1024 || !Digest(row.Request)
@@ -173,17 +193,17 @@ public sealed class ReplyClaimLedger
                 || row.State is not (ReplyClaimState.Claimed or ReplyClaimState.Delivered or ReplyClaimState.Unconfirmed
                     or ReplyClaimState.Released or ReplyClaimState.Expired))
             { throw new InvalidDataException("invalid row"); }
-            rows[(row.Session, row.Request)] = row;
+            rows[(row.Session, row.Request)] = row; owed = Math.Max(0, owed - 1);
             tip = tip with { Sequence = row.Sequence, Hash = Hash(bytes) };
             if (tip.Sequence == marker.Sequence && tip.Hash == marker.Hash) { covered = true; }
         }
-        if (!covered) { throw new InvalidDataException("missing high-water chain"); }
-        if (tip.Sequence != marker.Sequence)
+        if (!covered || owed > 0) { throw new InvalidDataException("missing high-water chain"); }
+        if (file == path && tip.Sequence != marker.Sequence)
         {
             if (marker.Phase != "active") { throw new InvalidDataException("nonempty genesis"); }
             stream.Flush(true); Save(markerPath, tip); // an appender that died before its disk flush can leave the tail cached only
         }
-        return new(rows, tip);
+        return new(rows, tip, frames, stream.Length, hasSnapshot);
     }
 
     Replay Append(Replay state, Row row)
@@ -193,10 +213,9 @@ public sealed class ReplyClaimLedger
         CheckPrivate(path);
         using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
         {
-            if (stream.Length > MaxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
+            if (stream.Length > maxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
             stream.Seek(0, SeekOrigin.End);
-            using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-            writer.Write(bytes.Length); writer.Write(bytes); writer.Write(FrameTag(bytes)); writer.Flush(); stream.Flush(true);
+            WriteFrame(stream, bytes); stream.Flush(true);
         }
         var tip = state.Tip with { Sequence = row.Sequence, Hash = Hash(bytes) };
         Save(markerPath, tip);
