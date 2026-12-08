@@ -1,6 +1,12 @@
 # MCP fleet mode: design note (docs only, nothing built)
 
 Status: **proposal for the Engineering Lead; no code, no behaviour change.** Part of #1396.
+The historical proposal below is not the shipped door contract:
+[door parity](https://github.com/danswett/agent-bridge/issues/6101) adds separate
+credentialed `list_fleet_sessions` and `find_fleet_session` tools using the existing
+pipe arguments and projections, not `scope:"fleet"` on the local list. See
+[the canonical MCP doors](../protocol/local-pipe.md#the-mcp-server-mcp).
+Its proposed extra name filtering and remote-reply changes remain outside that cut.
 Today the MCP server's `list_agent_sessions` lists **this machine only** (it calls the local `sessions.list`); there is no way to
 ask "which sessions exist across my machines". This note proposes how a fleet listing could be added without widening what the
 server already refuses to show. Any departure from the rules below is an **owner CHANGE**, not a builder choice.
