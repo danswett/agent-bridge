@@ -13,6 +13,43 @@ committed before a claim returns); corrupt, busy or unwritable state exits 2/HOL
 This offline evaluator does not gather GitHub evidence, run a watcher, route messages,
 post receipts, arm or merge; `MergeStallAlarmTests` exercise fake clocks/stores and local disk only.
 
+## Blocker detail snapshot
+
+Both commands accept an optional `PullRequests` array containing the caller's complete
+current open, non-draft PR set for `Repository`. Each entry requires every field:
+
+```json
+{
+  "Number": 42,
+  "Head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "UnresolvedThreads": 0,
+  "MissingFamilies": [],
+  "CiRed": false,
+  "Conflicts": false,
+  "Held": false,
+  "MergeReady": true,
+  "Armed": false
+}
+```
+
+Alarm text counts **PRs** in each overlapping blocker class: threads, missing receipt
+family, CI red, conflicts and hold. Multiple threads or missing families on one PR count
+once per class. It also names only `MergeReady && !Armed` PRs as `number@full-head`,
+ordered numerically, or `none`. Offline JSON adds the same text as `Details`.
+Per-PR `MergeReady` is supplied eligibility across **all** gates, not inferred from
+these five classes; it may be false for other reasons. Top-level `MergeReady` must
+equal whether any entry is ready, including already-armed ready work.
+
+Nonpositive/duplicate numbers, invalid heads, negative thread counts, null/blank family
+entries, missing required fields, duplicate JSON properties and contradictory readiness
+are HOLD before any state claim/send. Unknown fields inside PR entries are refused;
+top-level collector metadata remains tolerated for legacy compatibility. Omitted/null
+`PullRequests` preserves legacy boolean-only behavior but explicitly reports details
+unavailable, never fabricated zero counts. An empty array is known-empty, not unavailable.
+The caller supplies current same-head evidence and evaluates required receipt families;
+this formatter authenticates neither provenance nor completeness. No GitHub collector,
+scheduler/watcher caller cutover, role discovery or new merge authority is introduced.
+
 ## Explicit holder notification
 
 `agent-bridge-quality merge-stall-notify --snapshot snapshot.json --state alarms.json

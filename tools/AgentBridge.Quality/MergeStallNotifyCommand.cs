@@ -13,6 +13,7 @@ static class MergeStallNotifyCommand
               Claims before sending; exit 6 from send means queued, not delivered.
               Refused/uncertain sends exit 2/HOLD without retry, fallback or claim rollback.
               No GitHub reads, watcher activation, owner paging, receipts, arm or merge.
+              Optional snapshot PullRequests names blocker PR counts and ready/unarmed heads.
 
         """;
     sealed record Notification(string Role, string Outcome);
@@ -39,14 +40,15 @@ static class MergeStallNotifyCommand
             var chief = options["--chief-session"];
             if (!SessionId(quality) || !SessionId(chief) || quality == chief)
                 throw new ArgumentException();
-            var snapshot = JsonSerializer.Deserialize<MergeStallCommand.Snapshot>(File.ReadAllText(options["--snapshot"])) ??
-                throw new InvalidDataException();
+            var snapshot = MergeStallCommand.ReadSnapshot(options["--snapshot"]);
+            var details = MergeStallCommand.Describe(snapshot);
             var decision = new MergeStallAlarm(store ?? new FileAlarmStateStore(options["--state"]), clock ?? TimeProvider.System)
                 .Evaluate(snapshot.Repository, snapshot.MergeReady, snapshot.LastMergeAt);
             if (decision.Warn)
             {
                 var message = $"Merge-stall alarm: https://github.com/{snapshot.Repository}/pulls has merge-ready work " +
-                    "but no merge for at least 60 minutes. Quality/Chief: inspect the merge blockers; this is not merge authority.";
+                    $"but no merge for at least 60 minutes. {details} " +
+                    "Quality/Chief: independently recheck the current heads and evidence; this is not merge authority.";
                 foreach (var (role, session) in new[] { ("Quality", quality), ("Chief", chief) })
                 {
                     var exit = send(["send", "--session-id", session, "--text", message]);
