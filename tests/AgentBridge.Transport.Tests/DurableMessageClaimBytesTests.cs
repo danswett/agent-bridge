@@ -12,7 +12,7 @@ namespace AgentBridge.Transport.Tests;
 // produced, so these bytes are not just what this codec happens to write.
 public class DurableMessageClaimBytesTests
 {
-    static readonly JsonObject Fixture = JsonNode.Parse(File.ReadAllText(Path.Combine(VectorsFolder(), "durable-message-claim.json")))!.AsObject();
+    internal static readonly JsonObject Fixture = JsonNode.Parse(File.ReadAllText(Path.Combine(VectorsFolder(), "durable-message-claim.json")))!.AsObject();
 
     static string VectorsFolder()
     {
@@ -25,7 +25,7 @@ public class DurableMessageClaimBytesTests
 
     static JsonObject Vector(string name) => Fixture["vectors"]!.AsArray().Single(v => (string)v!["name"]! == name)!.AsObject();
 
-    static DurableMessageClaim Claim(JsonObject vector)
+    internal static DurableMessageClaim Claim(JsonObject vector)
     {
         var c = vector["claim"]!; var b = c["binding"]!; var p = c["principal"]!;
         string S(JsonNode n, string key) => (string)n[key]!;
@@ -40,9 +40,26 @@ public class DurableMessageClaimBytesTests
     static DurableMessageClaim C0 => Claim(Vector("C0"));
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Absent_and_empty_launch_metadata_have_distinct_signed_presence_markers(bool credential)
+    {
+        var absent = C0 with { Principal = credential ? C0.Principal with { Credential = null! } : C0.Principal with { Launcher = null! } };
+        var empty = C0 with { Principal = credential ? C0.Principal with { Credential = "" } : C0.Principal with { Launcher = "" } };
+        var absentFrame = DurableMessageClaimBytes.Encode(absent);
+        var emptyFrame = DurableMessageClaimBytes.Encode(empty);
+        Assert.Equal(Frame((t, b, p) => p[credential ? 4 : 6] = [0]), absentFrame);
+        Assert.Equal(Frame((t, b, p) => p[credential ? 4 : 6] = [1]), emptyFrame);
+        Assert.NotEqual(absentFrame, emptyFrame);
+        Assert.Equal(absent, DurableMessageClaimBytes.Decode(absentFrame));
+        Assert.Equal(empty, DurableMessageClaimBytes.Decode(emptyFrame));
+    }
+
+    [Theory]
     [InlineData("C0")]
     [InlineData("C1")]
     [InlineData("max")]
+    [InlineData("normal")]
     public void Every_fixture_claim_encodes_to_exactly_its_published_bytes_and_decodes_back(string name)
     {
         var vector = Vector(name);
@@ -61,9 +78,9 @@ public class DurableMessageClaimBytesTests
         Assert.Equal(DurableMessageClaimBytes.SigningVersion, (int)Fixture["signingVersion"]!);
         Assert.Equal(DurableMessageClaimBytes.AdmissionDomain, (string)Fixture["admissionDomain"]!);
         Assert.Equal(DurableMessageClaimBytes.MaxFrameBytes, (int)Fixture["maxFrameBytes"]!);
-        Assert.Equal(1360, (int)Vector("max")["frameBytes"]!);
-        Assert.Equal("2dcbc85cef138a81d709d61f95a70a5be5aa94b37e4ee4fd85765a46989f65b4", (string)Vector("C0")["sha256"]!);
-        Assert.Equal("cc1c8e623f495353562386283fddc3868e3d056def640291dd3c58118d4eacf4", (string)Vector("C1")["sha256"]!);
+        Assert.Equal(1362, (int)Vector("max")["frameBytes"]!);
+        Assert.Equal("a724eb97f40cc229d6ce645425b169fea798435c171766bf72aca73385873c8a", (string)Vector("C0")["sha256"]!);
+        Assert.Equal("5346ec2f069c61b5086cb0cf83386eda5cb3aaf76da0a4464d89701fd055d5c4", (string)Vector("C1")["sha256"]!);
     }
 
     [Fact]
@@ -74,8 +91,8 @@ public class DurableMessageClaimBytesTests
         Assert.Contains("\0\0\0\as<>&'\"\\\0\0\0", Encoding.Latin1.GetString(frame));
         Assert.DoesNotContain("SenderId", Encoding.Latin1.GetString(frame));
         Assert.DoesNotContain("{", Encoding.Latin1.GetString(frame));
-        // The serializer-default v1 bytes are exactly what this replaces.
-        Assert.NotEqual(frame, DurableMessageAdmission.SigningBytes(c1));
+        // Admission signs exactly this frame, not the serializer-default v1 JSON it replaced.
+        Assert.Equal(frame, DurableMessageAdmission.SigningBytes(c1));
         Assert.EndsWith("0000000100", Convert.ToHexStringLower(frame[..^(4 + 43 + 4 + 13)]));
     }
 
@@ -102,7 +119,7 @@ public class DurableMessageClaimBytesTests
         { "principal", c => c with { Principal = c.Principal with { Instance = Codec.Base64Url(new byte[13]) } } },
         { "principal", c => c with { Principal = c.Principal with { Credential = new string('A', 21) + "B" } } },
         { "principal", c => c with { Principal = c.Principal with { Agent = new string('a', 65) } } },
-        { "principal", c => c with { Principal = c.Principal with { Launcher = "" } } },
+        { "principal", c => c with { Principal = c.Principal with { Launcher = " " } } },
         { "principal", c => c with { Principal = c.Principal with { Launcher = new string('l', 65) } } },
         { "principal", c => c with { Principal = c.Principal with { Add = new string('A', 4096) } } },
         { "principal", c => c with { Principal = null! } },
@@ -135,7 +152,7 @@ public class DurableMessageClaimBytesTests
         byte[] A(string s) => Encoding.ASCII.GetBytes(s);
         var top = new List<byte[]> { A(DurableMessageClaimBytes.AdmissionDomain), A(c.DataSha256), A(c.Action) };
         var binding = new List<byte[]> { A(b.Account), A(b.SenderHost), A(b.SenderPrincipal), A(b.TargetHost), A(b.TargetSession), A(b.TargetInstance), A(b.Request.ToString("D")), A("1") };
-        var principal = new List<byte[]> { A(p.Machine), A(p.Add), A(p.Session), A(p.Instance), A(p.Credential), A(p.Agent), A(p.Launcher), A(p.Kind), new byte[] { 0 } };
+        List<byte[]> principal = [A(p.Machine), A(p.Add), A(p.Session), A(p.Instance), [1, .. A(p.Credential)], A(p.Agent), [1, .. A(p.Launcher)], A(p.Kind), new byte[] { 0 }];
         edit(top, binding, principal);
         return Framing.F([top[0], Framing.F([.. binding]), Framing.F([.. principal]), .. top.Skip(1)]);
     }
@@ -157,6 +174,10 @@ public class DurableMessageClaimBytesTests
         { "principal", (t, b, p) => p[8] = [] },
         { "principal", (t, b, p) => p[8] = [0, 0, 0, 0] },
         { "principal", (t, b, p) => p.RemoveAt(8) },
+        { "principal", (t, b, p) => p[4] = "AAAAAAAAAAAAAAAAAAAAAA"u8.ToArray() },
+        { "principal", (t, b, p) => p[6] = "terminal"u8.ToArray() },
+        { "principal", (t, b, p) => p[4] = [0, 1] },
+        { "principal", (t, b, p) => p[6] = [2] },
     };
 
     [Theory]
