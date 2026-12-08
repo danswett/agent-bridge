@@ -520,6 +520,118 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal("hostfxr.dll", File.ReadAllText(Path.Combine(image.Folder, "hostfxr.dll")));
     }
 
+    [Fact]
+    public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var old = runtime.Image.Get();
+        using (runtime.Image.Prepare()) { }
+        runtime.WriteManifest(includeObsolete: false);
+        File.Delete(Path.Combine(runtime.Source, "obsolete.dll"));
+        Directory.Delete(old.Folder, recursive: true);
+
+        using var prepared = runtime.Image.Prepare();
+
+        var expected = SessionConsoleImage.Describe(runtime.Source, runtime.Cache);
+        Assert.NotEqual(old.Folder, expected.Folder);
+        Assert.Equal(expected.Executable, runtime.Image.Executable);
+        Assert.True(File.Exists(expected.Executable));
+        Assert.DoesNotContain("obsolete.dll", Directory.GetFiles(expected.Folder).Select(Path.GetFileName));
+        Assert.Equal(2, runtime.Descriptions);
+    }
+
+    [Fact]
+    public void A_required_asset_missing_after_a_manifest_change_throws_the_redescribe_failure()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using (runtime.Image.Prepare()) { }
+        runtime.WriteManifest(includeObsolete: false);
+        var missing = Path.Combine(runtime.Source, "agent-bridge-host.dll");
+        File.Delete(missing);
+
+        var failure = Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(runtime.Image.Prepare));
+
+        Assert.Equal(missing, Assert.IsType<FileNotFoundException>(failure.InnerException).FileName);
+        Assert.Equal(2, runtime.Descriptions);
+    }
+
+    [Fact]
+    public void Restoring_the_missing_asset_lets_the_next_prepare_succeed_without_a_stamp_change()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using (runtime.Image.Prepare()) { }
+        runtime.WriteManifest(includeObsolete: false);
+        var missing = Path.Combine(runtime.Source, "agent-bridge-host.dll");
+        File.Delete(missing);
+        Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(runtime.Image.Prepare));
+
+        File.WriteAllText(missing, "restored host");
+        using var prepared = runtime.Image.Prepare();
+
+        Assert.Equal(3, runtime.Descriptions);
+        Assert.Equal("restored host", File.ReadAllText(Path.Combine(runtime.Image.Get().Folder, "agent-bridge-host.dll")));
+    }
+
+    [Fact]
+    public void An_unchanged_stamp_describes_once()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using (runtime.Image.Prepare()) { }
+        using (runtime.Image.Prepare()) { }
+        using (runtime.Image.Prepare()) { }
+
+        Assert.Equal(1, runtime.Descriptions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Either_package_stamp_refreshes_the_executable_and_snapshot(bool manifest)
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var old = runtime.Image.Get();
+        File.WriteAllText(Path.Combine(runtime.Source, "agent-bridge-host.dll"), "updated host");
+        if (manifest) { runtime.ManifestStamp = new(runtime.ManifestStamp.Length + 1, runtime.ManifestStamp.LastWriteTicks); }
+        else { runtime.AssemblyStamp = new(1, 2); }
+
+        var executable = runtime.Image.Executable;
+
+        Assert.NotEqual(old.Executable, executable);
+        Assert.Equal(SessionConsoleImage.Describe(runtime.Source, runtime.Cache).Executable, executable);
+        Assert.Equal(executable, runtime.Image.Get().Executable);
+        Assert.Equal(2, runtime.Descriptions);
+    }
+
+    sealed class CachedConsoleRuntime
+    {
+        public string Source { get; }
+        public string Cache { get; }
+        public int Descriptions { get; private set; }
+        public SessionConsoleImage.FileStamp ManifestStamp = new(1, 1);
+        public SessionConsoleImage.FileStamp AssemblyStamp = new(1, 1);
+        public SessionConsoleImage.Cached Image { get; }
+
+        public CachedConsoleRuntime(string root)
+        {
+            Source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+            Cache = Path.Combine(root, "cache");
+            foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "obsolete.dll" })
+            { File.WriteAllText(Path.Combine(Source, file), file); }
+            WriteManifest(includeObsolete: true);
+            Image = new(() => { Descriptions++; return SessionConsoleImage.Describe(Source, Cache); },
+                file => file == "agent-bridge-host.deps.json" ? ManifestStamp : file == "agent-bridge-host.dll" ? AssemblyStamp
+                    : throw new InvalidOperationException("Unexpected stamped asset."));
+        }
+
+        public void WriteManifest(bool includeObsolete)
+        {
+            var assets = includeObsolete ? "\"obsolete.dll\":{}" : "";
+            File.WriteAllText(Path.Combine(Source, "agent-bridge-host.deps.json"),
+                "{\"runtimeTarget\":{\"name\":\"fixture\"},\"targets\":{\"fixture\":{\"host/1\":{\"runtime\":{" + assets + "}}}}}");
+            ManifestStamp = new(ManifestStamp.Length + 1, ManifestStamp.LastWriteTicks + 1);
+        }
+    }
+
     [WindowsFact]
     public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
     {

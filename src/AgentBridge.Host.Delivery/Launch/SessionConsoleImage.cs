@@ -8,12 +8,40 @@ namespace AgentBridge.Host.Delivery.Launch;
 internal static class SessionConsoleImage
 {
     const string Host = "agent-bridge-host";
-    static readonly object Gate = new();
-    static Snapshot? current;
-    static Snapshot Current
+    static readonly Cached Current = new(() => Describe(AppContext.BaseDirectory,
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console")),
+        file =>
+        {
+            var info = new FileInfo(Path.Combine(AppContext.BaseDirectory, file));
+            return new(info.Length, info.LastWriteTimeUtc.Ticks);
+        });
+
+    internal readonly record struct FileStamp(long Length, long LastWriteTicks);
+
+    internal sealed class Cached(Func<Snapshot> describe, Func<string, FileStamp> stamp)
     {
-        get { lock (Gate) { return current ??= Describe(AppContext.BaseDirectory,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console")); } }
+        readonly object gate = new();
+        Snapshot? current;
+        (FileStamp Manifest, FileStamp Assembly) stamps;
+
+        public Snapshot Get()
+        {
+            lock (gate)
+            {
+                var next = (stamp(Host + ".deps.json"), stamp(Host + ".dll"));
+                if (current is null || next != stamps)
+                {
+                    // A failed refresh must not leave the stale file list available for reuse.
+                    current = null;
+                    stamps = next;
+                    current = describe();
+                }
+                return current;
+            }
+        }
+
+        public string Executable => Get().Executable;
+        public FileStream Prepare() => SessionConsoleImage.Prepare(Get());
     }
     internal sealed record Snapshot(string Source, string Folder, string[] Files)
     {
@@ -21,7 +49,7 @@ internal static class SessionConsoleImage
     }
 
     public static string Executable => Current.Executable;
-    public static FileStream Prepare() => Prepare(Current);
+    public static FileStream Prepare() => Current.Prepare();
 
     internal static Snapshot Describe(string source, string cache)
     {
