@@ -115,6 +115,34 @@ public sealed class InboxReadinessCommandTests
     }
 
     [Theory]
+    [InlineData("SECRET-BODY")]
+    [InlineData("1.2.3\n")]
+    [InlineData("1.2.3\nSECRET")]
+    [InlineData("v1.2.3")]
+    [InlineData("1")]
+    [InlineData("1..2")]
+    [InlineData("1.2.3-")]
+    [InlineData("1.2.3+")]
+    [InlineData("1.2.3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    public async Task A_host_status_version_that_is_not_a_dotted_numeric_version_prints_as_unknown(string version)
+    {
+        var host = Refusing("request");
+        Func<string, object?, Task<JsonElement>> odd = (op, data) => op == "host.status" ? Task.FromResult(Json(new { version })) : host(op, data);
+        var (_, output, _) = await Run(odd, "fleet");
+        Assert.Contains("build: unknown", output);
+        Assert.DoesNotContain("SECRET", output);
+    }
+
+    [Theory, InlineData("0.1.6175"), InlineData("1.2.3-preview.4"), InlineData("1.2.3.4+abc.5")]
+    public async Task A_host_status_version_with_optional_prerelease_and_build_metadata_is_printed(string version)
+    {
+        var host = Refusing("request");
+        Func<string, object?, Task<JsonElement>> versioned = (op, data) => op == "host.status" ? Task.FromResult(Json(new { version })) : host(op, data);
+        var (_, output, _) = await Run(versioned, "fleet");
+        Assert.Contains($"build: {version}{Environment.NewLine}", output);
+    }
+
+    [Theory]
     [InlineData("--json")]
     [InlineData("--profile")]
     [InlineData("--profile", "bad/name")]

@@ -96,12 +96,13 @@ public static partial class InboxReadinessCommand
         return code;
     }
 
-    // Only a version-shaped string is printed; anything else the host says reads as unknown.
+    // Only a dotted numeric version (optional -prerelease and +build) is printed; anything else
+    // the host says, words or a trailing newline included, reads as unknown.
     static string? Version(JsonElement status) =>
         status.ValueKind == JsonValueKind.Object && status.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
-            && v.GetString() is { } s && VersionShape().IsMatch(s) ? s : null;
+            && v.GetString() is { Length: <= 64 } s && VersionShape().IsMatch(s) ? s : null;
 
-    [GeneratedRegex(@"^[0-9A-Za-z.+\-]{1,64}$")]
+    [GeneratedRegex(@"\A[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z", RegexOptions.CultureInvariant)]
     private static partial Regex VersionShape();
 
     static string? Parse(IReadOnlyList<string> args)
