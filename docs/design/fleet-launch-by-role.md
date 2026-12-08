@@ -178,6 +178,8 @@ Conflicting bodies at the same version latch that version refused, including rep
 only a strictly higher verified version clears the conflict.
 `Dispatch` is the effect fence: it rereads after any queue and refuses a kill, a local or host
 off switch, or any version other than the admitted one, then audits `fleet.role.dispatch` with that version.
+It rechecks both the caller's lead class and a successor's target class against the current local/account
+role sets; removing only the target class locally also refuses an already queued successor.
 The future adapter must also reread the local policy and host switch after the queue at this fence;
 passing their admission snapshots to `Dispatch` is not a dispatch-time check.
 Still separate work: the relay-backed account store and its durable version mark, the app/phone setting,

@@ -101,6 +101,34 @@ public sealed class FleetRoleLaunchPolicyTests
     }
 
     [Fact]
+    public void A_queued_successor_refuses_when_the_local_policy_removes_its_target_role_but_not_its_caller()
+    {
+        var w = new World(); w.Genesis();
+        var record = Signed(w, 1, On);
+        var roster = w.Verifier();
+        var fence = new FleetRoleAccountFence();
+        var caller = Caller with { RecordedCoordinatorRole = "Chief" };
+        var predecessor = "22222222-2222-4222-8222-222222222222";
+        var request = new FleetRoleRequest(Guid.NewGuid(), LaunchProtocol.Launch, "Quality",
+            Seat: "quality-1", Predecessor: predecessor);
+        var state = new FleetRoleSnapshot(w.AccountId, Device, "Chief", new HashSet<string>([Device]), On,
+            [new(caller.Seat, "Chief", caller.Subject),
+             new("quality-1", "Quality", caller.Subject with { Session = predecessor }, "ended", Fenced: true)], 0, 0);
+        Assert.True(FleetRoleAuthorization.Check(caller, request, On, state, true, null, _ => true).Allowed);
+        var audit = new List<AgentAuditEntry>();
+        FleetRoleDecision Queued(FleetRoleRequest target, FleetRoleLaunchPolicy local) => FleetRoleAuthorization.Dispatch(
+            caller, target, 1, local, true, () => new(record, Now), roster, fence, () => Now,
+            entry => { audit.Add(entry); return true; });
+        Assert.Equal(new(true, "none"), Queued(request, On));
+        var narrowed = On with { LeadRoles = ["Chief"] };
+        Assert.Equal(new(false, "successor"), Queued(request, narrowed));
+        Assert.Equal(new(true, "none"), Queued(new(Guid.NewGuid(), LaunchProtocol.Launch, "builder"), narrowed));
+        var refused = Assert.Single(audit, e => e.Outcome == "refused");
+        Assert.Equal(("fleet.role.dispatch", "successor", 1L), (refused.Action, refused.Reason,
+            refused.RoleAuthorization!.PolicyVersion));
+    }
+
+    [Fact]
     public void A_queued_launch_dispatches_only_while_the_person_signed_version_it_was_admitted_under_is_current()
     {
         var w = new World(); w.Genesis();

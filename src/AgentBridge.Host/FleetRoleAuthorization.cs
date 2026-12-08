@@ -149,8 +149,12 @@ internal static class FleetRoleAuthorization
             if (!current!.Policy.Enabled) { return "kill-switch"; }
             if (current.Version != admitted) { return "policy-version"; }
             if (caller.Subject.Account != current.Account) { return "peer-not-trusted"; }
-            return local.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)
-                && current.Policy.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal) ? null : "caller-role";
+            if (!local.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)
+                || !current.Policy.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)) { return "caller-role"; }
+            if (request.Action == LaunchProtocol.Launch && !Worker(request.Role)
+                && (!local.LeadRoles.Contains(request.Role, StringComparer.Ordinal)
+                    || !current.Policy.LeadRoles.Contains(request.Role, StringComparer.Ordinal))) { return "successor"; }
+            return null;
         }
         var reason = Evaluate();
         return Record(caller, request, reason, append, "fleet.role.dispatch", current?.Version);
