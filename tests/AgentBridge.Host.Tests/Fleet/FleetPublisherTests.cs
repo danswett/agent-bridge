@@ -88,7 +88,7 @@ public sealed partial class FleetPublisherTests
             Assert.Equal(i, sent[^1].GetProperty("seq").GetInt64());
             Assert.Equal("published", publication.Status.Result);
             disconnected.SetResult();
-            await TestTimeoutDiagnostics.WaitAsync(run.WaitAsync(TimeSpan.FromSeconds(5), time), TimeSpan.FromMinutes(1));
+            await TestTimeoutDiagnostics.WaitAsync(run.WaitAsync(TimeSpan.FromSeconds(5), time), TimeSpan.FromSeconds(5));
         }
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal(2, sent.Count);
@@ -184,7 +184,7 @@ public sealed partial class FleetPublisherTests
         finally
         {
             disconnected.SetResult();
-            await TestTimeoutDiagnostics.WaitAsync(run.WaitAsync(TimeSpan.FromSeconds(5), time), TimeSpan.FromMinutes(1));
+            await TestTimeoutDiagnostics.WaitAsync(run.WaitAsync(TimeSpan.FromSeconds(5), time), TimeSpan.FromSeconds(5));
         }
     }
 

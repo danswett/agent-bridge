@@ -608,7 +608,7 @@ public sealed partial class FleetStopTests : IDisposable
         var run = End();
         try
         {
-            await TestTimeoutDiagnostics.WaitAsync(entered.Task, TimeSpan.FromMinutes(1));
+            await TestTimeoutDiagnostics.WaitAsync(entered.Task, TimeSpan.FromSeconds(5));
             switch (change)
             {
                 case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
