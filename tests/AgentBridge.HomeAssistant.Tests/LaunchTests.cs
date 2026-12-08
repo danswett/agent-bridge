@@ -9,7 +9,7 @@ using Xunit;
 // The launch card, against an in-process Home Assistant and a stand-in for the host's launcher
 // offering what the exporter's recording offered: the controls, the labels and the notes, as the
 // daemon's own functions produced them (Fixtures/ha-launch.json), and what reaches the host.
-public sealed class LaunchTests : IDisposable
+public sealed partial class LaunchTests : IDisposable
 {
     static readonly string Machine = Contract.Machine;
     const string AgentUser = "agent-user";
@@ -62,6 +62,7 @@ public sealed class LaunchTests : IDisposable
     readonly List<string> log = [];
     readonly List<LaunchRequest> launched = [];
     Func<LaunchRequest, Task<LaunchResult>>? answer;
+    Action<string, LaunchRequest, LaunchResult>? publishStatus;
     bool available = true;
     // agent-ha-bridge running for this user, as G5 sees it: the connector pauses while it is.
     string? daemon;
@@ -110,7 +111,7 @@ public sealed class LaunchTests : IDisposable
                 Session = "6f000000-0000-4000-8000-0000000000aa",
                 Launched = new LaunchedWith { Agent = r.Agent ?? "copilot", Workspace = r.Workspace ?? "agent-bridge", Resume = r.Resume, Profile = r.Profile, Model = r.Model, Permissions = r.Permissions ?? LaunchProtocol.Ask },
             });
-        }) { Requests = requests, RequestsProblem = problem } : null);
+        }) { Requests = requests, RequestsProblem = problem, PublishStatus = publishStatus } : null);
 
     async Task Pass(HaConnector c, double seconds = 1)
     {
