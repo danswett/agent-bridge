@@ -131,7 +131,6 @@ static partial class SelfTest
                 var provider = FrameworkElementAutomationPeer.CreatePeerForElement(scroll)?.GetPattern(PatternInterface.Scroll) as IScrollProvider;
                 check(provider is not null, "scroll-preserve UIA: obtains the native ScrollPattern");
                 if (provider is null) { return; }
-                if (reconnect is not null) { await CheckRestoredEndAcrossReconnect(window, main, reconnect, view, card, scroll, Rendered, check); }
                 check(view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
                     "scroll-preserve SDK: deferred end following leaves native item anchoring unchanged");
                 view.HoldConversationPointer(349);
@@ -234,6 +233,8 @@ static partial class SelfTest
                     check(originalRows.Where(r => r.Id != mark.Id).All(old => currentRows.Any(row => ReferenceEquals(row, old))),
                         "scroll-preserve behavior: a late mark changes only its own stored row");
                 }
+                // Recovery rebind starts batched history drawing again; do not invalidate the middle-reading setup above.
+                if (reconnect is not null) { await CheckRestoredEndAcrossReconnect(window, main, reconnect, view, card, scroll, Rendered, check); }
                 // The pinned, held and updated conversation (#3782): the layout passes it raises in a second, recorded, not asserted.
                 // CI saw a peak of 95 against the storm limit of 60 here (a streaming reply legitimately raises many), so a bound
                 // would be a guess; the number is evidence for what the limit should be.
