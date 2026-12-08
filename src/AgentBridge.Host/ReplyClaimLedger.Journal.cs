@@ -70,6 +70,10 @@ public sealed partial class ReplyClaimLedger
             }
             stream.Flush(true);
         }
+        if (new FileInfo(temp).Length >= state.Length)
+        {
+            File.Delete(temp); log("reply claim journal compaction skipped (not smaller)"); return state;
+        }
         _ = Load(state.Tip, temp); // the replacement must prove the current high-water before it can take over
         replace(temp, path, backup); sync(folder);
         var compacted = Load(state.Tip); // verifies the replacement, then advances the marker past the snapshot

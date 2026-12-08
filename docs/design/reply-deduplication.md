@@ -183,7 +183,10 @@ Initialization or marker-write failure refuses before typing.
    Replay excludes a snapshot header from history counts only when one is present;
    even one superseded row in a headerless journal can be reclaimed under pressure.
    An already all-live snapshot is not rewritten just for size pressure; live
-   state is never evicted to make room. Compaction I/O failure holds all transactions,
+   state is never evicted to make room. Renumbering retained rows can widen sequence
+   fields; discard a candidate no smaller than the verified journal before validation
+   or replacement, leaving duplicate lookups and appends that still fit available.
+   Compaction I/O failure holds all transactions,
    including duplicate lookups. A backup left by an interrupted replacement is
    removed at the next compaction only after replay validates the live journal;
    operators must copy recovery evidence before resuming.

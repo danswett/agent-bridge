@@ -332,6 +332,61 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(512), InlineData(2048)]
+    public void A_nonshrinking_snapshot_preserves_duplicate_reads_and_remaining_append_space(int spareBytes)
+    {
+        Assert.True(Open().Initialize());
+        var claim = Open().Acquire("s", "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, claim.State);
+        var first = File.ReadAllBytes(Journal);
+        var binding = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (OperatingSystem.IsWindows()) { binding = binding.ToUpperInvariant(); }
+        var profileHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(binding)));
+        var frameKey = DeviceMacFile.Mac(System.Text.Encoding.UTF8.GetBytes(profileHash), key, "reply-claims-frame"u8);
+        // One in-memory fixture crosses the 999 sequence boundary; no repeated ledger writes or load test.
+        using (var journal = new MemoryStream())
+        {
+            journal.Write(first);
+            var previous = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(first.AsSpan(4, BitConverter.ToInt32(first))));
+            for (var sequence = 2; sequence <= 901; sequence++)
+            {
+                var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    v = 1, sequence, previous, session = "s",
+                    request = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes(sequence == 901 ? "r1" : $"r{sequence}"))),
+                    text = Text.ToUpperInvariant(), attachments = Attachments.ToUpperInvariant(),
+                    generation = sequence == 901 ? claim.Generation : Guid.NewGuid(), first = time.GetUtcNow(),
+                    state = sequence == 901 ? ReplyClaimState.Delivered : ReplyClaimState.Claimed
+                });
+                journal.Write(BitConverter.GetBytes(bytes.Length)); journal.Write(bytes);
+                journal.Write(System.Security.Cryptography.HMACSHA256.HashData(frameKey, bytes));
+                previous = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            }
+            File.WriteAllBytes(Journal, journal.ToArray());
+        }
+        var before = File.ReadAllBytes(Journal);
+        var bound = before.Length + spareBytes;
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 1, maxBytes: bound);
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var marker = File.ReadAllBytes(Marker);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            ledger.Acquire("s", "r1", Text, Attachments));
+        Assert.Equal(before, File.ReadAllBytes(Journal));
+        Assert.Equal(marker, File.ReadAllBytes(Marker));
+        Assert.False(File.Exists(Journal + ".compact")); Assert.False(File.Exists(Journal + ".bak"));
+        var added = ledger.Acquire("s", "new", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, added.State);
+        Assert.InRange(new FileInfo(Journal).Length, before.Length + 1L, bound);
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            reopened.Acquire("s", "r1", Text, Attachments));
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Claimed, added.Generation),
+            reopened.Acquire("s", "new", Text, Attachments));
+        Assert.DoesNotContain("reply claim journal compacted", logs);
+    }
+
+    [Theory]
     [InlineData("older"), InlineData("wrong-hash"), InlineData("incomplete-snapshot")]
     public void Operator_recovery_accepts_only_a_backup_that_covers_the_marker(string kind)
     {
