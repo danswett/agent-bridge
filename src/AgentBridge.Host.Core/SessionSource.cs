@@ -1072,7 +1072,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // Only a process that can be told from a later one given its pid: a session is
                 // never put back on a stranger.
                 if (s.ProcessId is not { } pid || s.ProcessStartedAt is not { } started || pids.Contains((s.Agent, pid))) { continue; }
-                if (!running.Any(p => p.Id == pid && p.StartedAt is { } at && (at - started).Duration() <= TimeSpan.FromSeconds(1))) { continue; }
+                if (!running.Any(p => p.Id == pid && p.StartedAt is { } at && (at - started).Duration() <= TimeSpan.FromSeconds(1)
+                    && (s.Agent != AgentKind.Codex || CodexLockDiscovery.IsTerminal(p.CommandLine)))) { continue; }
                 restored.Add(Located(s));
                 ids.Add(s.Id);
                 pids.Add((s.Agent, pid));

@@ -75,6 +75,14 @@ other than `completed`, `SendMessage` waking a Claude agent, a Codex `errored` o
 `interrupted` state, `send_input` and `close_agent`. Each has a test built on the recorded
 entries, and is the first thing to check against the next recording.
 
+Claude Code 2.1.318 also reports a successful `TaskStop` of a background command as
+`toolUseResult {message, task_id, task_type: "local_bash", command}`, without a
+`task-notification` ([incident](https://github.com/danswett/agent-bridge/issues/4152)).
+A nonblank `task_id` and no failed `tool_result` end exactly that shell in both
+the shown and unaged counts; unknown ids, failed stops and other task types do not.
+`tests/fixtures/claude/taskstop-local-bash.jsonl` reconstructs the incident's reported
+shape with invented text, ids and times; it is not a newly captured recording.
+
 ## 4. Status precedence
 
 First match wins. The text is in [ui.md](ui.md) §2.2.

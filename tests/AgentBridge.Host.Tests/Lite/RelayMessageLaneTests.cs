@@ -1,5 +1,9 @@
+using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -161,6 +165,58 @@ public sealed class RelayMessageLaneTests
         Assert.Same(message, Assert.Single(relay.Queued));
         relay.Answer = _ => new(DeliveryOfferState.Queued);
         Assert.Equal(new RelayLaneTick(true, 1, 1, 0), await lane.TickAsync(CancellationToken.None));
+    }
+
+    // #5646: the existing delivery lane, not a fake, answers the handoff. Only the durably queued message is
+    // acknowledged; a memory-only offer and one whose live fence fails stay at the relay across a second pull.
+    [WindowsFact("durable lane custody uses the Windows journal")]
+    public async Task Through_the_real_delivery_lane_a_relay_message_is_offered_once_with_its_fences_and_acknowledged_only_once_durably_queued()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "relay-lane-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var clock = new FakeTimeProvider();
+            using var composition = new LaneComposition(
+                () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true },
+                () => true, new DeliveryGate(clock), new RefusingReplier(), new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), clock),
+                root, _ => { }, clock, recovery: _ => (() => true, () => false));
+            int currentCalls = 0, revokedCalls = 0;
+            var durable = Durable(Message(() => { currentCalls++; return true; }, () => { revokedCalls++; return false; }), clock);
+            var memoryOnly = Message();
+            var stale = Durable(Message(() => false), clock);
+            var relay = new FakeRelay(new LaneCompositionRelayHandoff(composition).Offer);
+            relay.Queued.AddRange([durable, durable, memoryOnly, stale]);
+            var lane = relay.Lane();
+
+            var first = await lane.TickAsync(CancellationToken.None);
+            var second = await lane.TickAsync(CancellationToken.None);
+
+            Assert.Equal(new RelayLaneTick(true, 4, 1, 2), first);
+            Assert.Equal(new RelayLaneTick(true, 2, 0, 2), second);
+            Assert.Single(relay.Offers, o => o.Request == durable.Request);
+            Assert.Single(relay.Events, e => e == $"ack {durable.Request:D}");
+            Assert.Equal(new[] { memoryOnly, stale }, relay.Queued);
+            Assert.True(currentCalls > 0 && revokedCalls > 0);
+            Assert.Equal(DeliveryOfferState.Queued, composition.Status(durable.Request, durable.Target, durable.Sender)!.State);
+            Assert.Equal(durable.Request.ToString("D"), Assert.Single(composition.ReadQueue(durable.Target).Messages,
+                m => m.Request == durable.Request.ToString("D")).Request);
+            Assert.Equal(DeliveryOfferState.Refused, composition.Status(stale.Request, stale.Target, stale.Sender)!.State);
+            Assert.All(relay.Logs, l => Assert.DoesNotContain(Secret, l, StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static RelayLaneMessage Durable(RelayLaneMessage m, TimeProvider clock) => m with
+    {
+        Durable = new(m.Request, m.Target, m.Target, m.Sender, m.Body, "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow()),
+    };
+
+    sealed class RefusingReplier : ISessionReplier
+    {
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null) =>
+            Task.FromResult(new ReplyResult(AnswerOutcome.Refused));
     }
 
     static RelayLaneMessage Message(Func<bool>? current = null, Func<bool>? revoked = null) =>
