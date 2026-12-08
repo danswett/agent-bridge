@@ -130,6 +130,15 @@ public class DurableMessageClaimReaderTests
         Assert.Equal((string)vector["refusedBy"]!, Code(Bytes(root)));
     }
 
+    [Theory]
+    [InlineData("2.0")]
+    [InlineData("2e0")]
+    public void Signing_version_rejects_noncanonical_raw_number_tokens(string token)
+    {
+        var json = Wrapper().ToJsonString().Replace("\"claimSigningVersion\":2", $"\"claimSigningVersion\":{token}");
+        Assert.Equal("signing-version", Code(Encoding.UTF8.GetBytes(json)));
+    }
+
     [Fact]
     public void Explicit_null_and_empty_launch_fields_stay_distinct_and_all_other_null_strings_refuse()
     {
@@ -160,14 +169,14 @@ public class DurableMessageClaimReaderTests
     public void Bounded_input_rejects_malformed_utf8_surrogates_bom_comments_trailing_data_and_excess_depth()
     {
         var bytes = Bytes(Wrapper());
-        foreach (var invalid in new byte[][] {
-            [], [0xFF], [0xEF, 0xBB, 0xBF, .. bytes], [.. bytes, 0],
-            Encoding.UTF8.GetBytes("{}{}"), Encoding.UTF8.GetBytes("/*comment*/{}"),
-            Encoding.UTF8.GetBytes(new string('[', 17) + new string(']', 17)),
-            Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\\uD800")),
-            Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\uFFFD")),
-            Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\u00FF")) })
-        { Assert.Contains(Code(invalid), new[] { "json", "principal" }); }
+        foreach (var (invalid, refusal) in new (byte[], string)[] {
+            ([], "json"), ([0xFF], "json"), ([0xEF, 0xBB, 0xBF, .. bytes], "json"), ([.. bytes, 0], "json"),
+            (Encoding.UTF8.GetBytes("{}{}"), "json"), (Encoding.UTF8.GetBytes("/*comment*/{}"), "json"),
+            (Encoding.UTF8.GetBytes(new string('[', 17) + new string(']', 17)), "json"),
+            (Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\\uD800")), "json"),
+            (Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\uFFFD")), "principal"),
+            (Encoding.UTF8.GetBytes(Wrapper().ToJsonString().Replace("sender-session", "\u00FF")), "principal") })
+        { Assert.Equal(refusal, Code(invalid)); }
         Assert.Equal("json", Code([.. bytes[..^1], (byte)',', (byte)'}']));
         var max = (int)Fixture["maxJsonBytes"]!;
         var padded = Encoding.UTF8.GetBytes(Wrapper(Vectors.Single(v => (string)v!["name"]! == "max")).ToJsonString());
