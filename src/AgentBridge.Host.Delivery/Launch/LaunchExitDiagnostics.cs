@@ -45,10 +45,10 @@ internal static partial class LaunchExitDiagnostics
     static string KeyLine(string start) => Wrapped("-----" + start + " ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY") + "(?:" + Wrapped(" BLOCK") + @")?[\n\u2028\u2029]*" + Wrapped("-----");
     static readonly Regex PrivateKey = new(KeyLine("BEGIN") + @"[\s\S]*?(?:" + KeyLine("END") + "|$)");
     static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyLine("END"));
-    const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    const RegexOptions Ignore = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant; const string Row = @"(?:\u2028|\u2029(?![\u2028\u2029]))*"; // A narrower CLI wrap ends rows mid-token; only a blank row ends one.
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|access.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
-        .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}"
-        + @"|e\u2028*y\u2028*J(?:\u2028*[A-Za-z0-9_-]){8,}(?:[\n\u2028\u2029]*\.[\n\u2028\u2029]*(?:\u2028*[A-Za-z0-9_-]){3,}){2}|" + Wrapped("basic") + @"[ \t\u2028\u2029]+(?=(?:\u2028*[A-Za-z])*?\u2028*(?-i:[0-9+/=]|[a-z]\u2028*[A-Z])|(?-i:(?:(?:\u2028*[A-Za-z0-9+/]){4})*\u2028*(?:O\u2028*[g-v]|[A-Za-z0-9+/]\u2028*[DTjz]\u2028*[o-r])))(?:\u2028*[A-Za-z0-9+/]){3,}", Ignore);
+        .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:" + Row + @"[A-Za-z0-9+/=_-]){47,}"
+        + @"|e" + Row + "y" + Row + "J(?:" + Row + @"[A-Za-z0-9_-]){8,}(?:[\n\u2028\u2029]*\.[\n\u2028\u2029]*(?:" + Row + @"[A-Za-z0-9_-]){3,}){2}|" + Wrapped("basic") + @"[ \t\u2028\u2029]+(?=(?:\u2028*[A-Za-z])*?\u2028*(?-i:[0-9+/=]|[a-z]\u2028*[A-Z])|(?-i:(?:(?:\u2028*[A-Za-z0-9+/]){4})*\u2028*(?:O\u2028*[g-v]|[A-Za-z0-9+/]\u2028*[DTjz]\u2028*[o-r])))(?:\u2028*[A-Za-z0-9+/]){3,}", Ignore);
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
