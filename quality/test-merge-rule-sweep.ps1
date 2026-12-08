@@ -14,7 +14,7 @@ function Reset-Scenario {
     # $s.runs: status -> runs; each run's age in minutes. $s.refuse: run ids whose plain cancel answers a 409 conflict;
 # $s.completed: run ids GitHub says already completed (409 on either cancel); $s.ghost: never queued (409 on either).
     $script:s = @{ runs = @{}; refuse = @(); cancelled = @(); forced = @(); calls = @(); listFails = $false; forceFails = @(); ghost = @(); completed = @(); remaining = 900
-        commits = @{}; prQueryFails = $false; jobs = @{}; jobsFail = @(); rateHeader = 'X-Ratelimit-Remaining: {0}' }
+        commits = @{}; prQueryFails = $false; jobs = @{}; jobsFail = @(); rateHeader = 'X-Ratelimit-Remaining: {0}'; cancelErrors = @{} }
 }
 function Run([long]$Id, [double]$AgeMinutes, [string]$Path = '.github/workflows/merge-rule.yml', [int]$Pr = 1, [string]$Head = '', [double]$RunningMinutes = -1, [string]$PrHead = '', [switch]$JudgeQueued, [int]$Attempt = 1, [double]$AttemptMinutes = -1, [string]$Branch = '', [double]$UpdatedMinutes = -1) {
     # By default every run is for pull request 1, so a case's young run 99 (Keeper) is the newest one kept and the old
@@ -58,12 +58,14 @@ function Fake-Gh {
             @{ total_count = $every.Count; workflow_runs = $runs } | ConvertTo-Json -Depth 6; return
         }
         '^api -X POST repos/o/r/actions/runs/(\d+)/cancel$' {
+            if ($s.cancelErrors.ContainsKey([long]$Matches[1])) { $global:LASTEXITCODE = 1; $s.cancelErrors[[long]$Matches[1]]; return }
             if ([long]$Matches[1] -in $s.ghost) { $global:LASTEXITCODE = 1; 'gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)'; return }
             if ([long]$Matches[1] -in $s.completed) { $global:LASTEXITCODE = 1; 'gh: Cannot cancel a workflow run that is completed. (HTTP 409)'; return }
             if ([long]$Matches[1] -in $s.refuse) { $global:LASTEXITCODE = 1; 'gh: Conflict (HTTP 409)'; return }
             $global:LASTEXITCODE = 0; $s.cancelled += [long]$Matches[1]; return
         }
         '^api -X POST repos/o/r/actions/runs/(\d+)/force-cancel$' {
+            if ($s.cancelErrors.ContainsKey([long]$Matches[1])) { $global:LASTEXITCODE = 1; $s.cancelErrors[[long]$Matches[1]]; return }
             if ([long]$Matches[1] -in $s.ghost) { $global:LASTEXITCODE = 1; 'gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)'; return }
             if ([long]$Matches[1] -in $s.completed) { $global:LASTEXITCODE = 1; 'gh: Cannot cancel a workflow run that is completed. (HTTP 409)'; return }
             if ([long]$Matches[1] -in $s.forceFails) { $global:LASTEXITCODE = 1; 'gh: HTTP 500'; return }
@@ -360,6 +362,81 @@ $twice = Run 810 45
 $s.runs = @{ queued = @($twice, (Keeper)); pending = @($twice) }
 $null = Sweep
 Assert (@($s.calls | Where-Object { $_ -match '/runs/810/' }).Count -eq 1 -and ($s.cancelled -join ',') -eq '810') 'a run listed under two statuses is acted on once'
+
+foreach ($age in 45, 90) {
+    Reset-Scenario
+    $s.runs = @{ queued = @((Run 820 $age), (Run 821 ($age - 5)), (Keeper)) }; $s.refuse = @(820)
+    if ($age -eq 90) { $s.cancelErrors[[long]820] = 'gh: Conflict (HTTP 409)' }
+    $out = Sweep
+    Assert ($out.Failed -eq 0 -and $out.Acted -eq 1 -and
+        (($s.cancelled + $s.forced) -join ',') -eq '821' -and
+        @($s.calls | Where-Object { $_ -match '/runs/820/' }).Count -eq 1 -and
+        @($out.Lines | Where-Object { $_ -match 'warning: run 820 .*HTTP 409.*skipped' }).Count -eq 1) "HTTP 409 at age $age is logged and skipped once, and the next eligible run is still cancelled"
+}
+
+foreach ($code in 400, 401, 403, 500) {
+    foreach ($kind in 'plain', 'force', 'dead-weight') {
+        Reset-Scenario
+        $s.runs = @{ queued = @((Run 830 $(if ($kind -eq 'force') { 90 } else { 45 }) -Head 'a830'), (Keeper)) }
+        if ($kind -eq 'dead-weight') { $s.commits['a830'] = (PR 1 'CLOSED' 'a830' 'br830') }
+        $s.cancelErrors[[long]830] = "gh: run is completed or has not been queued yet (HTTP $code)"
+        $out = Sweep
+        Assert ($out.Failed -eq 1 -and $out.Acted -eq 0 -and
+            @($s.calls | Where-Object { $_ -match '/runs/830/' }).Count -eq 1) "HTTP $code from $kind cancellation fails, even with misleading moot-run wording"
+    }
+}
+
+# Real gh writes failures to stderr, unlike the in-process fake above.
+$pwsh = (Get-Process -Id $PID).Path
+$script:GhCommand = $pwsh
+$call = Invoke-SweepGh -NoProfile -NonInteractive -Command '[Console]::Error.WriteLine("gh: Conflict (HTTP 409)"); exit 1' 2>$null
+Assert (-not $call.Ok -and ($call.Output -join ' ') -match 'HTTP 409') 'the native adapter captures stderr for cancellation classification'
+$script:GhCommand = 'Fake-Gh'
+
+# Execute the workflow's actual run block with its runner exit-code epilogue.
+$step = [regex]::Match($norm, '(?m)^        run: \|\n((?:          [^\n]*\n)+)').Groups[1].Value -replace '(?m)^          ', ''
+$step = $step.Replace('./quality/merge-rule-sweep.ps1', "'$(Join-Path $PSScriptRoot 'merge-rule-sweep.ps1')'")
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "sweep-workflow-$PID"
+$null = New-Item -ItemType Directory -Path $scratch
+try {
+    foreach ($code in 409, 500) {
+        $ghosts = Join-Path $scratch '.sweep' 'ghosts.txt'
+        if (Test-Path -LiteralPath $ghosts) { Remove-Item -LiteralPath $ghosts }
+        $run = Run 840 45
+        $run.created_at = [DateTimeOffset]::UtcNow.AddMinutes(-180).ToString('o')
+        $run.run_started_at = $run.created_at; $run.updated_at = $run.created_at
+        $json = @{ total_count = 1; workflow_runs = @($run) } | ConvertTo-Json -Depth 6 -Compress
+        $command = @"
+`$ErrorActionPreference = 'Stop'
+`$env:GH_TOKEN = `$null; `$env:GITHUB_TOKEN = `$null; `$env:GITHUB_STEP_SUMMARY = `$null
+`$env:REPOSITORY = 'o/r'; `$env:DRY_RUN = 'false'
+Set-Location -LiteralPath '$scratch'
+function gh {
+    if ((`$args -join ' ') -match '^api -X POST repos/o/r/actions/runs/840/(force-)?cancel$') {
+        & '$pwsh' -NoProfile -NonInteractive -Command '[Console]::Error.WriteLine("gh: Cannot cancel a workflow run that has not been queued yet. (HTTP $code)"); exit 1'
+        return
+    }
+    `$global:LASTEXITCODE = 0
+    if ((`$args -join ' ') -match '^api (-i )?repos/o/r/actions/workflows/merge-rule\.yml/runs\?status=(\w+)&per_page=100&page=1$') {
+        if (`$Matches[1]) { 'HTTP/2.0 200 OK'; 'X-Ratelimit-Remaining: 900'; '' }
+        if (`$Matches[2] -eq 'queued') { '$json' } else { '{"total_count":0,"workflow_runs":[]}' }
+        return
+    }
+    throw 'Unexpected workflow fake gh request'
+}
+$step
+if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }
+"@
+        $output = & $pwsh -NoProfile -NonInteractive -Command $command 2>&1
+        $exitCode = $LASTEXITCODE
+        Assert ($exitCode -eq $(if ($code -eq 409) { 0 } else { 1 }) -and
+            ($output -join "`n") -match $(if ($code -eq 409) { 'warning:.*skipped' } else { '::error title=merge-rule sweep::' })) "the workflow step exits correctly after a final native HTTP $code cancellation error"
+    }
+} finally {
+    Remove-Item -LiteralPath (Join-Path $scratch '.sweep' 'ghosts.txt') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $scratch '.sweep') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $scratch
+}
 
 if ($script:failures) { "$script:failures of $script:checks checks failed"; exit 1 }
 "merge-rule-sweep: $script:checks checks passed"
