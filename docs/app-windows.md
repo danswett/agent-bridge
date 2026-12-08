@@ -161,6 +161,12 @@ after the layout event rather than in it, because setting the panel's scroll mod
 layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
 #3716's anchoring, not yet a proven fix).
 
+Flowing labels and button rows measure children only during measure, never during
+arrange. Wrapped text can desire less width than it was offered; measuring it again
+at that narrower arranged width can invalidate its parent's measure on every pass
+and produce a layout cycle (#3782). A real width change still remeasures wrapped
+children, while arrange places their already-measured sizes.
+
 Scrolling upward releases the conversation's end pin and resumes drawing undrawn cached
 turns even while the pointer remains over the conversation. Older drawing still waits for
 the latest exchange's first frame and pauses during active navigation or scrolling.
