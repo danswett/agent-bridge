@@ -234,6 +234,8 @@ internal sealed class MailboxReader
 
     // The named session and the caller's process ancestry must resolve to the same one live session. Start
     // times match within a second, as AgentAncestry does, since sessions and process chains read them apart.
+    internal InboxSession? Resolve(string? session, ProcessAncestry caller, out InboxReply refused) => Bind(session, caller, out refused);
+
     InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null)
     {
         sessions ??= live();
