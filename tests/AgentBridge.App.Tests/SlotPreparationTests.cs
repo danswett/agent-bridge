@@ -192,6 +192,10 @@ public sealed partial class SlotPreparationTests
     [InlineData("AgentBridge", "missing")]
     [InlineData("AgentBridge", "shape")]
     [InlineData("AgentBridge", "duplicate")]
+    [InlineData("AgentBridge", "version")]
+    [InlineData("agent-bridge-host", "member")]
+    [InlineData("agent-bridge-hostw", "probing")]
+    [InlineData("AgentBridge", "probing-array")]
     public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string damage)
     {
         MakePackage();
@@ -199,6 +203,10 @@ public sealed partial class SlotPreparationTests
         {
             "malformed" => "not JSON", "missing" => """{"runtimeOptions":{}}""",
             "shape" => """{"runtimeOptions":null}""",
+            "version" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
+            "member" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}]}}""",
+            "probing" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":false}}""",
+            "probing-array" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["ok",false]}}""",
             "duplicate" => """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
             _ => """{"runtimeOptions":{"POLICY":{},"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""".Replace("POLICY", damage)
         };
