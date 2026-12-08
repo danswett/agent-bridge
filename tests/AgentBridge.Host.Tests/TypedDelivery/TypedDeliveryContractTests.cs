@@ -106,6 +106,30 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
     }
 
+    // #6154, agentMessaging.copilotBusyQueue on: a lane message to a WORKING Copilot is queued with Ctrl+Q, once, and is delivered
+    // only by its own words recorded as queued; it never steers the turn with Enter, and a paragraph the person adds to the box
+    // after the paste is never submitted. An idle Copilot still takes Enter. Main had no busy key: it waited, typing nothing.
+    [Theory]
+    [InlineData(true, ComposerFault.None)]
+    [InlineData(true, ComposerFault.ForeignParagraph)]
+    [InlineData(false, ComposerFault.None)]
+    public async Task With_the_busy_queue_on_a_working_Copilot_is_sent_ctrl_q_once_with_its_own_words_and_an_idle_one_enter(bool working, ComposerFault fault)
+    {
+        using var busyQueue = QueueSubmitPolicy.UseBusyQueue(true);
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(AgentKind.Copilot, fault, setup: c => { console = c; if (working) { c.Work(); } });
+        end.AssertFloor();
+        Assert.True(end.MeetsContract, end.ToString());
+        if (fault == ComposerFault.ForeignParagraph)
+        {
+            Assert.True(console!.Submits.Count == 0 && console.Recorded.Count == 0 && end.State != DeliveryOfferState.Delivered, end.ToString());
+            return;
+        }
+        Assert.Equal([working ? SubmitKey.Queue : SubmitKey.Enter], console!.Submits);
+        Assert.Equal(console.HostTyped, Assert.Single(console.Recorded));
+        Assert.True(end.Recorded && end.State == DeliveryOfferState.Delivered && !end.Results.Contains(','), end.ToString());
+    }
+
     // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
     static DeliveryJournalRecord[] DamagedHistory()
     {
