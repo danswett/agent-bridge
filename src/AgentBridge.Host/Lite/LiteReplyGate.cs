@@ -162,7 +162,7 @@ public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Starte
     sealed record Entry(Started? Live, long Generation, long Seen, long Removed);
     readonly ConcurrentDictionary<string, Entry> entries = new(StringComparer.Ordinal);
 
-    // A note counts only if its session was seen at or after the latest removal, so the session it saw is a relaunch.
+    // A note counts only if process registration was at or after the latest removal.
     public void Launched(string session, FleetLaunch note) => entries.AddOrUpdate(session,
         _ => new(note.Process, note.Generation, note.Seen, 0),
         (_, held) => note.Generation > held.Generation && note.Seen >= held.Removed ? new(note.Process, note.Generation, note.Seen, held.Removed) : held);

@@ -73,7 +73,9 @@ public static class TaskAccess
         int granted = 0, refused = 0;
         foreach (var entry in acl)
         {
-            if (entry is not CommonAce ace || ace.AceFlags.HasFlag(AceFlags.InheritOnly)) { continue; }
+            if (entry.AceFlags.HasFlag(AceFlags.InheritOnly)) { continue; }
+            // Unknown ACE kinds could grant or deny rights, so the descriptor cannot decide them.
+            if (entry is not CommonAce ace) { return null; }
             var mask = Map(ace.AccessMask);
             var applies = ace.AceQualifier == AceQualifier.AccessDenied ? denied.Contains(ace.SecurityIdentifier)
                 : ace.AceQualifier == AceQualifier.AccessAllowed && who.Contains(ace.SecurityIdentifier);

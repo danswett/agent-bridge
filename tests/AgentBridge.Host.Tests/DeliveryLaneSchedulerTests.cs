@@ -33,7 +33,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int Dispatches;
         public int ComposerBudget = 16 * 1024;
         public Func<string, bool>? ComposerFit;
-        public string? LastFrame;
+        public string? LastFrame, LastSummary;
         public Func<bool>? StillCurrent;
         public bool Active = true;
         public DeliverySender? LastSender;
@@ -77,7 +77,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
                         Frames.Add(frame);
-                        Dispatches++; LastFrame = frame; StillCurrent = request.StillCurrent;
+                        Dispatches++; LastFrame = frame; LastSummary = request.HandoffSummary?.Invoke(); StillCurrent = request.StillCurrent;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
                             .Where(e => e.Header is not null).Select(e => e.Header!));
                         await Sending();

@@ -48,6 +48,8 @@ internal sealed class LaneNoticeSink : IDisposable
     static string? Words(Guid id, DeliveryNoticeCause cause) => cause switch
     {
         DeliveryNoticeCause.Overflow => $"dropped id={id:D} reason=overflow",
+        DeliveryNoticeCause.Expired => $"dropped id={id:D} reason=ttl",
+        DeliveryNoticeCause.Superseded => $"dropped id={id:D} reason=superseded",
         DeliveryNoticeCause.RevokedAuthority => $"dropped id={id:D} reason=revoked authority",
         DeliveryNoticeCause.Unconfirmed => $"unconfirmed id={id:D}: may have been delivered; not retried",
         _ => null,

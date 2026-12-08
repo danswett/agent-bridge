@@ -208,7 +208,7 @@ public sealed class LaunchServiceOptions
 //     before it asks, so its launch is started only once its window shows it ready.
 //   * Never while agent-ha-bridge is active for this user (G5), and never twice for one request
 //     (OutcomeMemory). One start at a time, so worktrees and Codex's binding cannot race.
-// Relay A: Generation orders this host's launches (start times do not); Seen is the source revision read just before the session was seen.
+// Relay A: Generation orders this host's launches; Seen is the immutable source revision at process registration.
 public sealed record FleetLaunch(Started Process, long Generation, long Seen);
 
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
@@ -1527,13 +1527,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // The bootstrap waits for registration before resuming the suspended client.
                 started = await starter.StartAsync(spec, identity =>
                 {
+                    var revision = source.Revision;
                     lock (pendingGate)
                     {
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
                         { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal,
                             FleetTarget = (!restoring || fleetResume) && (agentPrincipal is not null || principal == "home-assistant"),
-                            Generation = Interlocked.Increment(ref fleetGenerations) };
+                            Generation = Interlocked.Increment(ref fleetGenerations), FleetSeen = revision };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -1597,6 +1598,26 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return await follow.Decided.Task;
     }
 
+    async Task<ConsoleScreen> ReadLaunchScreenAsync(Pending p, int window, DateTimeOffset now)
+    {
+        p.Reads++;
+        ConsoleScreen screen;
+        try { screen = await injector.ReadScreenAsync(window); }
+        catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+        if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
+        p.LastReadAt = now;
+        p.EverReady |= StartupQuestions.CopilotReady(rows);
+        p.FooterSeen = false;
+        p.InputBoxSeen = false;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i].TrimStart();
+            p.FooterSeen |= row.Contains(" / commands ", StringComparison.Ordinal);
+            p.InputBoxSeen |= row.StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503');
+        }
+        return screen;
+    }
+
     // One launch followed from its start until its session registers, its process exits, or
     // FollowFor runs out, a look every PollInterval: agent-ha-bridge's Update-DaemonPendingLaunch.
     async Task FollowAsync(Pending p)
@@ -1633,6 +1654,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     {
                         p.ReadyMissed = true;
                         log($"launch {Short(p.Key)}: {label} in {p.Where} registered as session {Short(id)}, but its window was not seen ready within {options.ReadyWait.TotalSeconds:0} s");
+                        var lastReadAgeMs = p.LastReadAt == default ? -1 : (now - p.LastReadAt).TotalMilliseconds;
+                        log(FormattableString.Invariant($"launch unconfirmed: reads={p.Reads} unreadable={p.UnreadableReads} lastReadAgeMs={lastReadAgeMs:0} everReady={p.EverReady} footer={p.FooterSeen} inputBox={p.InputBoxSeen}"));
                         p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
                             $"{label} started in {p.Where}, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window")
                         { Session = id, Launched = p.Launched });
@@ -1678,21 +1701,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     lastScreen = now;
                     var window = p.HandedOn && registered is { } handed && source.ProcessOf(handed) is { } owner ? owner.Id : p.Started.ProcessId;
                     p.Window = window;
-                    ConsoleScreen screen;
-                    try { screen = await injector.ReadScreenAsync(window); }
-                    catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+                    var screen = await ReadLaunchScreenAsync(p, window, now);
                     if (screen.Rows is not null && p.ConsoleSize is { } sizing)
                     {
                         // One final sizing check when a console is first readable. A handoff never
                         // widens a different PID: the worker still checks the original creation time.
                         p.ConsoleSize = null;
                         await sizing.FirstReadAsync();
-                        try { screen = await injector.ReadScreenAsync(window); }
-                        catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+                        screen = await ReadLaunchScreenAsync(p, window, now);
                     }
                     var question = StartupQuestions.Read(screen.Rows);
                     // A window that can't be read has not shown that its question went away.
-                    if (screen.Rows is not null) { (p.LastRead, p.LastReadAt) = (question, now); }
+                    if (screen.Rows is not null) { p.LastRead = question; }
                     p.Ready = p.Launched.OneShot != true && p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -1817,7 +1837,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             && ((p.Question != StartupQuestion.None && starter.Running(p.Started))
                 || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true))) { return false; }
         // Launch proof is latched, but discovery must still account for an unregistered process.
-        if (Seen(p, p.SessionId)) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
+        if (source.Get(p.SessionId) is not null) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
         p.LiveId = p.SessionId;
         var process = source.ProcessOf(p.SessionId);
         // The transcript proves this assigned id ran. Keep the known launch identity even if
@@ -1837,9 +1857,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is never bound to another.
     string? Registered(Pending p)
     {
-        if (p.SessionId.Length > 0) { return Seen(p, p.SessionId) ? p.SessionId : null; }
+        if (p.SessionId.Length > 0) { return source.Get(p.SessionId) is not null ? p.SessionId : null; }
         if (p.Bound is { } bound) { return bound; }
-        List<Pending> others; var at = source.Revision;
+        List<Pending> others;
         lock (pendingGate) { others = [.. pending.Where(x => x != p && x.SessionId.Length == 0 && x.Bound is null)]; }
         foreach (var s in source.Snapshot())
         {
@@ -1850,14 +1870,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (launchedOn.ContainsKey(s.Id)) { continue; }
                 launchedOn[s.Id] = p.Started;
-                p.Bound = s.Id; Interlocked.CompareExchange(ref p.FleetSeen, at, -1);
+                p.Bound = s.Id;
             }
             return s.Id;
         }
         return null;
     }
-    // Whether the session is present, keeping the revision read just before its first sighting; one look at a time, so a later one cannot record first.
-    bool Seen(Pending p, string id) { lock (p) { var at = source.Revision; if (source.Get(id) is null) { return false; } Interlocked.CompareExchange(ref p.FleetSeen, at, -1); return true; } }
 
     // The Codex launches still waiting for their session, as discovery binds a hook registration that
     // names no process to one (SessionSource.PendingCodexLaunches, #3644): Codex 0.172's hooks do not say
@@ -2043,11 +2061,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        // Retried until the session is seen present, at the revision read before it was first seen, so a later removal ends the note.
-        if (p.FleetTarget && p.FleetNoted != id && FleetTargetStarted is { } fleet && Seen(p, id) && Interlocked.Read(ref p.FleetSeen) is var seen)
+        // A removal after process registration invalidates even a delayed first note.
+        if (p.FleetTarget && p.FleetNoted != id && FleetTargetStarted is { } fleet && source.Get(id) is not null)
         {
             p.FleetNoted = id;
-            try { fleet(id, new(p.Started, p.Generation, seen)); }
+            try { fleet(id, new(p.Started, p.Generation, p.FleetSeen)); }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the fleet-target registry could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         }
         if (p.NotedId == id || (SessionStarted is null && SessionOwned is null)) { return; }
@@ -2429,12 +2447,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public bool FleetTarget { get; init; }
         public long Generation { get; init; }
-        public string? FleetNoted; public long FleetSeen = -1;
+        public string? FleetNoted; public long FleetSeen { get; init; }
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
         // The question in the last window that could be read, and when: said when following ends (#4742).
         public StartupQuestion LastRead;
         public DateTimeOffset LastReadAt;
+        public int Reads;
+        public int UnreadableReads;
+        public bool EverReady;
+        public bool FooterSeen;
+        public bool InputBoxSeen;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;

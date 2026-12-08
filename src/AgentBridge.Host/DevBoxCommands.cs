@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core.DevBox;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
@@ -16,6 +17,9 @@ namespace AgentBridge.Host;
 // and a second writer is exactly what the keep-awake is built to avoid.
 public static class DevBoxCommands
 {
+    public static HealthObservation? RosterHealth(KeepAwakeState? state, DateTimeOffset observedAt) =>
+        state is { MayHibernate: true } ? new("may-hibernate", observedAt) : null;
+
     // HostStatus.DevBox: present whenever the Dev Box agent's settings file is here, usable or not,
     // so the app shows the setting and, when the file cannot be used, the alarm, rather than hiding
     // the section as if this were not a Dev Box while it hibernates.

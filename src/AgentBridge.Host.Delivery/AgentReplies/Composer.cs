@@ -32,6 +32,19 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         return this with { Rows = agent == AgentKind.Claude ? Rows : ClaudeComposer.Span(rows, start, Math.Min(end + 1, rows.Count - 1)), Checks = checks };
     }
 
+    // What a Claude or Codex handoff may type and still read back (#6158): readback holds the box's first row, so the words fit
+    // above Claude's bottom rule and footer, or Codex's blank, status and footer rows; sized short like Copilot's Fit.
+    internal Func<string, bool>? Fit(AgentKind agent, IReadOnlyList<string> rows)
+    {
+        var last = rows.Count - 1;
+        while (last > Rows[^1].Row && rows[last].Trim().Length == 0) { last--; }
+        var (columns, lines) = agent == AgentKind.Claude
+            ? (Rows[^1].Text.TrimEnd().Length - 3, rows.Count - (last - Rows[^1].Row) - Rows[0].Row - 2)
+            : (rows.Max(r => r.TrimEnd().Length) - 3, rows.Count - Rows[0].Row - 3);
+        return columns <= 0 || lines <= 0 ? null
+            : text => text.Split('\n').Sum(line => Copilot.CopilotInputBoxReader.Wrapped(line + " ", columns)) <= lines;
+    }
+
     // Whether the box holds exactly these words. Whitespace is ignored altogether: the box
     // wraps a long line wherever it likes, even inside a hyphenated word.
     public bool Holds(string words) => Dense(words).Length > 0 && string.Equals(Dense(Content), Dense(words), StringComparison.Ordinal);
