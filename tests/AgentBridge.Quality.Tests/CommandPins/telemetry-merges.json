@@ -4,9 +4,11 @@
   "Code": null,
   "Text": "--repo is required.",
   "Usage": [
-    "  telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE] [--pr-kpis]",
+    "  telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE]",
+    "                   [--pr-kpis] [--lifecycle-kpis]",
     "      Read-only hourly UTC merged-PR telemetry; no Actions reads or PowerShell.",
     "      Snapshots require repository, collection clock, window and completeness provenance.",
-    "      --pr-kpis adds merge rates, creation latency and PR-size percentiles; incomplete is null."
+    "      --pr-kpis adds merge rates, creation latency and PR-size percentiles; incomplete is null.",
+    "      --lifecycle-kpis adds creation-to-ready, ready-to-merge and final-commit latency."
   ]
 }

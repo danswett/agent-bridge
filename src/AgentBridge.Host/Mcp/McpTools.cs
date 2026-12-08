@@ -23,6 +23,23 @@ public static class McpTools
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
 
+    public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
+        Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
+
+    public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
+    {
+        try
+        {
+            var reply = await host.CallAsync(FleetResumeCommands.Op, data, ct: ct);
+            AgentDoorCommands.Exit(FleetResumeCommands.Op, data, reply);
+            return Node(reply)!.AsObject();
+        }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
+        {
+            return new JsonObject { ["request"] = data["request"]?.DeepClone(), ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        }
+    }
+
     // What a reply is answered against: changes whenever the session's visible turn changes (not statusSince, which moves with every
     // status change without a new turn).
     public static string TurnMarker(JsonNode? session)
