@@ -40,8 +40,8 @@ the ceiling fail; raising both count and ceiling also fails against the merge ba
 Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
 failure, and 2 is invalid arguments. The command only reads local git and files:
 no fetch, script execution, workflow wiring or required-check change.
-For partial/blobless clones, set `GIT_NO_LAZY_FETCH=1` in the calling process
-so missing Git objects fail instead of being fetched implicitly.
+Each Git child enforces `GIT_NO_LAZY_FETCH=1`, so missing objects in partial/blobless
+clones fail instead of being fetched implicitly, regardless of the caller's setting.
 
 ### Offline complete product-shard evidence
 

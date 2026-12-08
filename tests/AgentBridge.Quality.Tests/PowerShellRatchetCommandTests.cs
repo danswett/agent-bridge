@@ -178,6 +178,44 @@ public sealed class PowerShellRatchetCommandTests
 public sealed class PowerShellRatchetIndexTests : GitRepoTestBase
 {
     [Theory]
+    [InlineData(null)]
+    [InlineData("0")]
+    public async Task Missing_partial_clone_blob_fails_without_fetching_even_when_the_caller_allows_it(string? inherited)
+    {
+        Commit("Add script and ceiling", ("a.ps1", ""),
+            ("quality/powershell-ceiling.txt", "1\n"));
+        Git("config", "uploadpack.allowFilter", "true");
+        var partial = Path.Combine(Repo, "partial");
+        Git("clone", "--no-checkout", "--filter=blob:none",
+            new Uri(Repo + Path.DirectorySeparatorChar).AbsoluteUri, partial);
+        ChangedFiles.Git(partial, "read-tree", "HEAD");
+        var objects = Path.Combine(partial, ".git", "objects");
+        var before = Directory.GetFiles(objects, "*", SearchOption.AllDirectories).Order().ToArray();
+        var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = partial,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var arg in new[] { "exec", "--runtimeconfig",
+            Path.ChangeExtension(typeof(PowerShellRatchetIndexTests).Assembly.Location, ".runtimeconfig.json"),
+            typeof(Program).Assembly.Location, "powershell-ratchet", "--repo", partial, "--base", "main" })
+            start.ArgumentList.Add(arg);
+        if (inherited is null) start.Environment.Remove("GIT_NO_LAZY_FETCH");
+        else start.Environment["GIT_NO_LAZY_FETCH"] = inherited;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var text = await output + await error;
+
+        Assert.True(process.ExitCode == 1, text);
+        Assert.Contains("git show :quality/powershell-ceiling.txt failed", text);
+        Assert.Equal(before, Directory.GetFiles(objects, "*", SearchOption.AllDirectories).Order().ToArray());
+    }
+
+    [Theory]
     [InlineData("2\n", "1\n", 1)]
     [InlineData("1\n", "2\n", 0)]
     [InlineData("1\n", null, 0)]

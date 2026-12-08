@@ -16,7 +16,7 @@ static class PowerShellRatchetCommand
 
     [QualityCommand("powershell-ratchet", Usage)]
     internal static int Run(IReadOnlyList<string> args, TextWriter output) =>
-        Run(args, output, ChangedFiles.Git);
+        Run(args, output, ChangedFiles.LocalGit);
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output,
         Func<string, string[], string> git)
