@@ -9,6 +9,26 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 
+## Local session lists: CLI and native MCP
+
+The CLI `agent-bridge-host sessions [--cursor <next>]` returns one authorized
+`sessions.list` page, including its `revision`, optional `next` and structured
+`discoveryHeld` (`reason`, `agents`). A non-null `next` means more pages remain.
+The native MCP `list_agent_sessions` follows every cursor on the same connection,
+without a session-count cutoff, and returns the combined list only after the last
+page. Both doors use the host's authorization and the same absence semantics:
+`discoveryHeld` means discovery is incomplete for those agents; a missing session
+must not be treated as gone. MCP preserves any observed hold even if a later page
+omits it.
+
+A failed page/cursor, malformed page, repeated cursor, changed revision or conflicting
+discovery hold makes the MCP call a tool error (`isError: true`), without partial
+`structuredContent`. It does not silently restart on a new snapshot. Retry a read
+from the beginning; for a continuously changing roster use `sessions.subscribe`.
+The CLI exposes each page's revision for callers to detect changes themselves.
+See [sessions.list](v1-sessions.md#sessionslist) and
+[the local-pipe doors](local-pipe.md#command-line-doors).
+
 ## `fleet.list`
 
 ```json
