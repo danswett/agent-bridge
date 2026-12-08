@@ -253,8 +253,8 @@ internal sealed partial class DeliveryLaneScheduler
         await ObserveAsync(session);
         // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
         List<LaneNotice> expired = [];
-        lock (sync) { if (!uncertain) { Expire(session, expired); } }
-        foreach (var n in expired) { notice(n); }
+        try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
+        finally { foreach (var n in expired) { notice(n); } }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
