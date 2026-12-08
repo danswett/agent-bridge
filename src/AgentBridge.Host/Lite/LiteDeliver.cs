@@ -105,9 +105,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, int? budget = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -178,9 +178,9 @@ public sealed class LiteDeliver(
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
             // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
-            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (0) never does. Offer rechecks every fence after this await.
-            var budget = await ComposerBudgetAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (null) never does. Offer rechecks every fence after this await.
+            var fit = await ComposerFitAsync(pid, ct);
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
@@ -461,11 +461,11 @@ public sealed class LiteDeliver(
         catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
     }
 
-    // The readable composer budget as the lane's handoff sizes it (CopilotInputBoxReader.Budget); 0 when the box cannot be read now.
-    async Task<int> ComposerBudgetAsync(int pid, CancellationToken ct)
+    // The readable composer fit as the lane's handoff sizes it (CopilotInputBoxReader.Fit); null when the box cannot be read now.
+    async Task<Func<string, bool>?> ComposerFitAsync(int pid, CancellationToken ct)
     {
-        try { return (await injector.ReadScreenAsync(pid, ct)).Rows is { } rows && SubmitGuard.ReadCopilot(rows).Box is { } box ? CopilotInputBoxReader.Budget(box) : 0; }
-        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return 0; }
+        try { return (await injector.ReadScreenAsync(pid, ct)).Rows is { } rows && SubmitGuard.ReadCopilot(rows).Box is { } box ? CopilotInputBoxReader.Fit(box) : null; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return null; }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.
@@ -501,8 +501,9 @@ public sealed class LiteDeliver(
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
 
     // Admission and batching reserve both optional markers, even if the send only becomes stale while queued.
-    internal static int FramedBytes(AgentPrincipal from, string request, string escaped) =>
-        Encoding.UTF8.GetByteCount(Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true));
+    internal static int FramedBytes(AgentPrincipal from, string request, string escaped) => Encoding.UTF8.GetByteCount(Framed(from, request, escaped));
+
+    internal static string Framed(AgentPrincipal from, string request, string escaped) => Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true);
 
     // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
     internal static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
