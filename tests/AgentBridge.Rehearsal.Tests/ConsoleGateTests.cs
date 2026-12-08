@@ -24,9 +24,9 @@ public class ConsoleGateTests
         new(machine, starter, console, "work", TimeSpan.FromMilliseconds(1));
 
     static string[] Copilot(string above, string box) =>
-        [above, "", "╻" + new string('▄', 40), "┃" + (box.Length > 0 ? " " + box : ""), "╹" + new string('▀', 40), " Interactive · Allow All · / commands · ? help"];
+        [above, "", "╻" + new string('▄', 40), .. box.Split('\n').Select(line => "┃" + (line.Length > 0 ? " " + line : "")), "╹" + new string('▀', 40), " Interactive · Allow All · / commands · ? help"];
 
-    static string[] Claude(string above, string box = "") => [above, "", new string('─', 40), "> " + box, new string('─', 40), "  ⏵⏵ auto mode on"];
+    static string[] Claude(string above, string box = "") => [above, "", new string('─', 40), .. box.Split('\n').Select((line, i) => (i == 0 ? "> " : "") + line), new string('─', 40), "  ⏵⏵ auto mode on"];
 
     static string[] Codex(string above) => [above, "", "› Ask Codex to do anything", "", "  GPT-6.1-Sol default · ~\\gate", "  ? for shortcuts"];
 
@@ -34,7 +34,7 @@ public class ConsoleGateTests
     {
         AgentKind.Copilot => Copilot("", draft),
         AgentKind.Claude => Claude("", draft),
-        _ => draft.Length == 0 ? Codex("") : ["", "› " + draft, "", "  GPT-6.1-Sol default · ~\\gate"],
+        _ => draft.Length == 0 ? Codex("") : ["", .. draft.Split('\n').Select((line, i) => (i == 0 ? "› " : "") + line), "", "  GPT-6.1-Sol default · ~\\gate", "  1 warning · f2 to view"],
     };
 
     [Theory]
@@ -111,6 +111,22 @@ public class ConsoleGateTests
             Assert.Single(console.Sent);
             Assert.Empty(console.Submitted);
         }
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    [InlineData(AgentKind.Codex, false)]
+    public async Task Complete_wrapped_pastes_preserve_supported_composer_layouts(AgentKind agent, bool fullFooter = true)
+    {
+        var text = fullFooter ? "Would you like to Esc to cancel" : "hello gate wrapped";
+        var console = new FakeConsole { Render = (_, draft) => !fullFooter && draft is not null
+            ? Screen(agent, draft.Insert(12, "\n"))[..^1] : Screen(agent, draft?.Insert(12, "\n") ?? "") };
+        var result = await new GateSession(agent, 42, console).SendAsync(text);
+        Assert.Equal(InjectionStatus.Typed, result.Status);
+        Assert.Equal(2, console.Sent.Count);
+        Assert.Contains(42, console.Submitted);
     }
 
     [Theory]

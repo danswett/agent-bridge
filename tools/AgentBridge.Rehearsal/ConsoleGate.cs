@@ -104,8 +104,8 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         var pasted = await InjectAsync(new(words, SubmitKey.None, 0, 400, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
         ct.ThrowIfCancellationRequested();
         if (pasted.Status != InjectionStatus.Typed || submit == SubmitKey.None) { return pasted; }
-        (box, rows, _) = await BoxAsync(ct, occupied: true);
-        if (box is null || rows is null || box.Empty || box.Content != words)
+        (box, rows, _) = await BoxAsync(ct, reserved: words);
+        if (box is null || rows is null || box.Empty || !box.Holds(words))
         { return pasted with { Status = InjectionStatus.Interrupted, Detail = "the complete pasted text is not in a safe input box; no submit attempted" }; }
         var sent = await InjectAsync(new("", submit, 0, 200, Snapshot(box, rows), [new(rows.Count, ScreenCheck.BlankFrom, [])]));
         ct.ThrowIfCancellationRequested();
@@ -140,15 +140,15 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
             : new(false, $"{agent} did not draw the complete expected text above its empty input box", rows.Count);
     }
 
-    async Task<(Composer? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct, bool occupied = false)
+    async Task<(Composer? Box, IReadOnlyList<string>? Rows, string Problem)> BoxAsync(CancellationToken ct, string? reserved = null)
     {
         var screen = await console.ReadScreenAsync(processId, ct);
         if (screen.Rows is not { } rows) { return (null, null, $"{agent}'s screen could not be read"); }
         Composer? box = agent switch
         {
             AgentKind.Copilot => CopilotBox(),
-            AgentKind.Claude => ClaudeComposer.Find(rows),
-            AgentKind.Codex => CodexComposer.Find(rows),
+            AgentKind.Claude => ClaudeComposer.Find(rows, reserved: reserved),
+            AgentKind.Codex => CodexComposer.Find(rows) ?? (reserved is null ? null : CodexComposer.Find(rows, reserved: reserved)),
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");
@@ -158,7 +158,7 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
             var read = CopilotInputBoxReader.Read(rows);
             if (read.Box is { } certified) { return new(certified.Rows, certified.Content, true); }
             // Observation can verify our occupied paste, but never certify an empty box.
-            return occupied && read.State is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } s
+            return reserved is not null && read.State is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } s
                 && !(s.Working && CopilotInputBoxReader.Narrow(new(s.Rows, s.Content))) ? new(s.Rows, s.Content, false) : null;
         }
     }

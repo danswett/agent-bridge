@@ -48,7 +48,7 @@ diagnostic and row count, never screen rows, box text, or provider error message
 `SendAsync` rereads the certified empty composer before pasting, then rereads the complete pasted
 text before a separate submit. Each worker write pins the composer and footer rows; changed drafts,
 dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
-An incomplete or differently wrapped paste fails closed without submitting or clearing it.
+A complete paste may wrap and contain dialog-like words; dialogs outside it and incomplete pastes still refuse without submitting or clearing it.
 `Stop` ends only the console the harness started.
 
 ## Self-test
