@@ -1443,13 +1443,12 @@ public class DiscoveryHoldTests
     }
 
     [Fact]
-    public async Task A_restart_does_not_bring_back_a_session_whose_registration_says_it_ended_though_its_runtime_cannot_be_read()
+    public async Task A_restart_does_not_restore_a_codex_terminal_whose_newest_registration_says_it_ended()
     {
         using var f = new Fixture();
         var state = await ListedThenKeptOnlyByAHold(f);
 
         f.CodexRegistration(C, 950, f.CodexTranscript(C), status: "ended", ended: true, updated: Fixture.T0.AddMinutes(5));
-        f.Processes.Unidentify(AgentKind.Codex, 950);
         await using var after = f.Source(stateFile: state);
         await after.RefreshAsync();
 
@@ -1468,7 +1467,8 @@ public class DiscoveryHoldTests
         Directory.CreateDirectory(legacy);
         f.CodexRegistration(C, 950, f.CodexTranscript(C), status: "ended", ended: true, updated: Fixture.T0.AddMinutes(5));
         File.Move(Path.Combine(f.CodexRegistrations, C + ".json"), Path.Combine(legacy, C + ".json"));
-        f.CodexRegistration(C, 950, f.CodexTranscript(C), updated: Fixture.T0.AddMinutes(10));
+        // No direct process match: only Restore can bring back the remembered terminal.
+        f.CodexRegistration(C, 951, f.CodexTranscript(C), updated: Fixture.T0.AddMinutes(10));
 
         await using var after = f.Source(stateFile: state, codexRoots: [f.CodexRegistrations, legacy]);
         await after.RefreshAsync();
