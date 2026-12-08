@@ -1614,6 +1614,13 @@ the envelope's `dataSha256` binds the exact UTF-8 text, which is at most 4096 ch
 A receiver whose host has stopped lane delivery adds an optional `attention`, `lane delivery stopped: <journal|worker|pump-exception> since <UTC time>`,
 to the acknowledgement of a request it judged; the outcome and `code` are unchanged. The sender keeps only that exact form, with `yyyy-MM-ddTHH:mm:ssZ`,
 and passes it on as `attention` in the `agent.send` reply. Older senders ignore it.
+A delivered acknowledgement may also carry `at`, the journal's terminal delivery time
+as a UTC ISO 8601 timestamp. The sender preserves it in the local `agent.send` reply,
+and `send` prints it in its single JSON result line. Reoffers keep the original journal
+time, including after receiver restart; it is not the acknowledgement or retry time.
+Non-delivered outcomes omit `at`. Older hosts and deliveries without a recorded time
+omit it too: absence remains unknown, never replaced with the current time. Older
+consumers ignore this additive field.
 The sender turns that into exactly one outcome:
 
 | Outcome | When |
