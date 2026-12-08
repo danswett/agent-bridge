@@ -432,11 +432,12 @@ if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }
         Assert ($exitCode -eq $(if ($code -eq 409) { 0 } else { 1 }) -and
             ($output -join "`n") -match $(if ($code -eq 409) { 'warning:.*skipped' } else { '::error title=merge-rule sweep::' })) "the workflow step exits correctly after a final native HTTP $code cancellation error"
     }
+    # Dot directories are hidden on Linux; exercise the same cleanup requirement on Windows.
+    if ($IsWindows) { (Get-Item -LiteralPath (Join-Path $scratch '.sweep')).Attributes = [IO.FileAttributes]::Hidden }
 } finally {
-    Remove-Item -LiteralPath (Join-Path $scratch '.sweep' 'ghosts.txt') -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $scratch '.sweep') -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $scratch
+    Remove-Item -LiteralPath $scratch -Recurse -Force
 }
+Assert (-not (Test-Path -LiteralPath $scratch)) 'the workflow fixture removes its scratch directory including hidden children'
 
 if ($script:failures) { "$script:failures of $script:checks checks failed"; exit 1 }
 "merge-rule-sweep: $script:checks checks passed"
