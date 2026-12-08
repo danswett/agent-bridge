@@ -248,6 +248,9 @@ public static class SendCommands
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&
                         (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+                    // A receipt naming another request is not the caller's outcome: unconfirmed (exit 2, do not resend).
+                    if (requestId is not null && response.Request != "" &&
+                        !string.Equals(response.Request, requestId, StringComparison.OrdinalIgnoreCase)) { throw new JsonException(); }
                     // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
                     if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
                     // A receiver refusal (deliveryFailed, or busy/notReplyTarget after MayHaveBeenSent) can follow keys already typed,

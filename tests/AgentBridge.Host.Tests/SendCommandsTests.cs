@@ -586,6 +586,25 @@ public sealed class SendCommandsTests
             (reply.GetProperty("outcome").GetString(), reply.GetProperty("code").GetString(), reply.GetProperty("request").GetString()));
     }
 
+    [Theory]
+    [InlineData("delivered")]
+    [InlineData("refused")]
+    public async Task A_receipt_for_another_request_id_is_unconfirmed_not_the_callers_outcome(string outcome)
+    {
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync([.. Normal, "--request-id", Guid.NewGuid().ToString("D")],
+            "unused", output, error, "fixture-only", (op, _) =>
+            {
+                if (op == LiteAgentSend.Op) { sends++; }
+                return Task.FromResult(JsonSerializer.SerializeToElement(
+                    new LiteSendReply(outcome, null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+            }));
+        Assert.Equal(1, sends);
+        Assert.Equal("unconfirmed", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
     [Fact]
     public async Task A_vouched_busy_retry_preserves_the_caller_request_id()
     {
