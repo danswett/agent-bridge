@@ -633,8 +633,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     // (so the session opens idle), found past the resume list's length, with what the machine no
     // longer offers left to its defaults, and never Allow all for a session started by hand, whatever
     // the machine's default.
-    // Relay A: Home Assistant's launch path notes a fleet target with the process it started; a person's device launch, a verification
-    // launch and a restore never do.
+    // Relay A: Home Assistant's launch path notes a fleet target; a person's launch, a verification launch and a restore never do.
     [Fact]
     public async Task Only_a_home_assistant_launch_notes_a_fleet_target_with_the_process_it_started()
     {

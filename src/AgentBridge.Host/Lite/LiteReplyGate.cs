@@ -153,11 +153,10 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
     }
 }
 
-// Relay A (owner, Nov 20 12:37 PT): sessions this host started for Home Assistant's launch path, a fleet launch or an agent under a grant.
-// In memory only, so a host restart forgets them. An entry is the exact session id and the process LaunchService started for it: only that
-// process at its exact creation time, or one under it (an npm shim's cmd.exe starts the agent), is it. Unreadable refuses and keeps the
-// entry; a known other process ends it. Launches are ordered by LaunchService's generation: only a newer launch replaces an entry. Ended
-// and removed entries stay as a floor (a few bytes per id until the host restarts), so a late note never brings an ended launch back.
+// Relay A (owner, Nov 20 12:37 PT): sessions this host started for Home Assistant's launch path, a fleet launch or an agent under a grant,
+// in memory only. An entry is the exact session id and the process LaunchService started (or one under it: an npm shim's cmd.exe) at its
+// exact creation time; unreadable refuses and keeps it, a known other process ends it. Only a newer LaunchService generation replaces an
+// entry; ended and removed entries stay as a floor until a restart, so a late note never brings an ended launch back.
 public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Started, Started, bool?> owns)
 {
     sealed record Entry(Started? Live, long Generation, long Seen, long Removed);
@@ -168,8 +167,7 @@ public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Starte
         _ => new(note.Process, note.Generation, note.Seen, 0),
         (_, held) => note.Generation > held.Generation && note.Seen >= held.Removed ? new(note.Process, note.Generation, note.Seen, held.Removed) : held);
 
-    // A removal at a source revision ends a launch seen before it; a queued older removal leaves a relaunch seen after it. A person bringing
-    // the same id back makes no note, so it is never a fleet target.
+    // A removal ends a launch seen before its revision, never a relaunch seen after; a person's re-add makes no note, so is never a target.
     public void Forget(string session, long revision) => entries.AddOrUpdate(session,
         _ => new(null, 0, 0, revision),
         (_, held) => held with { Live = held.Seen >= revision ? held.Live : null, Removed = Math.Max(held.Removed, revision) });
@@ -186,9 +184,8 @@ public sealed class FleetTargets(Func<string, SessionProcess?> live, Func<Starte
     }
 }
 
-// A fleet target is typed into only when the sending machine is a serving host in this host's pinned, verified device roster (the
-// serving host, not the agent principal). No pin, a roster unreadable, another account's, not yet verified or not verified recently,
-// or any other sender refuses. Prompts stay person-only: LiteDeliver types only into a session with no question.
+// A fleet target is typed into only for a sender this host's pinned roster, verified recently, serves as a host (the machine, not the
+// agent principal); anything else refuses. Prompts stay person-only: LiteDeliver types only into a session with no question.
 public sealed class FleetTargetGate(FleetTargets targets, Func<RosterVerifier?> roster) : IReplyTargetGate
 {
     public const string Reason = "the session is not a fleet target for a serving-host sender";
@@ -200,21 +197,21 @@ public sealed class FleetTargetGate(FleetTargets targets, Func<RosterVerifier?> 
         () => mode() is SecuritySettings.Observe or SecuritySettings.Enforce ? fresh() : null;
 
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
-        Task.FromResult(targets.Capture(targetSession) is not null && ServingHost(env.Body.Principal.Machine) ? GateDecision.Allow() : GateDecision.Refuse(Reason));
+        Task.FromResult(targets.Capture(targetSession) is not null && Serves(env.Body.Principal.Machine) == true ? GateDecision.Allow() : GateDecision.Refuse(Reason));
 
-    // Asked again once the typing turn has come and just before keys go: the same process and a still-serving sender.
-    internal Func<bool> Fence(string session, string machine, Func<bool> on)
+    // Rechecked at the typing turn: same process, sender still serving. Removed: a readable roster proves it gone (an unreadable one holds).
+    internal (Func<bool> Current, Func<bool> Removed) Fence(string session, string machine, Func<bool> on)
     {
         var admitted = targets.Capture(session);
-        return () => on() && admitted is not null && targets.Capture(session) == admitted && ServingHost(machine);
+        return (() => on() && admitted is not null && targets.Capture(session) == admitted && Serves(machine) == true, () => Serves(machine) == false);
     }
 
-    bool ServingHost(string machine)
+    bool? Serves(string machine)
     {
         RosterVerifier? verified;
         try { verified = roster(); }
-        catch (InvalidOperationException) { return false; }
-        if (verified is null) { return false; }
+        catch (InvalidOperationException) { return null; }
+        if (verified is null) { return null; }
         lock (verified)
         {
             return verified.Serving.TryGetValue(machine, out var add) && !verified.SignerKeyCollides(add) && verified.State.Device(machine)?.Kind == RosterKinds.Host;

@@ -86,8 +86,7 @@ public interface IAgentStarter
     // which may start the agent's own binary); null when that cannot be told, as when the
     // process started has gone.
     bool? Owns(Started started, int processId) => null;
-    // Owns for fleet reply authority (relay A): the session's process at its exact creation time, no tolerance and no unread time
-    // anywhere in the walk; unreadable is null.
+    // Owns for relay A's fleet reply authority: the exact creation time throughout the walk, no tolerance; unreadable is null.
     bool? OwnsExactly(Started started, Started process) => null;
 }
 
@@ -255,8 +254,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public bool? Owns(Started started, int processId) => Walk(started, processId, strict: false);
 
-    // Running allows a second and an unread time, so a recycled id could pass: the started process and the session's process must each
-    // hold their exact creation time before and after the walk, and every process walked must have a readable one.
+    // Owns tolerates a second and unread times, so a recycled id could pass: both ends keep exact times around a walk that reads every one.
     public bool? OwnsExactly(Started started, Started process)
     {
         bool? Ends() => Exactly(started) is not true and var root ? root : Exactly(process) == true ? true : null;

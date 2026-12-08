@@ -203,8 +203,7 @@ public sealed class LaunchServiceOptions
 //     before it asks, so its launch is started only once its window shows it ready.
 //   * Never while agent-ha-bridge is active for this user (G5), and never twice for one request
 //     (OutcomeMemory). One start at a time, so worktrees and Codex's binding cannot race.
-// Relay A: a fleet target's note. Generation orders this host's launches (a process start time does not); Seen is the session
-// source's revision read just before the session was seen present, so a removal at a later revision may have ended it.
+// Relay A: Generation orders this host's launches (start times do not); Seen is the source revision read just before the session was seen.
 public sealed record FleetLaunch(Started Process, long Generation, long Seen);
 
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
@@ -332,9 +331,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // launch call, never a request field. The owner record keeps only an agent principal.
     public event Action<string, string>? SessionOwned;
 
-    // Relay A: the same moment, only for a session Home Assistant's launch path, a fleet launch or an agent under a grant started (never
-    // a person's app or PWA launch, a restore or a verification launch; a fleet resume is one), with the process the launch started.
-    // Raised by this host alone, only while the session is present.
+    // Relay A: the same moment, raised by this host alone while the session is present, only for Home Assistant's launch path, a fleet launch
+    // or resume, or an agent under a grant (never a person's app or PWA launch, a restore or a verification launch), with its process.
     public event Action<string, FleetLaunch>? FleetTargetStarted;
     long fleetGenerations;
     public bool? OwnsFleetTarget(Started started, Started process) => starter.OwnsExactly(started, process);

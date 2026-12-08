@@ -50,7 +50,7 @@ public sealed class LiteDeliver(
     // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
     internal LaneNoticeSink? Notices { get; init; }
     // Relay A: a fleet target's own recheck (same process, sender still a serving host), the final fence only when the fleet gate alone admitted.
-    internal Func<string, string, Func<bool>>? FleetFence { get; init; }
+    internal Func<string, string, (Func<bool> Current, Func<bool> Removed)>? FleetFence { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
@@ -155,7 +155,8 @@ public sealed class LiteDeliver(
         var stillAllowed = targetFence?.Invoke(id);
         var fleet = stillAllowed is null ? null : FleetFence?.Invoke(id, body.Principal.Machine);
         var (allowed, fleetOnly) = await AllowedAsync(envelope, id);
-        if (fleetOnly && fleet is not null) { stillAllowed = fleet; } // The final fence is the admitting path's own, never another's.
+        Func<bool>? fleetRemoved = null; // The final fence is the admitting path's own, never another's.
+        if (fleetOnly && fleet is { } own) { (stillAllowed, fleetRemoved) = own; }
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
@@ -173,7 +174,7 @@ public sealed class LiteDeliver(
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
             { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
             var incarnation = source.ProcessOf(id) is { Id: > 0, StartedAt: not null } captured && captured.Id == pid ? captured : null;
-            bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
+            bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account || fleetRemoved?.Invoke() == true ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
                 source.GetForDelivery(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&

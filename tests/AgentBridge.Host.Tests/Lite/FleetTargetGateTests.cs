@@ -161,15 +161,16 @@ public sealed class FleetTargetGateTests
         Assert.Equal(supplied ? signed : null, FleetTargetGate.Refreshed(() => mode, () => signed)());
 
     // The recheck once the typing turn has come: the process admitted, a sender still serving, the switches still on.
-    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced"), InlineData("off")]
+    [Theory, InlineData("unchanged"), InlineData("dropped"), InlineData("replaced"), InlineData("off"), InlineData("removed")]
     public void The_fence_holds_only_while_the_same_process_and_a_serving_sender_remain(string change)
     {
         Note(At);
         RosterVerifier? roster = signed; var on = true;
-        var fence = new FleetTargetGate(targets, () => roster).Fence(Target, world.Id("H"), () => on);
+        var (fence, removed) = new FleetTargetGate(targets, () => roster).Fence(Target, world.Id("H"), () => on);
         if (change == "dropped") { roster = null; }
         if (change == "replaced") { current = new(42, At.AddTicks(1)); }
         if (change == "off") { on = false; }
-        Assert.Equal(change == "unchanged", fence());
+        if (change == "removed") { world.Remove("-H", "P", "H", "H"); world.Feed(signed, "-H"); }
+        Assert.Equal((change == "unchanged", change == "removed"), (fence(), removed()));
     }
 }
