@@ -1,6 +1,7 @@
 # Checks build/publish-prerelease.ps1, and the delta base and build identity build/pack-app.ps1
 # gives the package, against stand-ins for gh, vpk and dotnet: nothing is built, uploaded,
-# published or deleted, and the folders are under out/test-publish-prerelease.
+# published or deleted, and the folders are under out/test-publish-prerelease. The offline native
+# release-spacing command runs for real; first build tools/AgentBridge.Quality -c Release.
 #
 #   pwsh build/test-publish-prerelease.ps1
 #
@@ -21,6 +22,7 @@ $commit = '0123456789abcdef0123456789abcdef01234567'
 # unless a test puts it elsewhere.
 $ancestor = 'fedcba9876543210fedcba9876543210fedcba98'
 $descendant = '89abcdef0123456789abcdef0123456789abcdef'
+$global:PpDotnet = (Get-Command dotnet -CommandType Application).Source
 $env:GH_TOKEN = 'stand-in-token'
 Remove-Item Env:GITHUB_STEP_SUMMARY, Env:GITHUB_RUN_ID, Env:GITHUB_ACTIONS, Env:GITHUB_OUTPUT -ErrorAction SilentlyContinue
 
@@ -293,6 +295,17 @@ function global:vpk {
 function global:dotnet {
     $a = @($args)
     $global:LASTEXITCODE = 0
+    if ($a.Count -gt 1 -and $a[1] -ceq 'release-spacing') {
+        $global:PpSpacingInput = $a[[array]::IndexOf($a, '--releases') + 1]
+        $global:PpCalls.Add('spacing release-spacing')
+        if ($global:PpSpacingFailure -eq 'exit') { $global:LASTEXITCODE = 3; return '{"scope":"spacing-only","spacingDecision":"clear","newestRelease":null}' }
+        if ($global:PpSpacingFailure -eq 'json') { return 'not-json' }
+        if ($global:PpSpacingFailure -eq 'decision') { return '{"scope":"spacing-only","spacingDecision":"hold","newestRelease":null}' }
+        & $global:PpDotnet @a
+        $global:LASTEXITCODE = $LASTEXITCODE
+        return
+    }
+    if ($a -contains 'host-build-identity') { return & (Join-Path $PSScriptRoot 'host-identity.ps1') $a[-1] }
     if ($a[0] -like '*agent-bridge-quality.dll') {
         $global:PpCalls.Add("selector $($a[1..($a.Count - 1)] -join ' ')")
         if ($global:PpSelect -eq 'fail') { $global:LASTEXITCODE = 1; return }
@@ -333,6 +346,7 @@ function Reset([int]$prereleases = 0) {
     $global:PpListFailures = 0; $global:PpListings = 0; $global:PpFailListAfter = -1; $global:PpDeleteFailures = 0; $global:PpDeleteGoesThrough = $false; $global:PpSleeps.Clear()
     $global:PpMain = @($ancestor, $commit, $descendant); $global:PpTagSha = @{}; $global:PpTagType = 'commit'; $global:PpTagRef = $null; $global:PpAncestry = $null
     $global:PpSelect = $null; $global:PpNow = $null
+    $global:PpSpacingInput = $null; $global:PpSpacingFailure = $null
     for ($i = 1; $i -le $prereleases; $i++) { New-PpRelease "v0.1.$(500 + $i)" }
     if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
 }
@@ -733,6 +747,25 @@ Check 'At 15 minutes the run publishes; the newest release is the last published
     }
 }
 
+Check 'Native spacing clears and holds with the PowerShell 7.0-7.4 JSON parameter surface' {
+    function ConvertFrom-Json {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline)][string]$InputObject)
+        process { Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject }
+    }
+    foreach ($minutes in 15, 3) {
+        Reset 3
+        $global:PpNow = $spacingNow
+        New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-$minutes).ToString('o')
+        $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
+        Assert ((@(Uploads).Count -eq 2) -eq ($minutes -eq 15)) "$minutes minutes: $($run.Plan)"
+        Assert (($run.Output -ceq 'deferred=true') -eq ($minutes -lt 15)) "$minutes minutes: output '$($run.Output)'"
+        Assert ($global:PpCalls -contains 'spacing release-spacing') 'native spacing was not called'
+        if ($minutes -lt 15) { Assert ($run.Plan -like ('*v0.1.504 was published {0:N1} minutes ago*' -f 3)) "hold reason: $($run.Plan)" }
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) 'the spacing snapshot was left behind'
+    }
+}
+
 Check "A deferred run's changes are never dropped: main's next run that passes publishes them with its own" {
     # S -> A -> B. A's run (0.1.600) is deferred; it leaves nothing to block a later run. B's run
     # (0.1.601), 40 minutes on, publishes B, which holds A, its notes running from the release
@@ -788,14 +821,27 @@ Check "A release whose publication time can't be read, or is in the future, defe
         $global:PpNow = $spacingNow
         New-PpRelease 'v0.1.504' $true $false $at
         $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
-        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*::warning::*v0.1.600 waits*v0.1.504's publication time*can't be checked*") "'$at': $($run.Output); $($run.Plan)"
+        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*::warning::*v0.1.600 waits*native release-spacing failed (2)*spacing undetermined*can't be checked*") "'$at': $($run.Output); $($run.Plan)"
         Assert (@(Uploads).Count -eq 0 -and -not ($global:PpCalls | Where-Object { $_ -like 'gh api -X*' -or $_ -like 'gh release*' })) "'$at': calls: $($global:PpCalls -join '; ')"
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) 'the invalid snapshot was left behind'
     }
     Reset 3
     $global:PpNow = $spacingNow
     New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-2).ToString('o')
     $plan = Invoke-Publish '0.1.600' -DryRun -Plan
     Assert ($plan -like '*would publish v0.1.600*') "a pull request's dry run was held: $plan"
+    Assert ($null -eq $global:PpSpacingInput) 'a dry run invoked native spacing'
+}
+
+Check 'Native spacing failures defer without publishing and remove their temporary snapshot' {
+    foreach ($failure in 'exit', 'json', 'decision') {
+        Reset 3
+        $global:PpSpacingFailure = $failure
+        $run = Invoke-Spaced { Invoke-Publish '0.1.600' -Plan }
+        Assert ($run.Output -ceq 'deferred=true' -and $run.Plan -like "*release spacing can't be checked*") "$failure`: $($run.Plan)"
+        Assert (@(Uploads).Count -eq 0 -and -not (Get-Notes)) "$failure published or generated notes"
+        Assert (-not (Test-Path -LiteralPath $global:PpSpacingInput)) "$failure left its snapshot behind"
+    }
 }
 
 Check "Only a run that uploads the release tells CI's attest job so, never a re-run or a dry run" {
@@ -1445,8 +1491,8 @@ Check 'A pack required to sign, without the means to, builds nothing' {
     }
 }
 
-# --- CI's signing job (#734): it packs and signs the folder an app job published, building nothing,
-# so no build or test holds the signing identity.
+# --- CI's signing job (#734): packs and signs the published folder without rebuilding the app.
+# The repo-side Quality tool may build; its metadata-reader invocation is mocked above.
 function New-PpPublished([string]$Runtime = 'win-x64', [switch]$Release) {
     & $packScript -Version '0.1.600' -Runtime $Runtime -Out $scratch -Release:$Release -NoPack 6>$null 3>$null
     $global:PpPublishRids.Clear()

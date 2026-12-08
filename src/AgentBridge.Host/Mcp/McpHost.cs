@@ -43,6 +43,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             && scope is AgentProtocol.ScopeRead or AgentProtocol.ScopeReadReply or AgentProtocol.ScopeReadReplyLaunch)
         {
             capabilities.Add(McpInbox.Capability);
+            capabilities.Add("fleet.list");
             capabilities.Add(LaunchProtocol.Options);
             if (scope == AgentProtocol.ScopeReadReplyLaunch) { capabilities.Add("sessions.launch"); }
         }
@@ -117,7 +118,8 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     }
 
     public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
-        Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { }, timeout ?? this.timeout, ct), sentToken);
+        Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { },
+            op == LaunchWatch.Op && timeout is null ? null : timeout ?? this.timeout, ct), sentToken);
 
     public ValueTask DisposeAsync() => channel.DisposeAsync();
 
