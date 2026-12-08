@@ -1326,6 +1326,41 @@ public class DiscoveryHoldTests
         Assert.Null(after.Held);
     }
 
+    [Theory]
+    [InlineData("codex.exe app-server --listen stdio")]
+    [InlineData("codex.exe -c model=o3 mcp-server")]
+    [InlineData("codex.exe exec \"list the files\"")]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task A_restart_without_a_host_id_does_not_restore_codex_on_a_process_that_is_not_a_readable_terminal(string? commandLine)
+    {
+        using var f = new Fixture();
+        var state = await ListedThenKeptOnlyByAHold(f);
+        f.Processes.Run(AgentKind.Codex, 950, commandLine);
+        var log = new List<string>();
+        await using var after = f.Source(log: log.Add, stateFile: state);
+
+        await after.RefreshAsync();
+
+        Assert.Equal([AgentKind.Codex], after.Held!.Agents);
+        Assert.Empty(after.Snapshot());
+        Assert.DoesNotContain(log, l => l.StartsWith("kept ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_restart_without_a_host_id_does_not_restore_a_codex_terminal_whose_start_time_cannot_be_read()
+    {
+        using var f = new Fixture();
+        var state = await ListedThenKeptOnlyByAHold(f);
+        f.Processes.RunUndated(AgentKind.Codex, 950, "codex.exe");
+        await using var after = f.Source(stateFile: state);
+
+        await after.RefreshAsync();
+
+        Assert.Equal([AgentKind.Codex], after.Held!.Agents);
+        Assert.Empty(after.Snapshot());
+    }
+
     [Fact]
     public async Task A_session_kept_across_a_restart_that_ends_during_the_hold_is_removed_only_once_the_hold_clears()
     {
@@ -1408,13 +1443,12 @@ public class DiscoveryHoldTests
     }
 
     [Fact]
-    public async Task A_restart_does_not_bring_back_a_session_whose_registration_says_it_ended_though_its_runtime_cannot_be_read()
+    public async Task A_restart_does_not_restore_a_codex_terminal_whose_newest_registration_says_it_ended()
     {
         using var f = new Fixture();
         var state = await ListedThenKeptOnlyByAHold(f);
 
         f.CodexRegistration(C, 950, f.CodexTranscript(C), status: "ended", ended: true, updated: Fixture.T0.AddMinutes(5));
-        f.Processes.Unidentify(AgentKind.Codex, 950);
         await using var after = f.Source(stateFile: state);
         await after.RefreshAsync();
 
@@ -1433,8 +1467,8 @@ public class DiscoveryHoldTests
         Directory.CreateDirectory(legacy);
         f.CodexRegistration(C, 950, f.CodexTranscript(C), status: "ended", ended: true, updated: Fixture.T0.AddMinutes(5));
         File.Move(Path.Combine(f.CodexRegistrations, C + ".json"), Path.Combine(legacy, C + ".json"));
-        f.CodexRegistration(C, 950, f.CodexTranscript(C), updated: Fixture.T0.AddMinutes(10));
-        f.Processes.Unidentify(AgentKind.Codex, 950);
+        // No direct process match: only Restore can bring back the remembered terminal.
+        f.CodexRegistration(C, 951, f.CodexTranscript(C), updated: Fixture.T0.AddMinutes(10));
 
         await using var after = f.Source(stateFile: state, codexRoots: [f.CodexRegistrations, legacy]);
         await after.RefreshAsync();
