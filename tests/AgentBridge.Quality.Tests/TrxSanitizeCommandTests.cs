@@ -134,11 +134,11 @@ public sealed class TrxSanitizeCommandTests : IDisposable
         Assert.Equal($"trx-sanitize: file 1 code={code}{Environment.NewLine}", result.Text);
         Assert.False(File.Exists(Out));
     }
-
     [Theory]
     [InlineData("Cinder", "cinder", 1)]
     [InlineData("Cinder", "XCinderX", 0)]
     [InlineData("a.b", "a.b", 1)]
+    [InlineData("a.b", "axb", 0)]
     [InlineData("runner", "runner", 0)]
     [InlineData("runneradmin", "runneradmin", 0)]
     [InlineData("root", "root", 0)]
