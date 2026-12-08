@@ -19,6 +19,19 @@ independent receipts under repo policy; Quality rechecks before acting.
 
 The existing `FileAlarmStateStore` durably claims one attempt per repository/PR/head per
 30 minutes before sending, preserving restart dedupe without retaining routing IDs.
+With optional `--chief-session-id <current-holder-UUID>`, Quality gets the initial request
+and a re-raise after 30 minutes; at 60 minutes the same blocked head escalates to the
+current Chief instead, then no sooner than hourly. The Chief threshold is measured from
+the durable first eligible observation, not the last Quality attempt, so a missed or late
+30-minute run cannot postpone escalation. Each run rereads both holder arguments; they
+must be distinct nonempty session UUIDs. No holder is stored in the alarm state.
+A new head gets its own fresh observation clock; other PRs/heads retain their windows.
+In escalation mode, an observed loss of eligibility durably marks the window inactive;
+the next eligible observation restarts its blocked-age clock while preserving the last
+attempt timestamp, so a quick eligibility flap cannot release a recent attempt's dedupe.
+Existing state without the optional `Inactive` field remains readable as active.
+Clock rollback cannot repeat an attempt. Supply the Chief option consistently for this
+mode; omitting it preserves the original Quality-only, 30-minute request behavior.
 Exit 0 distinguishes delivered, suppressed and not-thread-only in JSON; 6 means queued,
 not delivered; 1 means refused; 2 means HOLD. Failed/uncertain attempts consume the window:
 there is no blind retry or fallback. Surface the HOLD to the invoking lead.
@@ -27,5 +40,8 @@ This one-shot command runs wherever repo automation invokes it. A missing state 
 a new store; the command cannot distinguish first use from lost state. The caller must preserve
 the explicit state path across runs/nodes and HOLD invocation if known state is unavailable,
 not substitute an empty path. It adds no watcher, activation, host PR/CI policy, thread mutations,
-receipts or merge authority. Chief escalation and automated evidence collection are separate
-F-chain slices. Tests use fake host sends, a fake clock and temporary state only.
+receipts or merge authority. Automated evidence collection, current-role-holder discovery
+and caller/watcher cutover remain separate F-chain integration work. The caller must resolve
+the current role holders before each run, never reuse cached routing IDs. Failed, queued or
+crashed sends may lose an alert for its window: these are at-most-once attempts, not guaranteed
+delivery. Tests use fake host sends, a fake clock and temporary state only.

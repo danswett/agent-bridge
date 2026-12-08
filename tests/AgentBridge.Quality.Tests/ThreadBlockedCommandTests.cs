@@ -7,6 +7,7 @@ public sealed class ThreadBlockedCommandTests : IDisposable
 {
     const string Head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string Quality = "11111111-2222-4333-8444-555555555555";
+    const string Chief = "66666666-7777-4888-8999-aaaaaaaaaaaa";
     readonly string root = Directory.CreateTempSubdirectory("thread-blocked-").FullName;
     readonly List<string[]> sends = [];
     readonly Clock clock = new();
@@ -37,17 +38,24 @@ public sealed class ThreadBlockedCommandTests : IDisposable
         ["OtherBlockers"] = new JsonArray()
     };
 
-    (int Exit, string Output) Run(JsonObject? snapshot = null, string quality = Quality, string? raw = null)
+    (int Exit, string Output) Run(JsonObject? snapshot = null, string quality = Quality, string? raw = null,
+        string? chief = null)
     {
         var path = Path.Combine(root, "snapshot.json");
         File.WriteAllText(path, raw ?? (snapshot ?? Snapshot()).ToJsonString());
         using var output = new StringWriter();
-        var exit = ThreadBlockedCommand.Run(["--snapshot", path, "--state", Path.Combine(root, "state.json"),
-            "--quality-session-id", quality], output, start =>
+        List<string> args = ["--snapshot", path, "--state", Path.Combine(root, "state.json"),
+            "--quality-session-id", quality];
+        if (chief is not null) args.AddRange(["--chief-session-id", chief]);
+        var exit = ThreadBlockedCommand.Run(args, output, start =>
             {
                 Assert.Equal("agent-bridge-host", start.FileName);
                 Assert.False(start.UseShellExecute);
                 Assert.True(File.Exists(Path.Combine(root, "state.json")));
+                using var state = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "state.json")));
+                Assert.Contains(state.RootElement.GetProperty("Windows").EnumerateObject(),
+                    window => window.Value.GetProperty("LastWarningAt") is { ValueKind: System.Text.Json.JsonValueKind.String } warning &&
+                        warning.GetDateTimeOffset() == clock.Now);
                 sends.Add(start.ArgumentList.ToArray());
                 return sendExit;
             }, clock);
@@ -103,6 +111,167 @@ public sealed class ThreadBlockedCommandTests : IDisposable
         var state = File.ReadAllText(Path.Combine(root, "state.json"));
         Assert.DoesNotContain(Quality, state);
         Assert.DoesNotContain(successor, state);
+    }
+
+    [Fact]
+    public void Same_head_reraises_Quality_at_thirty_and_Chief_at_sixty_across_one_shot_runs()
+    {
+        var firstSeen = clock.Now;
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        clock.Now = firstSeen.AddMinutes(29);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(30);
+        const string successor = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+        Assert.Equal(0, Run(quality: successor, chief: Chief).Exit);
+        Assert.Equal(successor, sends[1][2]);
+        clock.Now = firstSeen.AddMinutes(59);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(60);
+        var escalation = Run(chief: successor);
+        Assert.Equal(0, escalation.Exit);
+        Assert.Equal(3, sends.Count);
+        Assert.Equal(successor, sends[2][2]);
+        Assert.Contains("\"Role\":\"Chief\"", escalation.Output);
+        Assert.Contains("Chief", sends[2][4]);
+        Assert.Contains("https://github.com/example/repo/pull/42", sends[2][4]);
+        Assert.Contains(Head, sends[2][4]);
+        Assert.Contains("60 minutes", sends[2][4]);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(119);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(120);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(Chief, sends[3][2]);
+        var state = File.ReadAllText(Path.Combine(root, "state.json"));
+        Assert.DoesNotContain(Quality, state);
+        Assert.DoesNotContain(successor, state);
+        Assert.DoesNotContain(Chief, state);
+        Assert.Equal(4, sends.Count);
+    }
+
+    [Fact]
+    public void New_head_and_other_PR_start_fresh_clocks_without_erasing_the_old_head_window()
+    {
+        var firstSeen = clock.Now;
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        clock.Now = firstSeen.AddMinutes(60);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        var next = Snapshot();
+        var head = new string('b', 40);
+        next["Head"] = head;
+        next["EvidenceHead"] = head;
+        next["ReceiptHeads"] = new JsonArray(head);
+        Assert.Equal(0, Run(next, chief: Chief).Exit);
+        Assert.Equal(Quality, sends[2][2]);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(90);
+        Assert.Equal(0, Run(next, chief: Chief).Exit);
+        Assert.Equal(Quality, sends[3][2]);
+        clock.Now = firstSeen.AddMinutes(120);
+        Assert.Equal(0, Run(next, chief: Chief).Exit);
+        Assert.Equal(Chief, sends[4][2]);
+        next["PullRequest"] = 43;
+        Assert.Equal(0, Run(next, chief: Chief).Exit);
+        Assert.Equal(Quality, sends[5][2]);
+    }
+
+    [Fact]
+    public void Missed_thirty_minute_run_does_not_delay_Chief_and_rollback_cannot_repeat_it()
+    {
+        var firstSeen = clock.Now;
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        clock.Now = firstSeen.AddMinutes(61);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(Chief, sends[1][2]);
+        clock.Now = firstSeen.AddMinutes(30);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(120);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(121);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(3, sends.Count);
+    }
+
+    [Theory]
+    [InlineData(0, "delivered")]
+    [InlineData(1, "HOLD")]
+    [InlineData(2, "HOLD")]
+    [InlineData(6, "queued")]
+    [InlineData(99, "HOLD")]
+    public void Chief_attempt_is_durable_before_send_and_never_blindly_retried(int exit, string expected)
+    {
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        clock.Now = clock.Now.AddHours(1);
+        sendExit = exit;
+        var result = Run(chief: Chief);
+        Assert.Equal(exit is 0 or 1 or 2 or 6 ? exit : 2, result.Exit);
+        Assert.Contains(expected, result.Output);
+        Assert.Equal(Chief, sends[1][2]);
+        using var state = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "state.json")));
+        var window = Assert.Single(state.RootElement.GetProperty("Windows").EnumerateObject()).Value;
+        Assert.Equal(clock.Now, window.GetProperty("LastWarningAt").GetDateTimeOffset());
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        Assert.Equal(2, sends.Count);
+    }
+
+    [Theory]
+    [InlineData("SG Chief")]
+    [InlineData("agent_bridge_1111111122224333")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    [InlineData(Quality)]
+    public void Invalid_or_same_Chief_holder_cannot_consume_the_observation_clock(string chief)
+    {
+        Assert.Equal(2, Run(chief: chief).Exit);
+        Assert.Empty(sends);
+        Assert.False(File.Exists(Path.Combine(root, "state.json")));
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Single(sends);
+    }
+
+    [Fact]
+    public void Losing_eligibility_restarts_the_blocked_clock_without_releasing_recent_attempts()
+    {
+        var firstSeen = clock.Now;
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        clock.Now = firstSeen.AddMinutes(30);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        var held = Snapshot(); held["Held"] = true;
+        clock.Now = firstSeen.AddMinutes(31);
+        Assert.Contains("not-thread-only", Run(held, chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(90);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(Quality, sends[2][2]);
+        clock.Now = firstSeen.AddMinutes(120);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(Quality, sends[3][2]);
+        clock.Now = firstSeen.AddMinutes(150);
+        Assert.Equal(0, Run(chief: Chief).Exit);
+        Assert.Equal(Chief, sends[4][2]);
+        clock.Now = firstSeen.AddMinutes(151);
+        Assert.Contains("not-thread-only", Run(held, chief: Chief).Output);
+        clock.Now = firstSeen.AddMinutes(152);
+        Assert.Contains("suppressed", Run(chief: Chief).Output);
+        Assert.Equal(5, sends.Count);
+    }
+
+    [Fact]
+    public void Quality_only_mode_keeps_its_thirty_minute_cadence_past_the_Chief_threshold()
+    {
+        var firstSeen = clock.Now;
+        Assert.Equal(0, Run().Exit);
+        clock.Now = firstSeen.AddMinutes(30);
+        Assert.Equal(0, Run().Exit);
+        clock.Now = firstSeen.AddMinutes(60);
+        Assert.Equal(0, Run().Exit);
+        clock.Now = firstSeen.AddMinutes(90);
+        Assert.Equal(0, Run().Exit);
+        Assert.Equal(4, sends.Count);
+        Assert.All(sends, send =>
+        {
+            Assert.Equal(Quality, send[2]);
+            Assert.DoesNotContain("Chief", send[4]);
+            Assert.DoesNotContain("60 minutes", send[4]);
+        });
     }
 
     [Theory]

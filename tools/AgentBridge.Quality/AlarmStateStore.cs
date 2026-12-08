@@ -8,7 +8,8 @@ namespace AgentBridge.Quality;
 
 sealed record AlarmWindow([property: JsonRequired] DateTimeOffset FirstSeenAt,
     [property: JsonRequired] DateTimeOffset? LastMergeAt = null,
-    [property: JsonRequired] DateTimeOffset? LastWarningAt = null);
+    [property: JsonRequired] DateTimeOffset? LastWarningAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Inactive = false);
 
 interface IAlarmStateStore
 {

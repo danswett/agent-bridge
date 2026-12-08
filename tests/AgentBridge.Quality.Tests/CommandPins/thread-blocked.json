@@ -1,9 +1,10 @@
 {"Order":100,"Args":[],"Code":2,"Text":"HOLD","Usage":[
-  "  thread-blocked --snapshot FILE --state FILE --quality-session-id UUID",
-  "      One-shot thread-only green PR request to the explicitly supplied current Quality",
-  "      holder through agent-bridge-host send --session-id. No builder/Engineering fallback.",
+  "  thread-blocked --snapshot FILE --state FILE --quality-session-id UUID [--chief-session-id UUID]",
+  "      One-shot thread-only green PR requests to explicitly supplied current role holders",
+  "      through agent-bridge-host send --session-id. No builder/Engineering fallback.",
   "      Complete head-pinned snapshot required; supplied evidence is not authenticated.",
-  "      Persist one attempt per repository/PR/head per 30 minutes before sending.",
+  "      Quality immediately and after 30 minutes; optional Chief at 60, then hourly.",
+  "      Persist per-head clocks and attempt windows before sending; new heads start fresh.",
   "      Exit 0 = delivered/not eligible/suppressed, 6 = queued, 1 = refused, 2 = HOLD.",
   "      No retries, receipts, thread mutations, arming, merging or watcher activation.",
   ""
