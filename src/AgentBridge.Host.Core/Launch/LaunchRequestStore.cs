@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.Launch;
@@ -27,6 +29,22 @@ public sealed record LaunchRequestRecord(string Id, LaunchRequestState State, st
 
 public readonly record struct EnqueueResult(EnqueueStatus Status, LaunchRequestRecord? Record);
 
+// The pending intent (docs/design/native-launcher.md §4.1): who asked, under which grant, and, until the launch starts,
+// its prompt and binding, so a queued launch can be resumed exactly. Starting deletes the prompt and binding; the
+// authority stays, past the receipt's retention, until Release (a handoff or proof the process exited).
+public sealed record LaunchIntent(string Principal)
+{
+    public string? Prompt { get; init; }
+    public string? Binding { get; init; }
+    public Guid? Grant { get; init; }
+    public long? Generation { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    public string? DisplayRole { get; init; }
+    public DateTimeOffset? QueueDeadline { get; init; }
+    public DateTimeOffset? FollowingDeadline { get; init; }
+}
+
 // Launch requests keyed by the caller's request id (#2743). Home Assistant's one payload slot let
 // a second coordinator overwrite the first and lose its launch; here each id has its own record,
 // launches at most once, and survives a restart in the profile folder. Retention is only how long
@@ -34,7 +52,11 @@ public readonly record struct EnqueueResult(EnqueueStatus Status, LaunchRequestR
 public sealed class LaunchRequestStore
 {
     public const string FileName = "launch-requests.json";
-    public const int Version = 1;
+    // A file holding intents is version 2: an older host would ignore them and rewrite the file at its start,
+    // deleting pending prompts and the authority kept for live processes, so it must refuse the file instead.
+    // Without intents it stays version 1, which those hosts still read.
+    public const int Version = 2;
+    public const int LegacyVersion = 1;
     public const int MaxIdLength = 64;
     public const int MaxRecords = 1024;
     public static readonly TimeSpan Retention = TimeSpan.FromHours(24);
@@ -51,14 +73,16 @@ public sealed class LaunchRequestStore
     readonly TimeProvider _time;
     readonly int _maxPending;
     Dictionary<string, LaunchRequestRecord> _records;
-    readonly Dictionary<string, UsedId> _used;
+    Dictionary<string, UsedId> _used;
+    Dictionary<string, LaunchIntent> _intents;
     TaskCompletionSource<bool> _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     static readonly JsonSerializerOptions MetadataJson = new() { Converters = { new LaunchDeadlineConverter() } };
 
     readonly record struct UsedId(string TextHash, DateTimeOffset FinishedAt);
 
-    LaunchRequestStore(string path, TimeProvider time, int maxPending, Dictionary<string, LaunchRequestRecord> records, Dictionary<string, UsedId> used) =>
-        (_path, _time, _maxPending, _records, _used) = (path, time, maxPending, records, used);
+    LaunchRequestStore(string path, TimeProvider time, int maxPending, Dictionary<string, LaunchRequestRecord> records, Dictionary<string, UsedId> used,
+        Dictionary<string, LaunchIntent> intents) =>
+        (_path, _time, _maxPending, _records, _used, _intents) = (path, time, maxPending, records, used, intents);
 
     // Null with a reason when the file cannot be trusted. It is kept as found, never replaced:
     // an empty store over it would forget which requests already launched and launch them again.
@@ -71,9 +95,9 @@ public sealed class LaunchRequestStore
             try { bytes = File.ReadAllBytes(path); }
             catch (Exception absent) when (absent is FileNotFoundException or DirectoryNotFoundException)
             {
-                return (new LaunchRequestStore(path, time, maxPending, new(StringComparer.Ordinal), new(StringComparer.Ordinal)), null);
+                return (new LaunchRequestStore(path, time, maxPending, new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal)), null);
             }
-            if (Parse(bytes) is not ({ } records, { } used)) { return (null, $"{path} is damaged; it is kept as found and no launch request is accepted"); }
+            if (Parse(bytes) is not ({ } records, { } used, { } intents)) { return (null, $"{path} is damaged; it is kept as found and no launch request is accepted"); }
             var now = time.GetUtcNow();
             // A launch under way when the host stopped may have started a session: it is never
             // tried again unasked.
@@ -81,7 +105,7 @@ public sealed class LaunchRequestStore
             {
                 records[r.Id] = r with { State = LaunchRequestState.Failed, Code = "restarted", ChangedAt = now > r.ChangedAt ? now : r.ChangedAt };
             }
-            var store = new LaunchRequestStore(path, time, maxPending, records, used);
+            var store = new LaunchRequestStore(path, time, maxPending, records, used, intents);
             store.Prune(now);
             store.Save();
             return (store, null);
@@ -94,12 +118,17 @@ public sealed class LaunchRequestStore
 
     public static bool IsValidId(string? id) => IsToken(id, MaxIdLength);
 
-    public EnqueueResult Enqueue(string id, string launchText, LaunchRequest? metadata = null)
+    public EnqueueResult Enqueue(string id, string launchText, LaunchRequest? metadata = null, LaunchIntent? intent = null)
     {
         if (!IsValidId(id)) { return new(EnqueueStatus.InvalidId, null); }
         if (metadata is not null && LaunchProtocol.Check(metadata) is not null) { throw new ArgumentException("invalid launch metadata", nameof(metadata)); }
-        // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
-        var hash = Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(launchText.AsSpan())));
+        var hash = Hash(launchText);
+        var kept = intent is null ? null : intent with
+        {
+            Binding = launchText, Claim = metadata?.Claim, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
+            QueueDeadline = metadata?.QueueDeadline, FollowingDeadline = metadata?.FollowingDeadline,
+        };
+        if (kept is not null && !IntentValid(id, kept, hash, queued: true)) { throw new ArgumentException("invalid launch intent", nameof(intent)); }
         lock (_gate)
         {
             var now = _time.GetUtcNow();
@@ -119,8 +148,39 @@ public sealed class LaunchRequestStore
                 Claim = metadata?.Claim, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
                 QueueDeadline = metadata?.QueueDeadline, FollowingDeadline = metadata?.FollowingDeadline,
             };
-            Commit(() => _records[id] = record);
+            Commit(() =>
+            {
+                _records[id] = record;
+                if (kept is not null) { _intents[id] = kept; }
+            });
             return new(EnqueueStatus.Added, record);
+        }
+    }
+
+    public LaunchIntent? Intent(string id)
+    {
+        lock (_gate) { return _intents.GetValueOrDefault(id); }
+    }
+
+    // True when the id launched or settled before and its outcome is past Retention: it is never launched again.
+    public bool Expired(string id)
+    {
+        lock (_gate)
+        {
+            Prune(_time.GetUtcNow());
+            return _used.ContainsKey(id);
+        }
+    }
+
+    // Drops a kept intent once its launch has an outcome; a queued or launching one is not released.
+    public bool Release(string id)
+    {
+        lock (_gate)
+        {
+            Prune(_time.GetUtcNow());
+            if (!_intents.ContainsKey(id) || _records.TryGetValue(id, out var r) && !r.Finished) { return false; }
+            Commit(() => _intents.Remove(id));
+            return true;
         }
     }
 
@@ -175,7 +235,16 @@ public sealed class LaunchRequestStore
             var allowed = r.State == LaunchRequestState.Queued ? to is LaunchRequestState.Launching or LaunchRequestState.Refused or LaunchRequestState.Failed
                 : r.State == LaunchRequestState.Launching && to >= LaunchRequestState.Launched;
             if (!allowed) { return false; }
-            Commit(() => _records[r.Id] = r with { State = to, Session = session, Code = code, ChangedAt = now > r.ChangedAt ? now : r.ChangedAt });
+            Commit(() =>
+            {
+                _records[r.Id] = r with { State = to, Session = session, Code = code, ChangedAt = now > r.ChangedAt ? now : r.ChangedAt };
+                // Starting deletes the prompt; a launch that never started has no process to account for.
+                if (_intents.TryGetValue(r.Id, out var intent) && r.State == LaunchRequestState.Queued)
+                {
+                    if (to == LaunchRequestState.Launching) { _intents[r.Id] = intent with { Prompt = null, Binding = null }; }
+                    else { _intents.Remove(r.Id); }
+                }
+            });
             return true;
         }
     }
@@ -190,16 +259,18 @@ public sealed class LaunchRequestStore
             _records.Remove(r.Id);
             _used[r.Id] = new(r.TextHash, r.ChangedAt);
         }
-        foreach (var id in _used.Where(u => now - u.Value.FinishedAt >= UsedKept).Select(u => u.Key).ToList()) { _used.Remove(id); }
+        // A kept intent may be a live process, so its id stays used until the intent is released.
+        foreach (var id in _used.Where(u => now - u.Value.FinishedAt >= UsedKept && !_intents.ContainsKey(u.Key)).Select(u => u.Key).ToList()) { _used.Remove(id); }
     }
 
     // The change stands only once it is on disk, so memory never claims what a restart forgets.
     void Commit(Action change)
     {
-        var before = new Dictionary<string, LaunchRequestRecord>(_records, _records.Comparer);
+        var before = (new Dictionary<string, LaunchRequestRecord>(_records, _records.Comparer), new Dictionary<string, UsedId>(_used, _used.Comparer),
+            new Dictionary<string, LaunchIntent>(_intents, _intents.Comparer));
         change();
         try { Save(); }
-        catch { _records = before; throw; }
+        catch { (_records, _used, _intents) = before; throw; }
         var changed = _changed;
         _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         changed.TrySetResult(true);
@@ -209,12 +280,25 @@ public sealed class LaunchRequestStore
 
     void Save()
     {
+        if (_intents.Count > 0) { PrivateFolder.Ensure(Path.GetDirectoryName(_path)!, "the launch request folder", "no launch request is saved"); }
         var partial = _path + ".tmp";
-        using (var stream = File.Create(partial))
+        File.Delete(partial);
+        var stream = PrivateFolder.CreateNew(partial);
+        try
+        {
+            Write(stream);
+            File.Move(partial, _path, overwrite: true);
+        }
+        finally { File.Delete(partial); }
+    }
+
+    void Write(FileStream stream)
+    {
+        using (stream)
         {
             using var w = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true });
             w.WriteStartObject();
-            w.WriteNumber("version", Version);
+            w.WriteNumber("version", _intents.Count > 0 ? Version : LegacyVersion);
             w.WriteStartArray("requests");
             foreach (var r in Ordered())
             {
@@ -244,23 +328,45 @@ public sealed class LaunchRequestStore
                 w.WriteEndObject();
             }
             w.WriteEndArray();
+            // After the receipts in the same file, so an intent is never on disk without its record.
+            if (_intents.Count > 0)
+            {
+                w.WriteStartArray("intents");
+                foreach (var (id, i) in _intents.OrderBy(i => i.Key, StringComparer.Ordinal))
+                {
+                    w.WriteStartObject();
+                    w.WriteString("id", id);
+                    w.WriteString("principal", i.Principal);
+                    if (i.Prompt is { } prompt) { w.WriteString("prompt", prompt); }
+                    if (i.Binding is { } binding) { w.WriteString("binding", binding); }
+                    if (i.Grant is { } grant) { w.WriteString("grant", grant.ToString("D")); }
+                    if (i.Generation is { } generation) { w.WriteNumber("generation", generation); }
+                    if (i.Claim is { } claim) { w.WriteString("claim", claim); }
+                    if (i.EndWhenIdle is { } end) { w.WriteBoolean("endWhenIdle", end); }
+                    if (i.DisplayRole is { } role) { w.WriteString("displayRole", role); }
+                    if (i.QueueDeadline is { } queue) { w.WriteString("queueDeadline", queue); }
+                    if (i.FollowingDeadline is { } following) { w.WriteString("followingDeadline", following); }
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+            }
             w.WriteEndObject();
             w.Flush();
             // On the disk before the rename: a power cut never leaves a zero-filled record.
             stream.Flush(flushToDisk: true);
         }
-        File.Move(partial, _path, overwrite: true);
     }
 
     static string Name(LaunchRequestState state) => state.ToString().ToLowerInvariant();
 
     // Every record whole or the file is damaged: a record dropped as unreadable could be an id
     // that already launched.
-    static (Dictionary<string, LaunchRequestRecord>, Dictionary<string, UsedId>)? Parse(byte[] bytes)
+    static (Dictionary<string, LaunchRequestRecord>, Dictionary<string, UsedId>, Dictionary<string, LaunchIntent>)? Parse(byte[] bytes)
     {
         using var doc = JsonDocument.Parse(bytes);
         var e = doc.RootElement;
-        if (e.ValueKind != JsonValueKind.Object || Json.Int(e, "version") != Version || Json.Arr(e, "requests") is not { } list) { return null; }
+        var version = Json.Int(e, "version");
+        if (e.ValueKind != JsonValueKind.Object || version is not (Version or LegacyVersion) || Json.Arr(e, "requests") is not { } list) { return null; }
         var records = new Dictionary<string, LaunchRequestRecord>(StringComparer.Ordinal);
         foreach (var item in list.EnumerateArray())
         {
@@ -302,8 +408,85 @@ public sealed class LaunchRequestStore
                 }
             }
         }
-        return (records, used);
+        // Each intent belongs to a record or used id with the same binding; a queued one holds its prompt, any other none.
+        var intents = new Dictionary<string, LaunchIntent>(StringComparer.Ordinal);
+        if (e.TryGetProperty("intents", out var kept))
+        {
+            // A version 1 writer never kept intents.
+            if (version == LegacyVersion || kept.ValueKind != JsonValueKind.Array) { return null; }
+            foreach (var item in kept.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) { return null; }
+                var id = Json.Str(item, "id");
+                var hash = id is null ? null : records.TryGetValue(id, out var r) ? r.TextHash : used.TryGetValue(id, out var u) ? u.TextHash : null;
+                if (!Text(item, "principal", out var principal) || !Text(item, "prompt", out var prompt) || !Text(item, "binding", out var binding)
+                    || !Text(item, "grant", out var grant))
+                {
+                    return null;
+                }
+                LaunchIntent intent;
+                try
+                {
+                    intent = new(principal ?? "")
+                    {
+                        Prompt = prompt, Binding = binding,
+                        Grant = grant is null ? null : Guid.ParseExact(grant, "D"), Generation = Field<long?>(item, "generation"),
+                        Claim = Field<string?>(item, "claim"), EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
+                        QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline"),
+                    };
+                }
+                // A mistyped copy or an escaped lone surrogate in one cannot be read: damage, not a crash at startup.
+                catch (Exception bad) when (bad is FormatException or InvalidOperationException or JsonException) { return null; }
+                // While its receipt is kept, the intent's copies must be the receipt's own launcher fields.
+                var owner = id is null ? null : records.GetValueOrDefault(id);
+                if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued)
+                    || owner is not null && (owner.Claim, owner.EndWhenIdle, owner.DisplayRole, owner.QueueDeadline, owner.FollowingDeadline)
+                        != (intent.Claim, intent.EndWhenIdle, intent.DisplayRole, intent.QueueDeadline, intent.FollowingDeadline)
+                    || !intents.TryAdd(id!, intent))
+                {
+                    return null;
+                }
+            }
+        }
+        if (version == Version && intents.Count == 0) { return null; }
+        return (records, used, intents);
     }
+
+    public const int MaxPrincipal = 256;
+    public const int MaxBinding = 64 * 1024;
+    static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    // A present intent string must be a string: a mistyped one read as absent would silently drop it, and one
+    // holding an escaped lone surrogate cannot be read at all.
+    static bool Text(JsonElement item, string name, out string? value)
+    {
+        value = null;
+        if (!item.TryGetProperty(name, out var v)) { return true; }
+        if (v.ValueKind != JsonValueKind.String) { return false; }
+        try { value = v.GetString(); }
+        catch (InvalidOperationException) { return false; }
+        return true;
+    }
+
+    // The file is UTF-8 JSON: a lone surrogate would be written as U+FFFD and no longer match its hash.
+    static bool WellFormed(string? s, int maxBytes)
+    {
+        if (s is null) { return true; }
+        try { return StrictUtf8.GetByteCount(s) <= maxBytes; }
+        catch (ArgumentException) { return false; }
+    }
+
+    static bool IntentValid(string id, LaunchIntent i, string hash, bool queued) =>
+        i.Principal is { Length: > 0 and <= MaxPrincipal } && !i.Principal.Any(char.IsControl) && WellFormed(i.Principal, MaxPrincipal * 4)
+        && (i.Prompt is null) == (i.Binding is null) && (i.Binding is not null) == queued
+        && (i.Binding is null || i.Binding.Length <= MaxBinding && WellFormed(i.Binding, MaxBinding * 4) && Hash(i.Binding) == hash)
+        && WellFormed(i.Prompt, LaunchProtocol.MaxPrompt) && WellFormed(i.Claim, int.MaxValue)
+        && (i.Grant is null) == (i.Generation is null) && i.Grant != Guid.Empty && i.Generation is null or > 0
+        && LaunchProtocol.Check(new LaunchRequest { Request = id, Claim = i.Claim, EndWhenIdle = i.EndWhenIdle, DisplayRole = i.DisplayRole,
+            QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }) is null;
+
+    // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
+    static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
 
     // Unlike tolerant transcript timestamps, persisted dedupe evidence must name a complete instant.
     static DateTimeOffset? Time(JsonElement item, string name)

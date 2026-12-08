@@ -6130,12 +6130,29 @@
             "revision": 2,
             "set": {
               "id": "s1",
-              "title": "After"
+              "title": "After",
+              "displayTitle": "Shared title"
             }
           },
           "session": {
             "id": "s1",
-            "title": "After"
+            "title": "After",
+            "displayTitle": "Shared title"
+          }
+        },
+        {
+          "seq": 4,
+          "patch": {
+            "handle": 1,
+            "revision": 3,
+            "set": {
+              "id": "s1",
+              "title": "Before"
+            }
+          },
+          "session": {
+            "id": "s1",
+            "title": "Before"
           }
         }
       ]
