@@ -167,6 +167,11 @@ public sealed class LaunchServiceOptions
     public IWorktreeUsage? WorktreeUsage { get; init; }
     // The fleet route's limits in force now (null: not readable, so a fleet launch is refused); read fresh for each launch (#2770).
     public Func<FleetLimits?>? FleetAdmission { get; init; }
+    // Whether messageDelivery.mailbox covers a fleet-launched Copilot session now, so its prompt opens with FleetInboxPrompt (#5942);
+    // read fresh for each launch. Null: never.
+    public Func<bool>? FleetInboxRead { get; init; }
+    // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
+    public string HostProfile { get; init; } = "default";
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
     // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
@@ -1397,6 +1402,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // checked before it is installed, so a refusal leaves no copy behind.
             var newId = fetched is not null ? Guid.NewGuid().ToString() : null;
             var sessionId = newId ?? plan.Resume?.Id ?? (plan.Launcher.ChoosesOwnSessionId ? "" : Guid.NewGuid().ToString());
+            // A new fleet Copilot session the mailbox covers is told its id and asked for one inbox read (#5942); a restore never
+            // carries a prompt, and an empty prompt keeps the session idle.
+            if (fleet && !restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
+                && options.FleetInboxRead?.Invoke() == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
@@ -1577,6 +1586,26 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return await follow.Decided.Task;
     }
 
+    async Task<ConsoleScreen> ReadLaunchScreenAsync(Pending p, int window, DateTimeOffset now)
+    {
+        p.Reads++;
+        ConsoleScreen screen;
+        try { screen = await injector.ReadScreenAsync(window); }
+        catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+        if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
+        p.LastReadAt = now;
+        p.EverReady |= StartupQuestions.CopilotReady(rows);
+        p.FooterSeen = false;
+        p.InputBoxSeen = false;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i].TrimStart();
+            p.FooterSeen |= row.Contains(" / commands ", StringComparison.Ordinal);
+            p.InputBoxSeen |= row.StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503');
+        }
+        return screen;
+    }
+
     // One launch followed from its start until its session registers, its process exits, or
     // FollowFor runs out, a look every PollInterval: agent-ha-bridge's Update-DaemonPendingLaunch.
     async Task FollowAsync(Pending p)
@@ -1613,6 +1642,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     {
                         p.ReadyMissed = true;
                         log($"launch {Short(p.Key)}: {label} in {p.Where} registered as session {Short(id)}, but its window was not seen ready within {options.ReadyWait.TotalSeconds:0} s");
+                        var lastReadAgeMs = p.LastReadAt == default ? -1 : (now - p.LastReadAt).TotalMilliseconds;
+                        log(FormattableString.Invariant($"launch unconfirmed: reads={p.Reads} unreadable={p.UnreadableReads} lastReadAgeMs={lastReadAgeMs:0} everReady={p.EverReady} footer={p.FooterSeen} inputBox={p.InputBoxSeen}"));
                         p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
                             $"{label} started in {p.Where}, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window")
                         { Session = id, Launched = p.Launched });
@@ -1658,21 +1689,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     lastScreen = now;
                     var window = p.HandedOn && registered is { } handed && source.ProcessOf(handed) is { } owner ? owner.Id : p.Started.ProcessId;
                     p.Window = window;
-                    ConsoleScreen screen;
-                    try { screen = await injector.ReadScreenAsync(window); }
-                    catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+                    var screen = await ReadLaunchScreenAsync(p, window, now);
                     if (screen.Rows is not null && p.ConsoleSize is { } sizing)
                     {
                         // One final sizing check when a console is first readable. A handoff never
                         // widens a different PID: the worker still checks the original creation time.
                         p.ConsoleSize = null;
                         await sizing.FirstReadAsync();
-                        try { screen = await injector.ReadScreenAsync(window); }
-                        catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
+                        screen = await ReadLaunchScreenAsync(p, window, now);
                     }
                     var question = StartupQuestions.Read(screen.Rows);
                     // A window that can't be read has not shown that its question went away.
-                    if (screen.Rows is not null) { (p.LastRead, p.LastReadAt) = (question, now); }
+                    if (screen.Rows is not null) { p.LastRead = question; }
                     p.Ready = p.Launched.OneShot != true && p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -2403,6 +2431,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The question in the last window that could be read, and when: said when following ends (#4742).
         public StartupQuestion LastRead;
         public DateTimeOffset LastReadAt;
+        public int Reads;
+        public int UnreadableReads;
+        public bool EverReady;
+        public bool FooterSeen;
+        public bool InputBoxSeen;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;

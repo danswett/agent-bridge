@@ -128,6 +128,55 @@ public sealed class SendsCommandsTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Buckets_send_history_by_pacific_hour_with_outcome_counts_keeping_the_repeated_fall_back_hour_apart(bool json)
+    {
+        // 2026-11-01 01:00-02:00 Pacific happens twice (PDT, then PST); each is its own hour.
+        Fixture("2026-11-01", """
+            {"at":"2026-11-01T08:30:00Z","principal":"agent:m1/a","action":"agent.send","outcome":"delivered","request":"d1","target":"m2/b"}
+            {"at":"2026-11-01T09:30:00Z","principal":"agent:m1/a","action":"agent.send","outcome":"refused","request":"d2","target":"m2/b"}
+
+            """);
+        Fixture("2026-11-11", """
+            {"at":"2026-11-11T00:00:00Z","principal":"agent:m1/a","action":"agent.send","outcome":"attempted","request":"r1","target":"m2/b"}
+            {"at":"2026-11-11T00:59:59Z","principal":"agent:m1/a","action":"agent.send","outcome":"delivered","request":"r1","target":"m2/b"}
+            {"at":"2026-11-11T01:00:00Z","principal":"agent:m2/b","action":"agent.send","outcome":"queued","request":"r2","target":"m1/a"}
+
+            """);
+
+        var result = Run(["list", .. json ? new[] { "--json" } : []]);
+
+        Assert.Equal(0, result.Code);
+        Assert.Empty(result.Error);
+        if (json)
+        {
+            using var doc = JsonDocument.Parse(result.Output);
+            var hours = doc.RootElement.GetProperty("hours");
+            Assert.Equal(4, hours.GetArrayLength());
+            Assert.Equal("2026-11-01T01:00:00-07:00", hours[0].GetProperty("hour").GetString());
+            Assert.Equal(1, hours[0].GetProperty("counts").GetProperty("delivered").GetInt32());
+            Assert.Equal("2026-11-01T01:00:00-08:00", hours[1].GetProperty("hour").GetString());
+            Assert.Equal(1, hours[1].GetProperty("counts").GetProperty("refused").GetInt32());
+            Assert.Equal("2026-11-10T16:00:00-08:00", hours[2].GetProperty("hour").GetString());
+            Assert.Equal(1, hours[2].GetProperty("counts").GetProperty("attempted").GetInt32());
+            Assert.Equal(1, hours[2].GetProperty("counts").GetProperty("delivered").GetInt32());
+            Assert.Equal(2, hours[2].GetProperty("counts").EnumerateObject().Count());
+            Assert.Equal("2026-11-10T17:00:00-08:00", hours[3].GetProperty("hour").GetString());
+            Assert.Equal(1, hours[3].GetProperty("counts").GetProperty("queued").GetInt32());
+        }
+        else
+        {
+            Assert.Contains("4 hours", result.Output);
+            var lines = result.Output.Split('\n').Where(l => l.StartsWith("hour ", StringComparison.Ordinal)).ToList();
+            Assert.Equal(4, lines.Count);
+            Assert.Contains("\"hour\":\"2026-11-10T16:00:00-08:00\"", lines[2]);
+            Assert.Contains("\"attempted\":1", lines[2]);
+            Assert.Contains("\"delivered\":1", lines[2]);
+        }
+    }
+
     [Fact]
     public void Reads_only_the_selected_profile_and_missing_profiles_stay_missing()
     {
@@ -145,6 +194,7 @@ public sealed class SendsCommandsTests : IDisposable
         Assert.Empty(doc.RootElement.GetProperty("counts").EnumerateObject());
         Assert.Empty(doc.RootElement.GetProperty("records").EnumerateArray());
         Assert.Empty(doc.RootElement.GetProperty("pairs").EnumerateArray());
+        Assert.Empty(doc.RootElement.GetProperty("hours").EnumerateArray());
         Assert.False(Directory.Exists(Path.Combine(root, "default")));
     }
 

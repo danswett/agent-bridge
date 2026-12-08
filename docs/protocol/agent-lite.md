@@ -34,7 +34,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 ### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
-[--request-id <id>] [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
@@ -65,7 +65,7 @@ propagation. Reconcile this literal with the future exact
 before its separate publication; a mismatch requires a new scope decision.
 
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
-[--request-id <id>] [--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
+[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
 The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
@@ -125,7 +125,8 @@ durable claim or cross-transport fallback
 ([scope](https://github.com/danswett/agent-bridge/issues/6086)).
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
-by default, or `urgent`) and optional `reason` beside the signed envelope.
+by default, or `urgent`), optional `reason` and optional `topic` (#6158: `send --topic`, 1-64 of
+`A-Za-z0-9._:-`; the newest queued item per sender and topic replaces the unsent one) beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified
 agent/script principal and the existing journal grants or demotes urgency.
 Capability issuance and receiver-audience binding are described in [Urgent CLI and priority authority](#urgent-cli-and-priority-authority).
@@ -172,9 +173,10 @@ An ended ingress request does not revoke that authority; each dispatch rechecks 
 With a verified process start binding, the host flushes a DPAPI-protected payload and
 its enqueue journal record before returning node-bound durable `queued`. Without
 that binding it returns memory-only `pending`, never invented durability.
-The current `reply-session.ps1` maps either initial acknowledgement to
+The Fleet messenger, `slipgates-fleet/tools/reply-session.ps1`, maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
-a resend or a Home Assistant fallback. The host waits for a positively idle
+a resend or a Home Assistant fallback. This is not Bridge's historical HA-only
+`tools/agents/reply-session.ps1`, whose exit codes are different. The host waits for a positively idle
 session or the guarded background-only wait above, and an empty input box,
 then makes one fenced, journaled batch handoff.
 Batching preserves each UUID/sender and checks every member's final authority;
@@ -310,6 +312,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
    never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
    uncertain and is never resent. This is not an exactly-once guarantee.
+   This prospective receipt mapping does not change an **initial** `pending` or `queued`
+   acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
+   [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
 **Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
@@ -432,7 +437,7 @@ Receiver refusals, in the order they are checked:
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. The lane supports Copilot, Claude and Codex under the same signed account, launch/grant and process-incarnation fences. With the lane off, legacy delivery still supports only Copilot and Claude; unknown adapters always refuse. Claude lane composers must be strictly empty; legacy suggestions/commands retain their existing rules. A lost grant, kill switch or account stops the final keys |
-| `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot, Claude or Codex offer instead becomes `pending`/`queued`; a refused journal or pending question still refuses |
+| `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot, Claude or Codex offer instead becomes `pending`/`queued`; a refused journal or a question pending at admission returns `refused` with code `busy`, without enqueueing or typing. A question arising after admission keeps the accepted item waiting |
 | `laneStopped` | the enabled lane's delivery pump is stopped or globally faulted, including a stop while target authorization is awaited, so this call accepted no new offer, even if the lane was never built. Final: never retried or sent over Home Assistant. An already built lane preserves authenticated prior UUID outcomes; a cold stopped lane does not open history, so its refusal says nothing about an earlier attempt |
 | `composerNotEmpty` | someone has typed in the target's input box; nothing was typed |
 | `queueHeld` | a relay message to this session is still held in Claude's own queue (proposed, with `agentMessaging.claudeBusyQueue`); nothing was typed. Final: not retried and never sent over Home Assistant, which `busy` would allow |
@@ -443,7 +448,7 @@ Receiver refusals, in the order they are checked:
 What the sender gets, and what the legacy fleet messenger does (report-only, outside this host cut).
 These historical fallback rows describe external scripts, not a host fallback or permission to
 resolve names. The ID-first refusal contract above takes precedence for identity failures.
-For current `reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
+For `slipgates-fleet/tools/reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
 never a resend or HA fallback; fleet-tool receipt lookup remains deferred independently of the host slices above.
 
 | Outcome | The messenger |

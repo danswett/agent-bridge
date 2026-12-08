@@ -6,6 +6,16 @@ import { readSession, readHello, readBackground, readQuestion, readAnswerResult 
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 
+test('session display titles keep plain multilingual text and discard cleared or invalid overrides', () => {
+  for (const displayTitle of ['A shared title', '\u00e9\u4e2d', 'x'.repeat(120)]) {
+    assert.equal(readSession({ id: 's', displayTitle }).displayTitle, displayTitle);
+  }
+  for (const displayTitle of [null, 7, '', ' ', 'x'.repeat(121), 'bad\nname', 'bad\u200bname']) {
+    const session = readSession({ id: 's', title: 'Agent title', displayTitle });
+    assert.equal(session.displayTitle ?? session.title, 'Agent title');
+  }
+});
+
 test('the demo fixture is the protocol\'s worked example, unchanged', () => {
   const fixture = readFileSync(here('../../fixtures/sessions-list.json'), 'utf8').replace(/\r\n/g, '\n');
   const example = readFileSync(here('../../../docs/protocol/examples/sessions-list.json'), 'utf8').replace(/\r\n/g, '\n');

@@ -1,0 +1,68 @@
+using System.Text.Json;
+using AgentBridge.Host.Core.Usage;
+
+namespace AgentBridge.App.Core;
+
+// One sender to receiver line of this PC's send history: counts per outcome and the first and last time the pair was seen.
+public sealed record SendHistoryPair(string Principal, string? Target, IReadOnlyList<KeyValuePair<string, int>> Counts, DateTimeOffset First, DateTimeOffset Last)
+{
+    public string Summary =>
+        (Target is { } target ? $"{Principal} to {target}" : $"{Principal} (target not recorded)")
+        + ": " + string.Join(", ", Counts.Select(c => $"{c.Key} {c.Value}"));
+}
+
+// Settings > Agent send history (#5413). The page reads this PC's per pair history from the host beside the app with
+// `sends list --json --profile <profile>`, the same audit reader as the command line, so the two never disagree. It shows who sent to whom
+// and how each send ended, never message text (the audit log does not hold any). A failed read shows a fixed notice, never the host's output.
+public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layout)
+{
+    public const string NoHost = "The host is not beside the app, so the send history cannot be read.";
+    public const string TooSlow = "Reading the send history took too long. Try Refresh.";
+    public const string Unreadable = "The host could not read the send history.";
+    public const string Incomplete = "Part of the send log could not be read, so these counts may be short.";
+
+    static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+
+    public IReadOnlyList<SendHistoryPair> Pairs { get; private set; } = [];
+    public string? Notice { get; private set; }
+    // False until the first read finishes, so the page can tell "not read yet" from "no sends".
+    public bool Read { get; private set; }
+
+    public async Task RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await commands.RunAsync(layout.HostExe, ["sends", "list", "--json", "--profile", layout.Profile], Timeout, cancellationToken);
+        (Pairs, Notice) = Interpret(result);
+        Read = true;
+    }
+
+    static (IReadOnlyList<SendHistoryPair>, string?) Interpret(CommandResult result)
+    {
+        if (!result.Ran) { return ([], NoHost); }
+        if (result.TimedOut) { return ([], TooSlow); }
+        // Exit 1 is an incomplete read that still prints its report; anything else (a usage error, a failed read) prints nothing useful.
+        if (result.ExitCode is not (0 or 1) || string.IsNullOrWhiteSpace(result.Output)) { return ([], Unreadable); }
+        try
+        {
+            using var document = JsonDocument.Parse(result.Output);
+            var root = document.RootElement;
+            var pairs = root.GetProperty("pairs").EnumerateArray().Select(Pair).OrderByDescending(p => p.Last).ToList();
+            var complete = result.ExitCode == 0 && root.GetProperty("complete").GetBoolean();
+            return (pairs, complete ? null : Incomplete);
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return ([], Unreadable);
+        }
+    }
+
+    static SendHistoryPair Pair(JsonElement pair)
+    {
+        var target = pair.GetProperty("target");
+        return new SendHistoryPair(
+            pair.GetProperty("principal").GetString() ?? throw new FormatException(),
+            target.ValueKind == JsonValueKind.Null ? null : target.GetString(),
+            pair.GetProperty("counts").EnumerateObject().Select(c => KeyValuePair.Create(c.Name, c.Value.GetInt32())).ToList(),
+            pair.GetProperty("first").GetDateTimeOffset(),
+            pair.GetProperty("last").GetDateTimeOffset());
+    }
+}

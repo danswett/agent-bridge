@@ -13,7 +13,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetAutoLaunch.Op, FleetRemoteLaunch.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, DisplayTitles.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op,
@@ -89,6 +89,8 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
+        if (op == DisplayTitles.Op && !IsPinnedPerson(channel))
+        { throw new InvalidOperationException("setting a display title requires a current person pin"); }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.

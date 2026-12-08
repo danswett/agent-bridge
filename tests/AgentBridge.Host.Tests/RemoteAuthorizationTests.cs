@@ -72,6 +72,27 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
     [InlineData(true, TrustedPeerStore.Person, true)]
     [InlineData(true, TrustedPeerStore.Service, false)]
     [InlineData(true, TrustedPeerStore.Host, false)]
+    [InlineData(false, TrustedPeerStore.Person, false)]
+    public async Task Display_title_changes_require_a_current_person_pin(bool enabled, string role, bool allowed)
+    {
+        var titles = new AgentBridge.Host.Fleet.SessionTitles(fixture.Root);
+        source.DisplayTitle = titles.Get;
+        var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0")) { SessionTitles = titles };
+        using var policy = new RemoteAuthorization(enabled, store, time);
+        policy.Attach(host.Hub);
+        host.Hub.Handler = policy.Handler(sessions);
+        var peer = await PeerAsync("phone");
+        Pin(peer, role);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var response = await channel.RequestAsync(DisplayTitles.Op, new { id = SessionId, title = "Shared title" }, Patience);
+        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? "Shared title" : null, source.Get(SessionId)!.DisplayTitle);
+    }
+
+    [Theory]
+    [InlineData(true, TrustedPeerStore.Person, true)]
+    [InlineData(true, TrustedPeerStore.Service, false)]
+    [InlineData(true, TrustedPeerStore.Host, false)]
     [InlineData(false, TrustedPeerStore.Service, true)]
     [InlineData(false, TrustedPeerStore.Host, true)]
     public async Task Pending_queue_content_requires_a_person_role_when_pins_are_enforced(bool enabled, string role, bool allowed)
