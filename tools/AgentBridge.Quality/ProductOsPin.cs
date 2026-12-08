@@ -40,7 +40,7 @@ static class ProductOsPin
         string[] fieldPins = [
             "static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };",
             """static readonly string[] Platforms = ["linux-x64", "win-x64", "win-arm64"];""",
-            """static readonly string[] Runners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];""",
+            $"static readonly string[] Runners = [{string.Join(", ", RunnerRouting.ProductRunners.Select(r => $"\"{r}\""))}];",
             """static readonly string[] AppInputs = ["AgentBridge.slnx", "nuget.config", "global.json", "**/Directory.Build.*", "**/Directory.Packages.props"];"""];
         foreach (var pin in fieldPins) Pin(fields.Where(f => Text(f.ToString()) == Text(pin)), pin);
         var usage = fields.Where(f => f.Declaration.Variables.Count == 1 && f.Declaration.Variables[0].Identifier.ValueText == "Usage").ToArray();

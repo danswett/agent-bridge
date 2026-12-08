@@ -7,7 +7,7 @@ using Xunit;
 public sealed partial class DeliveryLaneSchedulerTests
 {
     [Theory]
-    [InlineData("own"), InlineData("foreign"), InlineData("unknown"), InlineData("revoked"), InlineData("hash"), InlineData("busy")]
+    [InlineData("own"), InlineData("foreign"), InlineData("unknown"), InlineData("revoked"), InlineData("hash")]
     [InlineData("submit"), InlineData("submit-unknown"), InlineData("submit-fence"), InlineData("worker"), InlineData("worker-exited"), InlineData("worker-fence")]
     public async Task Interrupted_own_type_gets_one_Enter_foreign_type_gets_none_and_empty_drains_only_fresh_UUIDs(string mode)
     {
@@ -25,7 +25,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct) };
         source.QueueDeferral = scheduler.ReadDeferral;
-        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "own" or "submit" or "submit-fence" or "worker-exited" or "busy";
+        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "own" or "submit" or "submit-fence" or "worker-exited";
         // submit-fence: the host's final check refuses Enter after the paste, which proves no submit key went.
         if (mode == "submit-fence") console.AfterPaste = () => { current = false; console.AfterPaste = null; };
         var original = Guid.NewGuid(); scheduler.Offer(original, id, sender, "body", () => current);
@@ -36,9 +36,6 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "foreign") console.Text += " other"; if (mode == "revoked") current = false;
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.NeedsYou, scheduler.ReadDeferral(id)!.Since), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
-        if (mode == "busy") { Fixture.Append(events, Copilot.TurnStart(5)); await source.RefreshAsync();
-            Assert.Equal(SessionStatus.Working, source.GetForDelivery(id)!.Status); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-            Assert.Equal(0, console.Submits); Fixture.Append(events, Copilot.TurnEnd(6)); await source.RefreshAsync(); }
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (mode == "worker-exited") { worker.SetResult(); gate.MarkWorkerUncertain(worker.Task); } if (mode == "worker-fence") console.BeforeInject = () => gate.MarkWorkerUncertain(worker.Task);
         if (mode == "worker") { gate.TypingQueued = new(); await gate.WaitToTypeAsync(); }

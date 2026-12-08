@@ -56,7 +56,7 @@ public static class KeepAwakePass
     {
         if (identity is null) { return new(KeepAwakeResult.NotADevBox, "this machine is not a Dev Box"); }
         string token;
-        try { token = await tokens.GetAsync(cancellationToken); }
+        try { token = await tokens.GetAsync(identity, cancellationToken); }
         catch (DevBoxException e) { return new(KeepAwakeResult.Failed, e.Message); }
 
         DevCenterResponse listed;
