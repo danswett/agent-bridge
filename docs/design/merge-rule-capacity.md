@@ -17,14 +17,14 @@ The concurrency argument was corrected Dec 7, 2026 PT; no historical counts were
 
 ## What happened
 
-Between 10:00 and 11:20Z on Nov 23, 869 `Merge rule` runs were created: 322 skipped, 476 cancelled, 49 succeeded,
+Between 02:00 and 03:20 PT on Nov 23, 869 `Merge rule` runs were created: 322 skipped, 476 cancelled, 49 succeeded,
 21 failed, 1 needed action (**measured**, about 650 an hour; the write-up gives 440 to 770 an hour, **quoted**). The
 `evaluate` job has a job-level `timeout-minutes: 10`, which is correct, but it counts from the moment a runner
 starts the job. These jobs were **queued**, not running: jobs show `created = started`, an empty runner and zero
-steps for hours (run 45152169244: created 10:55:12, cancelled 13:08:20, never started). Others waited and then ran
-for 27 to 31 seconds (run 45152099996: job created 10:00:21, started 11:29:02, succeeded). 122 of the 869 lasted
+steps for hours (run 45152169244: created 02:55:12 PT, cancelled 05:08:20 PT, never started). Others waited and then ran
+for 27 to 31 seconds (run 45152099996: job created 02:00:21 PT, started 03:29:02 PT, succeeded). 122 of the 869 lasted
 over 15 minutes; successful runs waited 84 to 97 minutes, the oldest cancelled run 188 (**measured**). A run
-created at 09:12Z had waited 56 minutes, so the backlog was already there.
+created at 01:12 PT had waited 56 minutes, so the backlog was already there.
 
 Cause: `evaluate` sits in one concurrency group for every run, `merge-rule`, with `cancel-in-progress: false` and
 `queue: max` (workflow lines 149 to 152). `queue: max` keeps up to 100 jobs waiting, in order, one served at a
@@ -34,11 +34,11 @@ admission coalescing can remove work before it reaches this lock. The roughly 10
 estimate, not a measured sustained capacity. The observed waits establish congestion, but these figures do not
 establish that admitted demand exceeds service capacity or that the queue must keep growing. Waiting jobs can
 still run after a newer event has made them obsolete. About 25 queued runs were then cancelled at
-13:06 to 13:08Z, one a second; who or what did that is not known.
+05:06 to 05:08 PT, one a second; who or what did that is not known.
 
 Where one job's 27 to 31 seconds go (**measured**, two runs): set up and tear down about 3, checkout 4,
-`setup-dotnet` 1, restore the built evaluator 0 and **Build main's evaluator 6 to 7** (a cache miss in both runs:
-the build step ran), mint the App token 1, **Judge and post 10 to 12**.
+`setup-dotnet` 1, restore the built evaluator 0 and **Build main's evaluator 6 to 7** (the build step ran;
+that alone does not establish a cache miss), mint the App token 1, **Judge and post 10 to 12**.
 
 ## What the single group protects
 
@@ -122,9 +122,10 @@ the lever. R8b's figure is about 33 seconds a run, of which the **judge step is 
 for each pull request); 205e98bd is profiling it, and its numbers are the basis for this option, not mine.
 
 For the record, the two runs I sampled show a different split: judge 10 to 12 seconds, and a "Build main's
-evaluator" step of 6 to 7 seconds that ran (its condition is a cache miss). The runs are few and the judge time
-depends on how many pull requests and checks are open, so I do not set them against 205e98bd's profile; whether
-those two were misses, and why, is not established here.
+evaluator" step of 6 to 7 seconds that ran. Its condition is `FLEET_MERGERULE=off` OR a cache-hit output other
+than `true`; off-mode skips cache restoration and builds regardless of cache state. The runs are few and the
+judge time depends on how many pull requests and checks are open, so I do not set them against 205e98bd's profile;
+neither the mode nor independent cache-hit evidence is established here, so neither run proves a cache miss.
 
 What this option can reach depends on the profile: the judge's GitHub reads are the part to cut (fewer or batched
 reads, skipping heads whose inputs have not changed). A verdict cache keyed by main's sha, the newest CI run's
@@ -151,10 +152,10 @@ constraint requires separate work. Completion-only triggers are not sufficient: 
 main evidence the evaluator selects, as described below. PR 4022 only makes non-widened scoped runs cheaper and
 does not enact this restriction.
 
-### Last 24 hours (Nov 22 14:28Z to Nov 23 14:28Z), runs API counts
+### Last 24 hours (Nov 22 06:28 PT to Nov 23 06:28 PT), runs API counts
 
-#4016 (the trigger cut) merged at 14:20:10Z today, so this window is almost entirely **before** the cut. The
-first post-cut runs had not finished when I read (0 successes created after 14:20:10Z), so there is no post-cut
+#4016 (the trigger cut) merged at 06:20:10 PT on Nov 23, so this window is almost entirely **before** the cut. The
+first post-cut runs had not finished when I read (0 successes created after 06:20:10 PT), so there is no post-cut
 measurement yet. #4022 is open, not merged.
 
 | Event | Executed (success + failure) | Skipped / cancelled | Scope on Nov 23 main |
