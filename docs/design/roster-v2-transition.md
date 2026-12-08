@@ -95,8 +95,10 @@ or activating roster-based fleet membership. Existing pins are never replaced, r
 
 [Issue 3460](https://github.com/danswett/agent-bridge/issues/3460) persists verified
 heads in owner-only `roster-frontier.json` beside the unchanged four-field,
-4,096-byte pin. This separate, 4,096-byte-bounded snapshot has exactly `v` (1),
-`account`, `generation`, `genesis` and `heads` (one to four sorted base64url hashes).
+4,096-byte pin. This separate snapshot has exactly `v` (1), `account`, `generation`,
+`genesis` and `heads` (all sorted, full base64url hashes, never truncated). Its bounds
+include the verifier's non-removal and evidence caps plus every possible signer's
+removal budget: 103,424 heads and 4,761,600 bytes. Removals can exceed four heads.
 It is created only after reading a valid pin and verifying a chain rooted in it.
 Every candidate must cover every pinned, retained and stored head. Missing ancestry
 or regression refuses; damaged, public or mismatched stores are never repaired.
@@ -104,7 +106,8 @@ or regression refuses; damaged, public or mismatched stores are never repaired.
 An exclusive writer lease serializes the read/check/replace against other readers.
 A private new temporary file is flushed to disk and atomically renamed before
 publishing or advancing membership; a failed write reports `frontier-store` and
-keeps prior membership and the prior snapshot. Unchanged heads need no replacement.
+keeps prior membership and the prior snapshot. Temporary-file cleanup is best-effort
+and cannot mask that result. Unchanged heads need no replacement.
 Neither this store nor observe authorizes v2, changes the pin, or creates or writes
 the person-command transition snapshot. Deletion after loading refuses in-process.
 Local whole-store rollback or deletion across a restart remains a residual risk:

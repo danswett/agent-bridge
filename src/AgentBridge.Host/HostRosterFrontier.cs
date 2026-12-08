@@ -7,6 +7,10 @@ namespace AgentBridge.Host;
 
 public sealed partial class HostRosterReader
 {
+    // Include capped non-removals, admitted evidence, and every possible signer's removal budget.
+    internal const int MaxFrontierHeads = RosterVerifier.MaxEntries + RosterVerifier.EvidenceTotal +
+        (RosterVerifier.MaxAdds + RosterVerifier.EvidenceTotal) * RosterVerifier.SignerBudget;
+    internal const int MaxFrontierBytes = 4096 + MaxFrontierHeads * 46; // Full base64url hashes plus JSON and identity.
     sealed record Frontier(int V, string Account, string Generation, string Genesis, string[] Heads);
     byte[][] acceptedFrontier = [];
     string FrontierPath => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(pinPath))!, "roster-frontier.json");
@@ -22,12 +26,12 @@ public sealed partial class HostRosterReader
             var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
             using var lease = new FileStream(lockPath, options);
-            var (stored, issue) = ReadPrivate(FrontierPath, 4096, bytes =>
+            var (stored, issue) = ReadPrivate(FrontierPath, MaxFrontierBytes, bytes =>
             {
                 if (!Utf8.IsValid(bytes)) { throw new InvalidDataException(); }
                 var value = JsonSerializer.Deserialize<Frontier>(bytes, TransitionJson) ?? throw new InvalidDataException();
                 var hashes = value.Heads.Select(h => Codec.FromBase64Url(h ?? throw new InvalidDataException(), 32, "head")).ToArray();
-                if (value.V != 1 || hashes.Length is < 1 or > 4 ||
+                if (value.V != 1 || hashes.Length is < 1 or > MaxFrontierHeads ||
                     hashes.Zip(hashes.Skip(1), (a, b) => Ids.HeadOrder.Compare(a, b) >= 0).Any(b => b))
                 { throw new InvalidDataException(); }
                 return value;
@@ -41,13 +45,13 @@ public sealed partial class HostRosterReader
             if (heads.Any(h => !Descends(candidate, h)) ||
                 acceptedFrontier.Any(h => !Descends(candidate, h, heads))) { return "head-regress"; }
             var next = candidate.Heads.ToArray();
-            if (next.Length is < 1 or > 4) { return "frontier-store"; }
+            if (next.Length is < 1 or > MaxFrontierHeads) { return "frontier-store"; }
             var value = new Frontier(1, identity.Account, identity.Generation, Codec.Base64Url(identity.Genesis),
                 [.. next.Select(h => Codec.Base64Url(h))]);
             if (stored is null || !stored.Heads.SequenceEqual(value.Heads))
             {
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(value, TransitionJson);
-                if (bytes.Length > 4096) { return "frontier-store"; }
+                if (bytes.Length > MaxFrontierBytes) { return "frontier-store"; }
                 temporary = FrontierPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 using (var stream = PrivateFolder.CreateNew(temporary)) { stream.Write(bytes); stream.Flush(flushToDisk: true); }
                 BeforeFrontierCommit?.Invoke();
@@ -60,6 +64,11 @@ public sealed partial class HostRosterReader
         {
             return "frontier-store";
         }
-        finally { if (temporary is not null) { File.Delete(temporary); } }
+        // A cleanup failure must not mask the persistence result.
+        finally
+        {
+            try { if (temporary is not null) { File.Delete(temporary); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 }

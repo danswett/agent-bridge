@@ -50,7 +50,7 @@ public sealed class HostRosterFrontierTests : IDisposable
         Assert.False(restarted.Verified!.Serving.ContainsKey(w.Id("B")));
         Assert.Equal(pin, File.ReadAllBytes(PinPath));
         Assert.False(File.Exists(Path.Combine(folder, "roster-transition.json")));
-        Assert.Null(HostRosterReader.ReadPrivate(FrontierPath, 4096, bytes => bytes).Problem);
+        Assert.Null(HostRosterReader.ReadPrivate(FrontierPath, HostRosterReader.MaxFrontierBytes, bytes => bytes).Problem);
     }
 
     [Fact]
@@ -87,13 +87,21 @@ public sealed class HostRosterFrontierTests : IDisposable
         if (defect == "genesis") { snapshot["genesis"] = Codec.Base64Url(new byte[32]); }
         if (defect == "v") { snapshot["v"] = 2; }
         if (defect == "heads") { snapshot["heads"] = new JsonArray(); }
-        if (defect == "too-many-heads") { snapshot["heads"] = new JsonArray(Enumerable.Range(0, 5).Select(i => JsonValue.Create(Codec.Base64Url(Enumerable.Repeat((byte)i, 32).ToArray()))).ToArray()); }
+        if (defect == "too-many-heads")
+        {
+            snapshot["heads"] = new JsonArray(Enumerable.Range(0, HostRosterReader.MaxFrontierHeads + 1).Select(i =>
+            {
+                var hash = new byte[32];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(hash.AsSpan(28), i);
+                return JsonValue.Create(Codec.Base64Url(hash));
+            }).ToArray());
+        }
         if (defect == "null-head") { snapshot["heads"] = new JsonArray((JsonNode?)null); }
         if (defect == "duplicate-head") { snapshot["heads"]!.AsArray().Add(snapshot["heads"]![0]!.DeepClone()); }
         if (defect == "extra") { snapshot["secret-marker"] = true; }
         var text = snapshot.ToJsonString();
         if (defect == "duplicate") { text = text.Replace("\"v\":1", "\"v\":1,\"v\":1"); }
-        if (defect == "oversize") { text += new string(' ', 4097); }
+        if (defect == "oversize") { text += new string(' ', HostRosterReader.MaxFrontierBytes + 1); }
         File.Delete(FrontierPath);
         Write(FrontierPath, text);
         var reader = Reader();
@@ -111,6 +119,25 @@ public sealed class HostRosterFrontierTests : IDisposable
         Assert.Equal("head-regress", Update(Reader(), "G", "B", "C"));
         w.Merge("M", "G", ["C", "D"]);
         Assert.Equal("verified", Update(Reader(), "G", "B", "C", "D", "M"));
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(96)]
+    public void Concurrent_removals_persist_every_head_and_cannot_be_omitted_after_restart(int count)
+    {
+        var reader = Reader();
+        Assert.Equal("verified", Update(reader, "G", "B"));
+        Assert.True(reader.Verified!.State.Active.ContainsKey(w.Id("B")));
+        for (var i = 0; i < count; i++) { w.Remove($"R{i}", i % 2 == 0 ? "G" : "B", "B", "B"); }
+        Assert.Equal("verified", Update(reader, [.. w.Labels]));
+        Assert.False(reader.Verified.State.Active.ContainsKey(w.Id("B")));
+        using var snapshot = JsonDocument.Parse(File.ReadAllBytes(FrontierPath));
+        Assert.Equal(w.Verifier().Heads.Select(h => Codec.Base64Url(h)),
+            snapshot.RootElement.GetProperty("heads").EnumerateArray().Select(h => h.GetString()));
+        Assert.Equal(count, snapshot.RootElement.GetProperty("heads").GetArrayLength());
+        Assert.Equal("verified", Update(Reader(), [.. w.Labels]));
+        Assert.Equal("head-regress", Update(Reader(), [.. w.Labels.Where(l => l != $"R{count - 1}")]));
     }
 
     [Fact]
@@ -187,6 +214,33 @@ public sealed class HostRosterFrontierTests : IDisposable
         reader.BeforeFrontierCommit = null;
         Assert.Equal("verified", Update(reader, "G", "B", "C"));
         Assert.True(reader.Verified.Serving.ContainsKey(w.Id("C")));
+    }
+
+    [Fact]
+    public void Failed_temp_cleanup_cannot_replace_the_frontier_store_refusal()
+    {
+        var reader = Reader();
+        Assert.Equal("verified", Update(reader, "G", "B"));
+        var before = File.ReadAllBytes(FrontierPath);
+        var verified = reader.Verified;
+        w.Add("C", "G", "C", "B");
+        string? temporary = null;
+        reader.BeforeFrontierCommit = () =>
+        {
+            temporary = Assert.Single(Directory.GetFiles(folder, "*.tmp"));
+            File.Delete(temporary);
+            Directory.CreateDirectory(temporary);
+            throw new IOException("secret-marker");
+        };
+        try
+        {
+            Assert.Equal("frontier-store", Update(reader, "G", "B", "C"));
+            Assert.Same(verified, reader.Verified);
+            Assert.Equal(before, File.ReadAllBytes(FrontierPath));
+        }
+        finally { if (temporary is not null) { Directory.Delete(temporary); } }
+        reader.BeforeFrontierCommit = null;
+        Assert.Equal("verified", Update(reader, "G", "B", "C"));
     }
 
     public void Dispose()
