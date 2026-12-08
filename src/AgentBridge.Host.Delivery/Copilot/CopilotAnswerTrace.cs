@@ -31,6 +31,11 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
     bool steady = true;
     string check = "none";
     string resume = "-";
+    FormCheck? failedCheck;
+    string agent = "unknown", questionType = "unknown";
+    string[] kinds = [];
+    int[] optionCounts = [];
+    int shapeFields;
 
     // What became of a form left part answered (AnswerService.RecoverAsync), by these keys only.
     public const string ResumeResumed = "resumed";
@@ -74,12 +79,70 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
     // place: a redo that ended held or resumed is not logged as one that went whole.
     public void Resume(string outcome)
     {
-        lock (gate) { resume = resume == ResumeRedone || resume.StartsWith(ResumeRedone + "-", StringComparison.Ordinal) ? $"{ResumeRedone}-{outcome}" : outcome; }
+        lock (gate)
+        {
+            resume = resume == ResumeRedone || resume.StartsWith(ResumeRedone + "-", StringComparison.Ordinal) ? $"{ResumeRedone}-{outcome}" : outcome;
+            // The form finished or asked afresh: a screen check that failed before no longer says
+            // how it ended (the legacy check keeps it), and a redo's own failure sets it again.
+            if (outcome is ResumeResumed or ResumeRedone) { failedCheck = null; }
+        }
     }
 
     public void Failed(FormCheck failed, int row)
     {
-        lock (gate) { check = $"{CopilotFormScreen.Name(failed)}{(row >= 0 ? $"@{row.ToString(CultureInfo.InvariantCulture)}" : "")}"; }
+        lock (gate) { failedCheck = failed; check = $"{CopilotFormScreen.Name(failed)}{(row >= 0 ? $"@{row.ToString(CultureInfo.InvariantCulture)}" : "")}"; }
+    }
+
+    internal void Observe(Session? value, string? requested)
+    {
+        lock (gate)
+        {
+            agent = value?.Agent switch { AgentKind.Copilot => "copilot", AgentKind.Claude => "claude", AgentKind.Codex => "codex", _ => "unknown" };
+            // A stale answer would otherwise take the shape of whatever the session asks now.
+            var asked = value?.Question is { } q && q.Id == requested ? q : null;
+            questionType = asked?.Kind switch { QuestionKind.Form => "form", QuestionKind.Approval => "approval", _ => "unknown" };
+            var observed = asked?.Fields.Take(64).ToArray() ?? [];
+            shapeFields = observed.Length;
+            kinds = observed.Select(f => f.Type switch
+            {
+                FieldType.Choice => "choice", FieldType.Multi => "multi", FieldType.Boolean => "boolean",
+                FieldType.Text => "text", FieldType.Number => "number", _ => "unknown",
+            }).ToArray();
+            optionCounts = observed.Select(f => Math.Min(f.Options?.Count ?? 0, 1024)).ToArray();
+        }
+    }
+
+    // The structured record has its own closed schema; no legacy string or result reason is copied.
+    internal string Record(Guid key, string? pseudonym, DeliveryTimeline timeline, AnswerResult? result, string? hostVersion)
+    {
+        lock (gate)
+        {
+            var outcome = result?.Outcome switch
+            {
+                AnswerOutcome.Delivered => "delivered", AnswerOutcome.Refused => "refused", AnswerOutcome.Stale => "stale",
+                AnswerOutcome.Busy => "busy", AnswerOutcome.Unconfirmed => "unconfirmed", _ => "failed",
+            };
+            var reason = outcome == "delivered" ? null
+                : failedCheck is { } failed ? "form.not-shown." + CopilotFormScreen.Name(failed) : "answer." + outcome;
+            var reached = timeline.AttemptStages();
+            return JsonSerializer.Serialize(new
+            {
+                schema = "delivery-record/v1", v = 1,
+                at = timeline.ReceivedUtc.UtcDateTime.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fff'Z'", CultureInfo.InvariantCulture),
+                request = key.ToString("D"), session = pseudonym, kind = "answer", agent,
+                cliVersion = cli is { } version && VersionOnly().IsMatch(version) ? version : null,
+                hostVersion = hostVersion is { } host && MachineHealth.IsVersion(host) ? host : null,
+                shape = new { type = questionType, fields = shapeFields, kinds, options = optionCounts },
+                reads = new { count = reads, reReads = rereads, steady },
+                stages = new { received = 0, slot = reached.Slot, typed = reached.Typed, confirmed = reached.Confirmed },
+                elapsed = timeline.Elapsed(), outcome, reason,
+                // Only a Copilot form counts its fields as it goes, and the person may finish one at
+                // the machine (Late), so even delivered it reports its own count; any other answer
+                // types every field in one final part, so a typed one has done them all.
+                fieldsDone = agent == "copilot" && questionType == "form" ? Math.Clamp(taken, 0, shapeFields)
+                    : outcome == "delivered" || reached.Typed is not null ? shapeFields : 0,
+            });
+        }
     }
 
     // The time since the last stage, or since the trace began, under this stage's name.
@@ -131,4 +194,7 @@ public sealed partial class CopilotAnswerTrace(TimeProvider time, string request
 
     [GeneratedRegex(@"^[0-9A-Za-z.+-]{1,40}$")]
     private static partial Regex Plain();
+
+    [GeneratedRegex(@"\A[0-9]{1,6}(\.[0-9]{1,6}){1,3}\z")]
+    private static partial Regex VersionOnly();
 }

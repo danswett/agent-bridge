@@ -74,7 +74,7 @@ public sealed class DeafPolicy
         s.Agent != AgentKind.Copilot ? "not a Copilot session"
         : s.Status != SessionStatus.Idle ? "the session is not idle"
         : s.Activity.CurrentTool is { Status: ToolStatus.Running } ? "a tool is running"
-        : s.Activity.Background is not null ? "background work is running"
+        : (s.BackgroundUnaged ?? s.Activity.Background) is not null ? "background work is running" // unaged: a shell past Limits.BackgroundShellStale may still run (#1396)
         : s.Subagents?.Any(a => !a.Finished) == true ? "a sub-agent is running"
         : s.Question is not null ? "the session is asking a question"
         : null;
@@ -168,7 +168,7 @@ public sealed class DeafSessionWatch
         ConsoleScreen screen;
         try { screen = await injector.ReadScreenAsync(pid); }
         catch (Exception) { log($"{Short(sessionId)} looks deaf ({signal}) but its screen could not be read"); return; }
-        if (screen.Rows is not { } rows || CopilotInputBoxReader.Read(rows).Box is null)
+        if (screen.Rows is not { } rows || SubmitGuard.ReadCopilot(rows).Box is null)
         {
             log($"{Short(sessionId)} looks deaf ({signal}) but its input box is not empty or not readable, so it is left alone");
             return;

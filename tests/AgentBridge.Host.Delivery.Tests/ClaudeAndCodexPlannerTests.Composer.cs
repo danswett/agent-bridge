@@ -1,0 +1,90 @@
+using AgentBridge.Host.Delivery.AgentReplies;
+using Xunit;
+
+// Claude's input box under a top rule that carries a label (#4791). The shape is read from a
+// person's screenshots of one session, not from a captured screen: no real one is in the repo.
+public partial class ClaudeAndCodexPlannerTests
+{
+    static readonly string Plain = new('─', 60);
+    static string Labeled(string label, int lead = 7) => $"{new string('─', lead)} {label} ─";
+    const string Status = "  ⏵⏵ bypass permissions on · 1 monitor · ↓ to manage";
+
+    static string[] Box(string top, string input = "> ", string? bottom = null, params string[] below) =>
+        ["● Done.", "", top, input, bottom ?? Plain, .. below.Length == 0 ? [Status] : below];
+
+    [Fact]
+    public void A_box_under_an_unlabeled_or_a_labeled_top_rule_is_found_empty_whatever_the_status_line_says()
+    {
+        foreach (var (top, labeled) in new[] { (Plain, false), (Labeled("fix the login bug"), true), (Labeled("x", 100) + "──   ", true), (Labeled(new string('n', 60)), true) })
+        {
+            var box = ClaudeComposer.Find(Box(top));
+            Assert.NotNull(box);
+            Assert.Equal((true, "", labeled), (box.Empty, box.Content, box.Labeled));
+            Assert.Equal([2, 3, 4], box.Rows.Select(r => r.Row));
+        }
+    }
+
+    [Fact]
+    public void Words_typed_under_a_labeled_rule_are_read_as_a_box_that_is_not_empty()
+    {
+        var box = ClaudeComposer.Find(Box(Labeled("fix the login bug"), "> half a thought"));
+        Assert.Equal((false, "half a thought", true), (box!.Empty, box.Content, box.Labeled));
+    }
+
+    [Theory]
+    [InlineData("────── name ─")] // six line characters lead, not seven
+    [InlineData("─────── name")] // nothing closes it
+    [InlineData("───────name ─")]
+    [InlineData("─────── name─")]
+    [InlineData("───────  name ─")]
+    [InlineData("─────── name  ─")]
+    [InlineData("───────   ─")]
+    [InlineData("─────── a ─── b ─")]
+    [InlineData("─────── │ ─")]
+    [InlineData("─────── a\tb ─")]
+    [InlineData(" ─────── name ─")] // indented, as the agent's own output is
+    [InlineData("╭─────── name ─╮")]
+    [InlineData("name ─────── name ─")]
+    public void A_top_line_that_is_not_exactly_a_labeled_rule_finds_no_box(string top) => Assert.Null(ClaudeComposer.Find(Box(top)));
+
+    [Theory]
+    [InlineData(61)]
+    [InlineData(200)]
+    public void A_label_too_long_to_be_one_finds_no_box(int length) => Assert.Null(ClaudeComposer.Find(Box(Labeled(new string('n', length)))));
+
+    [Theory]
+    [InlineData("Esc to cancel")]
+    [InlineData("Enter to select")]
+    [InlineData("enter to CONFIRM")]
+    public void Dialog_words_refuse_a_labeled_box_in_the_label_in_the_box_and_below_it(string words)
+    {
+        Assert.Null(ClaudeComposer.Find(Box(Labeled(words))));
+        Assert.Null(ClaudeComposer.Find(Box(Labeled("name"), "> " + words)));
+        Assert.Null(ClaudeComposer.Find(Box(Labeled("name"), below: ["", words])));
+    }
+
+    [Fact]
+    public void A_labeled_rule_never_closes_a_box_so_two_of_them_find_none()
+    {
+        Assert.Null(ClaudeComposer.Find(Box(Plain, bottom: Labeled("name"))));
+        Assert.Null(ClaudeComposer.Find(Box(Labeled("one"), bottom: Labeled("two"))));
+        // The nearest rule above the bottom is the top; an earlier labeled one is only text.
+        Assert.Equal([3, 4, 5], ClaudeComposer.Find([Labeled("old"), .. Box(Labeled("new"))])!.Rows.Select(r => r.Row));
+    }
+
+    [Fact]
+    public void A_labeled_line_below_the_box_changes_nothing_under_a_plain_top_and_refuses_under_a_labeled_one()
+    {
+        Assert.False(ClaudeComposer.Find(Box(Plain, below: [Labeled("later"), Status]))!.Labeled);
+        // Under a labeled top it could be the real box's own bottom, with this one left over above it.
+        Assert.Null(ClaudeComposer.Find(Box(Labeled("name"), below: ["> a draft", Labeled("later")])));
+    }
+
+    [Fact]
+    public void A_prompt_or_a_question_under_a_labeled_rule_is_not_the_input_box()
+    {
+        Assert.Null(ClaudeComposer.Find([Labeled("name"), " ☐ Color", "> 1. Red", Plain]));
+        Assert.Null(ClaudeComposer.Find([Labeled("name"), "> 1. Yes", "  2. No", Plain, "Enter to select · Esc to cancel"]));
+        Assert.Null(ClaudeComposer.Find([Labeled("name"), "> ", .. Enumerable.Repeat("  more", 12), Plain]));
+    }
+}

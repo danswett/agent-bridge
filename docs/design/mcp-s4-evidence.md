@@ -11,6 +11,13 @@ November 17, 2026 (Pacific), [#2751](https://github.com/danswett/agent-bridge/is
 adds the bounded C8 usage view below. Other original inventory limitations remain;
 this is not full row 27 parity or a new live-evidence receipt.
 
+**Later .NET discovery update ([#6100](https://github.com/danswett/agent-bridge/issues/6100)).**
+The inventory below describes the Node server at the inspected baseline, not the current .NET
+tool list. The .NET server now derives inbox/options discovery from accepted session read scopes,
+and launch/end/result discovery from `read+reply+launch`, as specified in
+[beta-messaging section 5](beta-messaging.md#5-the-net-mcp-server). Host authorization is unchanged;
+this is not new disposable-VM or live-parity evidence.
+
 ## Reconcile the records first
 
 Engineering supplied the complete #2401 and
@@ -33,7 +40,7 @@ Engineering before planning such authority.
 The later owner order also replaces the matrix's 250-line PR cap with 400 changed
 lines including tests; it does not waive reviews or Quality's admission of each push.
 
-## Complete current MCP tool inventory
+## Node MCP tool inventory at the inspected baseline
 
 Evidence keys used below:
 
@@ -46,7 +53,7 @@ Evidence keys used below:
 
 | Tool schema in S | Implementation / host operation | Actual limitation |
 |---|---|---|
-| `list_agent_sessions` | T `listSessions` -> `sessions.list` | Local host; paginated, status/metadata by default, activity/question only with `include: "content"`. |
+| `list_agent_sessions` | T `listSessions` -> `sessions.list` | Local host; paginated. Default fields: `id, agent, title, repository, branch, model, status, statusSince, startedAt, updatedAt` (no working folder, no activity, no question). `include: "content"` adds `cwd`, `activity` and `question`. Owner decision Nov 23, 2026: hide the path by default, keep title, repository and branch. |
 | `read_agent_session` | T `readSession` -> `session.get` | Local snapshot or bounded polling, at most 600 seconds requested through S; question data is returned, not answered. |
 | `reply_to_agent_session` | T `replyToSession` -> `session.get`, `session.reply` | Schema/adapter present; needs principal and advertised `sessions.reply`. H does not advertise this to agent descendants and refuses their person reply path. |
 | `launch_agent_session` | T `launchSession` -> `session.launch` | Schema/adapter present; same capability/host refusal distinction for `sessions.launch`. A `permissions` argument is not authority. |
@@ -111,7 +118,7 @@ unread issue titles or this inventory do not prove a prerequisite is complete.
 | C4 / 16 | Add one MCP read subscription lifecycle over C3, with explicit gap/reconnect behavior and bounded cancellation. Depends on approved read scope/provenance and #736's acceptance definition. | Fresh question/turn identity, no stale replay as new, withdrawal and lost connection remain distinguishable. Further background/platform proof is separate. |
 | C5 / 17 | Reconcile the missing stdio ask alias/elicitation and named-field contract in #45/#2400; first cut is the contract plus mock-person form cases, not `session.answer`. | Choice, boolean, Unicode text, number and multi-select preserve field identity; trust/permission confirmations cannot be answered through the alias. Actual client form delivery remains a follow-up. |
 | C6 / 27 | Expose existing `fleet.list` as an explicit credentialed read, not broaden local list implicitly. Depends on F, audit #1401 and the #55 account/roster contract. | Opt-in names, account-scoped machine/session projection, offline/known-only records and explicit missing-scope/audit failure. |
-| C7 / 27 | Expose existing `fleet.find` with typed outcomes. Depends on C6's connection boundary, F and the signing/verification contract; no new signer in this cut. | Preserve incomplete/unverified/ambiguous/offline/notFound; never turn unsigned matches into routable `found` results or infer a model. |
+| C7 / 27 | Expose existing `fleet.find` by explicit live session ID with typed outcomes and exact device-ID pins. Depends on C6's connection boundary, F and the [canonical signing/verification contract](../protocol/agent-operations.md#fleetfind); no new signer in this cut. | Preserve incomplete/unverified/ambiguous and the messaging-only `trust: "own-account"` exception; unknown/stale/offline IDs refuse. No name/fragment/HA fallback, inferred model or inferred trust; other unsigned matches never become routable `found` results. |
 | C8 / 27 | Add one missing permitted read projection, usage first, with capability filtering. Other machine/launcher views and remote session detail are later cuts under #45. | Real field/unknown-capability fixtures; remote content waits on approved signed routing/provenance, never ignored `machine` arguments. Reply/launch authority wiring stays a separate AP1 follow-up. |
 | C9 / 28 | Define and test read-only notice-target inspection keyed to current host/session/question, without generating phone alerts. Depends on Product's MCP equivalent ruling, C3/C4, account scope and #736. | Stale, answered, wrong-account and offline targets never navigate as current or submit anything. No notice or live delivery is claimed by this contract cut. |
 | C10 / 29 | Reconcile the agent image-reply scope/attachment contract in #45 before exposing it; first code cut would explicitly reject unsupported image arguments without staging or send. | No silent image drop or text/path substitution; zero attachment requests. If separately authorized, protected staging/chunk limits, reply binding and cleanup each need further bounded cuts and #55/#1401 dependencies. |

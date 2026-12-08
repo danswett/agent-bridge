@@ -1,0 +1,7 @@
+{"Order":3,"Args":[],"Code":null,"Text":"host-shards needs --shard.","Usage":[
+  "  host-shards --shard N [--of M] [--weights FILE] [--repo DIR]",
+  "      The legacy host-class weights split (M is 1..64, defaults to 3): one filter line, empty",
+  "      for M=1. Unlisted classes run in the last shard; suffix collisions stay together.",
+  "      FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.",
+  ""
+]}

@@ -6,13 +6,14 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
-public sealed class FleetListTests : IDisposable
+public sealed partial class FleetListTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abfleet-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
     readonly AgentCredentials store;
     readonly Roster roster = new();
     readonly List<string> audited = [];
+    const string Device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", OtherDevice = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Node = "agent_bridge_1234567890abcdef";
 
     public FleetListTests()
     {
@@ -30,7 +31,8 @@ public sealed class FleetListTests : IDisposable
         return chan;
     }
 
-    FleetList Op() => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+    FleetList Op(Func<string, bool>? launchReadReady = null) => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root))
+    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady };
 
     static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -81,6 +83,193 @@ public sealed class FleetListTests : IDisposable
         return RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(frame)]);
     }
 
+    static IReadOnlyList<FleetMachine> RoutingFrames(object? name) => Frames(name).Select(m => m with { Id = Device, Sessions = m.Sessions.Select(s => s with { Node = Node }).ToList() }).ToList();
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"state\":null")]
+    [InlineData(",\"state\":false")]
+    public void Missing_or_partial_session_state_reads_unknown_instead_of_idle(string state)
+    {
+        var frame = Body($$$"""
+            {"machine":"m2","online":true,"record":{"sessions":[
+              {"node":"n1","since":"2026-11-07T12:00:00Z"{{{state}}}}
+            ]}}
+            """);
+        Assert.Equal("unknown", Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions).State);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task Legacy_idle_and_unrecognised_states_are_unknown_capacity_not_idle_slots()
+    {
+        roster.Machines = [new FleetMachine("m2", true,
+            [new("n1", null, "idle", Started), new("n2", null, "future-state", Started)],
+            HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)))];
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(0, counts.GetProperty("idle").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(2, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
+    }
+
+    static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
+    {
+        var observed = new { quality, revision = 1, source = "host-observed",
+            observedAt = Started.AddSeconds(90 - age).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+            expiresAt = Started.AddSeconds(90 + expiresIn).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
+        var observations = JsonSerializer.Serialize(new { state = observed with { quality = stateQuality ?? quality }, errorSupport = observed, error = observed with { source = errorSource },
+            finished = observed, unsentLength = observed, senderVerified = observed });
+        return Body($$"""
+            {"node":"{{Node}}","since":"2026-11-07T12:00:00Z","stale":false,"state":{{JsonSerializer.Serialize(state)}},"errorSupport":{{(support ? "\"durable-v1\"" : "\"unknown\"")}},
+             "error":{{error}},"finished":{"state":"known","value":false},"unsentLength":0,"senderVerified":false,
+             "observations":{{observations}}{{extra}}}
+            """);
+    }
+
+    static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null) =>
+        FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));
+
+    [Theory]
+    [InlineData("host-observed", "idle")]
+    [InlineData("relay-supplied", "unknown")]
+    [InlineData("person-verified", "unknown")]
+    [InlineData("provider-verified", "unknown")]
+    public void No_error_must_be_host_observed_before_a_session_counts_as_idle(string source, string expected)
+    {
+        var now = Started.AddSeconds(90);
+        var fields = FleetDecisionFields.Read(DecisionRow(errorSource: source));
+        Assert.Equal(expected, fields.State(now));
+        Assert.Equal(source == "host-observed", fields.Get("error", now).HasValue);
+        var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
+        Assert.Equal("errored", FleetDecisionFields.Read(DecisionRow(error: error, errorSource: source)).State(now));
+    }
+
+    [Theory]
+    [InlineData(true, "idle")]
+    [InlineData(false, "unknown")]
+    public void Declared_decision_error_support_is_parsed_without_legacy_error_validation(bool support, string expected)
+    {
+        var frame = JsonSerializer.SerializeToElement(new
+        { machine = "m2", online = true, record = new { sessions = new[] { DecisionRow(support: support) } } });
+        var session = Assert.Single(Assert.Single(RelayFleetRoster.Parse([frame])).Sessions);
+        Assert.Equal(expected, session.Decisions!.State(Started.AddSeconds(90)));
+        Assert.False(session.Evidence!.Copy().ContainsKey("error"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"errorSupport\":\"future-v2\"")]
+    public void Undeclared_decision_error_support_preserves_legacy_error_validation(string support)
+    {
+        var frame = Body($$$"""
+            {"machine":"m2","online":true,"record":{"sessions":[
+              {"node":"n1","since":"2026-11-07T12:00:00Z","error":null{{{support}}}}
+            ]}}
+            """);
+        Assert.Throws<InvalidDataException>(() => RelayFleetRoster.Parse([frame]));
+    }
+
+    [Theory]
+    [InlineData("known", 0, true)]
+    [InlineData("partial", 0, false)]
+    [InlineData("unknown", 0, false)]
+    [InlineData("known", 60, false)]
+    [InlineData("known", -1, false)]
+    public void Decision_fields_preserve_known_false_and_zero_but_never_default_unknown_fields(string quality, int age, bool known)
+    {
+        var fields = DecisionFields(quality: quality, age: age);
+        var now = Started.AddSeconds(90);
+        Assert.Equal(known, fields.Get("finished", now).HasValue);
+        if (known)
+        {
+            Assert.False(fields.Get("finished", now)!.Value.GetProperty("value").GetBoolean());
+            Assert.Equal(0, fields.Get("unsentLength", now)!.Value.GetInt32());
+            Assert.False(fields.Get("senderVerified", now)!.Value.GetBoolean());
+        }
+        Assert.Null(fields.Get("owner", now));
+        Assert.Null(fields.Get("not-a-roster-field", now));
+        Assert.Equal(known ? "idle" : "unknown", fields.State(now));
+        Assert.Equal(known, fields.Get("unsentLength", now).HasValue);
+        Assert.Equal(known, fields.Get("senderVerified", now).HasValue);
+    }
+
+    [Fact]
+    public void Duplicate_expired_missing_and_short_lived_field_observations_stay_unknown()
+    {
+        var now = Started.AddSeconds(90);
+        Assert.Null(DecisionFields(extra: ",\"finished\":{\"state\":\"known\",\"value\":true}").Get("finished", now));
+        Assert.Null(DecisionFields(extra: ",\"stale\":true").Get("finished", now));
+        Assert.Null(FleetDecisionFields.Read(Body("""{"stale":false,"finished":{"state":"known","value":false}}""")).Get("finished", now));
+        Assert.Null(DecisionFields().Get("finished", Started.AddSeconds(150)));
+        Assert.Null(DecisionFields(age: 3).Get("unsentLength", now));
+        Assert.Null(DecisionFields(age: 3).Get("senderVerified", now));
+        Assert.Equal("unknown", DecisionFields(support: false).State(now));
+        Assert.Equal("unknown", DecisionFields(extra: ",\"error\":null").State(now));
+        Assert.Equal("unknown", DecisionFields(state: "future-state").State(now));
+    }
+
+    [Fact]
+    public void An_explicit_early_expiry_makes_young_decision_evidence_unknown()
+    {
+        var fields = FleetDecisionFields.Read(DecisionRow(expiresIn: 10));
+        Assert.True(fields.Get("finished", Started.AddSeconds(99)).HasValue);
+        Assert.Equal("idle", fields.State(Started.AddSeconds(99)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(100)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(100)));
+        Assert.Null(fields.Get("finished", Started.AddSeconds(120)));
+        Assert.Equal("unknown", fields.State(Started.AddSeconds(120)));
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Decision_counts_separate_errored_unknown_and_idle_and_recheck_held_pages()
+    {
+        var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(90));
+        var rows = new[]
+        { DecisionRow(age: 55), DecisionRow(age: 55, error: error), DecisionRow(quality: "partial"), DecisionRow(age: -5) }
+            .Select((row, i) =>
+            {
+                var fields = row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+                fields["node"] = JsonSerializer.SerializeToElement($"n{i}");
+                fields["name"] = JsonSerializer.SerializeToElement(i < 2 ? new string('a', 30_000) : null);
+                return JsonSerializer.SerializeToElement(fields);
+            }).ToArray();
+        roster.Machines = [.. RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new
+        {
+            machine = "m2", online = true,
+            record = new { epoch = "aaaaaaaaaaaaaaaa", seq = 1, at = clock.GetUtcNow(), sessions = rows },
+        })]), new FleetMachine("zfuture", true, [], HasRegistryRecord: true,
+            Order: ("aaaaaaaaaaaaaaaa", 1, clock.GetUtcNow().AddSeconds(65)))];
+        var op = new FleetList(store, roster, clock, new AgentAuditLog(root));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{"size":1},"include":"content"}""")), Web);
+        Assert.Single(first.GetProperty("sessions").EnumerateArray());
+        var counts = first.GetProperty("machines")[0].GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("idle").GetInt32());
+        Assert.Equal(1, counts.GetProperty("errored").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.False(first.GetProperty("machines")[1].TryGetProperty("sessionsByState", out _));
+        Assert.DoesNotContain("\"error\":", first.GetRawText());
+        Assert.Equal("errored", DecisionFields(error: error, stateQuality: "partial").State(clock.GetUtcNow()));
+        Assert.Equal("unknown", DecisionFields(error: error.Replace("\"quota\",\"since\"", "\"auth\",\"since\"", StringComparison.Ordinal)).State(clock.GetUtcNow()));
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString();
+        Assert.NotNull(cursor);
+        var next = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body(JsonSerializer.Serialize(new { page = new { cursor } }))), Web);
+        Assert.Single(next.GetProperty("sessions").EnumerateArray());
+        var expired = next.GetProperty("machines")[0].GetProperty("sessionsByState");
+        Assert.Equal(0, expired.GetProperty("idle").GetInt32());
+        Assert.Equal(0, expired.GetProperty("errored").GetInt32());
+        Assert.Equal(4, expired.GetProperty("unknown").GetInt32());
+        Assert.False(next.GetProperty("machines")[1].TryGetProperty("sessionsByState", out _));
+        Assert.True(MessageBytes(next) <= 60_000);
+        roster.Machines = roster.Machines.Select(m => m with { Truncated = true }).ToList();
+        var incomplete = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("{}")), Web);
+        Assert.False(incomplete.GetProperty("machines")[0].TryGetProperty("sessionsByState", out _));
+    }
+
     [Theory]
     [InlineData("build-box", "build-box")]
     [InlineData("  build box  ", "build box")]
@@ -110,13 +299,13 @@ public sealed class FleetListTests : IDisposable
             {"machine":"m2","name":"{{{escaped}}}","online":true,
              "record":{"sessions":[{"id":"s1","node":"n1","name":"my project","state":"working","since":"2026-11-07T12:00:00Z"}]}}
             """);
-        roster.Machines = RelayFleetRoster.Parse([frame]);
+        roster.Machines = RelayFleetRoster.Parse([frame]).Select(m => m with { Id = Device, Sessions = m.Sessions.Select(s => s with { Node = Node }).ToList() }).ToList();
         var machine = JsonSerializer.SerializeToElement(Assert.Single(roster.Machines), Web);
         Assert.Equal(expected, machine.GetProperty("name").GetString());
         if (!OperatingSystem.IsWindows()) { return; }
         var chan = Hello(AgentProtocol.ScopeRead);
         var listed = JsonSerializer.SerializeToElement(await Op().HandleAsync(chan, Body("{}")), Web).GetProperty("sessions")[0];
-        var found = JsonSerializer.SerializeToElement(await Op().FindAsync(chan, Body("""{"name":"my project","machine":"m2"}""")), Web).GetProperty("machines")[0];
+        var found = JsonSerializer.SerializeToElement(await Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node, machine = Device }))), Web).GetProperty("machines")[0];
         foreach (var projection in new[] { listed, found })
         {
             if (expected is null) { Assert.False(projection.TryGetProperty("machineName", out _)); }
@@ -156,54 +345,51 @@ public sealed class FleetListTests : IDisposable
     public async Task Finding_carries_the_machine_display_name_without_changing_verification_or_optional_machine_filtering()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        roster.Machines = Frames("build-box");
+        roster.Machines = RoutingFrames("build-box");
         var chan = Hello(AgentProtocol.ScopeRead);
         async Task<JsonElement> Find(string? machine) => JsonSerializer.SerializeToElement(
-            await Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { name = "my project", machine }))), Web);
-        var unsigned = await Find("m2");
+            await Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node, machine }))), Web);
+        var unsigned = await Find(Device);
         Assert.Equal("unverified", unsigned.GetProperty("result").GetString());
         Assert.Equal("build-box", unsigned.GetProperty("machines")[0].GetProperty("machineName").GetString());
         Assert.DoesNotContain("node", unsigned.GetRawText());
         roster.Machines = roster.Machines.Select(m => m with { Verified = true }).ToList();
-        var verified = await Find("m2");
+        var verified = await Find(Device);
         Assert.Equal("found", verified.GetProperty("result").GetString());
         Assert.Equal("build-box", verified.GetProperty("session").GetProperty("machineName").GetString());
-        Assert.Equal("notFound", (await Find("build-box")).GetProperty("result").GetString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Find("build-box"));
         var named = await Find(null);
         Assert.Equal("found", named.GetProperty("result").GetString());
         Assert.Equal("build-box", named.GetProperty("session").GetProperty("machineName").GetString());
         var machine = roster.Machines[0];
-        roster.Machines = [machine, machine with { Id = "m3" }];
+        roster.Machines = [machine, machine with { Id = OtherDevice }];
         var ambiguous = await Find(null);
         Assert.Equal("ambiguous", ambiguous.GetProperty("result").GetString());
         Assert.All(ambiguous.GetProperty("candidates").EnumerateArray(), c => Assert.Equal("build-box", c.GetProperty("machineName").GetString()));
         roster.Machines = [machine with { Online = false }];
-        var offline = await Find("m2");
-        Assert.Equal("offline", offline.GetProperty("result").GetString());
-        Assert.Equal("build-box", offline.GetProperty("machines")[0].GetProperty("machineName").GetString());
-        roster.Machines = Frames(null);
-        Assert.False((await Find("m2")).GetProperty("machines")[0].TryGetProperty("machineName", out _));
+        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
+        roster.Machines = RoutingFrames(null);
+        Assert.False((await Find(Device)).GetProperty("machines")[0].TryGetProperty("machineName", out _));
     }
 
     [Fact]
     public async Task Duplicate_machine_display_names_do_not_merge_machines_or_change_find_pins_or_match_session_names()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var first = Frames("build-box")[0] with { Verified = true };
-        roster.Machines = [first, first with { Id = "m3", Sessions = [new FleetSession("n2", "my project", "working", Started)] }];
+        var first = RoutingFrames("build-box")[0] with { Verified = true };
+        roster.Machines = [first, first with { Id = OtherDevice, Sessions = [new FleetSession("agent_bridge_fedcba0987654321", "my project", "working", Started)] }];
         var chan = Hello(AgentProtocol.ScopeRead);
         var listed = JsonSerializer.SerializeToElement(await Op().HandleAsync(chan, Body("{}")), Web).GetProperty("sessions").EnumerateArray().ToList();
-        Assert.Equal(["m2", "m3"], listed.Select(s => s.GetProperty("machine").GetString()));
+        Assert.Equal([Device, OtherDevice], listed.Select(s => s.GetProperty("machine").GetString()));
         Assert.All(listed, s => Assert.Equal("build-box", s.GetProperty("machineName").GetString()));
-        foreach (var (pin, node) in new[] { ("m2", "n1"), ("m3", "n2") })
+        foreach (var (pin, node) in new[] { (Device, Node), (OtherDevice, "agent_bridge_fedcba0987654321") })
         {
-            var found = JsonSerializer.SerializeToElement(await Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { name = "my project", machine = pin }))), Web);
+            var found = JsonSerializer.SerializeToElement(await Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = node, machine = pin }))), Web);
             Assert.Equal("found", found.GetProperty("result").GetString());
             Assert.Equal(pin, found.GetProperty("session").GetProperty("machine").GetString());
             Assert.Equal(node, found.GetProperty("session").GetProperty("node").GetString());
         }
-        var noMatch = JsonSerializer.SerializeToElement(await Op().FindAsync(chan, Body("""{"name":"build-box","machine":"m2"}""")), Web);
-        Assert.Equal("notFound", noMatch.GetProperty("result").GetString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Op().FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = "build-box", machine = Device }))));
     }
 
     [Fact]
@@ -398,17 +584,15 @@ public sealed class FleetListTests : IDisposable
     public async Task Listing_a_machine_without_last_seen_never_invents_a_time_or_changes_find_results()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        roster.Machines = Frames("build-box");
+        roster.Machines = RoutingFrames("build-box");
         var chan = Hello(AgentProtocol.ScopeRead);
         var op = Op();
-        var before = JsonSerializer.Serialize(await op.FindAsync(chan, Body("""{"name":"my project"}""")), Web);
+        var before = JsonSerializer.Serialize(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web);
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("{}")), Web);
         Assert.False(Assert.Single(reply.GetProperty("machines").EnumerateArray()).TryGetProperty("lastSeen", out _));
-        Assert.Equal(before, JsonSerializer.Serialize(await op.FindAsync(chan, Body("""{"name":"my project"}""")), Web));
+        Assert.Equal(before, JsonSerializer.Serialize(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web));
         roster.Machines = ExpiredFrames();
-        var absent = JsonSerializer.SerializeToElement(await op.FindAsync(chan, Body("""{"name":"missing"}""")), Web);
-        Assert.Equal("notFound", absent.GetProperty("result").GetString());
-        Assert.False(absent.TryGetProperty("machines", out _));
+        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
     }
 
     [Theory]
@@ -434,17 +618,18 @@ public sealed class FleetListTests : IDisposable
         {
             JsonSerializer.SerializeToElement(new
             {
-                machine = "m2", online,
-                record = new { sessions = new[] { new { node = "n1", name = "my project", state = "working", since = Started } } },
+                machine = Device, online,
+                record = new { sessions = new[] { new { node = Node, name = "my project", state = "working", since = Started } } },
             }),
-            Body("""{"known":[{"machine":"m2","name":"old-name","lastSeen":"2026-11-07T11:00:00Z"}]}"""),
+            Body(JsonSerializer.Serialize(new { known = new[] { new { machine = Device, name = "old-name", lastSeen = Started.AddHours(-1) } } })),
         });
         var chan = Hello(AgentProtocol.ScopeRead);
         var op = Op();
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("{}")), Web);
-        var legacy = $$"""[{"machine":"m2","node":"n1","state":"working","since":"2026-11-07T12:00:00+00:00","secondsInState":90,"machineOnline":{{online.ToString().ToLowerInvariant()}}}]""";
+        var legacy = $$"""[{"machine":"{{Device}}","node":"{{Node}}","state":"working","since":"2026-11-07T12:00:00+00:00","secondsInState":90,"machineOnline":{{online.ToString().ToLowerInvariant()}}{{(online ? "" : ",\"stale\":true")}}}]""";
         Assert.Equal(legacy, reply.GetProperty("sessions").GetRawText());
-        var found = JsonSerializer.SerializeToElement(await op.FindAsync(chan, Body("""{"name":"my project"}""")), Web);
+        if (!online) { Assert.DoesNotContain("old-name", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message); return; }
+        var found = JsonSerializer.SerializeToElement(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web);
         Assert.Equal(result, found.GetProperty("result").GetString());
         Assert.False(found.GetProperty("machines")[0].TryGetProperty("machineName", out _));
     }
@@ -452,17 +637,71 @@ public sealed class FleetListTests : IDisposable
     static string[] Names(string json) =>
         JsonDocument.Parse(json).RootElement.GetProperty("sessions")[0].EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal).ToArray();
 
+    [Fact]
+    public async Task Fleet_list_asks_the_roster_for_a_fresh_read_only_when_the_caller_says_fresh_and_never_leaves_it_set()
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // the op is Windows-only, as in every test here
+        var op = Op(); var chan = Hello(AgentProtocol.ScopeRead);
+        await op.HandleAsync(chan, Body("{}"));
+        await op.HandleAsync(chan, Body("""{"fresh":true}"""));
+        await op.HandleAsync(chan, Body("""{"fresh":"yes"}"""));
+        await op.HandleAsync(chan, Body("{}"));
+        Assert.Equal([false, true, false, false], roster.SeenFresh);
+        Assert.False(RegistryReads.FreshRequested);
+    }
+
     sealed class Roster : IScopedFleetRoster
     {
         public IReadOnlyList<FleetMachine>? Machines { get; set; }
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) =>
             Task.FromResult(Machines ?? [new FleetMachine("m2", true, [new FleetSession("n1", "my project", "working", Started)])]);
-        public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => new("account-a", await ReadAsync(ct));
+        public List<bool> SeenFresh { get; } = [];
+        public Func<Func<object>, object>? Completion { get; set; }
+        public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) { SeenFresh.Add(RegistryReads.FreshRequested); return new("account-a", await ReadAsync(ct)) { Completion = Completion }; }
     }
 
     sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    // Every timestamp read moves the clock one step, so each stage of a call takes a known time.
+    sealed class SteppingTime(DateTimeOffset now, TimeSpan step) : TimeProvider
+    {
+        long ticks;
+        public override DateTimeOffset GetUtcNow() => now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => ticks += step.Ticks;
+    }
+
+    [Fact]
+    public async Task A_failed_audit_still_logs_its_duration_and_preserves_the_refusal()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var said = new List<string>();
+        var op = new FleetList(store, roster, new SteppingTime(Started, TimeSpan.FromMilliseconds(300)),
+            new AgentAuditLog(root, log: said.Add, maxBytes: 0)) { AuditFleetList = audited.Add };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")));
+        Assert.StartsWith("refused: auditUnwritable:", error.Message);
+        Assert.Empty(audited);
+        Assert.Empty(roster.SeenFresh);
+        Assert.Equal("fleet.list slow: total=600ms audit=300ms mode=list failed held=0",
+            Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_slow_listing_logs_its_stage_timings_once_per_window_and_no_identity_or_content()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = Frames("build-box");
+        var said = new List<string>();
+        var op = new FleetList(store, roster, new SteppingTime(Started.AddSeconds(90), TimeSpan.FromMilliseconds(100)), new AgentAuditLog(root, log: said.Add));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        await op.HandleAsync(chan, Body("""{"include":"content"}"""));
+        await op.HandleAsync(chan, Body("""{"page":{}}"""));
+        var line = Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal));
+        Assert.Matches(@"^fleet\.list slow: total=\d+ms audit=100ms read=100ms project=100ms complete=100ms mode=list ok held=0$", line);
+        foreach (var secret in new[] { "build-box", "my project", "sess-1", "launch-1", "machine1" }) { Assert.DoesNotContain(secret, line); }
     }
 
     sealed class Chan : IProtocolChannel

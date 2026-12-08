@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using AgentBridge.App.Core;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -83,6 +84,7 @@ public class AppBrandTests
         Assert.Equal("AgentBridge", ProjectProperty("AssemblyName"));
         Assert.Contains("-e AgentBridge.exe", Read("build", "pack-app.ps1"), StringComparison.Ordinal);
         Assert.Contains("\"AgentBridge\")", Read("src", "AgentBridge.Transport", "ProfileFolders.cs"), StringComparison.Ordinal);
+        Assert.Equal(@"\Slipgates\", ScriptTaskPlan.Folder);
     }
 
     [Fact]
@@ -96,6 +98,7 @@ public class AppBrandTests
     // host service by hand, rather than through Product and the brand token: what a rename would miss. The
     // bundled fonts' family names (Slipgates Sans and Mono) are the fonts', not the product's. Comments may name it; the
     // generated design resources name the bundled font, which is the design's to rename (#544).
+    // ScriptTaskPlan.Folder's scheduled-script task folder is an identifier, not copy.
     [Fact]
     public void No_windows_app_or_host_copy_types_the_product_name_by_hand()
     {
@@ -115,6 +118,8 @@ public class AppBrandTests
                 {
                     var code = lines[i].TrimStart();
                     if (code.StartsWith("//", StringComparison.Ordinal) || code.StartsWith("<!--", StringComparison.Ordinal)) { continue; }
+                    if (relative == Path.Combine("src", "AgentBridge.Local", "ScriptTaskPlan.cs")
+                        && code.TrimEnd() == """public const string Folder = @"\Slipgates\";""") { continue; }
                     if (literal.IsMatch(code)) { typed.Add($"{relative}:{i + 1}: {code}"); }
                 }
             }

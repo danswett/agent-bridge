@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Windows;
 using Xunit;
 using Xunit.Abstractions;
@@ -59,28 +60,92 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     // Starts the echo program in a console of its own (CREATE_NEW_CONSOLE), hidden, and waits
     // for it to say it is reading. With exitOn, it exits once that line is typed and entered.
-    Echo StartEcho(string? exitOn = null, IReadOnlyList<string>? show = null)
+    Echo StartEcho(string? exitOn = null, IReadOnlyList<string>? show = null, Func<string, nint, string?>? readiness = null, string? lineDone = null)
     {
-        var log = Path.Combine(root, $"echo-{Guid.NewGuid():N}.log");
-        var exe = Path.Combine(AppContext.BaseDirectory, "agent-bridge-console-echo.exe");
-        var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = 1 /* STARTF_USESHOWWINDOW */, ShowWindow = 0 /* SW_HIDE */ };
-        var command = new StringBuilder($"\"{exe}\" \"{log}\"{(exitOn is null ? "" : $" --exit-on \"{exitOn}\"")}");
-        if (show is not null)
+        readiness ??= (log, handle) => EchoReady(log, handle);
+        var failures = new List<string>();
+        for (var attempt = 1; attempt <= 2; attempt++)
         {
-            var screen = Path.Combine(root, $"screen-{Guid.NewGuid():N}.txt");
-            File.WriteAllText(screen, string.Join("\n", show), new UTF8Encoding(false));
-            command.Append($" --show \"{screen}\"");
+            var log = Path.Combine(root, $"echo-{Guid.NewGuid():N}.log");
+            var exe = Path.Combine(AppContext.BaseDirectory, "agent-bridge-console-echo.exe");
+            var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = 1 /* STARTF_USESHOWWINDOW */, ShowWindow = 0 /* SW_HIDE */ };
+            var command = new StringBuilder($"\"{exe}\" \"{log}\"{(exitOn is null ? "" : $" --exit-on \"{exitOn}\"")}");
+            if (show is not null)
+            {
+                var screen = Path.Combine(root, $"screen-{Guid.NewGuid():N}.txt");
+                File.WriteAllText(screen, string.Join("\n", show), new UTF8Encoding(false));
+                command.Append($" --show \"{screen}\"");
+            }
+            if (lineDone is not null) { command.Append($" --line-done \"{lineDone}\""); }
+            Assert.True(CreateProcessW(null, command, 0, 0, false, 0x10 /* CREATE_NEW_CONSOLE */, 0, null, ref info, out var process), $"CreateProcess {Marshal.GetLastWin32Error()}");
+            CloseHandle(process.Thread);
+            started.Add(process.Process);
+            if (readiness(log, process.Process) is { } ready)
+            {
+                var parts = ready.Split(' ');
+                return new Echo(process.ProcessId, nint.Parse(parts[2], CultureInfo.InvariantCulture), log);
+            }
+            Assert.True(GetExitCodeProcess(process.Process, out var code), "could not read echo exit code");
+            var state = WaitForSingleObject(process.Process, 0) == 0 ? $"exit code {code} (0x{code:X8})" : $"still running (exit code {code})";
+            failures.Add($"attempt {attempt}: {state}");
+            output.WriteLine(failures[^1]);
+            // No test keys have been sent yet. Stop only this owned echo before starting afresh.
+            TerminateProcess(process.Process, 1);
+            Assert.Equal(0u, WaitForSingleObject(process.Process, 5000));
         }
-        Assert.True(CreateProcessW(null, command, 0, 0, false, 0x10 /* CREATE_NEW_CONSOLE */, 0, null, ref info, out var process), $"CreateProcess {Marshal.GetLastWin32Error()}");
-        CloseHandle(process.Thread);
-        started.Add(process.Process);
-        var ready = WaitFor(log, lines => lines.FirstOrDefault(l => l.StartsWith("ready ", StringComparison.Ordinal)));
-        var parts = ready.Split(' ');
-        return new Echo(process.ProcessId, nint.Parse(parts[2], CultureInfo.InvariantCulture), log);
+        throw new Xunit.Sdk.XunitException($"echo did not become ready after two starts; {string.Join("; ", failures)}");
+    }
+
+    string? EchoReady(string log, nint handle, int seconds = 60)
+    {
+        try { return WaitFor(log, lines => lines.FirstOrDefault(l => l.StartsWith("ready ", StringComparison.Ordinal)), seconds, process: handle); }
+        catch (Xunit.Sdk.TrueException e) { output.WriteLine(e.Message); return null; }
+    }
+
+    [WindowsFact]
+    public void An_echo_that_misses_startup_readiness_is_stopped_before_one_fresh_start()
+    {
+        var attempts = 0;
+        nint first = 0;
+        string? firstLog = null;
+        var echo = StartEcho(readiness: (log, handle) =>
+        {
+            if (++attempts == 1) { first = handle; firstLog = log; return null; }
+            Assert.Equal(0u, WaitForSingleObject(first, 0));
+            Assert.NotEqual(firstLog, log);
+            return WaitFor(log, lines => lines.FirstOrDefault(l => l.StartsWith("ready ", StringComparison.Ordinal)));
+        });
+
+        Assert.Equal(2, attempts);
+        Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Two_echo_startup_misses_fail_with_each_process_state_and_no_third_start(bool exits)
+    {
+        var attempts = 0;
+        var failure = Assert.Throws<Xunit.Sdk.XunitException>(() => StartEcho(readiness: (_, handle) =>
+        {
+            attempts++;
+            if (exits)
+            {
+                Assert.True(TerminateProcess(handle, 42));
+                Assert.Equal(0u, WaitForSingleObject(handle, 5000));
+            }
+            return EchoReady(Path.Combine(root, "missing-ready.log"), handle, seconds: 0);
+        }));
+
+        Assert.Equal(2, attempts);
+        Assert.Contains("attempt 1", failure.Message);
+        Assert.Contains("attempt 2", failure.Message);
+        Assert.Contains(exits ? "exit code 42" : "still running", failure.Message);
+        Assert.All(started, handle => Assert.Equal(0u, WaitForSingleObject(handle, 0)));
     }
 
     // 60 s, not 15: a loaded windows-11-arm runner took 11 s for a lone Escape key (#1379).
-    static T WaitFor<T>(string log, Func<string[], T?> found, int seconds = 60)
+    static T WaitFor<T>(string log, Func<string[], T?> found, int seconds = 60, nint process = 0)
     {
         var deadline = Stopwatch.StartNew();
         while (true)
@@ -93,6 +158,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             }
             catch (FileNotFoundException) { }
             if (found(lines) is { } result) { return result; }
+            Assert.True(process == 0 || WaitForSingleObject(process, 0) != 0, $"echo exited before readiness; the echo log held: {string.Join(" / ", lines)}");
             Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(seconds), $"timed out; the echo log held: {string.Join(" / ", lines)}");
             Thread.Sleep(50);
         }
@@ -128,13 +194,19 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     static List<string> Keys(string[] lines) => [.. lines.Where(l => l.StartsWith("key ", StringComparison.Ordinal))];
 
+    static string Ended(Task<AgentBridge.Protocol.ReplyResult> reply) =>
+        reply.IsCompletedSuccessfully ? $"{reply.Result.Outcome}: {reply.Result.Reason}" : reply.Status.ToString();
+
     // A reply reads the screen first and refuses, typing nothing, when the worker's 10 s read
     // came back empty on a loaded runner, so the test then waited out its echo log for keys that
     // were never sent (#1492). A read types nothing, so it is safe to ask again until it answers.
-    sealed class PatientScreens(WorkerInjector inner) : IConsoleInjector
+    sealed class PatientScreens(IConsoleInjector inner, Action? beforeInject = null) : IConsoleInjector
     {
-        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
-            inner.InjectAsync(processId, plan, cancellationToken);
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+        {
+            beforeInject?.Invoke();
+            return inner.InjectAsync(processId, plan, cancellationToken);
+        }
 
         public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
             inner.WidenAsync(processId, createdAt, columns, cancellationToken);
@@ -155,6 +227,56 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     {
         try { using var p = Process.GetProcessById(pid); return p.WaitForExit(10_000); }
         catch (ArgumentException) { return true; }
+    }
+
+    [WindowsFact]
+    public async Task The_launch_starters_hidden_console_receives_worker_delivery_without_becoming_visible()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var log = Path.Combine(root, "hidden-launch.log");
+        var session = new WindowsAgentStarter(hidden: true).Start(new(
+            Path.Combine(AppContext.BaseDirectory, "agent-bridge-console-echo.exe"), [log], root));
+        using var process = Process.GetProcessById(session.ProcessId);
+        var handle = process.Handle;
+        var owned = process.StartTime.ToUniversalTime() == session.StartedAt.UtcDateTime;
+        try
+        {
+            Assert.True(owned, "the returned process identity must still match before using it");
+            var ready = EchoReady(log, handle);
+            Assert.NotNull(ready);
+            var window = nint.Parse(ready.Split(' ')[2], CultureInfo.InvariantCulture);
+            Assert.NotEqual(0, window);
+            Assert.False(IsWindowVisible(window));
+            var result = await new WorkerInjector(Worker).InjectAsync(session.ProcessId, new KeyPlan([new KeySend("hidden", true, 100, 0)]));
+            Assert.Equal(InjectionStatus.Typed, result.Status);
+            var keys = WaitFor(log, lines => Keys(lines) is { Count: >= 14 } found ? found : null, process: handle);
+            Assert.Equal("hidden\r", new string(keys.Where(k => k.StartsWith("key 1", StringComparison.Ordinal))
+                .Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture)).ToArray()));
+            Assert.False(IsWindowVisible(window));
+        }
+        finally { if (owned) { TerminateProcess(handle, 1); WaitForSingleObject(handle, 5000); } }
+    }
+
+    [WindowsFact]
+    public async Task The_echo_finishes_a_line_only_after_consuming_Enter_and_logging_its_key_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var name = $"Local\\abinj-line-{Guid.NewGuid():N}";
+        using var lineDone = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+        var echo = StartEcho(lineDone: name);
+        var injector = new WorkerInjector(Worker);
+
+        var text = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0)]));
+        Assert.Equal(InjectionStatus.Typed, text.Status);
+        Assert.Equal(["key 1 0 120", "key 0 0 120"],
+            WaitFor(echo.Log, lines => Keys(lines) is { Count: >= 2 } keys ? keys : null));
+        Assert.False(lineDone.WaitOne(0));
+
+        var enter = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("", true, 0, 0)]));
+        Assert.Equal(InjectionStatus.Typed, enter.Status);
+        Assert.True(lineDone.WaitOne(TimeSpan.FromSeconds(60)), "the echo never completed its Enter");
+        Assert.Equal(["key 1 0 120", "key 0 0 120", "key 1 13 13", "key 0 13 13"],
+            Keys(WaitFor(echo.Log, lines => lines)));
     }
 
     [WindowsFact]
@@ -185,6 +307,23 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         Assert.Equal(InjectionStatus.Typed, result.Status);
         var got = WaitFor(echo.Log, lines => Keys(lines) is { Count: >= 14 } k ? k : null);
         Assert.Equal(new[] { 27, 91, 65, 13, 111, 107, 13 }, got.Where(k => k.StartsWith("key 1", StringComparison.Ordinal)).Select(k => int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture)));
+    }
+
+    [WindowsFact]
+    public async Task The_attached_worker_types_a_send_only_on_the_hosts_go_after_its_final_check()
+    {
+        // #5993: the final check runs once the worker is attached, before each send; a refusal stops that send and the rest.
+        var echo = StartEcho();
+        var injector = new WorkerInjector(Worker);
+        var refused = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0)]) { Final = () => "no longer current" });
+        Assert.Equal((InjectionStatus.NothingTyped, "stopped before typing: no longer current"), (refused.Status, refused.Detail));
+        var asked = 0;
+        var partway = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("a", false, 0, 0), new KeySend("b", false, 0, 0)])
+        { Final = () => ++asked == 1 ? null : "recorded meanwhile" });
+        Assert.Equal((InjectionStatus.Interrupted, "stopped part way: recorded meanwhile", 2), (partway.Status, partway.Detail, asked));
+        Assert.Equal(InjectionStatus.Typed, (await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("z", false, 0, 0)]))).Status);
+        var got = WaitFor(echo.Log, lines => Keys(lines) is { Count: >= 4 } k ? k : null);
+        Assert.Equal(new[] { 'a', 'z' }, got.Where(k => k.StartsWith("key 1", StringComparison.Ordinal)).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture)));
     }
 
     [WindowsFact]
@@ -412,10 +551,13 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     [InlineData(null, null)]
     public async Task A_reply_is_typed_into_the_console_as_one_line_then_Enter_and_is_delivered_once_recorded(string? text, string? typed)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         // The longest reply allowed: 16 KiB of UTF-8, every byte a key down and up.
         text ??= string.Concat(Enumerable.Repeat("abcdefgh", AgentBridge.Protocol.Limits.ReplyText / 8));
         typed ??= text;
-        var echo = StartEcho(show: CopilotIdle);
+        var lineDoneName = $"Local\\abinj-line-{Guid.NewGuid():N}";
+        using var lineDone = new EventWaitHandle(false, EventResetMode.ManualReset, lineDoneName);
+        var echo = StartEcho(show: CopilotIdle, lineDone: lineDoneName);
         using var f = new Fixture();
         const string Id = "33333333-3333-4333-8333-333333333333";
         // The lock is newer than the process, as a live CLI's is; an older one is a dead CLI's.
@@ -425,20 +567,27 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
         await source.RefreshAsync();
         // Patient screens (#1552, as #1492): an empty screen read on a loaded runner refused the reply
-        // with nothing typed. The echo's wait outlasts the 90 s a read may be retried.
+        // with nothing typed.
         var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new PatientScreens(new WorkerInjector(Worker)),
             new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, ConfirmTimeout = TimeSpan.FromSeconds(60), PollInterval = TimeSpan.FromMilliseconds(50) });
-        var keyDowns = text.Length + 1;
+        const string Enter = "key 1 13 13";
+        string[] line = [.. typed.SelectMany(c => new[] { $"key 1 0 {(int)c}", $"key 0 0 {(int)c}" }), Enter, "key 0 13 13"];
+
+        var reply = replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        // The echo signals only after flushing Enter's key-up. The reply's own completion
+        // bounds a failed injection; no separate clock races a successful line (#5959).
         var cli = Task.Run(() =>
         {
-            var downs = WaitFor(echo.Log, lines => Keys(lines).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).ToList() is { } d && d.Count >= keyDowns ? d : null, seconds: 150);
-            Assert.Equal("key 1 13 13", downs[^1]);
-            var words = new string([.. downs.SkipLast(1).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
+            var completed = WaitHandle.WaitAny([lineDone, ((IAsyncResult)reply).AsyncWaitHandle]);
+            Assert.True(completed == 0, $"the reply ended ({Ended(reply)}) before the echo finished its line");
+            var keys = Keys(WaitFor(echo.Log, lines => lines));
+            Assert.Equal(line, keys);
+            var words = new string([.. keys.SkipLast(2).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
             Fixture.Append(events, Copilot.Event("user.message", new { content = words, delivery = "idle" }, 5));
             return words;
         });
 
-        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = text });
+        var result = await reply;
 
         Assert.Equal(typed, await cli);
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Delivered, (string?)null), (result.Outcome, result.Reason));
@@ -534,10 +683,80 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new WorkerInjector(Worker),
             new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true });
 
-        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on" });
+        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
 
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Refused, "something is already typed in Copilot's input box at the machine (14 characters: \"half a thought\"); send or clear it there first"), (result.Outcome, result.Reason));
         Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+    }
+
+    static ReplyService AttachmentReplies(Fixture f, AgentBridge.Host.Core.SessionSource source, IConsoleInjector injector,
+        AgentBridge.Host.Delivery.Staging.AttachmentStore store, Action? beforeInject = null) =>
+        new(source, f.Processes, new NoBridge(), new NoGuard(), new PatientScreens(injector, beforeInject),
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, ConfirmTimeout = TimeSpan.FromSeconds(60), PollInterval = TimeSpan.FromMilliseconds(50) },
+            attachments: store);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task The_attachment_reply_fixture_recovers_a_read_only_screen_miss_without_retyping(int missingRead)
+    {
+        using var f = new Fixture();
+        const string Id = "44444444-4444-4444-8444-444444444444";
+        var events = f.CopilotSession(Id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentBridge.Protocol.AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        using var store = new AgentBridge.Host.Delivery.Staging.AttachmentStore(new() { StagingRoot = Path.Combine(f.Root, "attachments") }, sweep: false);
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        var file = Guid.NewGuid().ToString();
+        store.Start("phone", new() { Attachment = file, Name = "shot.png", Size = png.Length, Sha256 = AgentBridge.Protocol.Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(png)) });
+        store.Chunk("phone", new() { Attachment = file, Offset = 0, Data = Convert.ToBase64String(png) });
+        string? staged = null;
+        var injector = new AttachmentConsole(missingRead, plan =>
+        {
+            var words = string.Concat(plan.Sends.Select(send => send.Text));
+            staged = words.Split(' ')[0][1..];
+            Assert.Equal($"@{staged} what is this?", words);
+            Assert.Single(plan.Sends, send => send.Enter);
+            Fixture.Append(events, Copilot.Event("user.message", new { content = words, attachments = new[] { new { type = "file", path = staged, displayName = "@" + staged } }, delivery = "idle" }, 5));
+        });
+        var observers = 0;
+        var replies = AttachmentReplies(f, source, injector, store, () =>
+        {
+            Assert.Equal(3, injector.Reads);
+            observers++;
+        });
+        var request = new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "what is this?", Attachments = [new() { Id = file }] };
+
+        var result = await replies.ReplyAsync(request, "phone");
+        var repeated = await replies.ReplyAsync(request, "phone");
+
+        Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Delivered, (string?)null), (result.Outcome, result.Reason));
+        Assert.Equal(result, repeated);
+        Assert.Equal(3, injector.Reads);
+        Assert.Equal(1, injector.Writes);
+        Assert.Equal(1, observers);
+        Assert.NotNull(staged);
+        Assert.Equal(png, File.ReadAllBytes(staged));
+    }
+
+    sealed class AttachmentConsole(int missingRead, Action<KeyPlan> typed) : IConsoleInjector
+    {
+        public int Reads { get; private set; }
+        public int Writes { get; private set; }
+
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(++Reads == missingRead
+                ? new ConsoleScreen(null, "the injector stopped responding while reading the screen")
+                : new ConsoleScreen(CopilotIdle, null));
+
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+        {
+            Writes++;
+            typed(plan);
+            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok"));
+        }
     }
 
     // A reply with a file: staged privately, its path typed as an @ mention ahead of the words
@@ -554,24 +773,24 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
         await source.RefreshAsync();
         using var store = new AgentBridge.Host.Delivery.Staging.AttachmentStore(new() { StagingRoot = Path.Combine(f.Root, "attachments") }, sweep: false);
-                var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new WorkerInjector(Worker),
-            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, ConfirmTimeout = TimeSpan.FromSeconds(60), PollInterval = TimeSpan.FromMilliseconds(50) },
-            attachments: store);
         byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
         var file = Guid.NewGuid().ToString();
         store.Start("phone", new() { Attachment = file, Name = "shot.png", Size = png.Length, Sha256 = AgentBridge.Protocol.Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(png)) });
         store.Chunk("phone", new() { Attachment = file, Offset = 0, Data = Convert.ToBase64String(png) });
-        var cli = Task.Run(() =>
+        // Screen reads may be retried for 90 s; the echo's key deadline starts only at injection.
+        Task<(string Words, string Path)>? cli = null;
+        var replies = AttachmentReplies(f, source, new WorkerInjector(Worker), store, () => cli = Task.Run(() =>
         {
             var downs = WaitFor(echo.Log, lines => Keys(lines).Where(k => k.StartsWith("key 1 ", StringComparison.Ordinal)).ToList() is { Count: > 0 } d && d[^1] == "key 1 13 13" ? d : null, seconds: 60);
             var words = new string([.. downs.SkipLast(1).Select(k => (char)int.Parse(k.Split(' ')[3], CultureInfo.InvariantCulture))]);
             var path = words.Split(' ')[0][1..];
             Fixture.Append(events, Copilot.Event("user.message", new { content = words, attachments = new[] { new { type = "file", path, displayName = "@" + path } }, delivery = "idle" }, 5));
             return (words, path);
-        });
+        }));
 
         var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "what is this?", Attachments = [new() { Id = file }] }, "phone");
 
+        if (cli is null) { throw new Xunit.Sdk.XunitException($"the reply did not reach injection: {result.Outcome}: {result.Reason}"); }
         var (typedWords, staged) = await cli;
         Assert.Equal($"@{staged} what is this?", typedWords);
         Assert.Equal(png, File.ReadAllBytes(staged));
@@ -707,6 +926,9 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
     [DllImport("kernel32.dll")]
     static extern bool GetProcessTimes(nint process, out long creation, out long exit, out long kernel, out long user);
+
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(nint window);
 
     [DllImport("kernel32.dll")]
     static extern bool GetExitCodeProcess(nint process, out uint exitCode);

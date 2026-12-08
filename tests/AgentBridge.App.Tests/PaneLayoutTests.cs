@@ -41,6 +41,29 @@ public sealed class PaneLayoutTests : IAsyncLifetime
     T Read<T>(Func<PaneLayoutViewModel, T> read) => TestUi.Read(() => read(layout));
     void Resize(double width) => ui.Post(() => layout.Width = width);
 
+    [Fact]
+    public async Task Queue_opens_on_demand_and_switching_sessions_fetches_the_new_sessions_queue_without_polling_updates()
+    {
+        host.On(Ops.SessionGet, data => Make.Session(data.GetProperty("id").GetString()!) with { Queue = new SessionQueue(true, 2, []) });
+        Resize(1000);
+        Select("quiet");
+        Assert.Empty(host.Sent(Ops.SessionGet));
+        ui.Post(() => layout.Tab = SessionTab.Queue);
+        await Wait.UntilAsync(() => TestUi.Read(() => Card("quiet").Queue.ShowBadge), "queue loaded");
+        Assert.True(Read(l => l.ShowQueue && !l.ShowConversation && !l.ShowTools));
+        var first = Assert.Single(host.Sent(Ops.SessionGet));
+        Assert.Equal("quiet", first.GetProperty("id").GetString());
+        ui.Post(() => Card("quiet").Update(Make.Session("quiet", updated: Make.T0.AddSeconds(1))));
+        await connection.CallAsync(FakeHost.Barrier);
+        Assert.Single(host.Sent(Ops.SessionGet));
+        Select("busy");
+        await Wait.UntilAsync(() => TestUi.Read(() => Card("busy").Queue.ShowBadge), "other queue loaded");
+        Assert.Equal(2, host.Sent(Ops.SessionGet).Count());
+        ui.Post(() => layout.Tab = SessionTab.Conversation);
+        ui.Post(() => layout.Tab = SessionTab.Queue);
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionGet).Count() == 3, "queue reopened");
+    }
+
     [Theory]
     [InlineData(1920, PaneMode.Three)]
     [InlineData(1280, PaneMode.Three)]

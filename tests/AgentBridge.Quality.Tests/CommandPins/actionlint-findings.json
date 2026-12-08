@@ -1,0 +1,6 @@
+{"Order":2,"Args":[],"Code":null,"Text":"actionlint-findings needs --findings.","Usage":[
+  "  actionlint-findings --findings FILE --exit-code N --allowed MESSAGE [--repo DIR]",
+  "      Annotates actionlint JSON; only the exact queue-key findings at the three",
+  "      approved job locations pass. An empty MESSAGE disables the exception.",
+  ""
+]}

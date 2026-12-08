@@ -1,0 +1,8 @@
+{"Order":0,"Args":["--repo","$REPO","--files","docs/probe.md"],"Code":0,"Text":"\"suites\": []","Usage":[
+  "  select [--ring N] [--base REF] [--head REF] [--files a,b] [--suite a,b]",
+  "         [--platform this|any|<platform>] [--explain] [--repo DIR]",
+  "      The suites a change reaches, as JSON, or as a table with --explain. Without",
+  "      --files, the change is the diff from the merge base with --base (origin/main),",
+  "      plus uncommitted and untracked files unless --head is given.",
+  ""
+]}

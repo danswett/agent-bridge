@@ -1,0 +1,15 @@
+{
+  "hours":24,
+  "red_minutes":170.0,
+  "p90_per_hour":30.0,
+  "mean_per_hour":7.1,
+  "longest_spell_min":120.0,
+  "spells":3,
+  "over_target":["p90","mean","longest spell"],
+  "line":"Main red, last 24 h: 170 of 1440 min (12%); per hour p90 30 min (target 10), mean 7.1 (target 3); longest spell 120 min (target 30); 3 spell(s). Over target: p90, mean, longest spell.",
+  "spell_list":[
+    {"from":"2026-11-08T07:00:00.0000000Z","to":"2026-11-08T08:30:00.0000000Z","minutes":90.0,"first_red_sha":"before-window","run":"https://example.test/before-window"},
+    {"from":"2026-11-09T01:00:00.0000000Z","to":"2026-11-09T01:20:00.0000000Z","minutes":20.0,"first_red_sha":"timed-out","run":"https://example.test/timed-out"},
+    {"from":"2026-11-09T06:00:00.0000000Z","to":"2026-11-09T08:00:00.0000000Z","minutes":120.0,"first_red_sha":"open","run":"https://example.test/open"}
+  ]
+}

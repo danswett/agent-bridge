@@ -280,8 +280,8 @@ public static class SessionBundles
                     // Any folder name resolves; this one says where the session now runs.
                     var dir = Directory.CreateDirectory(Path.Combine(homes.Claude, "projects", ProjectName(cwd))).FullName;
                     var dest = Path.Combine(dir, $"{newId}.jsonl");
+                    MoveTranscript(files[0], dest);
                     installed = dest;
-                    File.Move(files[0], dest);
                     break;
                 }
                 case AgentKind.Codex:
@@ -289,8 +289,8 @@ public static class SessionBundles
                     // The id has to stay in the name; the stamp and folders are free.
                     var dir = Directory.CreateDirectory(Path.Combine(homes.Codex, "sessions", now.ToString("yyyy"), now.ToString("MM"), now.ToString("dd"))).FullName;
                     var dest = Path.Combine(dir, $"rollout-{now:yyyy-MM-ddTHH-mm-ss}-{newId}.jsonl");
+                    MoveTranscript(files[0], dest);
                     installed = dest;
-                    File.Move(files[0], dest);
                     break;
                 }
                 default: throw new InvalidDataException($"cannot install a {kind} session");
@@ -333,6 +333,19 @@ public static class SessionBundles
         }
         return moved;
     }
+    internal static void MoveTranscript(string from, string to, Action<string, string, bool>? move = null)
+    {
+        var staging = to + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        using (File.Open(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            // A cross-volume move can fail after copying bytes: only this reserved file is ours.
+            (move ?? File.Move)(from, staging, true);
+            File.Move(staging, to);
+        }
+        finally { File.Delete(staging); }
+    }
+
     // Withdraws what Install put in place.
     static void Remove(string path)
     {

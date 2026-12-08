@@ -1,0 +1,4 @@
+{"Order":100,"Args":[],"Code":2,"Text":"no fixture completion claimed.","Usage":[
+  "  adapter-trx-fixture --out-dir DIR --failed-name NAME [--passed N] [--skipped N]",
+  "      Writes synthetic adapter TRX, never real test or acceptance evidence."
+]}

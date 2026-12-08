@@ -29,7 +29,7 @@ public sealed partial class LaunchFlowTests
         }
         else
         {
-            starter.Register(starter.Specs[0]);
+            starter.Register(starter.Specs[0], starter.Pids[0]);
             await WaitAsync(async () => { await source.RefreshAsync(); return names.Get(first.Session!) == "SG Worker 1829"; });
             Assert.Contains("already", (await launcher.LaunchAsync(Ask(), "fixture")).Reason);
         }

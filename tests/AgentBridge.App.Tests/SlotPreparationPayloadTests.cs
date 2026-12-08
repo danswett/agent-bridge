@@ -31,9 +31,7 @@ public sealed partial class SlotPreparationTests : IDisposable
                 : "verified " + name);
         }
         using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
-        {
             writer.Write($"<package><metadata><id>AgentBridgeApp</id><version>{manifestVersion}</version></metadata></package>");
-        }
         if (extra is not null)
         {
             var entry = zip.CreateEntry(extra);
@@ -59,8 +57,29 @@ public sealed partial class SlotPreparationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0xA1FF0000)] // Unix symbolic link.
-    [InlineData(0x00000400)] // Windows reparse point.
+    [InlineData("lib/app/Assets")]
+    [InlineData("lib/app/aSSETS")]
+    [InlineData("lib/app/Assets/Fonts")]
+    [InlineData("lib/app/assets/fonts")]
+    public void Payload_files_cannot_also_be_ancestor_directories(string entry)
+    {
+        MakePackage(extra: entry);
+        Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Theory]
+    [InlineData("lib/app/Asset")]
+    [InlineData("lib/app/Assets/")]
+    public void Shared_name_prefixes_and_explicit_directories_remain_valid(string entry)
+    {
+        MakePackage(extra: entry);
+        ReadPayload();
+    }
+
+    [Theory]
+    [InlineData(0xA1FF0000)]
+    [InlineData(0x00000400)]
     public void Archive_links_are_not_extracted(uint attributes)
     {
         MakePackage(extra: "lib/app/link", attributes: unchecked((int)attributes));
@@ -76,6 +95,65 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.False(Directory.Exists(Slot));
     }
     public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
+
+    [Theory]
+    [InlineData("0.2.0")]
+    [InlineData(" v0.2.0+build ")]
+    public void A_complete_payload_has_a_release_bound_receipt(string manifestVersion)
+    {
+        MakePackage(manifestVersion: manifestVersion);
+        using var zip = ZipFile.OpenRead(Package);
+        var payload = SlotPreparation.Payload(zip, Version, static v => v == " v0.2.0+build " ? Version : v);
+        Assert.Equal("AgentBridgeApp/" + manifestVersion, payload.Identity);
+        Assert.Equal(Required.Length + 1, payload.Files.Count);
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Fact]
+    public void A_manifest_for_another_release_is_refused()
+    {
+        MakePackage(manifestVersion: "0.3.0");
+        Assert.Throws<InvalidDataException>(ReadPayload);
+    }
+
+    [Theory]
+    [InlineData("architecture")]
+    [InlineData("dependency")]
+    [InlineData("duplicate-json")]
+    public void Invalid_runtime_closures_are_refused(string damage)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("lib/app/agent-bridge-host.deps.json")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("lib/app/agent-bridge-host.deps.json").Open());
+            writer.Write(damage switch
+            {
+                "architecture" => """{"runtimeTarget":{"name":"net10/win-arm64"},"targets":{"net10/win-arm64":{}}}""",
+                "dependency" => """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"missing":"1.0"}}}}}""",
+                _ => """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{},"targets":{}}"""
+            });
+        }
+        if (damage == "duplicate-json") Assert.Throws<System.Text.Json.JsonException>(ReadPayload);
+        else Assert.Throws<InvalidDataException>(ReadPayload);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_sidecar_free_helper_requires_the_shared_closed_bundle_verifier(bool complete)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            foreach (var suffix in new[] { ".dll", ".deps.json", ".runtimeconfig.json", ".exe" })
+                zip.GetEntry("lib/app/agent-bridge-hostw" + suffix)!.Delete();
+            using var helper = zip.CreateEntry("lib/app/agent-bridge-hostw.exe").Open();
+            helper.Write(HostwBundleTests.Bundle(omit: complete ? null : "dependency.dll"));
+        }
+        if (complete) ReadPayload();
+        else Assert.Throws<InvalidDataException>(ReadPayload);
+    }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);
 }

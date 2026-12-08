@@ -44,6 +44,18 @@ const visibility = (page, visible) => page.evaluate((visible) => {
   document.dispatchEvent(new Event('visibilitychange'));
 }, visible);
 
+// Moves a paused fake clock on in whole steps until the page's state is what is wanted, then asserts on that state. The number of steps is fixed, so a slow runner can't end it early: expect.poll gave up after 5000 real ms,
+// having stepped the clock only a few times (#4572). The steps (1 s in all) stay inside every sign-in timer (the ticker's 5 s, a held code's 10 s).
+async function runClockUntil(page, read, wanted, { step = 10, steps = 100 } = {}) {
+  let seen;
+  for (let n = 0; n < steps; n++) {
+    await page.clock.runFor(step);
+    seen = await page.evaluate(read);
+    if (seen === wanted) { return; }
+  }
+  expect(seen).toBe(wanted);
+}
+
 test('hidden banners stop ticking, catch up once, and still receive sign-in completion', async ({ page }) => {
   await page.clock.install();
   await openDemo(page);
@@ -85,8 +97,11 @@ test('an active code expires while hidden without a periodic banner sweep', asyn
     window.agentBridgeDemo.nextCode = { userCode: 'WDJB-MJHT', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 12000).toISOString() };
   });
   await signIn(page).click();
-  await page.clock.runFor(100);
-  await expect(sheet(page).locator('.sign-in-code')).toHaveText('WDJB-MJHT');
+  // The demo answers on a timer after an async hop, and a paused clock fires nothing by itself: so
+  // the clock is driven in steps while the code is waited for, never a fixed run followed by one
+  // look (the sheet's text is read without waiting, since a wait here would stall).
+  const sheetText = (selector) => page.evaluate((s) => document.querySelector(`dialog.sign-in-sheet ${s}`)?.textContent ?? null, selector);
+  await expect.poll(async () => { await page.clock.runFor(100); return sheetText('.sign-in-code'); }, { intervals: [20, 50, 100] }).toBe('WDJB-MJHT');
   await visibility(page, false);
   await page.evaluate(() => {
     const banners = window.agentBridgeDemo.page.signIns, render = banners.render;
@@ -96,8 +111,10 @@ test('an active code expires while hidden without a periodic banner sweep', asyn
   await page.clock.runFor(10000);
   expect(await page.evaluate(() => window.__bannerRenders)).toBe(0);
   expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(1);
+  // Its twelve seconds run out; if the sheet's redraw waits on a timer set after an async hop, the
+  // clock keeps moving until the sheet says so, then it is checked.
   await page.clock.runFor(2000);
-  await expect(sheet(page).locator('.sign-in-expired')).toHaveText('Code expired');
+  await expect.poll(async () => { await page.clock.runFor(100); return sheetText('.sign-in-expired'); }, { intervals: [20, 50, 100] }).toBe('Code expired');
   expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(0);
   expect(await page.evaluate(() => window.__bannerRenders)).toBe(1);
   await visibility(page, true);
@@ -427,17 +444,33 @@ for (const attempt of ['retry', 'start']) {
     await signIn(page).click();
     const retry = sheet(page).getByRole('button', { name: 'Try again to sign in to Copilot on DEV-VM1' });
     await expect(retry).toBeVisible();
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
-    await page.evaluate(() => window.agentBridgeDemo.delayCancels(1500));
+    // Hold the real cancel response until the capability change has reached the client.
+    await page.evaluate(() => {
+      const client = window.agentBridgeDemo.hosts.route('demo').client;
+      const request = client.request.bind(client);
+      const released = new Promise((resolve) => { window.__releaseSignInCancel = resolve; });
+      window.__signInCancelReplyHeld = new Promise((ready) => {
+        client.request = async (...args) => {
+          const result = await request(...args);
+          if (args[0] === 'signin.cancel') { ready(); await released; }
+          return result;
+        };
+      });
+    });
     if (attempt === 'retry') { await retry.click(); }
-    else { await page.keyboard.press('Escape'); await signIn(page).click(); }
+    else {
+      await page.keyboard.press('Escape');
+      await expect(sheet(page)).toBeHidden();
+      await signIn(page).click();
+    }
     await expect(sheet(page).locator('.sign-in-starting')).toBeVisible();
+    await page.evaluate(() => window.__signInCancelReplyHeld);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
     await page.evaluate(() => {
       const h = window.agentBridgeDemo.host;
       h.frame({ ev: 'signin.code', seq: h.seq + 1, data: { flow: 'late-flow', agent: 'copilot', userCode: 'LATE-CODE', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600000).toISOString() } });
     });
-    await page.clock.runFor(50);
-    expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(1);
+    await runClockUntil(page, () => window.agentBridgeDemo.signInCodesHeld, 1);
     await visibility(page, false);
     // The host stops offering this device sign-in while the cancel finishes.
     await page.evaluate(() => {
@@ -445,12 +478,13 @@ for (const attempt of ['retry', 'start']) {
       const s = d.host.get('signin-1');
       d.upsert({ ...s, attention: { ...s.attention, signIn: 'unknown', since: new Date().toISOString() } });
     });
-    await page.clock.runFor(1600);
-    await expect(sheet(page)).toBeHidden({ timeout: 5000 });
+    await runClockUntil(page, () => window.agentBridgeDemo.hosts.link('demo').store.get('signin-1').attention.signIn, null);
+    await page.evaluate(() => window.__releaseSignInCancel());
+    await expect(sheet(page)).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(0);
     await page.clock.runFor(10000);
     expect(await page.evaluate(() => window.agentBridgeDemo.signInCodesHeld)).toBe(0);
-    expect((await page.evaluate(() => window.agentBridgeDemo.signInLog)).map((l) => l.op)).toEqual(['signin.start', 'signin.cancel', 'cancelled']);
+    expect((await page.evaluate(() => window.agentBridgeDemo.signInLog)).map((l) => l.op)).toEqual(['signin.start', 'signin.cancel']);
   });
 }
 
@@ -826,6 +860,59 @@ test('signed in before the host says pending, focus a person moves elsewhere bef
   await elsewhere.evaluate((el) => { if (!el.matches('button, a, [tabindex]')) { el.setAttribute('tabindex', '-1'); } el.focus(); });
   await page.evaluate(() => window.__flush());
   await expect(elsewhere).toBeFocused();
+});
+
+// signin.done alone, the host's pending not yet come, while the host still says a sign-in is under way.
+async function doneBeforePendingWhileSigningIn(page) {
+  await setAttention(page, { recovery: 'signingIn' });
+  await page.evaluate(() => {
+    const h = window.agentBridgeDemo.host;
+    const f = h.signInFlow;
+    h.signInFlow = null;
+    h.frame({ ev: 'signin.done', seq: h.seq + 1, data: { flow: f.id, outcome: 'signedIn', resumed: [], continue: [] } });
+  });
+}
+
+test('signed in before the host says pending, Show code never flashes and the banner says it is waiting from the first frame (#902)', async ({ page }) => {
+  await openDemo(page);
+  await signIn(page).click();
+  await expect(sheet(page).locator('.sign-in-code')).toBeVisible();
+  // Every verb the banner has drawn from here on, in any frame.
+  await page.evaluate(() => {
+    window.__verbs = [];
+    new MutationObserver(() => { for (const b of document.querySelectorAll('#sign-in-banners .sign-in-start')) { window.__verbs.push(b.textContent); } })
+      .observe(document.querySelector('#sign-in-banners'), { childList: true, subtree: true, characterData: true, attributes: true });
+  });
+  await doneBeforePendingWhileSigningIn(page);
+  await expect(sheet(page)).toBeHidden();
+  await expect(banner(page).locator('.sign-in-line')).toHaveText('Signed in \u00b7 waiting for 4 sessions to confirm');
+  await expect(banner(page).locator('.sign-in-line')).toBeFocused();
+  await setAttention(page, { recovery: 'pending' });
+  await expect(banner(page).locator('.sign-in-line')).toHaveText('Signed in \u00b7 waiting for 4 sessions to confirm');
+  await expect(banner(page).locator('.sign-in-line')).toBeFocused();
+  await expect(banner(page).locator('.sign-in-start')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__verbs)).not.toContain('Show code');
+  // Said once, as confirming: the host's pending adds nothing.
+  await expect(page.locator('#sign-in-said .sign-in-said-line').last()).toHaveText('Copilot on DEV-VM1: Signed in \u00b7 waiting for 4 sessions to confirm');
+  await expect(page.locator('#sign-in-said .sign-in-said-line', { hasText: 'waiting for 4 sessions' })).toHaveCount(1);
+});
+
+test('signed in with no pending from the host, the hold ends after a short grace and the banner follows the host again (#902)', async ({ page }) => {
+  await page.clock.install();
+  await openDemo(page);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
+  await signIn(page).click();
+  await page.clock.runFor(100);
+  await expect(sheet(page).locator('.sign-in-code')).toBeVisible();
+  await doneBeforePendingWhileSigningIn(page);
+  await page.clock.runFor(100); // The demo delivers frames on a timer.
+  await expect(banner(page).locator('.sign-in-line')).toHaveText('Signed in \u00b7 waiting for 4 sessions to confirm');
+  await page.clock.runFor(4000);
+  await expect(banner(page).locator('.sign-in-line')).toHaveText('Signed in \u00b7 waiting for 4 sessions to confirm');
+  // Past the hold's deadline with no sweep and nothing from the host: the banner follows it again.
+  await page.clock.runFor(1500);
+  await expect(banner(page).locator('.sign-in-line')).toHaveText('Waiting for sign-in');
+  await expect(banner(page).getByRole('button', { name: 'Show code for Copilot on DEV-VM1' })).toBeVisible();
 });
 
 test('signed out, nothing said about the account\'s machines stays in the live region (#878)', async ({ page }) => {

@@ -1,0 +1,8 @@
+{"Order":11,"Args":[],"Code":2,"Text":"spacing undetermined","Usage":[
+  "  release-spacing --releases FILE --now TIMESTAMP",
+  "      Reads a complete JSON releases array and an explicit ISO-8601 clock, offline.",
+  "      Reports the newest non-draft publication of any version/kind and its age.",
+  "      Exits 0 when spacing is clear (or no published release exists), 1 for an age",
+  "      under 15 minutes, 2 for invalid/unreadable input. This spacing-only query",
+  "      never grants publish permission and never fetches or publishes anything."
+]}

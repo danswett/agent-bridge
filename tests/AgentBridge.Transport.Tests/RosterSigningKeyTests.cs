@@ -153,10 +153,8 @@ public sealed class RosterSigningKeyTests : IDisposable
     }
 }
 
-public sealed class TpmSigningFactAttribute : FactAttribute
+public sealed class TpmSigningFactAttribute : TpmFactAttribute
 {
-    public TpmSigningFactAttribute()
-    {
-        if (!OperatingSystem.IsWindows() || !TpmP256.IsAvailable(out _, "ECDSA_P256")) { Skip = "this machine has no TPM that can sign with a P-256 key (GitHub's runners have none)"; }
-    }
+    public TpmSigningFactAttribute() : base(() => OperatingSystem.IsWindows() && TpmP256.IsAvailable(out _, "ECDSA_P256"),
+        "this machine has no TPM that can sign with a P-256 key (GitHub's runners have none)") { }
 }

@@ -1,0 +1,6 @@
+{"Order":12,"Args":[],"Code":2,"Text":"host-build-identity: error:","Usage":[
+  "  host-build-identity --path FILE",
+  "      Prints release or dev from assembly metadata in a DLL or the exact",
+  "      lib/app/agent-bridge-host.dll entry of a nupkg. Never loads or executes",
+  "      the assembly; does not verify signing or publisher identity."
+]}

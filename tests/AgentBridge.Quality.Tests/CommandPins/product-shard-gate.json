@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":2,"Text":"expected exactly --results DIR","Usage":[
+  "  product-shard-gate --results DIR",
+  "      Validate every planned product shard against the CI identity and result.",
+  "      Reads the existing CI environment; no network or child processes. Exit 1 refuses evidence.",
+  ""
+]}

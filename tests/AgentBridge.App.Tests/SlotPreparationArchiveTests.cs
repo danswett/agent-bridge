@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
-using System.Reflection;
 using AgentBridge.App.Core;
 using Xunit;
 
@@ -15,12 +14,8 @@ public sealed partial class SlotPreparationTests
     [InlineData("COM\u00b3.ext")]
     [InlineData("AGENTB~1.EXE")]
     [InlineData("ASSETS~12/resource.dat")]
-    public void Console_devices_and_short_name_aliases_are_not_safe_payload_paths(string name)
-    {
-        // Check before extraction: a failed guard must not open a console device.
-        var safe = typeof(SlotPreparation).GetMethod("SafeRelative", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.Equal(false, safe.Invoke(null, ["lib/app/" + name]));
-    }
+    public void Console_devices_and_short_name_aliases_are_not_safe_payload_paths(string name) =>
+        Assert.False(SlotPayloadRules.SafeRelative("lib/app/" + name));
 
     [Theory]
     [InlineData("entries")]
@@ -32,7 +27,7 @@ public sealed partial class SlotPreparationTests
         if (limit == "entries")
         {
             using var zip = ZipFile.Open(Package, ZipArchiveMode.Update);
-            for (var i = 0; i < 10000; i++) { zip.CreateEntry("ignored/" + i); }
+            for (var i = 0; i < 10000; i++) zip.CreateEntry("ignored/" + i);
         }
         else
         {
@@ -51,5 +46,4 @@ public sealed partial class SlotPreparationTests
         Assert.Throws<InvalidDataException>(ReadPayload);
         Assert.False(Directory.Exists(Root));
     }
-
 }

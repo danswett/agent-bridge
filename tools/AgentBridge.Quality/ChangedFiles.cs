@@ -44,7 +44,13 @@ static class ChangedFiles
             into.Add(RepoPath.Normalize(path));
     }
 
-    internal static string Git(string workingDirectory, params string[] args)
+    internal static string Git(string workingDirectory, params string[] args) =>
+        Git(workingDirectory, args, localOnly: false);
+
+    internal static string LocalGit(string workingDirectory, params string[] args) =>
+        Git(workingDirectory, args, localOnly: true);
+
+    static string Git(string workingDirectory, string[] args, bool localOnly)
     {
         var start = new ProcessStartInfo("git")
         {
@@ -55,6 +61,7 @@ static class ChangedFiles
             StandardOutputEncoding = System.Text.Encoding.UTF8,
             UseShellExecute = false,
         };
+        if (localOnly) start.Environment["GIT_NO_LAZY_FETCH"] = "1";
         // Paths with non-ASCII characters come back quoted and escaped otherwise.
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add("core.quotePath=false");

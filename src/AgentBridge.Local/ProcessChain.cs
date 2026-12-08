@@ -47,18 +47,25 @@ public static class ProcessChain
     // table and have started no later than its child (a second of slack): one that has gone, or
     // whose id was given to a later process, ends the chain there, which is its natural end.
     // Stopping at MaxDepth with a parent still to read is not: an agent may be above it.
+    // A parent already in the chain is a reused id too, and also a natural end. On Windows,
+    // wininit's long-gone parent id can be given to a svchost under services, under wininit;
+    // the start times that would show the reuse are unreadable to a host that is not
+    // elevated, so the walk went round that loop to MaxDepth and every caller was refused
+    // as "read in part" until the svchost exited. Everything above a loop is already read.
     internal static ProcessAncestry Walk(int processId, IReadOnlyDictionary<int, Listed> table)
     {
         if (!table.TryGetValue(processId, out var self)) { return ProcessAncestry.Unknown; }
         var chain = new List<PeerProcess> { new(processId, self.StartedAt, self.Image) };
-        var (current, entry) = (processId, self);
-        while (chain.Count < MaxDepth && entry.Parent > 0 && entry.Parent != current && table.TryGetValue(entry.Parent, out var parent))
+        var seen = new HashSet<int> { processId };
+        var entry = self;
+        while (chain.Count < MaxDepth && entry.Parent > 0 && !seen.Contains(entry.Parent) && table.TryGetValue(entry.Parent, out var parent))
         {
             if (entry.StartedAt is { } c && parent.StartedAt is { } p && p > c + TimeSpan.FromSeconds(1)) { break; }
             chain.Add(new PeerProcess(entry.Parent, parent.StartedAt, parent.Image));
-            (current, entry) = (entry.Parent, parent);
+            seen.Add(entry.Parent);
+            entry = parent;
         }
-        var cut = chain.Count >= MaxDepth && entry.Parent > 0 && entry.Parent != current && table.ContainsKey(entry.Parent);
+        var cut = chain.Count >= MaxDepth && entry.Parent > 0 && !seen.Contains(entry.Parent) && table.ContainsKey(entry.Parent);
         return new ProcessAncestry(chain, !cut);
     }
 

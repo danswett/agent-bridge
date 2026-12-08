@@ -85,10 +85,16 @@ public class ReplyTests
     {
         var request = Reply("go on");
         Assert.Equal(JsonSerializer.Serialize(request, ProtocolJson.Options),
-            JsonSerializer.Serialize(request with { RequireIdle = true, StillCurrent = () => false }, ProtocolJson.Options));
+            JsonSerializer.Serialize(request with
+            {
+                RequireIdle = true, StillCurrent = () => false,
+                ClearAuthorization = new(new object(), () => false), ClearDraftFromScreen = true,
+            }, ProtocolJson.Options));
         var read = JsonSerializer.Deserialize<ReplyRequest>(
-            """{"id":"s1","request":"r","text":"go on","requireIdle":true,"stillCurrent":{"forged":true}}""", ProtocolJson.Options)!;
+            """{"id":"s1","request":"r","text":"go on","requireIdle":true,"stillCurrent":{"forged":true},"clearAuthorization":{"owner":"forged","current":true},"clearDraftFromScreen":true}""", ProtocolJson.Options)!;
         Assert.False(read.RequireIdle);
         Assert.Null(read.StillCurrent);
+        Assert.Null(read.ClearAuthorization);
+        Assert.False(read.ClearDraftFromScreen);
     }
 }

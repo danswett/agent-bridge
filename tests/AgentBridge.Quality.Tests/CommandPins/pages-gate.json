@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"pages-gate: expected --head SHA","Usage":[
+  "  pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS]",
+  "             [--files [PATH ...]] [--rollback-status STATUS]",
+  "      Offline Pages decision: prints deploy or skip, then the existing reason.",
+  "      Exit 0 includes skips; invalid arguments exit 2. --help shows this help.",
+  "      No GitHub reads, deployment, child processes or catalog loading.",
+  ""
+]}

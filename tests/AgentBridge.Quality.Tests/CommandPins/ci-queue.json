@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":null,"Text":"Expected ci-queue --snapshot FILE or --repository OWNER/REPO --from TIME --until TIME [--capacity FILE].","Usage":[
+  "  ci-queue (--snapshot FILE | --repository OWNER/REPO --from TIME --until TIME",
+  "            [--capacity FILE])",
+  "      Main queue p95 and PR Windows waits; collection is read-only, capacity explicit."
+]}

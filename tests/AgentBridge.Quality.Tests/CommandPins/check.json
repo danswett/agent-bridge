@@ -1,0 +1,8 @@
+{"Order":1,"Args":["--repo","$REPO"],"Code":0,"Text":"The catalog is complete.","Usage":[
+  "  check [--repo DIR]",
+  "      Fails when a test project, workflow job or pwa test folder is missing from the",
+  "      catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or",
+  "      ci.yml's wiring to the plan (gated jobs, the plan's JOBS, quality-gate's and",
+  "      publish-gate's needs, the suite ids steps test for) has drifted.",
+  ""
+]}

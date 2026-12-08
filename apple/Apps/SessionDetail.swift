@@ -42,7 +42,11 @@ struct SessionDetail: View {
                     }
                 }
             }
-            if let message = session.activity?["userMessage"]?.string, !message.isEmpty {
+            if let prompt = SessionPresentation.agentPrompt(session: session) {
+                Section("Sent by an agent") {
+                    DisclosureGroup(prompt.label) { Text(prompt.text) }
+                }
+            } else if let message = session.activity?["userMessage"]?.string, !message.isEmpty {
                 Section("You") { Text(message) }
             }
             if session.response?.isEmpty == false || session.responseTruncated {

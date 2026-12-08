@@ -1,0 +1,4 @@
+{"Order":12,"Args":["--repo","$REPO"],"Code":null,"Text":"test-report needs --results.","Usage":[
+  "  test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N] [--repo DIR]",
+  "      Writes coverage, test-project timings, slowest tests and watchdog evidence as Markdown."
+]}

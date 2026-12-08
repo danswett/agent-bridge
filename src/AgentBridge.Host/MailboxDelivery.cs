@@ -1,0 +1,85 @@
+using System.Collections.Concurrent;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery,
+// behind messageDelivery.mailbox. A covered, proven Copilot reader's message is filed in its mailbox and one doorbell
+// for everything unread is typed at the lane's next idle safe point; every other message keeps the typed route.
+// `recover` is a restart's authority for unread mail (null is unknown and holds it, as Restore rebuilds typed records');
+// `served` is the reader's in-flight pages, which expiry never drops.
+internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind> agent, Func<string, bool> fleetLaunched, ProvenReaderGate readers,
+    MailboxStore store, DoorbellRinger ringer, DeliveryJournal journal, Func<string, long> position,
+    Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?> recover, Func<string, IReadOnlySet<Guid>> served)
+{
+    // Each message filed this run keeps its offer's authority.
+    readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
+
+    internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
+
+    // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
+    // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
+    internal Choice Choose(DeliveryQueueItem item)
+    {
+        var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
+        var health = journal.Uncertain ? MailboxHealth.SharedRefuses
+            : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
+        var setting = mode();
+        var route = MailboxRouting.Decide(setting, agent(item.Target), fleetLaunched(item.Target), health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
+        var code = route != MessageRoute.Refused && setting != MessageDeliverySettings.Off
+            ? store.Shared(item, MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender))) : null;
+        return new(code is null ? route : MessageRoute.Refused, incarnation, code);
+    }
+
+    // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
+    internal bool Ringing(string session) => journal.Rings(session).Any(r => r.Pending);
+    internal string? ParkedRing(string session) => ringer.ParkedRing(session);
+    internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
+    internal string[] RingingSessions() => journal.RingingSessions();
+
+    internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code)
+    {
+        code = null;
+        if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
+        if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
+        authority[item.Request] = (current, revoked); // before filing, so live mail never looks recovered
+        code = store.Accept(item, MailboxSenderClass.Name(sender), priority) switch { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", _ => null };
+        if (code is null) { return MessageRoute.Mailbox; }
+        authority.TryRemove(item.Request, out _);
+        return MessageRoute.Refused;
+    }
+
+    // True only while every unread message may be announced, since the doorbell's range covers them all. Revoked mail takes
+    // the typed route's drop unless the reader holds its page, also mid-parts, then the rest is judged again; a failed drop rings
+    // nothing this round. Unknown or not-current authority holds.
+    internal bool Authorized(string session)
+    {
+        var mail = journal.Mailbox(session);
+        foreach (var e in mail.Where(e => e.State != "mailboxed")) { authority.TryRemove(e.Id, out _); }
+        var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: authority.TryGetValue(e.Id, out var a) ? a
+            : recover(e) is { } r ? authority[e.Id] = r : default((Func<bool> Current, Func<bool> Revoked)?))).ToArray();
+        var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
+        if (revoked.Length == 0) { return unread.All(u => u.A is { } a && a.Current() && !a.Revoked()); }
+        try { store.Commit(session, revoked); } catch (Exception x) when (x is InvalidOperationException or IOException) { return false; }
+        // Judged once more without another drop: mail filed meanwhile has no judged authority, so it holds.
+        return journal.Mailbox(session).Where(e => e.State == "mailboxed")
+            .All(e => unread.Any(u => u.Id == e.Id && u.A is { } a && a.Current() && !a.Revoked()));
+    }
+
+    // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
+    // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
+    internal DoorbellTarget? Owed(string session, bool rung = false) =>
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid } m && new DoorbellTarget(session, pid,
+            m.StartedAt ?? 0) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+    internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
+    // #5984: sessions with a due look (a proof window or re-ring backoff), so a replaced pump re-arms it.
+    internal IEnumerable<string> Waking() =>
+        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Distinct().Where(s => WakeAt(s) is not null).ToArray();
+
+    // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
+    // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter
+    // (#5968). Returns the ringer's closed reason: "rung", "doorbell-parked" (keys unconfirmed), "composer-busy", ...
+    internal string Ring(DoorbellTarget target, Func<bool> paste, Func<bool> enter) =>
+        ringer.Ring(target, position(target.Session), still: paste, served: () => served(target.Session), enter: enter);
+}

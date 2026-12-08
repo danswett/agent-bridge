@@ -2,7 +2,7 @@
 
 Gives an agent session the old agent-ha-bridge tool names (`list_agent_sessions`,
 `read_agent_session`, `reply_to_agent_session`, `launch_agent_session`, `read_launch_result`,
-`get_launch_options`) over the Slipgates host's local pipe, on this machine. Protocol and
+`get_launch_options`, `end_agent_session`) over the Slipgates host's local pipe, on this machine. Protocol and
 environment: [local-pipe.md](../docs/protocol/local-pipe.md#the-mcp-server-mcp).
 
 ```
@@ -26,4 +26,28 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
   launches are unchanged. This is a cost/context control, not a security boundary; Claude
   and Codex workers are still not narrowed, and Agency still uses its profile. Caller-supplied
   origin fields are ignored and never forwarded; this does not grant launch authority.
+- `end_agent_session {session_id, request?}` is a thin wrapper over the host's `fleet.end` with the
+  all-zero grant id (host-launch.md, #2741). Contract, for any port of this server: `session_id` is the
+  full UUID (shortened ids are refused locally); `request` is an optional UUID, fresh by default; the call
+  sends `{version:1, request, grant:"00000000-0000-0000-0000-000000000000", session}` and returns
+  `{id, request, outcome, reason?}` with outcome `ended`, `refused` or `unknown` (`unconfirmed` from the
+  host also means: send the same `request` again, never a new one). Offered with the `sessions.launch`
+  capability and an accepted agent principal; every rule (the launch record, own session, unpushed work,
+  kill switch) is the host's, never this server's. It never sends `session.stop`.
 - Not in this slice: the read-only HTTP mode, `ask_via_home_assistant`, other machines.
+
+## Contract tests
+
+`test/contract/cases.json` is the language-neutral contract for this server and for the .NET port (docs/design/beta-messaging.md section 5):
+each case names the host's capabilities and principal, the fake host's replies by pipe op, the tool calls, and the expected result or local refusal.
+Cases exercising `get_launch_options` name both `sessions.launch` (Node) and
+`launch.options` (.NET); the fake principal supplies no scope-derived capabilities.
+Named `$uuid:<name>` expectations require the same UUID in the tool output and pipe
+payload within that step; bindings reset before the next step.
+`test/contract.test.mjs` runs the file against any stdio server command (`SLIPGATES_MCP_COMMAND`, a JSON array; default: this Node server) with a fake host on `AGENT_BRIDGE_PIPE`.
+The default Node run requires each exact tool list, including its eight-tool full surface.
+Custom-command runs require the same shared tools and permit only the .NET
+`send_to_agent_session` extension, only for an accepted agent principal; missing shared
+tools, other extras and unattributed send access still fail. This does not establish
+.NET runtime parity. The fake host accepts `agent.hello` only with the runner's synthetic
+contract token, so dropping or changing the forwarded credential fails the contract.

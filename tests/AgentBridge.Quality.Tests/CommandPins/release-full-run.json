@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":2,"Text":"release-full-run: invalid arguments or rows; selection undetermined.","Usage":[
+  "  release-full-run --sha SHA [--repository OWNER/REPO] [--rows JSON]",
+  "      Without rows, prints the bounded FULL-run API path scoped to repository and SHA.",
+  "      With a JSON array of TSV rows, prints the first exact-SHA main push, workflow_run",
+  "      or workflow_dispatch row as JSON (Id, Conclusion), or null. No network or publish."
+]}

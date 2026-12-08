@@ -12,7 +12,8 @@ public static class MachineTile
     public static HealthLine Health(bool offline, string? lastSeen) =>
         offline ? new($"Offline{(lastSeen is null ? "" : $" · last seen {lastSeen}")}", "\uEB55") : new("Not measured yet", "\uE9D9");
 
-    public static string Running(int count) => count == 0 ? "No sessions running" : Words.Plural(count, "session", "sessions");
+    public static string Running(int? count) => count is null ? "Not confirmed yet"
+        : count == 0 ? "No sessions running" : Words.Plural(count.Value, "session", "sessions");
 
     public static bool CanLaunchHere(string status, bool viewOnly, bool held) => status is "Online" or "This machine" && !viewOnly && !held;
 

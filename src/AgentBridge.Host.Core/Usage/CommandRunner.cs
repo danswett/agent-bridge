@@ -10,11 +10,16 @@ public sealed record CommandResult(bool Ran, bool TimedOut, int ExitCode, string
 public interface ICommandRunner
 {
     Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default);
+    Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new CommandResult(false, false, -1, "Working-directory execution is unsupported."));
 }
 
 public sealed class CommandRunner(IReadOnlyDictionary<string, string>? environment = null) : ICommandRunner
 {
-    public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+    public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        RunAsync(program, arguments, "", timeout, cancellationToken);
+
+    public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         var start = new ProcessStartInfo(program)
         {
@@ -23,6 +28,7 @@ public sealed class CommandRunner(IReadOnlyDictionary<string, string>? environme
             RedirectStandardInput = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            WorkingDirectory = workingDirectory,
         };
         foreach (var a in arguments) { start.ArgumentList.Add(a); }
         // Whatever gh would otherwise ask, it must not wait for an answer nobody is there to give.

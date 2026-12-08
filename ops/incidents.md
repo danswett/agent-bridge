@@ -17,12 +17,12 @@ in doubt, and close it if it turns out to be nothing.
 ## Roles
 
 There's one operator, the owner, and agent sessions that help. In an incident:
-- **The owner decides** anything that touches production: approving a deploy or rollback,
-  rotating a key, changing DNS, and anything AGENTS.md reserves for the owner (guard #67:
+- **The owner decides** infrastructure application, key rotation, DNS changes and anything
+  AGENTS.md reserves for the owner (guard #67:
   host management happens at the machine).
 - **An agent session investigates, drafts and prepares.** It runs the read-only probe and
   queries, writes the timeline, and prepares the exact rollback command or PR. It doesn't
-  approve the `production` environment and doesn't touch the live agent-ha-bridge.
+  touch the live agent-ha-bridge. Relay promotion/recovery is automatic; no approval gate exists.
 
 ## The first 15 minutes
 
@@ -69,4 +69,4 @@ machine address, token or key in it: the repository is public (AGENTS.md "Secret
 | When (PT) | What | Where it's recorded |
 |---|---|---|
 | 2026-10-29 | The token key was exposed in a session's output, and rotated at the cutover; every device signed in again | docs/relay-deploy.md "History" |
-| 2026-11-02 | A host's HA connector was banned by IP after refused tokens, on DSWETT-ARM8 | docs/status.md "Machines" |
+| 2026-11-02 | A host's HA connector was banned by IP after refused tokens, on the ARM laptop | docs/status.md "Machines" |

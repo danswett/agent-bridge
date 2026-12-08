@@ -22,13 +22,22 @@ public sealed class Identity
 
     public static bool IsValidProfile(string? profile) => ProfileFolders.IsValidProfile(profile);
 
-    public static Identity Load(string profile, KeyStorage? prefer = null, string? root = null)
+    public static string PrepareFolder(string profile, string? root = null)
     {
         if (!IsValidProfile(profile)) { throw new ArgumentException($"\"{profile}\" is not a profile name: use letters, digits, '-', '_' and '.'", nameof(profile)); }
         root ??= DefaultRoot;
         CreatePrivateDirectory(root);
         var folder = Path.Combine(root, profile);
         CreatePrivateDirectory(folder);
+        return folder;
+    }
+
+    public static Identity Load(string profile, KeyStorage? prefer = null, string? root = null) =>
+        Load(profile, prefer, root, DeviceKeys.LoadOrCreate);
+
+    internal static Identity Load(string profile, KeyStorage? prefer, string? root, Func<string, KeyStorage?, DeviceKey> loadDevice)
+    {
+        var folder = PrepareFolder(profile, root);
         var keyFile = Path.Combine(folder, "key.json");
         P256KeyPair key;
         KeyStorage storage;
@@ -42,7 +51,7 @@ public sealed class Identity
         // without them; only an unspecified choice off Windows falls back to a plain file.
         else if (DeviceKeys.Exists(folder) || prefer is KeyStorage.Tpm or KeyStorage.Dpapi || (prefer is null && OperatingSystem.IsWindows()))
         {
-            var dk = DeviceKeys.LoadOrCreate(folder, prefer);
+            var dk = loadDevice(folder, prefer);
             (key, storage) = (dk.Key, dk.Storage);
         }
         else
@@ -55,6 +64,33 @@ public sealed class Identity
         var accountFile = Path.Combine(folder, "account.json");
         var account = File.Exists(accountFile) ? JsonSerializer.Deserialize<SignInResult>(File.ReadAllText(accountFile)) : null;
         return new Identity(folder, key, storage, account);
+    }
+
+    public static Task<Identity> LoadWhenReadyAsync(string profile, Action<string?> state, TimeProvider? time = null, CancellationToken ct = default) =>
+        LoadWhenReadyAsync(() => Load(profile), state, time ?? TimeProvider.System, ct);
+
+    internal static async Task<Identity> LoadWhenReadyAsync(Func<Identity> load, Action<string?> state, TimeProvider time, CancellationToken ct)
+    {
+        var delay = TimeSpan.FromSeconds(1);
+        var waiting = false;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var identity = load();
+                if (waiting) { state(null); }
+                return identity;
+            }
+            catch (DeviceKeyNotReadyException e)
+            {
+                waiting = true;
+                var retry = Task.Delay(delay, time, ct);
+                state(e.Message);
+                await retry;
+                delay = TimeSpan.FromSeconds(Math.Min(30, delay.TotalSeconds * 2));
+            }
+        }
     }
 
     // The account token is a bearer credential for the relay, so it is as private as the key.

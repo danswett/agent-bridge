@@ -28,6 +28,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public HookSetup Setup { get; } = setup ?? HookSetups.Of(agent);
     bool Installed => agent.Installation.State == ReadinessState.Working;
     public bool IsInstalled => Installed;
+    public ReadinessState HookState => agent.Hooks.State;
     // A hook from a session started since the bridge began, which is the host's only evidence that
     // the agent's hooks work (not a finished setup).
     public bool HooksWorking => agent.Hooks.State == ReadinessState.Working || agent.LastHookHandledAt is not null;
@@ -112,7 +113,8 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     // from: without one StandaloneHooks.Preflight refuses, and the refusal still asked for a restart
     // (#705 Engineering review). Not shown at all where the host would refuse it, or where it can't
     // say whether there's one: no button that can't work.
-    public bool ShowRemove => !Blocked && Setup is HookSetup.Completed or HookSetup.Incomplete;
+    // Nor for hooks migration re-pointed: they have no owned record, so the host refuses (ui.md §6.11).
+    public bool ShowRemove => !Blocked && !agent.HookMigrated && Setup is HookSetup.Completed or HookSetup.Incomplete;
     public bool CanRemove => canManage && ShowRemove;
     // Opens the CLI's own sign-in; never evidence of access (#691).
     public bool ShowSignIn => Id is "copilot" or "claude" or "codex" && Installed && !Blocked;

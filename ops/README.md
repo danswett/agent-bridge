@@ -31,6 +31,9 @@ TLS certificate's expiry, and, for each production name, the CNAME and `asuid` T
 the certificate's renewal depends on. It sends only anonymous requests, prints no addresses, and
 exits 0 (pass), 1 (fail) or 2 (warnings). Every row names its Target (the host). The daily run shows it in the run summary and the `area:ops` issue table. Any session can run it against production.
 
+The daily workflow publishes with `agent-bridge-quality publish-probe-result --result-file probe.json --repository OWNER/REPO --run-url URL`.
+Use `--dry-run` to read the matching issue and preview the action without writing; the native command inherits `gh`'s `GH_TOKEN`/login.
+
 ## Rules here
 
 Everything in AGENTS.md applies. In particular:

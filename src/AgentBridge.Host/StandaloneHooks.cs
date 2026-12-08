@@ -14,13 +14,16 @@ namespace AgentBridge.Host;
 // registrations and shared runtime; this path never writes anything under the legacy home.
 public sealed class StandaloneHooks(
     string profile, IntakeState.AgentHomes homes, string hookSource, string legacyHome,
-    Func<string?> active, IAgentLocator locator, ICommandRunner codex)
+    Func<string?> active, IAgentLocator locator, ICommandRunner codex, Func<string, string?>? processUsing = null)
 {
     const string OwnerFile = "agent-bridge-owner.json";
     const string Marketplace = "agent-bridge";
     static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
     string HookFolder => Path.Combine(profile, "hooks");
-    string Hook => Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
+    // Set by Preflight, which every install and removal runs first.
+    MigrationRecord.HookRecord? adopted;
+    internal bool UsesMigratedHook => adopted is not null;
+    string Hook => adopted?.Path ?? Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
     string Runtime => Path.Combine(profile, "runtime");
     string CodexMarketplace => Path.Combine(HookFolder, "codex");
     string Instructions(string agent) => agent switch
@@ -76,9 +79,9 @@ public sealed class StandaloneHooks(
 
     static void Write(string path, JsonNode value) => DurableFile.Replace(path, Bytes(value), MigrationRecord.Hash(path));
 
-    internal void CheckInstall(string agent) => Preflight(agent, removing: false);
+    internal void CheckInstall(string agent) => Preflight(agent, removing: false, commit: false);
 
-    void Preflight(string agent, bool removing)
+    void Preflight(string agent, bool removing, bool commit = true)
     {
         _ = Home(agent);
         var copilotHome = PhysicalHome(homes.Copilot);
@@ -99,18 +102,25 @@ public sealed class StandaloneHooks(
             throw new InvalidOperationException("Agents require separate instruction files; shared targets cannot be safely installed or removed.");
         }
         if (active() is { } why) { throw new InvalidOperationException($"agent-ha-bridge is active or cannot be checked ({why}); use Migrate instead"); }
-        // Even a stopped legacy install must go through its reversible migration, not
-        // acquire a second set of hooks when its task next starts.
-        if (Directory.Exists(legacyHome)) { throw new InvalidOperationException("an agent-ha-bridge directory exists and may retain legacy state; inspect it for migration, not fresh hook setup"); }
         var (state, problem) = IntakeState.Load(profile);
+        // A profile migrate completed may add Codex (#3648): its retained legacy root is the
+        // rollback copy, not fresh state. Any other profile with a legacy root, even a stopped
+        // one, must go through its reversible migration, not acquire a second set of hooks.
+        var found = agent == "codex" && problem is null ? Migrated(state) : null;
+        // A read-only check from another flow must not change what a running install or removal uses.
+        if (commit) { adopted = found; }
+        // A full install goes to Migrate and anything unclear refuses; an unused leftover passes here
+        // and is renamed aside by InstallAsync, once every other check has passed (#3644).
+        if (found is null && Directory.Exists(legacyHome) && JudgeLegacy() is var legacy && (removing || legacy.Kind != LegacyKind.Dead)) { throw new InvalidOperationException(legacy.Refusal); }
         if (problem is not null) { throw new InvalidOperationException(problem); }
-        if (state is { Standalone: false } || File.Exists(Path.Combine(profile, MigrationRecord.FileName)))
+        if (found is null && (state is { Standalone: false } || File.Exists(Path.Combine(profile, MigrationRecord.FileName))))
         {
             throw new InvalidOperationException("this profile belongs to a migration; use migration status or rollback");
         }
+        // A migrated profile keeps the runtime and bridge home migrate wrote; only the homes must agree.
         if (state is not null && (state.Homes is not { } saved || !Same(saved.Copilot, homes.Copilot)
             || !Same(saved.Claude, homes.Claude) || !Same(saved.Codex, homes.Codex)
-            || !Same(state.RuntimeRoot, Runtime) || !Same(state.BridgeHome, profile)))
+            || (found is null && (!Same(state.RuntimeRoot, Runtime) || !Same(state.BridgeHome, profile)))))
         {
             throw new InvalidOperationException("this profile already uses different agent homes or a different runtime");
         }
@@ -125,18 +135,20 @@ public sealed class StandaloneHooks(
         }
         else if (removing) { throw new InvalidOperationException($"{agent} has no hook registration owned by this profile"); }
         if (!removing && !File.Exists(hookSource)) { throw new FileNotFoundException("The native hook is missing beside the host; reinstall the app.", hookSource); }
+        // Migrate re-pointed the other agents' registrations; they are not this Codex add's concern.
         foreach (var path in new[] { Path.Combine(homes.Copilot, "hooks", "decision-notifier.json"), Path.Combine(homes.Claude, "ha-bridge"),
             Path.Combine(homes.Codex, "agent-ha-bridge-owner.json"),
-            Path.Combine(homes.Copilot, "instructions", "agent-ha-bridge.instructions.md") })
+            Path.Combine(homes.Copilot, "instructions", "agent-ha-bridge.instructions.md") }.Where(p => found is null || Same(Path.GetDirectoryName(p)!, homes.Codex)))
         {
             if (File.Exists(path) || Directory.Exists(path)) { throw new InvalidOperationException($"{path} is a legacy registration; use Migrate"); }
         }
-        foreach (var path in new[] { Instructions("claude"), Instructions("codex"), Path.Combine(homes.Codex, "AGENTS.override.md") })
+        foreach (var path in found is null ? new[] { Instructions("claude"), Instructions("codex"), Path.Combine(homes.Codex, "AGENTS.override.md") }
+            : new[] { Instructions("codex"), Path.Combine(homes.Codex, "AGENTS.override.md") })
         {
             ManagedInstructions.CheckLegacy(path);
         }
         var claudeSettings = Path.Combine(homes.Claude, "settings.json");
-        if (File.Exists(claudeSettings))
+        if (found is null && File.Exists(claudeSettings))
         {
             var claudeOwner = Path.Combine(homes.Claude, OwnerFile);
             var record = File.Exists(claudeOwner) ? Read(claudeOwner) : null;
@@ -147,6 +159,23 @@ public sealed class StandaloneHooks(
                 throw new InvalidOperationException($"{claudeSettings} retains legacy or unowned bridge commands; use Migrate or inspect the registrations; it was left alone");
             }
         }
+    }
+
+    // The migrated profile's hook, when migrate finished and nothing else is half-done; null for
+    // every other profile (fresh, mid-migration, rolled back or unreadable), which keep refusing.
+    MigrationRecord.HookRecord? Migrated(IntakeState? state) =>
+        state is { Standalone: false, Homes: not null } && MigrationRecord.Load(profile) is ({ State: "migrated", Hook: { } hook }, null)
+            && Path.IsPathFullyQualified(hook.Path) ? hook : null;
+
+    // Migrate's hook keeps its own pointer at the runtime migrate chose, so a migrated profile only
+    // brings the hook up to this version, by the same recoverable swap migrate uses, and never
+    // writes a pointer of its own (that would be a second runtime).
+    void RefreshHook()
+    {
+        if (adopted is null) { RefreshFiles(profile, hookSource); return; }
+        Directory.CreateDirectory(Path.GetDirectoryName(adopted.Path)!);
+        Migrator.RecoverHook(adopted.Path);
+        if (MigrationRecord.Hash(adopted.Path) != MigrationRecord.Hash(hookSource)) { Migrator.CopyHook(hookSource, adopted.Path); }
     }
 
     internal static bool Same(string left, string right) =>
@@ -233,7 +262,20 @@ public sealed class StandaloneHooks(
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
-        if (dryRun) { return; }
+        // Preflight let a leftover through only as unused; it is judged again here, just before it is renamed.
+        var retiring = adopted is null && Directory.Exists(legacyHome);
+        if (dryRun)
+        {
+            if (retiring) { output.WriteLine($"Would rename {legacyHome}, an unused older bridge folder, to {LegacyHome.Target(legacyHome, DateTimeOffset.UtcNow)}."); }
+            return;
+        }
+        if (retiring)
+        {
+            var verdict = JudgeLegacy();
+            if (verdict.Kind != LegacyKind.Dead) { throw new InvalidOperationException(verdict.Refusal); }
+            var moved = LegacyHome.Retire(legacyHome, profile, DateTimeOffset.UtcNow);
+            output.WriteLine($"Retired the unused older bridge folder: renamed '{legacyHome}' to '{moved}'. Undo: Rename-Item -LiteralPath '{moved}' -NewName '{Path.GetFileName(legacyHome)}'");
+        }
         if (agent == "claude" && before is not null)
         {
             var backup = Path.Combine(HookFolder, "backups", "claude-settings.json");
@@ -244,7 +286,7 @@ public sealed class StandaloneHooks(
         // outlive a repair that fails below; readiness reports this record as incomplete.
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
-        RefreshFiles(profile, hookSource);
+        RefreshHook();
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -253,22 +295,36 @@ public sealed class StandaloneHooks(
             if (!marketplacePresent) { await RunCodexAsync(executable, ["plugin", "marketplace", "add", CodexMarketplace], ct); }
             await RunCodexAsync(executable, ["plugin", "add", $"{Marketplace}@{Marketplace}"], ct);
         }
-        var (state, _) = IntakeState.Load(profile);
-        var savedState = state ?? new IntakeState(Runtime, profile, Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow)
+        // A migrated profile's intake.json is migrate's and stays byte for byte as it wrote it.
+        if (adopted is null)
         {
-            Standalone = true, Homes = homes,
-        };
-        if (savedState.Homes is { ClaudeConfigDirExplicit: null } saved && homes.ClaudeConfigDirExplicit is { } explicitConfigDir)
-        {
-            savedState = savedState with { Homes = saved with { ClaudeConfigDirExplicit = explicitConfigDir } };
+            var (state, _) = IntakeState.Load(profile);
+            var savedState = state ?? new IntakeState(Runtime, profile, Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow)
+            {
+                Standalone = true, Homes = homes,
+            };
+            if (savedState.Homes is { ClaudeConfigDirExplicit: null } saved && homes.ClaudeConfigDirExplicit is { } explicitConfigDir)
+            {
+                savedState = savedState with { Homes = saved with { ClaudeConfigDirExplicit = explicitConfigDir } };
+            }
+            savedState.Save(profile);
         }
-        savedState.Save(profile);
         // Only now, after registrations, the Codex plugin and intake are all written, does the
         // record say setup completed. That is setup evidence, not proof that hooks run.
         DurableFile.Replace(owner, Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile, ["setupCompleted"] = true }),
             MigrationRecord.Hash(incomplete));
-        output.WriteLine($"Registered. Restart the host from the {Product.App}, then start new agent sessions to load the hooks.");
+        output.WriteLine(adopted is null ? $"Registered. Restart the host from the {Product.App}, then start new agent sessions to load the hooks."
+            : "Registered on the migrated runtime; the host keeps running. Start new Codex sessions to load the hook.");
         if (agent == "codex") { output.WriteLine("Start Codex at this machine and approve its hook trust prompt once; until then Codex silently skips its hooks."); }
+    }
+
+    LegacyVerdict JudgeLegacy() => LegacyHome.Assess(legacyHome, homes, DateTimeOffset.UtcNow, processUsing ?? LegacyHome.ProcessUsing);
+
+    // Undoes a Set up's rename of the legacy folder, if nothing has taken its name since.
+    public void RestoreLegacy(TextWriter output)
+    {
+        using var held = Lock(profile);
+        output.WriteLine($"Restored {LegacyHome.Restore(legacyHome, profile)}. Set up refuses again while it is there; use Migrate, or retire it again with Set up.");
     }
 
     public async Task RemoveAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)

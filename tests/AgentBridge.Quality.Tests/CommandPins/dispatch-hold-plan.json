@@ -1,0 +1,12 @@
+{"Order":100,"Args":[],"Code":2,"Text":"Expected dispatch-hold-plan --snapshot FILE.","Usage":[
+  "  dispatch-hold-plan --snapshot FILE",
+  "      Offline, hypothetical/non-authoritative policy query only; no assignment or launch.",
+  "      JSON: {\"candidates\":[],\"inFlight\":[],\"reviewerFreeSlots\":{\"Claude\":1,\"OpenAI\":1}}",
+  "      Both arrays must be complete. Every member needs labels (strings or {\"name\":\"...\"}",
+  "      objects) and a normalized boolean sensitive, even when labelled sensitive.",
+  "      Labels, group keys, member fields and reviewer-family keys are case-insensitive.",
+  "      Unknown snapshots exit 2/HOLD (Fleet issue 1462); explicit empty arrays are known.",
+  "      Missing/invalid slots refuse sensitive items only; a valid query exits 0 even",
+  "      when hypothetical decisions refuse items. Output never grants dispatch authority.",
+  ""
+]}

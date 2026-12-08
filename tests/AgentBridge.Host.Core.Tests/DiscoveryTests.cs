@@ -481,7 +481,10 @@ public class DiscoveryTests
     }
 
     [Fact]
-    public void Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
+    [Trait("Category", "Process")]
+    [Trait("Quarantine", "https://github.com/danswett/agent-bridge/issues/5218")]
+    // Quality owns the product-only quarantine through Dec 6 02:25 PT; flake-hunt still runs this test.
+    public async Task Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var f = new Fixture();
@@ -490,10 +493,25 @@ public class DiscoveryTests
 
         using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
         {
-            Assert.Contains(Environment.ProcessId, inspector.FileHolders(path));
+            Assert.Contains(Environment.ProcessId, await FileHolderWait.UntilAsync(
+                () => inspector.FileHolders(path), Environment.ProcessId, held: true));
         }
 
-        Assert.DoesNotContain(Environment.ProcessId, inspector.FileHolders(path));
+        Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
+            () => inspector.FileHolders(path), Environment.ProcessId, held: false));
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task Windows_names_nobody_for_a_file_that_is_closed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        var path = f.CodexLock(A);
+        var inspector = new SystemProcessInspector();
+
+        Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
+            () => inspector.FileHolders(path), Environment.ProcessId, held: false));
     }
 
     [Fact]
@@ -978,7 +996,7 @@ public class DiscoveryTests
     [Fact]
     public void VS_Codes_copilot_shim_is_left_out_when_the_real_cli_it_started_is_listed()
     {
-        // DEV-VM2's processes (#615): Agency runs Copilot through VS Code's shim, which starts the
+        // node-b's processes (#615): Agency runs Copilot through VS Code's shim, which starts the
         // real CLI with the same arguments. The CLI holds the session's lock; the shim held
         // discovery for two minutes on every launch and every restart.
         var t = DateTimeOffset.Parse("2026-11-03T21:08:13.123Z", System.Globalization.CultureInfo.InvariantCulture);

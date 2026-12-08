@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using YamlDotNet.RepresentationModel;
 
@@ -15,7 +16,9 @@ static class Completeness
         IReadOnlyList<string> SolutionProjects,
         IReadOnlyDictionary<string, IReadOnlyList<string>> WorkflowJobs,
         IReadOnlyList<string> TrackedFiles,
-        string? CiWorkflow = null);
+        string? CiWorkflow = null,
+        string? FullWorkflow = null,
+        IReadOnlyList<string>? MainGreenJobs = null);
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, ProjectGraph graph, Inputs inputs)
     {
@@ -49,8 +52,22 @@ static class Completeness
                 if (!covered.Contains((file, job)))
                     problems.Add(new("workflow-job", $"{file} job {job} isn't named in any suite's where:"));
 
+        // The merge waits on the FAST lane only (S2, #4104): every job main_green names is a ci.yml job, never one of full.yml's (the FULL lane never gates a merge).
+        if (inputs.MainGreenJobs is { } mainGreen && inputs.WorkflowJobs.TryGetValue("ci.yml", out var fastJobs))
+        {
+            if (fastJobs.Contains("product-complete") && !mainGreen.Contains("product-complete"))
+                problems.Add(new("main-green", "main_green must require product-complete's planned shard evidence"));
+            inputs.WorkflowJobs.TryGetValue("full.yml", out var fullJobs);
+            foreach (var job in mainGreen.Where(j => !fastJobs.Contains(j.Split(" (")[0], StringComparer.Ordinal)))
+                problems.Add(new("main-green", fullJobs?.Contains(job.Split(" (")[0], StringComparer.Ordinal) == true
+                    ? $"merge-rule.yml's main_green names {job}, a FULL-lane job (full.yml): the merge waits only on the FAST lane's jobs"
+                    : $"merge-rule.yml's main_green names {job}, which is no ci.yml job"));
+        }
+
         if (inputs.CiWorkflow is not null)
             problems.AddRange(CiPlan.Check(catalog, inputs.CiWorkflow));
+        if (inputs.FullWorkflow is not null)
+            problems.AddRange(FullLane.Check(catalog, inputs.FullWorkflow));
 
         var commands = catalog.Suites.Where(s => s.Command is not null).Select(s => s.Command!).ToList();
         foreach (var folder in PwaSpecFolders(inputs.TrackedFiles))
@@ -74,11 +91,55 @@ static class Completeness
             foreach (var file in Directory.EnumerateFiles(workflowDir).Where(f => f.EndsWith(".yml", StringComparison.Ordinal) || f.EndsWith(".yaml", StringComparison.Ordinal)))
                 workflows[Path.GetFileName(file)] = WorkflowJobs(File.ReadAllText(file));
         var ci = Path.Combine(workflowDir, "ci.yml");
-        return Check(catalog, graph, new Inputs(
+        var full = Path.Combine(workflowDir, FullLane.File);
+        var mergeRule = Path.Combine(root, "quality", "merge-rule.yml");
+        var guard = Path.Combine(root, ContractGuardFile);
+        var tracked = ChangedFiles.Tracked(root);
+        var filters = tracked
+            .Where(f => (f.StartsWith(".github/", StringComparison.Ordinal) || f.StartsWith("quality/", StringComparison.Ordinal)) &&
+                Path.GetExtension(f) is ".yml" or ".yaml" or ".ps1" or ".psm1" or ".json" && File.Exists(Path.Combine(root, f)))
+            .Select(f => (f, File.ReadAllText(Path.Combine(root, f))));
+        return [.. Check(catalog, graph, new Inputs(
             File.Exists(slnx) ? SolutionProjects(File.ReadAllText(slnx)) : [],
             workflows,
-            ChangedFiles.Tracked(root),
-            File.Exists(ci) ? File.ReadAllText(ci) : null));
+            tracked,
+            File.Exists(ci) ? File.ReadAllText(ci) : null,
+            File.Exists(full) ? File.ReadAllText(full) : null,
+            File.Exists(mergeRule) ? MergeRuleConfig.Load(mergeRule).MainGreen.Jobs : null)),
+            .. ContractGuard(File.Exists(guard) ? File.ReadAllText(guard) : null), .. ContractFilters(filters)];
+    }
+
+    internal const string ContractGuardFile = "tests/AgentBridge.Host.Tests/TypedDelivery/TypedDeliveryContractGuardTests.cs";
+
+    // A skipped or tagged guard cannot report itself, so check, which runs on every PR, reads its source (#4791).
+    internal static IEnumerable<Problem> ContractGuard(string? source)
+    {
+        var why = source is null ? "is missing"
+            : !Regex.IsMatch(source, @"(?m)^[ \t]*\[Fact\][ \t]*\r?\n[ \t]*public void TypedDeliveryContractIsNeverSkipped\(\)") ? "lost the plain, uncommented [Fact] on TypedDeliveryContractIsNeverSkipped"
+            : Regex.IsMatch(source, @"\b(?:Fact|Theory|InlineData|MemberData|ClassData)(?:Attribute)?\s*\([^\]]*\bSkip\s*=") ? "has a skipped test or data row"
+            : Regex.IsMatch(source, @"\bTrait(?:Attribute)?\s*\(") ? "has a Trait, which can take it out of a ring's filter"
+            : Regex.IsMatch(source, @"new SkipException|Assert\.Skip\w*\s*\(|\bSkip\.(?:If|Unless)\s*\(") ? "skips at run time"
+            : Regex.IsMatch(source, @"/\*|^\s*#\s*(?:if|define)\b|\busing\s+\w+\s*=", RegexOptions.Multiline) ? "has a block comment, #if or using alias that can hide a skip"
+            : null;
+        if (why is not null) yield return new("contract-guard", $"{ContractGuardFile} {why}; the typed-delivery contract guard must always run (#4791).");
+    }
+
+    // A negated filter matching the guard's name drops the guard with the contract, so check reads workflow and quality/ filters.
+    // A filter value from a variable with no literal assignment in the same file is left to the guard's own fail-closed scan.
+    internal static IEnumerable<Problem> ContractFilters(IEnumerable<(string Path, string Text)> files)
+    {
+        const string guardName = "TypedDeliveryContractGuardTests.TypedDeliveryContractIsNeverSkipped";
+        foreach (var (path, text) in files)
+            foreach (Match filter in Regex.Matches(text, @"(?i)(?<![.\w$-])(?:FullyQualifiedName|Name|ClassName|DisplayName)\s*!\s*[=~]\s*(?<v>[^\s&|""'`),;]*)"))
+            {
+                var name = Regex.Match(filter.Groups["v"].Value, @"^\$(?:env:|script:|global:)?(?<n>\w+)$");
+                IEnumerable<string> values = name.Success
+                    ? Regex.Matches(text, @"(?im)^[ \t]*\$(?:env:|script:|global:)?" + Regex.Escape(name.Groups["n"].Value) + @"\s*=\s*(['""])(?<l>[^'""\r\n]+)\1")
+                        .Select(m => m.Groups["l"].Value)
+                    : [filter.Groups["v"].Value];
+                if (values.Any(v => v.Length > 0 && guardName.Contains(v, StringComparison.OrdinalIgnoreCase)))
+                    yield return new("contract-guard", $"{path} filters out {filter.Value}, which drops the typed-delivery contract guard (#4791).");
+            }
     }
 
     public static IReadOnlyList<string> SolutionProjects(string slnxXml) =>

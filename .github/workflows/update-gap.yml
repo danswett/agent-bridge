@@ -2,10 +2,10 @@ name: Update gap
 
 # How long an update keeps the Windows app away, on Arm64 (#1167): Daily has no Arm64 machine, so
 # the owner's 8 s budget for the gap between the old window closing and the new version starting
-# is measured here. build/measure-update-gap.ps1 packs the app built from this commit twice under a
+# is measured here. The native Quality measure-update-gap command packs this commit's app twice under a
 # throwaway pack id, installs the first as a portable copy on the runner and applies the second
 # with Velopack's silent apply (#1167's hand-off), five times, then prints the medians.
-# The runner is throwaway, so the update hooks run as they would for a person (-RealHooks); the app
+# The runner is throwaway, so the update hooks run as they would for a person (--real-hooks); the app
 # restarts into its demo, so no host starts and nothing reaches a relay. No secrets, read-only.
 # Records, does not gate, as perf.yml: a hosted runner's timings vary too much to judge a change
 # by, and the owner's 8 s budget is read from the run's summary. By hand only, never on a pull
@@ -48,5 +48,5 @@ jobs:
         shell: pwsh
         run: ./build/pack-app.ps1 -Version 0.1.1 -Runtime win-arm64 -Out out/app-arm64 -NoPack
       - name: Time the update
-        shell: pwsh
-        run: ./build/measure-update-gap.ps1 -Publish out/app-arm64/publish -Work "$env:RUNNER_TEMP/update-gap" -Runtime win-arm64 -Runs $env:RUNS -RealHooks
+        shell: bash
+        run: dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish out/app-arm64/publish --work "$RUNNER_TEMP/update-gap" --runtime win-arm64 --runs "$RUNS" --real-hooks

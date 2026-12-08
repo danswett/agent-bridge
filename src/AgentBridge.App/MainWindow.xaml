@@ -227,6 +227,7 @@
                                     Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMachineUpdates), Mode=OneWay}"
                                     Click="{x:Bind ViewModel.CheckAll}" />
                             </Grid>
+                            <Button x:Name="FleetGrantsButton" Content="Grants" AutomationProperties.AutomationId="FleetGrants" AutomationProperties.Name="Show fleet grants" Click="OnGrants" />
                             <TextBlock
                                 Style="{StaticResource AbTypeMeta}"
                                 Foreground="{ThemeResource AbText2}"
@@ -312,6 +313,12 @@
                                                         TextWrapping="Wrap"
                                                         Text="{x:Bind Offline.Error, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineHostVersion"
+                                                        Text="{x:Bind HostVersionText, Mode=OneWay}" />
                                                     <!-- The machine's update (#51), inside its row. -->
                                                     <StackPanel Spacing="2" AutomationProperties.AutomationId="MachineUpdate" Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}">
                                                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Update.StatusText, Mode=OneWay}" />
@@ -443,6 +450,7 @@
                 <!-- Launch, Usage and Settings: a page each, its title at the top of the view. -->
                 <local:LaunchView x:Name="LaunchPane" Grid.Row="1" Visibility="Collapsed" />
                 <local:UsageView x:Name="UsagePane" Grid.Row="1" Visibility="Collapsed" />
+                <local:GrantListView x:Name="GrantsPane" Grid.Row="1" Visibility="Collapsed" />
                 <local:SettingsView x:Name="SettingsPane" Grid.Row="1" Visibility="Collapsed" />
             </Grid>
         </NavigationView>

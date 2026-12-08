@@ -1,0 +1,5 @@
+{"Order":2,"Args":["--repo","$REPO"],"Code":1,"Text":"FAIL: ","Usage":[
+  "  logcap-alerts [--repo DIR]",
+  "      Checks the A-LOGCAP queries, Bicep alert wiring and Built alert inventory offline.",
+  ""
+]}

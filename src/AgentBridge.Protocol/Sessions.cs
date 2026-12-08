@@ -110,9 +110,16 @@ public static class Limits
     public const int OptionId = 64;
     public const int QuestionMessage = 8 * 1024;
     public const int History = 50;
-    // Free text in an answer (session.answer's text, or a field's other), and the request.
-    public const int AnswerText = 4 * 1024;
-    public const int AnswerRequest = 16 * 1024;
+    // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
+    // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
+    public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
+    // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
+    // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
+    public const int AnswerText = ReplyText;
+    public const int AnswerEnvelope = 1024;
+    public const int AnswerRequest = AnswerText + AnswerEnvelope;
+    // The client-reported card target (AnswerRequest.CardTarget): its own cap, outside the AnswerRequest budget above.
+    public const int CardTarget = 64;
     // The text of a session.reply.
     public const int ReplyText = 16 * 1024;
     // A sub-agent's entry (docs/design/subagents.md §5): its label, the start of the prompt
@@ -157,6 +164,13 @@ public static class Limits
         }
         return text[..end];
     }
+}
+
+public static class DisplayTitles
+{
+    public const string Op = "session.title";
+    public static bool Valid(string? value) => value is { Length: > 0 and <= 120 } && !Invisible.Blank(value)
+        && value.EnumerateRunes().All(r => r.Value == ' ' || !Invisible.Is(r));
 }
 
 // Every Session as sent - in a list page, an event or session.get - fits this budget, so a
@@ -295,7 +309,7 @@ public enum AgentKind { Copilot, Claude, Codex, Unknown }
 
 [UnknownAs(Idle)]
 // Ending: the host is ending the session (session.stop), until its process has gone.
-public enum SessionStatus { Working, Waiting, Idle, Ending }
+public enum SessionStatus { Working, Waiting, Idle, Ending, Errored }
 
 // Who drives the session's current turn: the person, or an agent acting through the host (the
 // purple edge). Absent on the wire means Person, and a host sends it only as Agent, so an older
@@ -374,16 +388,52 @@ public sealed record TranscriptObservation(
     string Source,
     [property: JsonPropertyName("host_id")] string HostId);
 
+[UnknownAs(SessionEvidenceState.Unknown)]
+public enum SessionEvidenceState { Unknown, Known, None }
+
+public sealed class SessionOwnerEvidence
+{
+    public SessionEvidenceState State { get; init; }
+    public string? Principal { get; init; }
+}
+
+public sealed class SessionPrEvidence
+{
+    public SessionEvidenceState State { get; init; }
+    public int? Number { get; init; }
+}
+
+public sealed class SessionFinishedEvidence
+{
+    public SessionEvidenceState State { get; init; }
+    public bool? Value { get; init; }
+}
+
 public sealed record Session
 {
+    // Host-only, never sent: the background work counted WITHOUT the stale-shell limit (Limits.BackgroundShellStale),
+    // set only when that limit dropped a shell from activity.background. What is shown, relayed and busy-checked is aged;
+    // what an AGENT's End asks (StopService) stays the unaged count, so a silent command that still runs is never read as idle (#1396).
+    [JsonIgnore]
+    public Background? BackgroundUnaged { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
+    [Strict(Strictness.Identity)]
+    public string? Machine { get; init; }
+    public SessionOwnerEvidence? Owner { get; init; }
+    public SessionPrEvidence? Pr { get; init; }
+    public SessionFinishedEvidence? Finished { get; init; }
     public required AgentKind Agent { get; init; }
     public string? Title { get; init; }
+    public string? DisplayTitle { get => displayTitle; init => displayTitle = DisplayTitles.Valid(value) ? value : null; }
+    string? displayTitle;
     public string? Cwd { get; init; }
     public string? Repository { get; init; }
     public string? Branch { get; init; }
     public string? Model { get; init; }
+    // Structured measurements only; Context is a launch option, never token-use evidence.
+    [JsonIgnore]
+    public ContextWindowUse? ContextUse { get; init; }
     // The agent's own option ids for effort and context (v1-launch.md), when the host reports them: absent,
     // never empty, and absent when longer than Limits.OptionId. Older hosts send neither; older clients ignore them.
     public string? Effort { get => effort; init => effort = OptionId(value); }
@@ -437,9 +487,20 @@ public sealed record Session
     // Restored by the host after a reboot or a crash (#780, RestoreProtocol). Absent otherwise,
     // and from a host that does not restore.
     public SessionRestored? Restored { get; init; }
+    // Opt-in session.get only: not part of list pages or subscriptions.
+    public SessionQueue? Queue { get; init; }
+    public QueueDeferral? QueueDeferral { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
+}
+
+public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
+    long OldestAgeSeconds, bool DraftBlocked)
+{
+    public string? LaneError { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PendingCount { get; init; }
 }
 
 // session.attention (#800, v1-sessions.md "Attention"). Which fields a kind uses is the spec's;
@@ -448,6 +509,8 @@ public sealed record Session
 // never the agent's words (#841), shown as text only.
 public sealed record Attention
 {
+    public string? Code { get; init; }
+    public string? Reason { get; init; }
     public required AttentionKind Kind { get; init; }
     // When it began: the error's time, or for NotResponding the last event's.
     public required DateTimeOffset Since { get; init; }
@@ -464,6 +527,8 @@ public sealed record Attention
     public DateTimeOffset? RetryAt { get; init; }
     public SignInWhere? SignIn { get; init; }
     public RecoveryState? Recovery { get; init; }
+    public AgentFailure? Failure { get; init; }
+    public AutoRecovery? AutoRecovery { get; init; }
     // The transcript's last event, also while showing a turn's error.
     public DateTimeOffset? LastEventAt { get; init; }
 }
@@ -492,6 +557,12 @@ public sealed record Activity
     // The turn the main agent's own latest reply (Own.Response, else Response) was written in:
     // Turn once the latest turn has replied, an earlier turn's until then. Never trimmed.
     public string? ResponseTurn { get; init; }
+    // The main reply's session.history response-part id; updates to it remain one message.
+    public string? ResponseId { get; init; }
+    // Which reply the main reply is (#4245): an opaque hash of its message identity (record identity when absent), equal only for updates of one reply.
+    // Present whether or not ResponseId is (the host cannot always say which history part a reply is), so a client with no id can still tell a new
+    // reply from an update without inferring anything from its text (#2667). Equality only; not an id of anything.
+    public string? ResponseRef { get; init; }
     public int? TurnCount { get; init; }
     public int? Compactions { get; init; }
     // Work the session started that outlives its own turn, still running. Absent when there
@@ -763,6 +834,9 @@ public sealed record AnswerRequest
     public required string Request { get; init; }
     public IReadOnlyDictionary<string, JsonElement>? Fields { get; init; }
     public string? Text { get; init; }
+    // The session id the person's card showed, as the CLIENT reports it (ha-audit-client-field.md, owner decision on #4044). Evidence only:
+    // the host records it in the audit row and never reads it for a decision. Older hosts ignore it.
+    public string? CardTarget { get; init; }
     // True from a client that saw sessions.progress: it hears DeliveryProgress frames before the
     // result, and the result carries Timings. Absent, nothing about the exchange changes.
     public bool? Progress { get; init; }
@@ -815,6 +889,9 @@ public sealed record DeliveryProgress(string Stage, bool? Working = null)
 [UnknownAs(Typed)]
 public enum AnswerStage { Typed, Recorded }
 
+// Host-established intent, distinct from the caller's requested wire mode.
+public enum ReplyIntent { Unknown, Steer, Queueable, IdleOnly }
+
 // session.reply: a prompt for the session, typed into its own input as if at the machine.
 // Request is the client's UUID for this reply, as for an answer. Attachments name files the
 // same device sent first (Attachments.cs); with any, the text may be blank.
@@ -822,6 +899,9 @@ public sealed record ReplyRequest
 {
     public required string Id { get; init; }
     public required string Request { get; init; }
+    // The receiving host's claim incarnation, never caller-supplied authority.
+    [JsonIgnore]
+    public Guid? ClaimGeneration { get; init; }
     public string? Text { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // Absent means Steer, preserving older clients' behaviour.
@@ -832,28 +912,118 @@ public sealed record ReplyRequest
     // Host-only condition for Lite's Copilot delivery, never accepted from session.reply.
     [JsonIgnore]
     public bool RequireIdle { get; init; }
+    // Host-only narrow Copilot background-wait exception; the screen and transcript still fence every key.
+    [JsonIgnore]
+    public bool AllowBackgroundWait { get; init; }
+    // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
+    [JsonIgnore]
+    public bool RequireEmptyBox { get; init; }
+    // Clear and send (#804): the command a person's device signed to clear the box it was shown (ReplyClear). Only a host's relay channel acts on one;
+    // anything else ignores it and the reply is refused as before.
+    public SignedCommand? Clear { get; init; }
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: called once, with the typing slot held and every fence passed, just before the keys go.
+    [JsonIgnore]
+    public Action? KeysGoing { get; init; }
+    [JsonIgnore]
+    public Func<string>? HandoffText { get; init; }
+    // Host-only (#6158): the lane's backlog summary for the provenance line, read after HandoffText.
+    [JsonIgnore]
+    public Func<string?>? HandoffSummary { get; init; }
+    // Host-only: given whether a text fits the visible composer (null when unreadable), trims the handoff to it; false holds an oversized head before reservation.
+    [JsonIgnore]
+    public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
+    [JsonIgnore]
+    public bool QueueSubmit { get; init; }
+    // Host-only (#6154): set by the lane scheduler from the item's urgent priority; it alone may spend a working session's steer.
+    [JsonIgnore]
+    public bool Urgent { get; init; }
+    // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
+    // Mode, RequireIdle, sender labels and message text cannot supply this authority.
+    [JsonIgnore]
+    public Func<ReplyIntent>? IntentSource { get; init; }
+    [JsonIgnore]
+    public DeliverySender? Sender { get; init; }
+    [JsonIgnore]
+    public ReplyIntent Intent => IntentSource?.Invoke() ?? ReplyIntent.Unknown;
+    // Host-only verified person confirmation, bound to the whole escaped composer digest.
+    // No production producer until the signed relay ingress and policy land (#804).
+    [JsonIgnore]
+    public Func<string, string?>? ClearConfirmation { get; init; }
+    // Host-only stable signed-request/pin-generation identity, with live disclosure authority.
+    [JsonIgnore]
+    public ReplyClearAuthorization? ClearAuthorization { get; init; }
+    // Host-only lossless composer evidence, never reconstructed from normalized screen rows.
+    // No production producer until a trustworthy source of the original draft lands.
+    [JsonIgnore]
+    public Func<string?>? ClearDraftSource { get; init; }
+    // Host-only, with no ClearDraftSource (#804, owner's option A): the draft is the box as the screen read shows it in the typing slot.
+    // The one loss is outer whitespace (trailing spaces cannot be told from the row's padding); the digest, the confirm sheet and
+    // the returned cleared text are all that same text. Never from a protocol caller.
+    [JsonIgnore]
+    public bool ClearDraftFromScreen { get; init; }
+}
+
+public sealed class ReplyClearAuthorization(object owner, Func<bool> current)
+{
+    public object Owner { get; } = owner;
+    public Func<bool> Current { get; } = current;
+}
+
+public sealed record ClearedComposer(string Text, IReadOnlyList<IReadOnlyList<int>> Marks, bool Truncated = false);
+
+// What a refused reply shows of a full Copilot box (#804): the words escaped as the host shows them, capped, and the
+// digest of the whole escaped box that a later clear confirmation must name. Clearable stays false until the signed
+// person confirmation and the policy exist, so this cut only shows; it never offers or performs a clear.
+public sealed record ComposerInput(string Text, IReadOnlyList<IReadOnlyList<int>> Marks, bool Truncated, string Mode, string Digest, bool Clearable)
+{
+    public const int Cap = 500;
+    public static ComposerInput From(string content)
+    {
+        var (shown, marks) = ShownText.RevealMarked(content, rightToLeft: true);
+        var cut = Math.Min(shown.Length, Cap);
+        // A cut inside one of the host's escapes would show half of it unboxed, so it moves back to where that escape starts.
+        foreach (var m in marks) { if (m.Start < cut && m.Start + m.Length > cut) cut = m.Start; }
+        if (cut > 0 && cut < shown.Length && char.IsHighSurrogate(shown[cut - 1])) cut--;
+        return new(shown[..cut], [.. marks.Where(m => m.Start + m.Length <= cut).Select(m => (IReadOnlyList<int>)[m.Start, m.Length])],
+            cut < shown.Length, "text", EscapedApproval.Shown(shown), false);
+    }
 }
 
 // The same outcomes as an answer, read the same way.
 public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
 {
+    // A resume returns null when its lane may unpark, ResumeDelivered when the agent recorded its own recovery Enter (the parked sends
+    // are delivered), ResumeWatching when it may unpark but the agent may yet record them (#6110), or the reason the lane stays parked.
+    [JsonIgnore]
+    public Func<Task<string?>>? ResumeHandoff { get; init; }
+    public const string ResumeDelivered = "delivered";
+    public const string ResumeWatching = "watching";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }
     // Only for a request that asked for progress.
     public DeliveryTimings? Timings { get; init; }
     public IReadOnlyList<ReplyAttachmentBinding>? Attachments { get; init; }
-    [JsonIgnore]
+    public ClearedComposer? Cleared { get; init; }
+    public ComposerInput? Input { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public ReplyRefusal Refusal { get; init; }
+    [JsonIgnore]
+    public ReplyKeyDisposition KeyDisposition { get; init; }
     // Refusal is advice to callers, not part of the result's identity.
-    public bool Equals(ReplyResult? other) => other is not null && Outcome == other.Outcome && Reason == other.Reason && Mode == other.Mode && Stage == other.Stage && Equals(Timings, other.Timings) && Equals(Attachments, other.Attachments);
-    public override int GetHashCode() => HashCode.Combine(Outcome, Reason, Mode, Stage, Timings, Attachments);
+    public bool Equals(ReplyResult? other) => other is not null && Outcome == other.Outcome && Reason == other.Reason && Mode == other.Mode && Stage == other.Stage && Equals(Timings, other.Timings) && Equals(Attachments, other.Attachments) && Equals(Cleared, other.Cleared);
+    public override int GetHashCode() => HashCode.Combine(Outcome, Reason, Mode, Stage, Timings, Attachments, Cleared);
 }
 
-public enum ReplyRefusal { Other, Asking, ComposerUnverified, Busy }
+[UnknownAs(Other)]
+public enum ReplyRefusal { Other, Asking, ComposerUnverified, Busy, Occupied }
+
+// Whether any key could have reached the session (docs/design/reply-deduplication.md "Preserve delivery outcomes"). Host-only, never on the wire.
+// MayHaveBeenSent is the default and the zero value: NoKeysSent is set only where the code proves no key could have gone, never inferred from a refusal.
+public enum ReplyKeyDisposition { MayHaveBeenSent = 0, NoKeysSent }
 
 public static class Ops
 {

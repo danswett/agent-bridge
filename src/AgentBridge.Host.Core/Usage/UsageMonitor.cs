@@ -29,7 +29,8 @@ namespace AgentBridge.Host.Core.Usage;
 // session is open and whether it is asking at the busy pace, and asks them early (WakeAt) when a
 // probe has finished, so a probe's reading is shown within a tick or two rather than at the next
 // turn. Disposing the monitor never ends a probe, one ended mid-refresh can sign the agent out,
-// and it waits for a standalone Codex probe's answers, whose input goes with this process.
+// and ordinary shutdown waits for a standalone Codex probe's answers, whose input goes with
+// this process. Updates may explicitly abandon that wait.
 public sealed class UsageMonitor : IAsyncDisposable
 {
     readonly IReadOnlyList<IUsageCollector> collectors;
@@ -45,6 +46,7 @@ public sealed class UsageMonitor : IAsyncDisposable
     UsageReport report = UsageReport.Empty;
     long version;
     Task? loop;
+    volatile bool abandonProbes;
     bool? deferring;
     DateTimeOffset deferCheckedAt;
     // The sessions open at the last pass, by agent and id (passes run one at a time).
@@ -282,6 +284,8 @@ public sealed class UsageMonitor : IAsyncDisposable
     static string Signature(AgentUsage a) =>
         JsonSerializer.Serialize(a with { MeasuredAt = DateTimeOffset.UnixEpoch }, ProtocolJson.Options);
 
+    public void AbandonProbesForUpdate() => abandonProbes = true;
+
     public async ValueTask DisposeAsync()
     {
         stop.Cancel();
@@ -295,7 +299,8 @@ public sealed class UsageMonitor : IAsyncDisposable
         // agent out (E13). Bounded: one that has not answered by then is taken for hung.
         HoldProbes(TimeSpan.FromHours(1));
         var probes = Task.WhenAll(collectors.Select(c => c.StoppingAsync()));
-        if (!probes.IsCompleted)
+        if (abandonProbes) { log("usage: abandoning pending probes for an update"); }
+        else if (!probes.IsCompleted)
         {
             var most = options.CodexReportTimeout + options.CodexGrace;
             log($"usage: waiting up to {most.TotalSeconds:0} s for Codex's app-server to answer and finish before stopping, so a refresh it may be making is not cut off");

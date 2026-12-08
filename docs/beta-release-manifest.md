@@ -7,9 +7,18 @@ staffs review and Quality admits the PRs. This contract does not authorize deplo
 
 ## Publication
 
+For standalone offline generation, use `beta-release-manifest --release-json FILE
+--repository OWNER/REPO --product-name Slipgates --out FILE`. Product metadata is
+explicit; installer names keep the `win` and `win-arm64` channel suffixes. This
+command validates the same Version 1 contract, accepts no publish option, makes
+no network calls and creates only a new output in an existing owned directory
+after validation. It never replaces a file or authenticates the supplied snapshot.
+The existing publisher and its callers remain unchanged.
+
 After the existing app publish step completes both architectures, authenticated CI
 reads the published release metadata and runs
-[`build/release-manifest.ps1`](../build/release-manifest.ps1) with `-Publish`. It uploads
+the native Quality CLI's `release-manifest --release-json FILE --repository OWNER/REPO
+--out beta-release.json --publish` command. It uploads
 `beta-release.json` alongside the installers:
 
 ```text
@@ -107,10 +116,12 @@ build, establish signing, prove #54 setup/approval, or admit the beta.
 
 ## Validation
 
-`pwsh -NoProfile -File build/test-release-manifest.ps1` exercises offline metadata
-fixtures in `ci.yml`'s fast `light` job, including raw wire timestamps under
-non-Gregorian/time-separator cultures and publication reruns against a stand-in
-`gh`. The default producer makes no network calls; only `-Publish` enables them.
+Native `ReleaseManifestCommandTests` exercise offline metadata fixtures in
+`ci.yml`'s `product` job, including exact wire bytes and raw timestamps under
+non-Gregorian/time-separator cultures, publication reruns against a stand-in `gh`,
+and refusals before writing a manifest or making a GitHub call. The
+`beta-release-manifest` catalog suite runs these tests without PowerShell.
+The default native producer makes no network calls; only `--publish` enables them.
 Existing Windows publisher fixtures also
 cover the new-upload versus manifest-repair outputs, without changing attest's
 meaning. CI runs both fixture suites; neither authorizes local target execution

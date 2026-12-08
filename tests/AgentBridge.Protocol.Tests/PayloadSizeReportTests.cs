@@ -1,56 +1,55 @@
-using System.Diagnostics;
 using System.Globalization;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
-using AgentBridge.Protocol;
+using AgentBridge.Quality;
 using Xunit;
-using Xunit.Abstractions;
 
-public sealed class PayloadSizeReportTests(ITestOutputHelper output)
+public sealed class PayloadSizeReportTests
 {
     [Fact]
-    public void Report_lists_every_vector_message_type_with_byte_sizes()
+    public void Report_measures_every_types_UTF8_extrema_with_fixed_vectors()
     {
-        var result = Run(VectorFiles.Folder);
-        Assert.True(result.ExitCode == 0, result.Error);
-        output.WriteLine(result.Text);
-        var expected = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        foreach (var file in Directory.GetFiles(VectorFiles.Folder, "*.json"))
-        {
-            var records = JsonNode.Parse(File.ReadAllText(file))!["records"]?.AsObject();
-            if (records is null) { continue; }
-            foreach (var (name, record) in records)
-            {
-                if (!expected.TryGetValue(name, out var sizes)) { expected[name] = sizes = []; }
-                foreach (var kind in new[] { "valid", "refused" })
-                {
-                    foreach (var vector in record![kind]!.AsArray())
-                    {
-                        sizes.Add(Encoding.UTF8.GetByteCount(vector!["json"]!.ToJsonString(ProtocolJson.Options)));
-                    }
-                }
-            }
-        }
-        var rows = Rows(result.Text);
-        Assert.NotEmpty(expected);
-        Assert.Equal(expected.Keys.Order(StringComparer.Ordinal), rows.Keys);
-        foreach (var (name, sizes) in expected)
-        {
-            Assert.Equal((sizes.Min(), sizes.Max(), sizes.Count), rows[name]);
-        }
+        using var sample = new VectorFolder();
+        sample.Write("vectors.json", """
+            {"records":{
+                "Mixed":{"valid":[{"json":"aaa"},{"json":{}},{"json":true}],
+                         "refused":[{"json":"éé"}]},
+                "Single":{"valid":[{"json":[]}],"refused":[]},
+                "Tied":{"valid":[{"json":{"n":1}}],"refused":[{"json":{"n":2}}]},
+                "Null":{"valid":[{"json":null}],"refused":[]}}}
+            """);
 
+        var result = Run(sample.Path);
+
+        Assert.True(result.ExitCode == 0, result.Error);
+        var rows = Rows(result.Text);
+        Assert.Equal(new[] { "Mixed", "Null", "Single", "Tied" }, rows.Keys);
+        Assert.Equal((2, 6, 4), rows["Mixed"]);
+        Assert.Equal((4, 4, 1), rows["Null"]);
+        Assert.Equal((2, 2, 1), rows["Single"]);
+        Assert.Equal((7, 7, 2), rows["Tied"]);
+    }
+
+    [Fact]
+    public void Report_combines_byte_sizes_and_counts_across_fixed_vector_files()
+    {
         using var sample = new VectorFolder();
         sample.Write("a.json", """
             {"records":{"Example":{"valid":[{"json":{"text":"é"}}],
-                                  "refused":[{"json":{"text":"longer"}}]}}}
+                                  "refused":[{"json":{"text":"longer"}}]},
+                        "Alpha":{"valid":[{"json":null}],"refused":[]}}}
             """);
         sample.Write("b.json", """
-            {"records":{"Example":{"valid":[{"json":{}}],"refused":[]}}}
+            {"records":{"Example":{"valid":[{"json":{}}],"refused":[]},
+                        "Alpha":{"valid":[],"refused":[{"json":{"text":"é"}}]}}}
             """);
+        sample.Write("non-record.json", """{"handshake":{}}""");
+
         var measured = Run(sample.Path);
+
         Assert.True(measured.ExitCode == 0, measured.Error);
-        Assert.Equal((2, 17, 3), Rows(measured.Text)["Example"]);
+        var rows = Rows(measured.Text);
+        Assert.Equal(new[] { "Alpha", "Example" }, rows.Keys);
+        Assert.Equal((4, 13, 2), rows["Alpha"]);
+        Assert.Equal((2, 17, 3), rows["Example"]);
     }
 
     [Fact]
@@ -70,13 +69,16 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
         Assert.Equal(first.Text, second.Text);
         Assert.Equal(new[] { "Alpha", "Zulu" }, Rows(first.Text).Keys);
         Assert.Equal((13, 13, 1), Rows(first.Text)["Alpha"]);
+        Assert.Equal((2, 2, 1), Rows(first.Text)["Zulu"]);
     }
 
     [Fact]
     public void Report_fails_clearly_on_a_vector_that_cannot_be_parsed()
     {
         using var sample = new VectorFolder();
-        foreach (var malformed in new[] { "{broken", """{"records":{"Broken":{"valid":[{}],"refused":[]}}}""" })
+        sample.Write("a-good.json", """{"records":{"Good":{"valid":[{"json":null}],"refused":[]}}}""");
+        foreach (var malformed in new[] { "{broken", """{"records":{"Broken":{"valid":[{}],"refused":[]}}}""",
+            """{"records":{"Broken":{"valid":[],"refused":[]}}}""" })
         {
             sample.Write("broken.json", malformed);
             var result = Run(sample.Path);
@@ -85,6 +87,24 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
             Assert.Contains("Cannot measure vector file", result.Error);
             Assert.Empty(result.Text);
         }
+    }
+
+    [Fact]
+    public void The_report_refuses_folders_without_JSON_or_record_vectors()
+    {
+        using var sample = new VectorFolder();
+        var hidden = System.IO.Path.Combine(sample.Path, ".hidden.json");
+        File.WriteAllText(hidden, "{broken");
+        if (OperatingSystem.IsWindows()) { File.SetAttributes(hidden, FileAttributes.Hidden); }
+        var empty = Run(sample.Path);
+        Assert.NotEqual(0, empty.ExitCode);
+        Assert.Contains("No JSON vector files found", empty.Error);
+        Assert.Empty(empty.Text);
+        sample.Write("non-record.json", """{"handshake":{}}""");
+        var nonRecord = Run(sample.Path);
+        Assert.NotEqual(0, nonRecord.ExitCode);
+        Assert.Contains("No record payload vectors found", nonRecord.Error);
+        Assert.Empty(nonRecord.Text);
     }
 
     static Dictionary<string, (int Min, int Max, int Count)> Rows(string text)
@@ -101,28 +121,16 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
 
     static (int ExitCode, string Text, string Error) Run(string folder)
     {
-        var start = new ProcessStartInfo("pwsh")
+        using var text = new StringWriter(CultureInfo.InvariantCulture);
+        try
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-            UseShellExecute = false,
-        };
-        foreach (var arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
-            System.IO.Path.Combine(VectorFiles.Folder, "report-payload-sizes.ps1"), "-VectorPath", folder })
-        {
-            start.ArgumentList.Add(arg);
+            PayloadSizeReport.Write(folder, text);
+            return (0, text.ToString(), "");
         }
-        using var process = Process.Start(start)!;
-        var text = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(30_000))
+        catch (Exception error) when (error is IOException or InvalidOperationException)
         {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException("Payload size report did not exit within 30 seconds.");
+            return (2, text.ToString(), error.Message);
         }
-        return (process.ExitCode, text.GetAwaiter().GetResult(), error.GetAwaiter().GetResult());
     }
 
     sealed class VectorFolder : IDisposable

@@ -127,6 +127,67 @@
         }
       ]
     },
+    "RemoteConfigChange": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "set-enabled",
+          "json": {
+            "key": "agentMessaging.laneDelivery",
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "value": true
+          }
+        },
+        {
+          "name": "set-disabled",
+          "json": {
+            "key": "agentMessaging.laneDelivery",
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "value": false
+          }
+        },
+        {
+          "name": "unset",
+          "json": {
+            "key": "agentMessaging.laneDelivery",
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-key",
+          "json": {
+            "key": 42,
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "value": true
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "RemoteConfigUndo": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "one-change",
+          "json": {
+            "change": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-revision",
+          "json": {
+            "change": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "revision": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "ManageRestarts": {
       "direction": "host",
       "valid": [

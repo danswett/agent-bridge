@@ -169,6 +169,51 @@ public sealed class MigrationTests : MigrationFixture
     }
 
     [Fact]
+    public async Task Migration_leaves_host_config_unchanged_while_its_writer_lease_is_held_and_can_be_retried_after_release()
+    {
+        var path = Path.Combine(_f.Profile, HostSettings.FileName);
+        File.WriteAllText(path, "{\"version\":1,\"name\":\"before migration\"}\r\n");
+        var before = File.ReadAllBytes(path);
+        using (HostConfigFile.Lock(_f.Profile))
+        {
+            var report = await _f.Migrator().MigrateAsync(dryRun: false);
+            Assert.Equal(before, File.ReadAllBytes(path));
+            Assert.False(report.Ok, report.ToString());
+            Assert.Contains("Migration failed:", report.ToString());
+            Assert.Contains(path + ".lock", report.ToString());
+        }
+
+        // The failed attempt keeps its undo record until the config lease is available.
+        await RolledBack();
+        Assert.Equal(before, File.ReadAllBytes(path));
+        await Migrated();
+        Assert.NotEqual(before, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task Rollback_leaves_host_config_unchanged_while_its_writer_lease_is_held_and_succeeds_after_release()
+    {
+        var path = Path.Combine(_f.Profile, HostSettings.FileName);
+        File.WriteAllText(path, "{\"version\":1,\"name\":\"before migration\"}\r\n");
+        var before = File.ReadAllBytes(path);
+        await Migrated();
+        var migrated = File.ReadAllBytes(path);
+        Assert.NotEqual(before, migrated);
+        using (HostConfigFile.Lock(_f.Profile))
+        {
+            var report = await _f.Migrator().RollbackAsync(dryRun: false);
+            Assert.Equal(migrated, File.ReadAllBytes(path));
+            Assert.False(report.Ok, report.ToString());
+            Assert.Contains(path + ".lock", report.ToString());
+            Assert.True(File.Exists(MigrationRecord.PathIn(_f.Profile)));
+        }
+
+        await RolledBack();
+        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.False(File.Exists(MigrationRecord.PathIn(_f.Profile)));
+    }
+
+    [Fact]
     public async Task A_model_set_for_every_agent_at_once_reaches_each_of_them()
     {
         var config = FakeAgentHaBridge.DefaultConfig();

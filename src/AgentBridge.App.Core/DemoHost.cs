@@ -410,6 +410,7 @@ public sealed partial class DemoHost : IAsyncDisposable
     // A host whose discovery is held holds a resume back (#1064): set, resumes come back busy with this reason.
     public string? ResumeHeldReason { get; set; }
     public string NextVerificationUri { get; set; } = "https://github.com/login/device";
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
     // How long the next code lives, and how long the next start's result takes (its code comes first).
     public TimeSpan NextCodeLife { get; set; } = TimeSpan.FromMinutes(15);
     public TimeSpan NextStartDelay { get; set; }
@@ -450,11 +451,11 @@ public sealed partial class DemoHost : IAsyncDisposable
         {
             NextStartRefusal = null;
             lock (gate) { SignInLog.Add(AuthState.Start); }
-            if (delay > TimeSpan.Zero) { await Task.Delay(delay); }
+            if (delay > TimeSpan.Zero) { await Pause(delay); }
             return new { outcome = "refused", reason = refusal };
         }
         var result = StartSignIn(ch);
-        if (delay > TimeSpan.Zero) { await Task.Delay(delay); }
+        if (delay > TimeSpan.Zero) { await Pause(delay); }
         return result;
     }
 
@@ -478,8 +479,8 @@ public sealed partial class DemoHost : IAsyncDisposable
 
     async Task SendCodeAsync(IProtocolChannel ch, string flow, TimeSpan after)
     {
-        await Task.Delay(after);
-        try { await ch.SendEventAsync(AuthState.CodeEvent, new { flow, agent = "copilot", userCode = NextUserCode, verificationUri = NextVerificationUri, expiresAt = DateTimeOffset.UtcNow.Add(NextCodeLife).ToString("O") }); }
+        await Pause(after);
+        try { await ch.SendEventAsync(AuthState.CodeEvent, new { flow, agent = "copilot", userCode = NextUserCode, verificationUri = NextVerificationUri, expiresAt = Time.GetUtcNow().Add(NextCodeLife).ToString("O") }); }
         catch (IOException) { }
     }
 
@@ -491,7 +492,7 @@ public sealed partial class DemoHost : IAsyncDisposable
         NextCancelDelay = TimeSpan.Zero;
         if (delay > TimeSpan.Zero)
         {
-            await Task.Delay(delay);
+            await Pause(delay);
             lock (gate) { SignInLog.Add("cancelled"); }
         }
         return result;
@@ -708,8 +709,7 @@ public sealed partial class DemoHost : IAsyncDisposable
 
     public JsonObject? AttentionOf(string id) { lock (gate) { return attention.TryGetValue(id, out var a) ? (JsonObject)a.DeepClone() : null; } }
 
-    // The pauses a change and a removal take, as a host's would; a test holds them to order a
-    // removal against a turn finishing.
+    // The pauses a change, removal or sign-in takes; tests hold them to order concurrent operations.
     internal Func<TimeSpan, Task> Pause { get; set; } = d => Task.Delay(d);
 
     // finishes: a turn started here ends a moment later, as an agent's would; not a session that has

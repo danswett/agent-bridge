@@ -15,6 +15,7 @@ public sealed class DeliveryGate
     int deliveries;
     bool isTyping;
     bool uncertain;
+    bool unknownWorker;
     // The end of each injector worker that failed by exception, which may still be sending keys.
     readonly List<Task> failedWorkers = [];
     Exclusion? exclusion;
@@ -34,18 +35,54 @@ public sealed class DeliveryGate
     {
         lock (state)
         {
-            uncertain = true;
-            failedWorkers.Add(exited ?? Task.FromException(new InvalidOperationException("the injector worker's end cannot be observed")));
+            if (exited is null) { unknownWorker = true; }
+            else { failedWorkers.Add(exited); }
+            WorkerUncertain();
         }
     }
 
+    bool WorkerUncertain()
+    {
+        failedWorkers.RemoveAll(worker =>
+        {
+            if (!worker.IsCompleted) { return false; }
+            if (!worker.IsCompletedSuccessfully) { unknownWorker = true; _ = worker.Exception; }
+            return true;
+        });
+        return unknownWorker || failedWorkers.Count != 0;
+    }
+
+    bool IsUncertain => WorkerUncertain() || uncertain;
+
+    public bool HasUncertainWorker { get { lock (state) { return WorkerUncertain(); } } }
+    public bool Uncertain { get { lock (state) { return IsUncertain; } } } // any lane's journal doubt, or a worker that may still type
+
+    // Null once every injector worker that failed is proven gone; otherwise completes when they
+    // are, or faults if one never can be. Unknown proof must never let a stop kill or say ended.
+    internal Task? WorkerProof()
+    {
+        lock (state)
+        {
+            if (!WorkerUncertain()) { return null; }
+            return unknownWorker ? Task.FromException(new InvalidOperationException("an injector worker's end cannot be proven"))
+                : Task.WhenAll(failedWorkers);
+        }
+    }
+
+    // A stop may pass a provisional exclusion only: a committing or committed departure stays
+    // fenced, or the host could exit before the newly accepted stop settles.
+    bool Excludes(bool allowExclusion) =>
+        exclusion is not null && (!allowExclusion || exclusion.Committed || exclusion.Committing);
+
     // Admission must precede OutcomeMemory's Task.Run, not just the later session claim.
-    public IDisposable? TryEnterDelivery()
+    public IDisposable? TryEnterDelivery() => TryEnterDelivery(false);
+
+    internal IDisposable? TryEnterDelivery(bool allowExclusion)
     {
         lock (state)
         {
             Expire();
-            if (exclusion is not null || stopping is not null) { return null; }
+            if (Excludes(allowExclusion) || stopping is not null) { return null; }
             deliveries++;
             return new Delivery(this);
         }
@@ -112,14 +149,19 @@ public sealed class DeliveryGate
             }
             await mine.Quiet.Task.WaitAsync(limit.Token);
             Task[] workers;
-            lock (state) { workers = [.. failedWorkers]; }
+            lock (state)
+            {
+                WorkerUncertain();
+                if (unknownWorker) { return null; }
+                workers = [.. failedWorkers];
+            }
             try { await Task.WhenAll(workers).WaitAsync(limit.Token); }
             catch (Exception e) when (e is not OperationCanceledException) { return null; }
             lock (state)
             {
                 // Uncertainty forbids a graceful departure, not a recovery stop: with new deliveries
                 // blocked, none in flight and every failed worker gone, nothing can type again.
-                if (!isTyping && failedWorkers.TrueForAll(w => w.IsCompletedSuccessfully))
+                if (!isTyping && !WorkerUncertain())
                 {
                     var lease = mine;
                     mine = null;
@@ -157,9 +199,9 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            blocker = uncertain ? Blocker.JournalUncertain : isTyping ? Blocker.Typing
+            blocker = IsUncertain ? Blocker.JournalUncertain : isTyping ? Blocker.Typing
                 : deliveries > 0 || !sessions.IsEmpty ? Blocker.DeliveryInFlight : Blocker.LifecycleInProgress;
-            if (uncertain || isTyping || deliveries > 0 || !sessions.IsEmpty || exclusion is not null || stopping is not null) { return null; }
+            if (IsUncertain || isTyping || deliveries > 0 || !sessions.IsEmpty || exclusion is not null || stopping is not null) { return null; }
             return exclusion = new Exclusion(this, lifetime);
         }
     }
@@ -205,7 +247,7 @@ public sealed class DeliveryGate
             lock (owner.state)
             {
                 owner.Expire();
-                blocker = owner.uncertain ? Blocker.JournalUncertain : owner.isTyping ? Blocker.Typing
+                blocker = owner.IsUncertain ? Blocker.JournalUncertain : owner.isTyping ? Blocker.Typing
                     : owner.deliveries > 0 || !owner.sessions.IsEmpty ? Blocker.DeliveryInFlight : null;
                 if (!ReferenceEquals(owner.exclusion, this) || Committed || Committing) { return false; }
                 Committing = true;
@@ -219,7 +261,7 @@ public sealed class DeliveryGate
             {
                 connectionChanged = false;
                 if (!ReferenceEquals(owner.exclusion, this) || !Committing || Committed
-                    || owner.uncertain || owner.isTyping || owner.deliveries > 0 || !owner.sessions.IsEmpty
+                    || owner.IsUncertain || owner.isTyping || owner.deliveries > 0 || !owner.sessions.IsEmpty
                     || owner.time.GetElapsedTime(Started) >= Lifetime) { return false; }
                 lock (connection.Sync)
                 {
@@ -245,21 +287,25 @@ public sealed class DeliveryGate
     }
 
     // Takes the session for this request, or false while another request holds it.
-    public bool TryClaim(string sessionId, Guid request)
+    public bool TryClaim(string sessionId, Guid request) => TryClaim(sessionId, request, false);
+
+    internal bool TryClaim(string sessionId, Guid request, bool allowExclusion)
     {
         lock (state)
         {
             Expire();
-            return exclusion is null && sessions.TryAdd(sessionId, request);
+            return !Excludes(allowExclusion) && sessions.TryAdd(sessionId, request);
         }
     }
 
     public void Release(string sessionId, Guid request) => sessions.TryRemove(new KeyValuePair<string, Guid>(sessionId, request));
 
     // The one typing slot. Whoever holds it makes its last checks, types, and lets go.
-    public async Task WaitToTypeAsync()
+    public Task WaitToTypeAsync() => WaitToTypeAsync(CancellationToken.None);
+
+    public async Task WaitToTypeAsync(CancellationToken cancellationToken)
     {
-        var wait = typing.WaitAsync();
+        var wait = typing.WaitAsync(cancellationToken);
         if (!wait.IsCompleted) { TypingQueued?.TrySetResult(); }
         await wait;
         lock (state)
@@ -279,16 +325,31 @@ public sealed class DeliveryGate
         lock (state) { isTyping = false; }
         typing.Release();
     }
+
+    // #5968: the doorbell's non-blocking take of the one typing slot; false while anyone types, a departure is preparing,
+    // or a stop is preparing or holds its lease (a doorbell may run outside delivery admission, so the stop must fence it here).
+    // #5979: also false while a failed injector's worker may still be sending keys, or the journal is uncertain.
+    public bool TryTypeNow()
+    {
+        if (!typing.Wait(0)) { return false; }
+        lock (state)
+        {
+            Expire();
+            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
+            isTyping = true;
+        }
+        return true;
+    }
 }
 
 // Each request's outcome, by its UUID: a resend gets the first request's outcome (still
 // pending, or settled) and starts nothing. Settled outcomes are forgotten after RememberFor;
 // the contract promises at least 10 minutes.
 internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, DeliveryGate? deliveryGate = null, Func<T>? blocked = null,
-    Func<Guid, (bool Known, T Value)>? remembered = null, Func<Guid, T, object?, T>? remember = null)
+    Func<Guid, (bool Known, T Value)>? remembered = null, Func<Guid, T, object?, T>? remember = null, bool allowExclusion = false)
 {
     readonly Lock gate = new();
-    readonly Dictionary<Guid, Entry> requests = [];
+    readonly Dictionary<(Guid Key, string? Scope), Entry> requests = [];
 
     sealed class Entry(DeliveryTimeline? timeline)
     {
@@ -309,7 +370,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            return requests.ContainsKey(key);
+            return requests.ContainsKey((key, null));
         }
     }
 
@@ -323,7 +384,7 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            return requests.TryGetValue(key, out var entry) && Equals(entry.Owner, owner)
+            return requests.TryGetValue((key, null), out var entry) && Equals(entry.Owner, owner)
                 ? entry.Rechecked ?? entry.Outcome.Task : null;
         }
     }
@@ -341,12 +402,15 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     // repeated: how a repeat's outcome is said, applied to every call that is not the one
     // admission, decided under the same lock as the admission.
     public Task<T> Once(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline> timeline, Func<DeliveryTimeline, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null) =>
-        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated);
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null) =>
+        Run(key, watch, timeline, t => deliver(t!), settled, recheck, owner, foreign, repeated, scope);
 
     Task<T> Run(Guid key, DeliveryWatch? watch, Func<DeliveryTimeline>? timeline, Func<DeliveryTimeline?, Task<T>> deliver, Action<T> settled,
-        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null)
+        Func<T, Task<T?>>? recheck = null, object? owner = null, Func<Task<T>>? foreign = null, Func<T, T>? repeated = null, string? scope = null)
     {
+        if (scope is not null && (remembered is not null || remember is not null))
+            throw new InvalidOperationException("Scoped outcome memory cannot use an unscoped persistence callback.");
+        var identity = (key, scope);
         Entry entry = null!;
         bool repeat = false;
         bool divert = false;
@@ -361,20 +425,20 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         lock (gate)
         {
             Forget();
-            repeat = requests.TryGetValue(key, out var known);
+            repeat = requests.TryGetValue(identity, out var known);
             if (repeat && foreign is not null && !Equals(known!.Owner, owner)) { divert = true; }
             else
             {
                 if (!repeat && remembered is not null) { prior = remembered(key); }
                 if (!prior.Known)
                 {
-                    if (!repeat && deliveryGate is not null && (delivery = deliveryGate.TryEnterDelivery()) is null)
+                    if (!repeat && deliveryGate is not null && (delivery = deliveryGate.TryEnterDelivery(allowExclusion)) is null)
                     {
                         // Never remembered: nothing was admitted or typed, and a receipt would refuse the
                         // same request for RememberFor even after a stop that did not happen.
                         return Task.FromResult(blocked is null ? throw new InvalidOperationException("no departure refusal was supplied") : blocked());
                     }
-                    try { entry = known ?? (requests[key] = new Entry(timeline?.Invoke()) { Owner = owner }); }
+                    try { entry = known ?? (requests[identity] = new Entry(timeline?.Invoke()) { Owner = owner }); }
                     catch { delivery?.Dispose(); throw; }
                     if (repeat && recheck is not null && entry.Settled is not null)
                     {

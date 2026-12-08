@@ -11,7 +11,7 @@ using Xunit;
 // The keys for Claude Code's AskUserQuestion and a Codex approval, worked out without a
 // console, and how what each agent records is read back. Each walk is agent-ha-bridge's
 // (hooks/decision-inject.ps1, Invoke-PendingCodexApprovals).
-public class ClaudeAndCodexPlannerTests
+public partial class ClaudeAndCodexPlannerTests
 {
     const string D = KeyPlan.Down;
 

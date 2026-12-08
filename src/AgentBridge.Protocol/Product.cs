@@ -8,7 +8,7 @@ namespace AgentBridge.Protocol;
 // they are, because installed copies, other clients and the owner's automations find things by
 // them (#537's "Do not rename in Phase 1"; #541): namespaces and assembly names, the
 // toast AUMID and activator, the Velopack pack id, exe names, the mutex, the logon task's name,
-// the pipe, data and config paths, environment variables, Home Assistant ids and names, and
+// the scheduled-script task folder, the pipe, data and config paths, environment variables, Home Assistant ids and names, and
 // protocol labels.
 //
 // Compiled into agent-bridge-hostw too (a linked file), which keeps to one small assembly.

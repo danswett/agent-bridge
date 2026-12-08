@@ -131,7 +131,17 @@ These are relay settings (`Relay:Blobs:*`), not protocol constants:
 | `UrlLifetime`, how long one URL works | 30 minutes |
 
 A reply attachment is at most **100 MiB** (`AttachmentLimits.BlobBytes`) whatever the relay
-allows. A session transfer is at most `launch.transfer.maxBytes` on each host, **25 MiB** by
+allows.
+
+The host's reply-attachment fetch refuses an announced size above its current limit
+before downloading, and bounds decrypted writes to the announced size before any
+excess byte reaches disk.
+A chunk crossing that size is refused whole. Changed or missing encrypted records and
+a mismatched whole-file SHA-256 leave no claimable attachment. The host attempts to
+delete a partial local file immediately; later cleanup is best effort, not guaranteed
+by the next sweep. Reply-attachment staging makes no HA calls.
+
+A session transfer is at most `launch.transfer.maxBytes` on each host, **25 MiB** by
 default and up to **200 MiB** (design §9), within `MaxBytes`. The receiving host deletes a
 transfer's blob as soon as it has fetched it, whatever the outcome.
 

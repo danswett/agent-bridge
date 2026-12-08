@@ -4,7 +4,7 @@ DRAFT, HELD: the last job of .github/workflows/lab-release-verify.yml. Holds bot
 results, and the lab nightly's own outcome, to the one release asked for (#357, #736).
 
 .DESCRIPTION
-The lab nightly (#854) verified the cut and judged it: quality/lab/nightly-verdict.ps1 bound each
+The lab nightly (#854) verified the cut and judged it: LabNightlyGateCommand --verdict binds each
 result to the cut's commit, CI run and installer digests, and to one unchanged relay. This script
 doesn't judge that again. It checks what the nightly's single outcome can't show on its own: that
 the outcome is about the release this verification was asked for, and that the results bear it out.

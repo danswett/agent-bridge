@@ -14,6 +14,8 @@
                          whole ring runs), as a JSON array
     test-filter          the dotnet test --filter product adds: ring 0's in-process filter under
                          -FastRing, otherwise empty
+    tiers                each gated job's tier, blocking or post-merge, plus every post-merge
+                         matrix leg by its exact name, as a JSON object (quality/README.md §4.7)
   and a "what runs and why" table to GITHUB_STEP_SUMMARY. Locally, without those variables, it
   prints both, so `pwsh quality/plan.ps1 -Ring 1 -Base HEAD~1 -Head HEAD` shows what CI would plan.
 
@@ -30,6 +32,7 @@ param(
     [switch] $FastRing,
     # Main can reuse completed product evidence for proven docs/ordinary-test-only changes.
     [switch] $MainPush,
+    [switch] $PullRequest,
     [Parameter(Mandatory)]
     [string] $Base,
     [Parameter(Mandatory)]
@@ -80,7 +83,8 @@ $ids = @($suites | ForEach-Object { $_.id })
 $productIds = @($ci['product'] ?? @())
 $productSuites = @($suites | Where-Object { $_.id -in $productIds })
 $testProjects = @($productSuites | Where-Object { $_.project } | ForEach-Object { $_.project } | Sort-Object -Unique)
-$whole = $selection.mode -in 'full', 'everything'
+$docsOnlyPr = $PullRequest -and $selection.documentationOnly -eq $true
+$whole = -not $docsOnlyPr -and $selection.mode -in 'full', 'everything'
 # GitHub's runner for each platform a product suite declares, in the order the matrix always had.
 $runners = [ordered]@{ 'linux-x64' = 'ubuntu-latest'; 'win-x64' = 'windows-latest'; 'win-arm64' = 'windows-11-arm' }
 $platforms = @($productSuites | ForEach-Object { $_.platforms })
@@ -120,6 +124,7 @@ $outputs = [ordered]@{}
 foreach ($job in $Jobs) {
     $runs = if ($job -in $Narrow -and $ring1) { Test-OwnReason $job } else { $ci.ContainsKey($job) }
     if ($MainPush -and $job -eq 'product' -and -not $whole -and $selection.nonProductOnly -eq $true) { $runs = $false }
+    if ($docsOnlyPr -and $job -in 'product', 'app', 'app-installer') { $runs = $false }
     $outputs[$job] = if ($runs) { 'true' } else { 'false' }
 }
 $outputs['suites'] = ConvertTo-JsonArray $ids
@@ -127,7 +132,14 @@ $outputs['test-projects'] = ConvertTo-JsonArray $testProjects
 $outputs['whole-solution'] = if ($whole) { 'true' } else { 'false' }
 $outputs['product-os'] = ConvertTo-JsonArray $productOs
 $outputs['test-filter'] = "$($selection.testFilter)"
-$lines = $outputs.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
+# Only the catalog's exact post-merge names; anything else, an unknown tier too, blocks.
+$postMerge = @($selection.postMergeJobs)
+$tiers = [ordered]@{}
+foreach ($job in $Jobs) { $tiers[$job] = if ($job -cin $postMerge) { 'post-merge' } else { 'blocking' } }
+foreach ($name in $postMerge) { $tiers[$name] = 'post-merge' }
+$outputs['tiers'] = ConvertTo-Json -InputObject $tiers -Compress
+# One line per output: a line break in a key or value would write a second line, a second output (#4306).
+$lines = $outputs.GetEnumerator() | ForEach-Object { $line = "$($_.Key)=$($_.Value)"; if ($line -match '[\r\n]') { throw "plan output $($_.Key) holds a line break, which would write a second output line" }; $line }
 if ($env:GITHUB_OUTPUT) { $lines | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8 } else { $lines | Write-Output }
 
 # The summary. Text from the catalog and file names goes into table cells, where | would split one.
@@ -149,6 +161,7 @@ if ($FastRing) {
     $md.Add("")
 }
 $md.Add("Ring $Ring over $($selection.files.Count) changed file(s) from $(Text $selection.source). Mode: **$($selection.mode)**.")
+if ($docsOnlyPr) { $md.Add("Documentation-only PR: product and app shards are skipped; their existing aggregate gates still report success. Shipped project inputs and selection roots are never documentation-only.") }
 $nativeCount = @($suites | Where-Object validationPlan -eq 'native').Count
 $haCount = @($suites | Where-Object validationPlan -eq 'ha-compatibility').Count
 $md.Add("Validation plans (reporting only): native=$nativeCount, ha-compatibility=$haCount.")
@@ -160,11 +173,13 @@ if ($selection.mode -eq 'docs-only') {
     $md.Add("Every file is in ``no_test_paths``, so only suites whose triggers name them run, and no sentinels.")
 }
 $md.Add("")
-$md.Add("| ci.yml job | Runs | Suites |")
-$md.Add("|---|---|---|")
+$md.Add("| ci.yml job | Runs | Tier | Suites |")
+$md.Add("|---|---|---|---|")
 foreach ($job in $Jobs) {
     $runs = if ($outputs[$job] -eq 'true') { 'yes' } else { 'skipped' }
-    $md.Add("| $job | $runs | $((@($ci[$job] ?? @()) | ForEach-Object { Code $_ }) -join ', ') |")
+    $legs = @($postMerge | Where-Object { $_.StartsWith("$job (", [StringComparison]::Ordinal) })
+    $tier = if ($tiers[$job] -eq 'post-merge') { 'post-merge' } elseif ($legs) { "blocking; post-merge: $(($legs | ForEach-Object { Code $_ }) -join ', ')" } else { 'blocking' }
+    $md.Add("| $job | $runs | $tier | $((@($ci[$job] ?? @()) | ForEach-Object { Code $_ }) -join ', ') |")
 }
 $md.Add("")
 if ($outputs['product'] -eq 'true') {

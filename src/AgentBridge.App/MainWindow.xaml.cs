@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using AgentBridge.App.Core;
+using AgentBridge.App.Core.Feedback;
 using AgentBridge.Protocol;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
@@ -36,6 +37,8 @@ public sealed partial class MainWindow : Window
     bool closed;
     bool feedbackDialogOpen;
     bool feedbackWhenLoaded;
+    RecoveryOffer recoveryOffer = new(null);
+    Func<PreviousRun, FeedbackDialog>? createRecoveryDialog;
 
     internal MainWindow(MainViewModel viewModel, LaunchViewModel launch, bool selfTest, string? placementFile = null)
     {
@@ -72,6 +75,7 @@ public sealed partial class MainWindow : Window
         {
             if (Root.XamlRoot is { } x) { x.Changed += (_, _) => KeepSmallest(); }
             if (feedbackWhenLoaded) { feedbackWhenLoaded = false; _ = ShowFeedbackAsync(); }
+            TryShowRecovery();
         };
         Root.SizeChanged += (_, e) => FitSearch(e.NewSize.Width);
         AppWindow.Changed += OnWindowChanged;
@@ -84,6 +88,7 @@ public sealed partial class MainWindow : Window
             active = e.WindowActivationState != WindowActivationState.Deactivated;
             SyncSessionsOnScreen();
             if (active) { Reactivated(); }
+            TryShowRecovery();
             if (active && maximizeWhenShown && AppWindow.Presenter is OverlappedPresenter p)
             {
                 maximizeWhenShown = false;
@@ -92,6 +97,8 @@ public sealed partial class MainWindow : Window
         };
         UsagePane.ViewModel = viewModel.Usage;
         LaunchPane.ViewModel = launch;
+        GrantsPane.ViewModel = new GrantListViewModel();
+        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; FleetGrantsButton.Focus(FocusState.Programmatic); };
         if (viewModel.Settings is { } s)
         {
             SettingsPane.ViewModel = s;
@@ -201,6 +208,7 @@ public sealed partial class MainWindow : Window
 
     internal SessionsPage Sessions => SessionsView;
     internal SettingsView SettingsPage => SettingsPane;
+    internal GrantListView GrantsPage => GrantsPane;
     internal FrameworkElement RootElement => Root;
     internal NavigationView Rail => Nav;
     internal TitleBar Bar => AppTitleBar;
@@ -232,23 +240,42 @@ public sealed partial class MainWindow : Window
     }
 
     internal bool FeedbackOpen => feedbackDialogOpen;
+    internal Func<FeedbackDialog>? CreateFeedbackDialog { get; set; }
 
-    internal async Task ShowFeedbackAsync()
+    internal void OfferRecovery(PreviousRun? previous, Func<PreviousRun, FeedbackDialog> create, Func<FeedbackAvailability> availability)
     {
-        if (feedbackDialogOpen) { return; }
-        if (Root.XamlRoot is not { } root) { feedbackWhenLoaded = true; return; }
+        recoveryOffer = new(previous, availability);
+        createRecoveryDialog = create;
+        TryShowRecovery();
+    }
+
+    internal void TryShowRecovery()
+    {
+        if (createRecoveryDialog is { } create
+            && Root.XamlRoot is { } root
+            && recoveryOffer.Take(IsInFront, !closed && !feedbackDialogOpen
+                && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count == 0) is { } run)
+        {
+            _ = ShowRecoveryAsync(run, create);
+        }
+    }
+
+    async Task ShowRecoveryAsync(PreviousRun run, Func<PreviousRun, FeedbackDialog> create)
+    {
+        if (!await ShowFeedbackAsync(() => create(run))) { recoveryOffer.Retry(run); }
+    }
+
+    internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
+    {
+        if (feedbackDialogOpen) { return false; }
+        if (Root.XamlRoot is not { } root) { feedbackWhenLoaded |= create is null; return false; }
         feedbackDialogOpen = true;
+        var opened = false;
         try
         {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = root,
-                Title = "Send feedback",
-                Content = "Feedback isn't available in the Windows app yet.",
-                CloseButtonText = "Close",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            AutomationProperties.SetAutomationId(dialog, "FeedbackUnavailable");
+            var dialog = (create ?? CreateFeedbackDialog)?.Invoke() ?? new FeedbackDialog();
+            dialog.XamlRoot = root;
+            dialog.Opened += (_, _) => opened = true;
             await dialog.ShowAsync();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException)
@@ -256,10 +283,19 @@ public sealed partial class MainWindow : Window
             AppLog.Write($"feedback: cannot open dialog: {e.Message}");
         }
         finally { feedbackDialogOpen = false; }
+        return opened;
+    }
+
+    void OnGrants(object sender, RoutedEventArgs e)
+    {
+        MachinesPage.Visibility = Visibility.Collapsed;
+        GrantsPane.Visibility = Visibility.Visible;
+        GrantsPane.Opened();
     }
 
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
+        GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();

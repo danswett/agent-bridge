@@ -1005,8 +1005,10 @@ public sealed class UsageProbeTests : IDisposable
         Assert.Equal(CodexProbeKind.Reading, (await RunToEnd(run)).Kind);
     }
 
-    [Fact]
-    public async Task Stopping_the_host_waits_for_a_Codex_probes_answers_and_its_grace_before_its_input_goes_with_it()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stopping_the_host_waits_for_a_Codex_probe_unless_it_is_an_update(bool update)
     {
         CodexUsed();
         var release = new TaskCompletionSource();
@@ -1016,19 +1018,22 @@ public sealed class UsageProbeTests : IDisposable
         await monitor.PassAsync();
         await Until(() => server.Received.Any(r => r.Method == "account/rateLimits/read"));
 
+        if (update) { monitor.AbandonProbesForUpdate(); }
         var stopping = monitor.DisposeAsync().AsTask();
+        time.Advance(TimeSpan.FromSeconds(11));
         await Task.Delay(100);
-        Assert.False(stopping.IsCompleted);
-        Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal));
+        Assert.False(codex.Running.IsCompleted);
+        Assert.Equal(update, stopping.IsCompleted);
+        if (!update) { Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal)); }
 
         release.SetResult();
         await Until(() => server.Answered == 4);
         var answeredAt = server.LastAnsweredAt;
         await AdvanceUntil(time, () => false, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(25));
-        // Answered, but still within the grace: the host has not gone, and the input is open.
-        Assert.False(stopping.IsCompleted);
+        // Ordinary shutdown still waits; the probe's input remains open in either mode.
+        Assert.Equal(update, stopping.IsCompleted);
         Assert.Null(launcher.Started.Single().InputClosedAt);
-        await AdvanceUntil(time, () => stopping.IsCompleted, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
+        await AdvanceUntil(time, () => launcher.Started.Single().InputClosedAt is not null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
         await stopping.WaitAsync(TimeSpan.FromSeconds(10));
         var probe = launcher.Started.Single();
         Assert.True(probe.InputClosedAt - answeredAt >= TimeSpan.FromSeconds(30), $"input closed {probe.InputClosedAt - answeredAt} after the last answer");
@@ -1650,16 +1655,20 @@ public sealed class UsageProbeTests : IDisposable
     {
         CodexUsed();
         Fixture.Append(f.CodexTranscript("t"), Codex.Event(new { type = "token_count", rate_limits = new { primary = new { used_percent = 33.0 } } }, 1));
-        AppServer(s => s.Answers["account/rateLimits/read"] = _ => FakeAppServer.Error("failed to fetch codex rate limits: 401 Unauthorized"));
+        var server = AppServer(s => s.Answers["account/rateLimits/read"] = _ => FakeAppServer.Error("failed to fetch codex rate limits: 401 Unauthorized"));
         var codex = new CodexUsageCollector(Options(), time, Probes(), Log);
         await codex.CollectAsync();
-        await AdvanceUntil(time, () => codex.Running.IsCompleted, TimeSpan.FromSeconds(5), TimeSpan.FromMinutes(2));
+        await Until(() => server.Answered >= 4);
+        await ProbeFinished(1);
         Assert.Equal(CodexUsageProbe.SignedOutError, (await codex.CollectAsync())!.Error);
 
         // Codex's sessions folder is gone, so no probe can say; a Codex session running here must.
         var sessionsFolder = Path.Combine(f.CodexHome, "sessions");
         var kept = Path.Combine(f.Root, "kept-sessions");
         Directory.Move(sessionsFolder, kept);
+        // Pace alone does not populate the probe's process list: without this session, restoring
+        // the folder could start another app-server and publish a new sign-out before the assertion.
+        f.Processes.Run(AgentKind.Codex, 9100, "codex");
         codex.Pace(sessionOpen: true, busy: false);
         time.Advance(TimeSpan.FromMinutes(16));
 
@@ -1669,7 +1678,21 @@ public sealed class UsageProbeTests : IDisposable
 
         // The folder back, with the transcript measured before the sign-out: never published in its place.
         Directory.Move(kept, sessionsFolder);
+        await codex.CollectAsync();
+        await ProbeFinished(2);
         Assert.Null(await codex.CollectAsync());
+        Assert.Single(launcher.Started);
+
+        async Task ProbeFinished(int count)
+        {
+            var waiting = System.Diagnostics.Stopwatch.StartNew();
+            while (codex.ProbesFinished < count && waiting.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                time.Advance(TimeSpan.FromMilliseconds(100));
+                await Task.Delay(10);
+            }
+            Assert.Equal(count, codex.ProbesFinished);
+        }
     }
 
     [Fact]

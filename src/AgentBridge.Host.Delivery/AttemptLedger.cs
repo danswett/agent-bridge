@@ -519,7 +519,7 @@ public sealed class AttemptLedger
 
     static bool Valid(Owner? by) => by is null || by.Session is not null && by.Question is not null;
 
-    static void CheckUniqueProperties(JsonElement element)
+    internal static void CheckUniqueProperties(JsonElement element)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {

@@ -1,96 +1,137 @@
-using System.Diagnostics;
-
 namespace AgentBridge.Quality.Tests;
 
-// .github/actions/install-trivy/download-db.ps1, which install-trivy runs before ci.yml's relay
-// image scan, against a stand-in for Trivy. It starts pwsh, so ring 0 leaves it to ring 1.
-[Trait("Category", "Process")]
 public class TrivyDbTests
 {
     const string Mirror = "mirror.gcr.io/aquasec/trivy-db:2";
     const string Ghcr = "ghcr.io/aquasecurity/trivy-db:2";
 
-    // Trivy's --download-db-only: it records the repository it is given, then either fails the
-    // way mirror.gcr.io did on main (run 42031392354) or writes the database into the cache.
-    const string FakeTrivy = """
-        $repo = $args[[array]::IndexOf($args, '--db-repository') + 1]
-        $cache = $args[[array]::IndexOf($args, '--cache-dir') + 1]
-        Add-Content -LiteralPath $env:FAKE_TRIVY_CALLS -Value ($args -join ' ')
-        if (($env:FAKE_TRIVY_FAIL -split ',') -contains $repo) {
-            [Console]::Error.WriteLine("FATAL failed to download artifact from ${repo}: oci download error: failed to fetch the layer: unexpected status code 404 Not Found")
-            exit 1
-        }
-        New-Item -ItemType Directory -Force (Join-Path $cache 'db') | Out-Null
-        Set-Content -LiteralPath (Join-Path $cache 'db' 'trivy.db') -Value 'db'
-        # Like a native Trivy's exit status: a script that ends without exit leaves LASTEXITCODE as it was.
-        exit 0
-        """;
-
-    [Fact]
-    public void The_database_comes_from_mirror_gcr_io_when_it_serves_it()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_first_repository_serving_a_database_wins(bool mirrorFails)
     {
-        var (exit, error, repositories, saved) = Download();
+        WithFolders((cache, fallback) =>
+        {
+            var calls = new List<string>();
+            var fresh = TrivyDb.Download(cache, fallback, args =>
+            {
+                Assert.Equal(["image", "--download-db-only", "--no-progress", "--cache-dir", cache, "--db-repository"], args.Take(6));
+                calls.Add(args[6]);
+                if (mirrorFails && args[6] == Mirror) return 1;
+                SaveDatabase(cache);
+                return 0;
+            }, TextWriter.Null);
+            Assert.True(fresh);
+            Assert.Equal(mirrorFails ? [Mirror, Ghcr] : [Mirror], calls);
+            Assert.True(File.Exists(Path.Combine(cache, "db", "trivy.db")));
+        });
+    }
 
-        Assert.True(exit == 0, error);
-        Assert.Equal([Mirror], repositories);
-        Assert.True(saved);
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    public void A_successful_exit_and_a_database_file_are_both_required(int exit, bool writesFile)
+    {
+        WithFolders((cache, fallback) =>
+        {
+            var calls = 0;
+            var error = Assert.Throws<InvalidOperationException>(() => TrivyDb.Download(cache, fallback, _ =>
+            {
+                calls++;
+                if (writesFile) SaveDatabase(cache);
+                return exit;
+            }, TextWriter.Null));
+            Assert.Contains("No vulnerability database from any of", error.Message);
+            Assert.Equal(2, calls);
+        });
     }
 
     [Fact]
-    public void A_layer_404_from_mirror_gcr_io_falls_back_to_ghcr_io()
+    public void Both_registry_failures_use_the_recent_saved_database_without_claiming_freshness()
     {
-        var (exit, error, repositories, saved) = Download(Mirror);
+        WithFolders((cache, fallback) =>
+        {
+            SaveDatabase(fallback);
+            Directory.CreateDirectory(Path.Combine(fallback, "db", "nested"));
+            File.WriteAllText(Path.Combine(fallback, "db", "nested", "extra"), "saved");
+            Assert.False(TrivyDb.Download(cache, fallback, _ => 1, TextWriter.Null));
+            Assert.Equal("db", File.ReadAllText(Path.Combine(cache, "db", "trivy.db")));
+            Assert.Equal("saved", File.ReadAllText(Path.Combine(cache, "db", "nested", "extra")));
+        });
+    }
 
-        Assert.True(exit == 0, error);
-        Assert.Equal([Mirror, Ghcr], repositories);
-        Assert.True(saved);
+    [Theory]
+    [InlineData("old")]
+    [InlineData("no metadata")]
+    [InlineData("no database")]
+    public void An_expired_or_incomplete_saved_database_does_not_allow_a_scan(string failure)
+    {
+        WithFolders((cache, fallback) =>
+        {
+            SaveDatabase(fallback);
+            var metadata = Path.Combine(fallback, "db", "metadata.json");
+            if (failure == "old") File.SetLastWriteTimeUtc(metadata, DateTime.UtcNow.AddHours(-48));
+            if (failure == "no metadata") File.Delete(metadata);
+            if (failure == "no database") File.Delete(Path.Combine(fallback, "db", "trivy.db"));
+            Assert.Throws<InvalidOperationException>(() => TrivyDb.Download(cache, fallback, _ => 1, TextWriter.Null));
+            Assert.False(File.Exists(Path.Combine(cache, "db", "trivy.db")));
+        });
     }
 
     [Fact]
-    public void With_no_repository_serving_the_database_it_fails_and_leaves_none_to_scan_with()
+    public void Missing_cache_directory_fails_before_invoking_trivy()
     {
-        var (exit, error, repositories, saved) = Download(Mirror, Ghcr);
-
-        Assert.NotEqual(0, exit);
-        Assert.Contains("No vulnerability database from any of", error);
-        Assert.Equal([Mirror, Ghcr], repositories);
-        Assert.False(saved);
+        Assert.Throws<ArgumentException>(() => TrivyDb.Download("", null,
+            _ => throw new Xunit.Sdk.XunitException("Trivy must not run"), TextWriter.Null));
     }
 
-    static (int Exit, string Error, string[] Repositories, bool Saved) Download(params string[] failing)
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Only_a_fresh_download_sets_the_action_output(bool fresh)
+    {
+        WithFolders((cache, fallback) =>
+        {
+            SaveDatabase(fallback);
+            var output = Path.Combine(fallback, "output");
+            Assert.Equal(0, TrivyDb.Run(new() { ["cache-dir"] = cache, ["fallback-dir"] = fallback, ["output"] = output },
+                TextWriter.Null, _ =>
+                {
+                    if (fresh) SaveDatabase(cache);
+                    return fresh ? 0 : 1;
+                }));
+            Assert.Equal(fresh ? "db-fresh=true\n" : "", File.Exists(output) ? File.ReadAllText(output) : "");
+        });
+    }
+
+    [Fact]
+    public void An_unavailable_executable_can_still_use_the_saved_database()
+    {
+        WithFolders((cache, fallback) =>
+        {
+            SaveDatabase(fallback);
+            Assert.False(TrivyDb.Download(cache, fallback, _ => throw new System.ComponentModel.Win32Exception(2), TextWriter.Null));
+        });
+    }
+
+    [Fact]
+    public void The_command_rejects_an_empty_cache_before_loading_the_catalog_or_running_trivy()
+    {
+        Assert.Throws<ArgumentException>(() => Program.Run(["trivy-db", "--cache-dir", ""], TextWriter.Null));
+    }
+
+    static void SaveDatabase(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "db"));
+        File.WriteAllText(Path.Combine(root, "db", "trivy.db"), "db");
+        File.WriteAllText(Path.Combine(root, "db", "metadata.json"), "{}");
+    }
+
+    static void WithFolders(Action<string, string> test)
     {
         var folder = Fixture.ScratchFolder();
-        try
-        {
-            var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "actions", "install-trivy", "download-db.ps1");
-            var trivy = Path.Combine(folder, "trivy.ps1");
-            File.WriteAllText(trivy, FakeTrivy);
-            var calls = Path.Combine(folder, "calls.txt");
-            var cache = Path.Combine(folder, "cache");
-            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-            // Through the environment, so no value needs quoting for PowerShell.
-            start.Environment["TRIVY_DB_TEST_SCRIPT"] = script;
-            start.Environment["TRIVY_DB_TEST_TRIVY"] = trivy;
-            start.Environment["TRIVY_DB_TEST_CACHE"] = cache;
-            start.Environment["FAKE_TRIVY_CALLS"] = calls;
-            start.Environment["FAKE_TRIVY_FAIL"] = string.Join(',', failing);
-            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
-                         "$ErrorActionPreference = 'Stop'; . $env:TRIVY_DB_TEST_SCRIPT; Save-TrivyDb -Trivy $env:TRIVY_DB_TEST_TRIVY -CacheDir $env:TRIVY_DB_TEST_CACHE" })
-                start.ArgumentList.Add(arg);
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-            var error = process.StandardError.ReadToEndAsync();
-            process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-
-            var lines = File.Exists(calls) ? File.ReadAllLines(calls) : [];
-            foreach (var line in lines)
-                Assert.Contains("--download-db-only", line);
-            var repositories = lines.Select(l => l.Split(' ')).Select(a => a[Array.IndexOf(a, "--db-repository") + 1]).ToArray();
-            return (process.ExitCode, error.Result, repositories, File.Exists(Path.Combine(cache, "db", "trivy.db")));
-        }
-        finally
-        {
-            Fixture.Delete(folder);
-        }
+        try { test(Path.Combine(folder, "cache with spaces"), Path.Combine(folder, "fallback")); }
+        finally { Fixture.Delete(folder); }
     }
 }

@@ -6,6 +6,16 @@ import { readSession, readHello, readBackground, readQuestion, readAnswerResult 
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 
+test('session display titles keep plain multilingual text and discard cleared or invalid overrides', () => {
+  for (const displayTitle of ['A shared title', '\u00e9\u4e2d', 'x'.repeat(120)]) {
+    assert.equal(readSession({ id: 's', displayTitle }).displayTitle, displayTitle);
+  }
+  for (const displayTitle of [null, 7, '', ' ', 'x'.repeat(121), 'bad\nname', 'bad\u200bname']) {
+    const session = readSession({ id: 's', title: 'Agent title', displayTitle });
+    assert.equal(session.displayTitle ?? session.title, 'Agent title');
+  }
+});
+
 test('the demo fixture is the protocol\'s worked example, unchanged', () => {
   const fixture = readFileSync(here('../../fixtures/sessions-list.json'), 'utf8').replace(/\r\n/g, '\n');
   const example = readFileSync(here('../../../docs/protocol/examples/sessions-list.json'), 'utf8').replace(/\r\n/g, '\n');
@@ -63,19 +73,19 @@ test('sub-agents are read tolerantly: unknown kinds are tasks, unknown statuses 
   assert.deepEqual([none.subagents, none.subagentsMore, none.waitingOn, none.question.agent], [null, 0, null, null]);
 });
 
-test('a prompt is the person\'s when the host doesn\'t say who sent it, and a sender this client doesn\'t know is still not theirs', () => {
+test('absent prompt provenance remains distinct from explicit person, and an unknown sender is still not theirs', () => {
   const from = (v) => readSession({ id: 'x', activity: { userMessage: 'hi', userMessageFrom: v, userMessageLabel: '4' } }).activity.userMessageFrom;
   // An older host sends no userMessageFrom at all (#489).
-  assert.equal(readSession({ id: 'x', activity: { userMessage: 'hi' } }).activity.userMessageFrom, 'person');
+  assert.equal(readSession({ id: 'x', activity: { userMessage: 'hi' } }).activity.userMessageFrom, null);
   assert.deepEqual([from('person'), from('schedule'), from('agent'), from('other')], ['person', 'schedule', 'agent', 'other']);
-  assert.deepEqual([from(undefined), from(null)], ['person', 'person']);
+  assert.deepEqual([from(undefined), from(null)], [null, null]);
   // Text this client doesn't know, empty text too, is still a sender that isn't the person.
   assert.deepEqual([from(''), from('cron')], ['other', 'other']);
   // A sender that isn't text is refused with the whole activity, as the host's reader does
   // (v1-sessions.md, strict): the session keeps an empty one, so no prompt shows, never as theirs.
   for (const v of [4, true, {}, ['schedule']]) {
     const a = readSession({ id: 'x', activity: { userMessage: 'hi', userMessageFrom: v, response: 'Done.', turnCount: 3 } }).activity;
-    assert.deepEqual([a.userMessage, a.response, a.turnCount, a.userMessageFrom], [null, null, null, 'person'], JSON.stringify(v));
+    assert.deepEqual([a.userMessage, a.response, a.turnCount, a.userMessageFrom], [null, null, null, null], JSON.stringify(v));
   }
   assert.equal(readSession({ id: 'x', activity: { userMessageLabel: 4 } }).activity.userMessageLabel, null);
   assert.equal(readSession({ id: 'x', activity: { userMessageLabel: '4' } }).activity.userMessageLabel, '4');
@@ -121,6 +131,19 @@ test('a session without an id cannot be filed and reads as null', () => {
   assert.equal(readSession({ title: 'x' }), null);
   assert.equal(readSession(null), null);
   assert.equal(readSession([]), null);
+});
+
+test('host roster facts retain explicit outcomes and a present machine identity must be text', () => {
+  assert.equal(readSession({ id: 'x', machine: 4 }), null);
+  const facts = {
+    machine: 'host-id', owner: { state: 'known', principal: 'fixture-agent' },
+    pr: { state: 'known', number: 42 }, finished: { state: 'known', value: false },
+  };
+  const read = readSession({ id: 'x', ...facts });
+  for (const [field, value] of Object.entries(facts)) { assert.deepEqual(read[field], value); }
+  const unknown = readSession({ id: 'x', owner: { state: 'future' }, pr: { state: 'none' } });
+  assert.deepEqual([unknown.owner, unknown.pr], [{ state: 'unknown' }, { state: 'none' }]);
+  assert.equal('machine' in readSession({ id: 'x' }), false);
 });
 
 test('a truncated question is read as truncated', () => {

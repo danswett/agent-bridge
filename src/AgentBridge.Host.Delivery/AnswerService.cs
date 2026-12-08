@@ -6,6 +6,7 @@ using AgentBridge.Host.Delivery.Claude;
 using AgentBridge.Host.Delivery.Codex;
 using AgentBridge.Host.Delivery.Copilot;
 using System.Security.Cryptography;
+using System.Text;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery;
@@ -113,6 +114,10 @@ public sealed class AnswerOptions
     public bool CopilotRemoteApproval { get; init; } = true;
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
+
+    // The host's version as hello reports it, for each answer's delivery record; null when the
+    // caller has none. The delivery library's own assembly version is not the host's.
+    public string? HostVersion { get; init; }
 
     // As ReplyOptions.Writes: confirmation looks again as soon as the transcript is written to.
     public TranscriptWrites? Writes { get; init; }
@@ -552,11 +557,34 @@ public sealed class AnswerService : ISessionAnswerer
 
     async Task<AnswerResult> DeliverAsync(AnswerRequest request, Guid key, DeliveryTimeline timeline, IEscapedConfirmation? confirmed, AttemptLedger.Owner by, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)
     {
+        var trace = new CopilotAnswerTrace(options.Time, request.Request, request.Id);
+        var previous = CopilotAnswerTrace.Current.Value;
+        CopilotAnswerTrace.Current.Value = trace;
+        AnswerResult? result = null;
+        try { return result = await DeliverCoreAsync(request, key, timeline, confirmed, by, prepare, trace); }
+        finally
+        {
+            CopilotAnswerTrace.Current.Value = previous;
+            // A throw here would replace the outcome of an answer already typed; the record is
+            // only diagnostics, so its failure is dropped rather than reported as the delivery's.
+            try
+            {
+                var digest = SHA256.HashData(Encoding.UTF8.GetBytes("delivery-record/v1:session\0" + request.Id));
+                var keyed = ledger.Keyed(digest);
+                log(trace.Record(key, keyed is null ? null : Convert.ToHexString(keyed), timeline, result, options.HostVersion));
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+        }
+    }
+
+    async Task<AnswerResult> DeliverCoreAsync(AnswerRequest request, Guid key, DeliveryTimeline timeline, IEscapedConfirmation? confirmed, AttemptLedger.Owner by, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare, CopilotAnswerTrace trace)
+    {
         try
         {
             if (!options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             var session = source.GetForDelivery(request.Id);
+            trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
@@ -581,7 +609,7 @@ public sealed class AnswerService : ISessionAnswerer
                     AgentKind.Claude => await ClaudeAsync(session, question, request, timeline, by),
                     AgentKind.Codex => await CodexAsync(session, question, request, timeline, confirmed, by),
                     _ when permission => await CopilotPermissionAsync(session, question, request, timeline, confirmed, by),
-                    _ => await CopilotAsync(session, question, request, timeline, by),
+                    _ => await CopilotAsync(session, question, request, timeline, by, trace),
                 };
                 if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale or AnswerOutcome.Busy) { timeline.CompleteAudit(AnswerOutcome.Refused); }
                 return result;
@@ -654,15 +682,12 @@ public sealed class AnswerService : ISessionAnswerer
 
     // Every answer to a Copilot form leaves one line in the log saying how it went
     // (CopilotAnswerTrace), whatever it ended in, the screen reads it made counted against it.
-    async Task<AnswerResult> CopilotAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, AttemptLedger.Owner by)
+    async Task<AnswerResult> CopilotAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, AttemptLedger.Owner by, CopilotAnswerTrace trace)
     {
-        var trace = new CopilotAnswerTrace(options.Time, request.Request, session.Id);
-        CopilotAnswerTrace.Current.Value = trace;
         AnswerResult? result = null;
         try { return result = await CopilotFormAsync(session, question, request, timeline, trace, by); }
         finally
         {
-            CopilotAnswerTrace.Current.Value = null;
             trace.Stage("confirmed");
             log(trace.Line(result));
         }
@@ -783,7 +808,8 @@ public sealed class AnswerService : ISessionAnswerer
             // keys to, and they are not typed blind (#510 review).
             if (form.Fields.Count == 0) { return Refused("this question has no form the host can recognise on the session's screen; answer it at the machine"); }
             if (CopilotFormScreen.Ambiguous(form) is { } alike) { return Refused(alike); }
-            if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
+            if (form.VerifiedFor(question) is not { } verified) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
+            form = verified;
             var (planned, problem) = CopilotPlanner.Plan(form, request);
             if (planned is null) { return Refused(problem!); }
             // Other's words go into a box the session draws apart from the form, which no key here
@@ -1354,7 +1380,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (!resuming && Touched(shown) is { } touched) { return Stop(touched); }
             var commit = keys[^1];
             var first = keys.GetRange(0, keys.Count - 1);
-            if (commit.Text.Length > 0) { first.Add(commit with { Enter = false, EnterDelayMs = 0, PauseAfterMs = 0 }); }
+            if (commit.Text.Length > 0) { first.Add(commit with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = 0 }); }
             if (resuming)
             {
                 // Its walk went before the form was left: its Enter goes only to the options drawn
@@ -1379,7 +1405,7 @@ public sealed class AnswerService : ISessionAnswerer
                 shown = on;
                 progress.Walked = CopilotFormScreen.Input(on, form, Field());
             }
-            if (await WriteAsync([new KeySend("", true, 0, commit.PauseAfterMs)], last, shown) is { } committed) { return committed; }
+            if (await WriteAsync([new KeySend("", commit.Submit, 0, commit.PauseAfterMs)], last, shown) is { } committed) { return committed; }
             leaving = wrote;
             at++;
             progress.Committed(at);
@@ -1392,7 +1418,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (!IsWords(send))
             {
                 pending.Add(send);
-                if (send.Enter)
+                if (send.Submit != SubmitKey.None)
                 {
                     if (await FieldAsync(pending, i == plan.Sends.Count - 1) is { } stopped) { return stopped; }
                     pending = [];
@@ -1441,7 +1467,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
             if (showing is null)
             {
-                if (await WriteAsync([send with { Enter = false, EnterDelayMs = 0, PauseAfterMs = 0 }], false, field) is { } held) { return held; }
+                if (await WriteAsync([send with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = 0 }], false, field) is { } held) { return held; }
                 (progress.Walked, progress.Words) = (null, true);
                 if (await AwaitOnScreenAsync(pid, Shows(tail), before) is not { } shown)
                 {
@@ -1461,7 +1487,7 @@ public sealed class AnswerService : ISessionAnswerer
             // were typed into this form at this field.
             // Seen on screen, they reached the CLI apart from anything after them, so their Enter
             // needs no pause of its own; held to the rows that show them, it goes into nothing else.
-            if (await WriteAsync([new KeySend("", true, 0, send.PauseAfterMs)], i == plan.Sends.Count - 1, showing) is { } entered) { return entered; }
+            if (await WriteAsync([new KeySend("", send.Submit, 0, send.PauseAfterMs)], i == plan.Sends.Count - 1, showing) is { } entered) { return entered; }
             leaving = wrote;
             at++;
             progress.Committed(at);
@@ -1474,14 +1500,14 @@ public sealed class AnswerService : ISessionAnswerer
         return await WriteAsync(pending, true, rest) ?? (new InjectionResult(InjectionStatus.Typed, "ok"), null);
     }
 
-    static bool IsWords(KeySend send) => send.Enter && CopilotPlanner.HasWords(send.Text);
+    static bool IsWords(KeySend send) => send.Submit != SubmitKey.None && CopilotPlanner.HasWords(send.Text);
 
     // Where in a plan the keys of the field after the first `fields` begin: each field's keys
     // end with its Enter (CopilotPlanner).
     static int Start(KeyPlan plan, int fields)
     {
         var (i, n) = (0, 0);
-        while (n < fields && i < plan.Sends.Count) { if (plan.Sends[i++].Enter) { n++; } }
+        while (n < fields && i < plan.Sends.Count) { if (plan.Sends[i++].Submit != SubmitKey.None) { n++; } }
         return i;
     }
 
@@ -1691,6 +1717,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
 
             ConsoleScreen screen;
+            CopilotAnswerTrace.Current.Value?.Read();
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { return Failed(AnswerOutcome.Refused, $"could not read the screen of {Short(session.Id)} for permission {Short(requestId)}", e); }
             if (screen.Rows is not { } rows) { return Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; answer at the machine")); }

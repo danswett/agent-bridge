@@ -12,6 +12,10 @@ public static class HostConfigFile
 {
     public const int MaxName = 64;
 
+    // File sharing, unlike a session-local named mutex, also fences writers in other Windows sessions.
+    internal static FileStream Lock(string folder) =>
+        AgentAuditLog.Lock(Path.Combine(Path.GetFullPath(folder), HostSettings.FileName));
+
     // The name this machine is shown by, if one was chosen. Unreadable or absent is none.
     public static string? ReadName(string folder)
     {
@@ -42,16 +46,21 @@ public static class HostConfigFile
     // replaced by one that has lost whatever the person meant it to say. check, if given, sees the
     // text about to be written and throws to refuse it, leaving the file as it was.
     public static void Patch(string folder, bool? remoteApproval, string? name, bool? remoteFolderTrust = null, IReadOnlyList<string>? remoteFolderTrustDevices = null,
-        bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null)
+        bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null,
+        FleetRoleLaunchPolicy? fleetRoleLaunch = null)
     {
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
+        if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
+        using var held = Lock(folder);
         var path = Path.Combine(folder, HostSettings.FileName);
         JsonObject root;
+        string? original = null;
         if (File.Exists(path))
         {
             try
             {
-                root = JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
+                original = File.ReadAllText(path);
+                root = JsonNode.Parse(original, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
                     ?? throw new InvalidOperationException($"{path} is not a JSON object; fix it by hand first");
             }
             catch (JsonException e) { throw new InvalidOperationException($"{path} is not valid JSON ({e.Message}); fix it by hand first"); }
@@ -100,10 +109,32 @@ public static class HostConfigFile
             }
             fleetNames["launchRule"] = fleetLaunchRule;
         }
+        if (agentMessagingScope is not null)
+        {
+            if (root["agentMessaging"] is not JsonObject messaging)
+            {
+                if (root.ContainsKey("agentMessaging")) { throw new InvalidOperationException($"agentMessaging in {path} is not an object; fix it by hand first"); }
+                root["agentMessaging"] = messaging = [];
+            }
+            messaging["scope"] = agentMessagingScope;
+        }
         if (name is not null)
         {
             if (CleanName(name) is { } n) { root["name"] = n; }
             else { root.Remove("name"); }
+        }
+        if (fleetRoleLaunch is not null)
+        {
+            // Checked again under the lease: another writer may have saved an invalid policy after the
+            // caller read the file, and replacing it would turn that refusal into a success.
+            if (original is not null && HostSettings.Parse(original, path) is var (saved, problem) && (problem is not null || saved.AgentsProblems.Count != 0))
+            { throw new InvalidOperationException("refused: fix the host configuration before changing role launch settings"); }
+            if (root["agents"] is not JsonObject agents)
+            {
+                if (root.ContainsKey("agents")) { throw new InvalidOperationException("refused: agents must be an object"); }
+                root["agents"] = agents = [];
+            }
+            agents["fleetRoleLaunch"] = JsonSerializer.SerializeToNode(fleetRoleLaunch, ProtocolJson.Options);
         }
         // Written beside and moved over, so a crash mid-write never leaves half a file.
         var text = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

@@ -1,6 +1,8 @@
 # Old-name inventory and compatibility plan
 
 Issue [#1838](https://github.com/danswett/agent-bridge/issues/1838), Product slice 1.
+Renames are batched under the rename epic [#1179](https://github.com/danswett/agent-bridge/issues/1179)
+(owner, Nov 21, 12:41 PT, fleet `docs/owner-decisions.md`); this inventory feeds that epic.
 Snapshot: `6f4ab661736d6f9af651c89b188724f4b8a76af6` (2026-11-10, Pacific). This document changes no names.
 Targets below are proposals for Product and Engineering sign-off, not new supported
 settings or permission to migrate installed machines. Every old name keeps working.
@@ -45,7 +47,7 @@ Consumers are source paths relative to the repository; tests/docs also count. Th
 | Old name | Proposed new name | Consumers / meaning | Break | Rule |
 |---|---|---|---|---|
 | `AGENT_BRIDGE_TOKEN` | `SLIPGATES_TOKEN` | `src/AgentBridge.Host.Delivery/Launch/Launchers.cs`, `mcp/src/server.mjs`; fleet `messenger/FleetRelay.ps1` and tests/roster reader (#277); session credential, not an account/HA token | Yes | E; never log either value |
-| `AGENT_BRIDGE_SESSION` | `SLIPGATES_SESSION` | `Launchers.cs`, `src/AgentBridge.Local/AgentAncestry.cs`, host guards, `build/measure-update-gap.ps1`, adoption/launch/guard tests; fleet `meter/gh.cs` and Test-Meter.ps1 | Yes | E; preserve refusal guards, not authentication |
+| `AGENT_BRIDGE_SESSION` | `SLIPGATES_SESSION` | `Launchers.cs`, `src/AgentBridge.Local/AgentAncestry.cs`, host guards, `tools/AgentBridge.Quality/UpdateGap.cs`, adoption/launch/guard tests; fleet `meter/gh.cs` and Test-Meter.ps1 | Yes | E; preserve refusal guards, not authentication |
 | `AGENT_BRIDGE_PIPE` | `SLIPGATES_PIPE` | `mcp/src/pipe.mjs`, `mcp/test/mcp.test.mjs`, local-pipe doc; explicit endpoint override | Yes | E; preserve endpoint precedence |
 | `AGENT_BRIDGE_ROOT` | `SLIPGATES_ROOT` | `mcp/src/pipe.mjs`, local-pipe doc; profile root used to derive pipe | Yes | E + I; do not hash a different folder prematurely |
 | `AGENT_BRIDGE_PROFILE` | `SLIPGATES_PROFILE` | `mcp/src/pipe.mjs`, local-pipe doc; fleet `messenger/FleetRelay.ps1` pipe derivation | Yes | E; same profile and endpoint |

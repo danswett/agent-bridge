@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": [],
+  "Code": null,
+  "Text": "merge-rule-backstop --repository",
+  "Usage": [
+    "  merge-rule-backstop --repository OWNER/REPO --run-id ID [--now TIME]",
+    "      Read-only cron queue backstop; prints proceed=true or proceed=false.",
+    "      Uncertain reads warn and proceed. Existing workflow callers remain unchanged."
+  ]
+}

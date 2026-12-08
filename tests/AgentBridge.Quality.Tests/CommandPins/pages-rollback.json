@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"rollback-history-unavailable","Usage":[
+  "  pages-rollback --history FILE",
+  "      Evaluate a local GitHub-shaped {total_count, workflow_runs} snapshot; optional",
+  "      unreadable:true refuses it. No GitHub reads, deployment or catalog loading.",
+  "      JSON: held, fence, reason, loud. Exit 0 is a decision (possibly held);",
+  "      exit 2 is a loud input/history refusal. --help shows this help.",
+  ""
+]}

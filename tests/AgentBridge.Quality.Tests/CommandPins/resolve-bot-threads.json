@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":null,"Text":"A numeric --pr is required.","Usage":[
+  "  resolve-bot-threads --pr N [--repo owner/name] [--apply] [--rule-file FILE] [--parse-rule-only]",
+  "      Dry-run bot-only review threads; applying requires two successful distinct-family receipts.",
+  ""
+]}
