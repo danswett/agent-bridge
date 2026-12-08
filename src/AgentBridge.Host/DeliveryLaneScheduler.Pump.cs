@@ -63,7 +63,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null || parked.ContainsKey(session) ||
+            return Head(session) is not null || parked.ContainsKey(session) || Watching(session) ||
                 Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null;
         }
     }
