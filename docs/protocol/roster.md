@@ -248,6 +248,8 @@ the added field. No rollout or new action authority is claimed.
   transcript byte count is never converted into token use. This slice adds the optional
   host measurement seam, not a token-measurement producer, full per-field freshness envelopes
   or fleet-list projection. With no measurement producer, context use remains absent.
+  The signed PWA registry reader accepts these bounded fields without requiring display support;
+  shared signing vectors retain fractional percentages verbatim across native and browser readers.
   Optional `claim` is a claimed launch's opaque key, such as `agent-bridge#5073|builder`
   ([native launcher](../design/native-launcher.md#44-claims-on-the-host-not-in-a-shared-file)): 1 to 200
   printable ASCII characters with no space. A nonstring, empty, longer or other value refuses the record; the

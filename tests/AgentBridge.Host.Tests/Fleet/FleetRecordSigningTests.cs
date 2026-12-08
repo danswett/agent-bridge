@@ -24,6 +24,18 @@ public sealed class FleetRecordSigningTests
         Assert.True(FleetRecordSigning.Verify(Element(Good()), Point));
     }
 
+    [Fact]
+    public void Model_context_signing_matches_the_shared_raw_number_oracle()
+    {
+        foreach (var vector in Vectors["modelContext"]!.AsArray())
+        {
+            using var record = JsonDocument.Parse((string)vector!["json"]!);
+            var expected = Encoding.UTF8.GetBytes((string)vector["canonical"]!);
+            Assert.Equal(expected, FleetRecordSigning.CanonicalBytes(record.RootElement));
+            Assert.Equal(Framing.F(Framing.Label(FleetRecordSigning.Context), expected), FleetRecordSigning.SignedBytes(record.RootElement));
+        }
+    }
+
     public static IEnumerable<object[]> Mutations => Vectors["mutations"]!.AsArray().Select(c =>
         new object[] { (string)c!["name"]!, (string)c["path"]!, c["value"]!.ToJsonString() });
 
