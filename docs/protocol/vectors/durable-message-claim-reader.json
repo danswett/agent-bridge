@@ -1,0 +1,38 @@
+{
+  "spec": "docs/design/durable-message-claim-bytes.md#strict-logical-wrapper",
+  "baseVector": "C0",
+  "maxJsonBytes": 16384,
+  "requiredMembers": [
+    { "path": "", "members": ["claimSigningVersion", "claim"] },
+    { "path": "claim", "members": ["binding", "principal", "dataSha256", "action"] },
+    { "path": "claim.binding", "members": ["account", "senderHost", "senderPrincipal", "targetHost", "targetSession", "targetInstance", "request", "version"] },
+    { "path": "claim.principal", "members": ["machine", "add", "session", "instance", "credential", "agent", "launcher", "kind", "identity"] }
+  ],
+  "invalidValues": [
+    { "path": "claimSigningVersion", "value": null, "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": "2", "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": 2.0, "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": 2e0, "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": 1, "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": 3, "refusedBy": "signing-version" },
+    { "path": "claimSigningVersion", "value": true, "refusedBy": "signing-version" },
+    { "path": "claim", "value": null, "refusedBy": "wrong-type" },
+    { "path": "claim.binding", "value": [], "refusedBy": "wrong-type" },
+    { "path": "claim.principal", "value": null, "refusedBy": "wrong-type" },
+    { "path": "claim.binding.version", "value": 1.0, "refusedBy": "binding" },
+    { "path": "claim.binding.version", "value": "1", "refusedBy": "binding" },
+    { "path": "claim.binding.request", "value": "00112233-4455-6677-8899-AABBCCDDEEFF", "refusedBy": "binding" },
+    { "path": "claim.binding.request", "value": "{00112233-4455-6677-8899-aabbccddeeff}", "refusedBy": "binding" },
+    { "path": "claim.binding.account", "value": 7, "refusedBy": "wrong-type" },
+    { "path": "claim.binding.account", "value": "07", "refusedBy": "binding" },
+    { "path": "claim.binding.targetSession", "value": "target session", "refusedBy": "binding" },
+    { "path": "claim.principal.identity", "value": "", "refusedBy": "principal" },
+    { "path": "claim.principal.kind", "value": "script", "refusedBy": "principal" },
+    { "path": "claim.principal.session", "value": "\u00e9", "refusedBy": "principal" },
+    { "path": "claim.principal.credential", "value": "AAAAAAAAAAAAAAAAAAAAAB", "refusedBy": "principal" },
+    { "path": "claim.principal.launcher", "value": 0, "refusedBy": "wrong-type" },
+    { "path": "claim.dataSha256", "value": null, "refusedBy": "wrong-type" },
+    { "path": "claim.dataSha256", "value": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ", "refusedBy": "body-hash" },
+    { "path": "claim.action", "value": "session.answer", "refusedBy": "action" }
+  ]
+}

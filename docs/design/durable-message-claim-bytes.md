@@ -4,7 +4,7 @@ Part of [canonical claim bytes](https://github.com/danswett/agent-bridge/issues/
 under [relay custody](https://github.com/danswett/agent-bridge/issues/5062) and
 [agent messaging](https://github.com/danswett/agent-bridge/issues/728).
 
-**Status, Dec 8, 2026 PT: unwired .NET v2 codec, signing and proof, and the PWA codec, signing and proof implemented.**
+**Status, Dec 8, 2026 PT: unwired .NET v2 codec, signing, proof and strict logical reader, and the PWA codec, signing and proof implemented.**
 This note specifies the language-independent replacement for serializer-dependent
 signing. It enables no capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
@@ -15,7 +15,9 @@ device proof in `DurableMessageAdmission`), 3 (the unwired JavaScript codec,
 `pwa/test/unit/durable-message-claim-bytes.test.mjs`) and 4 (unwired JavaScript
 signing and device proof, `pwa/js/durable-message-claim-proof.js`, whose
 WebCrypto-produced artifact both runtimes verify) are built; the table below
-records the pre-slice source.
+records the pre-slice source. Slice 7's unwired .NET logical reader is also built;
+it depends only on slice 2, not Swift parity. Swift parity and the JavaScript/Swift
+strict wrappers remain incomplete.
 
 ## Existing implementation and boundaries
 
@@ -161,6 +163,40 @@ Check these before hashing, signing, agreement or allocation. Invalid input retu
 a fixed codec refusal, never bytes for a partially filled/default claim.
 The implementation cut must bind codec refusals to the existing fixed binding,
 principal, action or body-hash categories; unsupported signing version is explicit.
+
+## Strict logical wrapper
+
+The v2 logical import is one UTF-8 JSON object with exactly two required members:
+`{"claimSigningVersion":2,"claim":{...}}`. The claim object has exactly
+`binding`, `principal`, `dataSha256` and `action`. Binding and principal use
+exactly the lower-camel-case field names in the layout tables above, including
+`version`, `kind`, `identity`, `credential` and `launcher`; all are required.
+`senderId` and every other unknown member refuse. Names are case-sensitive.
+
+The selector must be the JSON number token `2`, and binding version the token
+`1`: strings, fractions, exponents, signs, nulls and other values refuse.
+The request must retain its exact lowercase hyphenated UUID spelling before
+conversion to a platform UUID. Identity is explicit null; only credential and
+launcher additionally allow null, distinct from their permitted empty strings.
+All remaining strings and relationships retain the byte codec's existing bounds.
+
+`DurableMessageClaimReader.Parse` implements this import without registering a
+wire caller. Before JSON parsing it limits the entire input, including whitespace,
+to 16,384 bytes; this accommodates maximum claims with all ASCII characters and
+member names written as six-byte Unicode escapes, without widening logical bounds.
+It reuses the strict envelope JSON parser: valid UTF-8, no BOM, lone surrogates,
+comments, trailing commas/data or duplicate decoded member names, depth at most 16.
+Member order, insignificant whitespace and equivalent legal escapes may differ;
+only the decoded logical claim enters the unchanged v2 byte codec.
+
+JSON/schema refusals use `EnvelopeException` codes `too-large`, `json`,
+`duplicate-member`, `unknown-member`, `missing-member` and `wrong-type`.
+Missing or unsupported selectors refuse `signing-version`; semantic codec refusals
+retain their fixed `CapsuleException` categories. No refusal retries v1.
+The shared [wrapper corpus](../protocol/vectors/durable-message-claim-reader.json)
+defines required-member deletion cases and replacement-value rejection cases
+against C0, for later client implementations to replay alongside the byte vectors.
+This is not signature verification, current authorization or a wire-format rollout.
 
 ## What is authenticated, and by whom
 
