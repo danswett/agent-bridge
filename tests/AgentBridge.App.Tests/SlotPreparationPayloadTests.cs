@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Xml;
 using AgentBridge.App.Core;
 using Xunit;
 
@@ -86,6 +87,20 @@ public sealed partial class SlotPreparationTests : IDisposable
             deps: """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"other":"1.0"}},"other/1.0":{"runtime":{"dependency.dll":{}}}}}}""");
 
         ReadPayload();
+    }
+
+    [Fact]
+    public void Release_manifests_with_document_type_declarations_are_refused()
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("release.nuspec")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open());
+            writer.Write($"<!DOCTYPE package><package><metadata><id>AgentBridgeApp</id><version>{Version}</version></metadata></package>");
+        }
+
+        Assert.Throws<XmlException>(ReadPayload);
     }
 
     [Theory]
