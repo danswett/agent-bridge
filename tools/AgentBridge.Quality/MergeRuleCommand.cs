@@ -1361,8 +1361,10 @@ static partial class MergeRuleCommand
                         throw new InvalidOperationException("CI job list has no plan");
                     if (planCommits is null)
                     {
-                        var sha = run.GetProperty("head_sha").GetString();
-                        if (!IsCommitSha(sha)) { throw new InvalidOperationException("CI run has no valid commit SHA"); }
+                        // The newest run can trail main: newer commits may have no run or only a skipped one.
+                        var tip = session.RestOnce($"repos/{session.Slug}/git/ref/heads/{Uri.EscapeDataString(config.Base)}", _ => true);
+                        var sha = tip.GetProperty("object").GetProperty("sha").GetString();
+                        if (!IsCommitSha(sha)) { throw new InvalidOperationException("Main branch has no valid commit SHA"); }
                         var commits = session.RestOnce($"repos/{session.Slug}/commits?sha={sha}&per_page={PlanLookback}", _ => true);
                         if (commits.ValueKind != JsonValueKind.Array || commits.GetArrayLength() is 0 or > PlanLookback)
                             throw new InvalidOperationException("CI job list has no plan");
@@ -1370,8 +1372,10 @@ static partial class MergeRuleCommand
                         if (shas.Any(s => !IsCommitSha(s)) || shas[0] != sha || shas.Distinct(StringComparer.Ordinal).Count() != shas.Length)
                             throw new InvalidOperationException("CI job list has no plan");
                         planCommits = shas.Select(s => s!).ToHashSet(StringComparer.Ordinal);
-                        missingPlan = sha;
+                        missingPlan = run.GetProperty("head_sha").GetString();
                     }
+                    if (!planCommits.Contains(run.GetProperty("head_sha").GetString() ?? ""))
+                        throw new InvalidOperationException("CI job list has no plan");
                     continue;
                 }
                 if (jobs.Any(j => !j.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String

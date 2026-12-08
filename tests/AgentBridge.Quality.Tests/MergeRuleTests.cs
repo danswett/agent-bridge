@@ -2756,6 +2756,100 @@ public partial class MergeRuleTests
         Assert.Contains(within ? $"using CI plan from commit {Sha(111 - distance)}" : "CI job list has no plan", output, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("queued", 9, true)]
+    [InlineData("queued", 10, false)]
+    [InlineData("cancelled", 9, true)]
+    [InlineData("cancelled", 10, false)]
+    [InlineData(null, 9, true)]
+    [InlineData(null, 10, false)]
+    public void Main_plan_fallback_is_bounded_by_the_actual_tip_even_when_its_run_is_skipped_or_absent(string? tip, int distance, bool within)
+    {
+        var empty = """{"total_count":0,"jobs":[]}""";
+        var runs = new List<(long, string, string?, int, int)>();
+        if (tip is not null) { runs.Add((120, tip == "queued" ? "queued" : "completed", tip == "queued" ? null : tip, 1, 5)); }
+        runs.Add((119, "completed", "startup_failure", 1, 10));
+        runs.Add((120 - distance, "completed", "success", 1, 30));
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRunsAged(MainNow, [.. runs]),
+            mainHead: Sha(120), jobsByRun: new Dictionary<long, string> { [120] = empty, [119] = empty })
+        {
+            CommitHistoryFor = path =>
+            {
+                var anchor = path.Contains($"sha={Sha(120)}&", StringComparison.Ordinal) ? 120 : 119;
+                return CommitHistory(Enumerable.Range(anchor - 9, 10).Reverse().Select(id => (long)id).ToArray());
+            },
+        };
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(within ? 0 : 1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, utcNow: () => MainNow));
+            Assert.Contains(within ? " success merge-rule " : " error merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(within ? $"using CI plan from commit {Sha(120 - distance)}" : "CI job list has no plan", output.ToString(), StringComparison.Ordinal);
+            Assert.Equal($"repos/danswett/agent-bridge/commits?sha={Sha(120)}&per_page=10",
+                Assert.Single(github.RestPaths.Where(path => path.Contains("/commits?", StringComparison.Ordinal)).Distinct(StringComparer.Ordinal)));
+            Assert.Contains(github.RestPaths, path => path.Contains("/git/ref/heads/main", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("invalid")]
+    public void Main_plan_fallback_refuses_an_invalid_actual_tip(string mainHead)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRunsAged(MainNow, (9, "completed", "startup_failure", 1, 10), (8, "completed", "success", 1, 30)),
+            mainHead: mainHead, jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8));
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.DoesNotContain(github.RestPaths, path => path.Contains("/commits?", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void Main_plan_fallback_requires_the_triggering_jobless_run_to_belong_to_main_history()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainHead: Sha(120),
+            mainRuns: MainRunsAged(MainNow, (119, "completed", "startup_failure", 1, 10), (118, "completed", "success", 1, 30)),
+            jobsByRun: new Dictionary<long, string> { [119] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(120, 118));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+            Assert.Contains(" error merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains("CI job list has no plan", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData("malformed", "error")]
+    [InlineData("unfinished", "success")]
+    [InlineData("relied-failure", "failure")]
+    public void Main_plan_fallback_preserves_malformed_unfinished_and_relied_on_run_judgement(string scenario, string expected)
+    {
+        var jobs = new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" };
+        if (scenario == "malformed")
+            jobs[8] = """{"total_count":1,"jobs":[{"id":1,"name":"light","status":"completed","conclusion":"success","run_attempt":1}]}""";
+        var runs = MainRunsAged(MainNow, (9, "completed", "startup_failure", 1, 10),
+            (8, scenario == "unfinished" ? "in_progress" : "completed", scenario == "unfinished" ? null : "success", 1, 30),
+            (7, "completed", scenario == "relied-failure" ? "failure" : "success", 1, 60));
+        var (posted, output) = JudgeMain(runs, new Dictionary<long, string>(), jobsByRun: jobs,
+            mainCommits: CommitHistory(9, 8, 7), plans: new Dictionary<long, string> { [8] = Relies(7), [7] = RelyNone });
+
+        Assert.Contains($" {expected} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains(scenario == "malformed" ? "CI job list has no plan" : $"using CI plan from commit {Sha(8)}", output, StringComparison.Ordinal);
+        if (scenario == "unfinished") { Assert.Contains("Main: ci.yml run 7 ", output, StringComparison.Ordinal); }
+    }
+
     [Fact]
     public void Main_plan_fallback_with_no_plan_anywhere_keeps_the_existing_error()
     {
@@ -2810,6 +2904,7 @@ public partial class MergeRuleTests
             Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
             Assert.Contains("Main: ci.yml run 9 (attempt 1) on c900000", output.ToString(), StringComparison.Ordinal);
             Assert.DoesNotContain(github.RestPaths, path => path.Contains("/commits?", StringComparison.Ordinal));
+            Assert.DoesNotContain(github.RestPaths, path => path.Contains("/git/ref/heads/", StringComparison.Ordinal));
             Assert.DoesNotContain("using CI plan from commit", output.ToString(), StringComparison.Ordinal);
         }
         finally
@@ -5436,6 +5531,7 @@ public partial class MergeRuleTests
 
     sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null, string? mainCommits = null) : IGitHub
     {
+        public Func<string, string>? CommitHistoryFor { get; init; }
         public bool RespectLightQueries { get; init; } = true;
         public List<string> Posted { get; } = [];
         public List<(string Sha, string State, string Generation)> Checkpoints { get; } = [];
@@ -5566,7 +5662,7 @@ public partial class MergeRuleTests
         {
             restPaths.Add(path);
             if (path.Contains("/commits?sha=", StringComparison.Ordinal))
-                return JsonDocument.Parse(mainCommits ?? throw new InvalidOperationException("unexpected commit history read"));
+                return JsonDocument.Parse(CommitHistoryFor?.Invoke(path) ?? mainCommits ?? throw new InvalidOperationException("unexpected commit history read"));
             if (path.Contains("/git/ref/heads/", StringComparison.Ordinal))
             {
                 if (MainError is not null) throw new InvalidOperationException(MainError);

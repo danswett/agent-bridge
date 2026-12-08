@@ -813,8 +813,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      replaced pending run with no jobs proves nothing and is passed over; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
      **A completed `startup_failure` or `success` tip run with no jobs uses the newest earlier
-     run with a plan within ten commits, including the tip.** Discovery reads the tip's
-     commit history, so a commit without any CI run still consumes the bound. Discovery
+     run with a plan within ten commits, including the tip.** Discovery reads the
+     actual branch head once per evaluation and anchors history there, not at the first
+     eligible jobless run. Newer commits without runs or with queued/cancelled jobless
+     runs still consume the bound. Readable, empty completed job lists need no
+     propagation grace; the 15-minute grace below applies only to unreadable lists. Discovery
      output names the full first commit with a plan; the normal judgement below may pass
      over that run if it is unfinished or not product evidence. Its jobs and reliance record are judged normally: an earlier
      failure still blocks, and no plan in the window keeps `CI job list has no plan`.
