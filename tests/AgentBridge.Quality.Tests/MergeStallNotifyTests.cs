@@ -180,12 +180,14 @@ public sealed class MergeStallNotifyTests
         using var files = new Files(); var calls = new List<string>();
         WritePrs(files, true, Pr(20, 'b', ready: true), Pr(10, ready: true),
             Pr(30, 'c', ready: true, armed: true), Pr(40, threads: 3, missing: ["gpt", "sonnet"], red: true, conflicts: true, held: true),
-            Pr(50, threads: 1), Pr(60, missing: ["sonnet"]), Pr(70, red: true), Pr(80, conflicts: true), Pr(90, held: true), Pr(100));
+            Pr(50, threads: 1, missing: ["gpt"], red: true, conflicts: true, held: true),
+            Pr(60, missing: ["sonnet"], red: true, conflicts: true, held: true),
+            Pr(70, red: true, conflicts: true, held: true), Pr(80, conflicts: true, held: true), Pr(90, held: true), Pr(100));
         using var output = new StringWriter();
         Assert.Equal(0, MergeStallNotifyCommand.Run(files.Args, output, args => { calls.Add(args[4]); return 0; }, new Clock(), new Store()));
         Assert.Equal(2, calls.Count);
         Assert.Equal(calls[0], calls[1]);
-        Assert.Contains("threads=2; missing receipt family=2; CI red=2; conflicts=2; hold=2", calls[0], StringComparison.Ordinal);
+        Assert.Contains("threads=2; missing receipt family=3; CI red=4; conflicts=5; hold=6", calls[0], StringComparison.Ordinal);
         var identities = $"10@{new string('a', 40)}, 20@{new string('b', 40)}";
         Assert.Contains($"Merge-ready-but-unarmed: {identities}.", calls[0], StringComparison.Ordinal);
         Assert.DoesNotContain("30@", calls[0], StringComparison.Ordinal);
