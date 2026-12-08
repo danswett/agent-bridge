@@ -115,10 +115,13 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         catch (Exception e) when (e is IOException or InvalidOperationException or NotSupportedException or UnauthorizedAccessException) { return null; }
     }
 
-    public async Task<string?> CheckAsync()
+    public Task<string?> CheckAsync() => CheckAsync(pressed: false);
+    public async Task<string?> CheckAsync(bool pressed)
     {
         var from = Manager();
         await Halts.RefreshAsync();
+        // Scoped to this async check, as in the host; background checks never inherit a person's press.
+        DiscoveredGithubSource.Pressed.Value = pressed;
         // GitHub's limit (#800) comes as ReleaseDiscovery's Limited, with the reset GitHub sent:
         // AutoUpdater holds its checks off until then.
         var found = await from.CheckForUpdatesAsync();

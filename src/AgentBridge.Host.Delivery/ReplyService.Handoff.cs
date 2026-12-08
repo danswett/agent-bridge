@@ -83,6 +83,37 @@ public sealed partial class ReplyService
         && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
         && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
 
+    // #6199 review: fewer rows than the smallest line cap the window can have (#6110 Fit), so nothing scrolled out of sight
+    // above. The footer's row bounds the window from below, so a capped box never reads as whole.
+    static bool UnderCap(CopilotInputBoxState box) =>
+        box.Rows[^1].Row + 2 is var height && box.Lines < Math.Min(Math.Max(3, (height - 4) / 2), height - 3);
+
+    // #6199 review: the whole words a full paste left, soft-wrapped over rows, each row read back exactly in order. A break
+    // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. A person's
+    // hard newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
+    static bool SoftWrapped(CopilotInputBoxState box, string words)
+    {
+        var (rows, columns) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4);
+        if (rows.Length < 2 || rows.Length != box.Lines || columns <= 0
+            || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0)
+        { return false; }
+        static int Cells(ReadOnlySpan<char> text) { var cells = 0; foreach (var c in text) { cells += c < 0x80 ? 1 : 2; } return cells; }
+        var rest = words.AsSpan();
+        for (var i = 0; i < rows.Length; i++)
+        {
+            // Raw rail rows, so a leading space a person added to any row counts.
+            if (rows[i].Length == 0 || box.Rows[1 + i].Text.Trim(' ') != "\u2503 " + rows[i] || !rest.StartsWith(rows[i], StringComparison.Ordinal)) { return false; }
+            rest = rest[rows[i].Length..];
+            if (i == rows.Length - 1 || rest.IsEmpty) { return rest.IsEmpty && i == rows.Length - 1; }
+            if (rest[0] != ' ') { if (rows[i].Contains(' ') || Cells(rows[i]) < columns) { return false; } continue; }
+            rest = rest[1..];
+            var word = rest.IndexOf(' ') is var end && end < 0 ? rest : rest[..end];
+            // The cursor keeps a cell, so a word one cell short of the row still wraps.
+            if (word.IsEmpty || Cells(rows[i]) + 1 + Cells(word) < columns) { return false; }
+        }
+        return false;
+    }
+
     // `unrecorded` marks a whole handoff whose Enter went without a recorded prompt: only its whole text, read back exactly,
     // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
     // before the one Enter so a late record never gets a second submit. `recorded` (#6110): true, false once it never will, null not yet.
@@ -131,10 +162,40 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
-                    if (box.Working || !Current(true)) { return Refuse("busy", keep: true); }
+                    var footer = box.Rows[^1].Row + 1;
+                    if (box.Working || !Current(true))
+                    {
+                        // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
+                        // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
+                        // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
+                        // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
+                        // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly
+                            || !UnderCap(box) || !Exact(box, owned) && !SoftWrapped(box, owned)
+                            || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
+                        { return Refuse("busy", keep: true); }
+                        string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
+                            ? null : "recovery authority changed";
+                        var clear = new KeyPlan([new KeySend("\u001b[1;5F\u0015", false, 0, 0, box.Rows,
+                        [
+                            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+                            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                            .. SubmitGuard.IdleChecks(box, footer, held: true),
+                            new(footer + 1, ScreenCheck.BlankFrom, []),
+                            new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
+                        ])]) { Proceed = Fenced, Final = Fenced };
+                        var held = owned; owned = null;
+                        var cleared = await injector.InjectAsync(session.ProcessId!.Value, clear);
+                        // Nothing reached the console, so ours is still exactly in the box for the next safe look; any other
+                        // failure may have sent part of the keys, and ownership is gone.
+                        if (cleared.Status == InjectionStatus.NothingTyped) { owned = held; return Refuse("fence", keep: true); }
+                        if (cleared.Status != InjectionStatus.Typed) { return Refuse("fence"); }
+                        var length = held.Length;
+                        log($"lane resume {request.Request} removed {length} owned characters");
+                        return reason;
+                    }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
                     string? Fence() => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
-                    var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
                         new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),

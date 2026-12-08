@@ -71,6 +71,7 @@ public sealed record VerifiedEnvelope(EnvelopeBody Body, byte[] BodyBytes, long?
     // Authenticated-channel metadata, not signed authority. The receiver journal still grants or demotes.
     public string RequestedPriority { get; init; } = "normal";
     public string? PriorityReason { get; init; }
+    public string? Topic { get; init; }
 }
 
 public static class Envelope
