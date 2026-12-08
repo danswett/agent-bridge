@@ -92,7 +92,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         }
     }
 
-    public async Task<string?> CheckAsync()
+    public Task<string?> CheckAsync() => CheckAsync(pressed: false);
+    public async Task<string?> CheckAsync(bool pressed)
     {
         Interlocked.Increment(ref checks);
         Raise();
@@ -103,7 +104,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             // Attempted, whatever comes of it: a feed that fails is asked at the next check, not at every tick.
             deferred = false;
             var from = Bound();
-            var found = await inner.CheckAsync();
+            var found = await inner.CheckAsync(pressed);
             // A check that finished after its source changed answers for the old one.
             if (Bound() != from) { return Offered(found); }
             if (Found != found) { (Bytes, Total) = (null, null); }

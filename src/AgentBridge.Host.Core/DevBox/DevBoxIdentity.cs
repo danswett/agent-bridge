@@ -6,7 +6,7 @@ namespace AgentBridge.Host.Core.DevBox;
 // settings, as agent-ha-bridge's Get-BridgeDevBoxIdentity reads them, rather than configured by
 // hand, so it keeps working after a reprovision onto another pool, project or region, and an
 // ordinary machine simply is not a Dev Box instead of needing the feature turned off.
-public sealed record DevBoxIdentity(Uri Endpoint, string Project, string DevBox)
+public sealed record DevBoxIdentity(Uri Endpoint, string Project, string DevBox, string TenantId, string UserObjectId)
 {
     public const string AgentRoot = @"C:\Program Files\Microsoft Dev Box Agent";
     public const string SettingsFile = "appsettings.Production.json";
@@ -71,10 +71,11 @@ public sealed record DevBoxIdentity(Uri Endpoint, string Project, string DevBox)
             var project = Text(meta, "projectName");
             // devBoxDataplaneId is "<tenant>:<devcenter>:<project>:<userObjectId>:<devBoxName>". The
             // Dev Box's own name appears nowhere else in the file.
-            var devBox = Text(meta, "devBoxDataplaneId")?.Split(':')[^1];
-            if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(project) || string.IsNullOrWhiteSpace(devBox))
+            var parts = Text(meta, "devBoxDataplaneId")?.Split(':', StringSplitOptions.TrimEntries);
+            if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(project)
+                || parts is not { Length: 5 } || parts.Any(string.IsNullOrWhiteSpace))
             {
-                return (null, $"{settingsPath} does not say which Dev Center, project and Dev Box this is");
+                return (null, $"{settingsPath} does not say which Dev Center, project, Dev Box, tenant and owning user this is");
             }
             // The user's own Dev Center token goes to this address, so only to Dev Center itself:
             // a settings file pointing anywhere else is not followed.
@@ -83,7 +84,7 @@ public sealed record DevBoxIdentity(Uri Endpoint, string Project, string DevBox)
             {
                 return (null, $"{settingsPath} names a Dev Center that is not https://<name>.devcenter.azure.com, so no token is sent to it");
             }
-            return (new DevBoxIdentity(uri, project.Trim(), devBox.Trim()), null);
+            return (new DevBoxIdentity(uri, project.Trim(), parts[4], parts[0], parts[3]), null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {

@@ -23,6 +23,29 @@ public class SessionWatchTests
         new(s ?? new WatchSettings(), id => owned.Contains(id) ? Boss : null);
 
     [Fact]
+    public void Rules_limited_to_Prompt_raise_nothing_for_an_idle_owned_session_or_a_delivered_idle_one()
+    {
+        var w = Watch(new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } }, "idle", "done");
+        w.Evaluate([S(SessionStatus.Working, T.AddHours(-2), "idle"), S(SessionStatus.Working, T.AddHours(-2), "done")], T.AddHours(-2));
+        var idle = S(SessionStatus.Idle, T.AddHours(-1), "idle");
+        var done = S(SessionStatus.Idle, T.AddHours(-1), "done", response: "Done.");
+        Assert.Empty(w.Evaluate([idle, done], T));
+        var n = Assert.Single(w.Evaluate([idle, done, S(SessionStatus.Waiting, T.AddMinutes(-5), "prompt")], T));
+        Assert.Equal((WatchRule.Prompt, "prompt"), (n.Rule, n.Session));
+    }
+
+    [Fact]
+    public void Rules_limited_to_Prompt_never_run_the_missing_pass_even_with_an_end_source()
+    {
+        var endReads = 0;
+        var w = new SessionWatch(new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            _ => Boss, _ => { endReads++; return false; });
+        w.Evaluate([S(SessionStatus.Working, T.AddHours(-1))], T.AddMinutes(-1));
+        Assert.Empty(w.Evaluate([], T));
+        Assert.Equal(0, endReads);
+    }
+
+    [Fact]
     public void A_prompt_shorter_than_five_minutes_raises_no_notice() =>
         Assert.Empty(Watch().Evaluate([S(SessionStatus.Waiting, T.AddMinutes(-4))], T));
 

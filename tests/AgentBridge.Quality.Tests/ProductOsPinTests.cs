@@ -1,6 +1,6 @@
 namespace AgentBridge.Quality.Tests;
 
-// Pins parse, never execute, their target. The routing adapter stays on pwsh until slice 2 (#6144).
+// Pins parse, never execute, their target.
 public class ProductOsPinTests
 {
     [Fact]
@@ -14,7 +14,6 @@ public class ProductOsPinTests
         {
             Directory.CreateDirectory(Path.Combine(folder, "quality"));
             Directory.CreateDirectory(Path.Combine(folder, "tools", "AgentBridge.Quality"));
-            File.Copy(Path.Combine(Root(), "quality", "product-os-pin.ps1"), Path.Combine(folder, "quality", "product-os-pin.ps1"));
             var native = Path.Combine(folder, "tools", "AgentBridge.Quality", "PlanCommand.cs");
             var legacy = Path.Combine(folder, "quality", "plan.ps1");
             File.WriteAllText(native, NativePlan());
@@ -105,7 +104,7 @@ public class ProductOsPinTests
     public void Missing_or_unsupported_native_source_fails_closed(string source)
     {
         var folder = Fixture.ScratchFolder();
-        try { Assert.NotEmpty(RunnerRouting.ProductOsProblems(Root(), Path.Combine(folder, "missing.cs"))); }
+        try { Assert.NotEmpty(RunnerRouting.ProductOsProblems(Root(), Path.Combine(folder, "missing.cs"))); Assert.NotEmpty(RunnerRouting.ProductOsProblems(Root(), folder)); }
         finally { Fixture.Delete(folder); }
         Assert.NotEmpty(NativePin(source));
     }
@@ -119,7 +118,7 @@ public class ProductOsPinTests
         {
             var path = Path.Combine(folder, "PlanCommand.cs");
             File.WriteAllText(path, plan);
-            return ProductOsPin.Problems(File.ReadAllText(path));
+            return RunnerRouting.ProductOsProblems(Root(), path);
         }
         finally { Fixture.Delete(folder); }
     }

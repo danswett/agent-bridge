@@ -106,7 +106,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         DeliveryPriorityRequest priority;
         try { priority = DeliveryPriorityRequest.Read(data); }
         catch (ArgumentException) { return Refuse(Malformed, body.Request); }
-        verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason };
+        verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason, Topic = priority.Topic };
         var query = deliver as ILiteReplayQuery;
         var replay = false;
         switch (Replays.Add(key, out var generation, body.Principal.SenderId))

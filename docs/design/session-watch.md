@@ -5,7 +5,7 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (rule 5: "anything on a timer is a candidate to be run by the host"; security section: closed refusal codes, role limits in the host) and
 [fleet-tools-migration-plan.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-migration-plan.md)
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
-**Status: design only.** No code, setting or script changes with this note.
+**Status: S1 (R1 only) runs in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes, with the existing dedupe and episode caps. It reads the roster only. R2-R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -93,6 +93,9 @@ no agent's grant.
 existing `NoticeKind` in the `NeedsYou` notification class with watch text instead of a new wire enum (`Protocol/Push.cs`, a sensitive path);
 S2 names the exact kind and class pair, and old clients need no change. The existing question notice (2 s) and 15 min reminder stay;
 R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are on by default.
+The R1 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
+it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes. An empty digest or held discovery is
+dropped, even if subsequent watch passes were quiet. The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
 (`notReplyTarget`). So there is **no new "host principal" kind** (that would change the signed envelope, a protocol and owner

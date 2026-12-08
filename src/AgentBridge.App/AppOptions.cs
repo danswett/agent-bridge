@@ -90,9 +90,28 @@ static class CrashLog
 static class AppLog
 {
     static readonly object Gate = new();
+    static readonly object RecentGate = new();
+    static readonly Queue<string> Recent = new();
+
+    public static IReadOnlyList<string> RecentLines()
+    {
+        lock (RecentGate) { return Recent.ToArray(); }
+    }
 
     public static void Write(string line)
     {
+        var entry = $"{DateTime.Now:O} {FeedbackRedactor.Redact(line)}";
+        var lines = entry.Split('\n').TakeLast(40).Select(l => l.TrimEnd('\r'))
+            .Select(l => l.Length <= 2048 ? l : l[..2048]).ToArray();
+        // The watchdog must not wait for the UI thread's disk write to finish.
+        lock (RecentGate)
+        {
+            foreach (var recent in lines)
+            {
+                Recent.Enqueue(recent);
+                if (Recent.Count > 40) { Recent.Dequeue(); }
+            }
+        }
         try
         {
             lock (Gate)
@@ -100,7 +119,7 @@ static class AppLog
                 Directory.CreateDirectory(Paths.AppData);
                 var file = Path.Combine(Paths.AppData, "app.log");
                 if (File.Exists(file) && new FileInfo(file).Length > 1_000_000) { File.Move(file, file + ".1", overwrite: true); }
-                File.AppendAllText(file, $"{DateTime.Now:O} {FeedbackRedactor.Redact(line)}\n");
+                File.AppendAllText(file, entry + "\n");
             }
         }
         catch (IOException) { }
