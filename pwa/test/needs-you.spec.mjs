@@ -77,6 +77,28 @@ test.afterEach(async ({ page }) => {
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 664 }, hasTouch: true });
 
+  test('PowerShell look-alikes stay visible with a card-only warning and cannot be approved in the lane', async ({ page }) => {
+    await openDemo(page);
+    const command = 'Write-Output \u2018ready\u2019 \u2013NoNewline';
+    const message = `Allow shell?\n\n\`\`\`\n${command}\n\`\`\``;
+    const entry = await ask(page, LAND, permission({ message }));
+    await expect(entry.getByRole('button', { name: /^Approve once/ })).toHaveCount(0);
+    await open(page, LAND);
+    const question = card(page, LAND).locator('.question');
+    await expect(question.locator('.md-literal')).toHaveText(message);
+    await expect(question.locator('.md-note')).toHaveText('Contains PowerShell look-alikes');
+    await expect(question.getByRole('button', { name: 'Approve once', exact: true })).toBeVisible();
+    await page.evaluate(({ id, response, t }) => {
+      const d = window.agentBridgeDemo;
+      const s = d.host.get(id);
+      d.upsert({ ...s, updatedAt: t, activity: { ...s.activity, response } });
+    }, { id: LAND, response: `A note with \u2018quotes\u2019.\n\n\`\`\`\n${command}\n\`\`\``, t: later() });
+    const response = card(page, LAND).locator('.response');
+    await expect(response.locator('pre code')).toHaveText(command);
+    await expect(response.locator('.md-note')).toHaveCount(0);
+    await expect(response.locator('p')).toContainText('A note with \u2018quotes\u2019.');
+  });
+
   test('the lane lists every pending question across machines, oldest first, with its session, machine, agent and first line', async ({ page }) => {
     await openDemo(page, '&machines=3');
     await expect(lane(page)).toBeVisible();

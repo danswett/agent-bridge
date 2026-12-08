@@ -60,6 +60,49 @@ public sealed class MailboxRouteTests
     [Fact]
     public void Unreadable_file_is_off() => Assert.Equal(MessageDeliverySettings.Off, Mode("{not json"));
 
+    [Theory]
+    [InlineData("{}", 60)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":null}}""", 60)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":1}}""", 1)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":5}}""", 5)]
+    [InlineData("""{"messageDelivery":{"mailbox":"all","ttlMinutes":10080}}""", 10080)]
+    public void Ttl_setting_reads_whole_minutes_up_to_a_week_and_defaults_to_60(string json, int expected)
+    {
+        var settings = HostSettings.Parse(json, "config.json").Settings;
+        Assert.Equal(expected, settings.MessageDelivery.TtlMinutes);
+        Assert.Equal(expected, MailboxCaps.For(settings.MessageDelivery).TtlMinutes);
+        Assert.Empty(settings.SectionProblems);
+    }
+
+    // As for any other bad value in the section: said, and the whole section reads as its default.
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("10081")]
+    [InlineData("1.5")]
+    [InlineData("\"30\"")]
+    [InlineData("true")]
+    public void Out_of_range_or_non_integer_ttl_is_said_and_reads_as_60_with_the_mailbox_off(string ttl)
+    {
+        var settings = HostSettings.Parse("""{"messageDelivery":{"mailbox":"all","ttlMinutes":""" + ttl + "}}", "config.json").Settings;
+        Assert.Equal((MessageDeliverySettings.Off, 60), (settings.MessageDelivery.Mailbox, settings.MessageDelivery.TtlMinutes));
+        Assert.Contains(settings.SectionProblems, p => p.Contains("messageDelivery.ttlMinutes", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Ttl_is_set_at_the_machine_and_a_bad_value_is_never_written()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-ttl-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            Assert.Equal(0, ConfigCommands.Run(["config", "set", "messageDelivery.ttlMinutes", "15"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(1, ConfigCommands.Run(["config", "set", "messageDelivery.ttlMinutes", "0"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(15, HostSettings.Load(folder).Settings.MessageDelivery.TtlMinutes);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Fact]
     public void Advertised_reader_routes_to_the_mailbox_with_a_doorbell_that_keeps_the_session_id()
     {

@@ -84,6 +84,20 @@ public sealed class LiteKill : ILiteMode
 
     public long KillEpoch => ReadEpoch();
 
+    // The epoch the record on disk holds, with no side effect; 0 when there is none or it is unreadable. The running host
+    // reads and pushes only this, so a kill whose epoch is not here reaches no other machine.
+    public static long RecordedEpoch(string folder)
+    {
+        try
+        {
+            var path = Path.Combine(folder, FileName);
+            if (!File.Exists(path)) { return 0; }
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return TryParse(doc.RootElement, out var epoch, out _) ? epoch : 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return 0; }
+    }
+
     public void TurnOff(string why)
     {
         // Latched first so a send starting now is refused, then released if the setting took:

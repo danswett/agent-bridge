@@ -7,6 +7,8 @@
     AutomationProperties.AutomationId="FeedbackDialog" AutomationProperties.Name="Send feedback">
     <ScrollViewer MaxHeight="560" AutomationProperties.AutomationId="FeedbackScroll" AutomationProperties.Name="Feedback review">
         <StackPanel Spacing="12">
+            <TextBlock x:Name="RecoveryNotice" TextWrapping="Wrap" Visibility="Collapsed"
+                AutomationProperties.AutomationId="RecoveryNotice" />
             <TextBlock x:Name="Unavailable" TextWrapping="Wrap"
                 AutomationProperties.AutomationId="FeedbackAvailability" AutomationProperties.Name="Feedback availability" />
             <StackPanel x:Name="ReviewControls" Spacing="12">
