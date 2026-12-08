@@ -141,6 +141,19 @@ unavailability stay distinct. This is an inert result-only cut of
 delivery wiring, a new proof schema, or resolution of OPEN O1/O3. Command/control
 contracts remain for the later typed-client cut X0.
 
+S5's queue entries carry only relay outer evidence (account, socket device and the
+`host-socket+roster-enforce/1` profile), written in the same conditional write as
+the capsule. A failed, uncertain or lost commit answers `unavailable` and a same-ID
+retry either finds that entry or retries. A replay never rewrites evidence. Legacy
+entries without evidence still read. Misbound evidence fails closed. The previous
+relay's codec drops unknown fields and reads only document version 2, so a document
+holding evidence is written, and stays, version 3 at the same name: an old
+replica's in-flight conditional write misses, and its retry or a rollback answers
+`unavailable` for that account instead of stripping evidence. A version-2 document
+holding evidence fails closed. This slice of
+[5667](https://github.com/danswett/agent-bridge/issues/5667) is not a proof
+package or O1 schema migration, so OPEN O1 is still open.
+
 The following integration cuts are **owner handoffs after landing**, not permission
 to edit currently reserved files. They are essential: inert seams alone do not meet
 any end-to-end Done-when claim. Full scoped custody must be supplied before execution.
