@@ -413,9 +413,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    a new push replaces the older pending run, never the running one. This supersedes per-commit
    main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
-   order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
-   still going that isn't product evidence, holds main on a finished run that failed or lacks
-   required work, and otherwise judges the newest product evidence (item 9).
+   order between push runs: the merge rule passes over cancelled and unfinished whole runs,
+   holds main on a completed non-cancelled run that failed or lacks required work,
+   and otherwise judges the newest completed product evidence (item 9).
    So a main run's change is everything since its base. For it the plan
    reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
    `actions: read` token), takes the newest covered one (below) that is an ancestor of this one, fetches
@@ -817,14 +817,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
      walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
      a separate finished run for every merged commit: the newest finished usable product
-     evidence decides, subject to the finished-run holds and reliance checks below. A
-     replaced pending run with no jobs proves nothing and is passed over; cumulative
+     evidence decides, subject to the finished-run holds and reliance checks below. An
+     unfinished or cancelled whole run proves nothing and is passed over before its jobs
+     are read, even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
-     **A run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
+     **A remaining completed run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
      failure when nothing readable is left), only when all of these hold: it was created over 15 minutes ago (a fresh run can 404 briefly, and
-     until then the judge errors as it always has); it is not completed, or ended `cancelled`, `success`, `neutral`, `skipped`, `stale` or
+     until then the judge errors as it always has); it ended `success`, `neutral`, `skipped`, `stale` or
      `action_required` (an ALLOW-list: a failure, a conclusion GitHub doesn't document, a completed run with none, and a run with no status are
      never skipped, so the unexpected fails closed); and a second read of its jobs, 3 seconds after the first, also failed. There is no memory
      between evaluations, so a run unreadable on both reads of one evaluation is skipped even if the outage was brief: that is the limit.
@@ -851,8 +852,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
      read only as itself, and from the cutoff on a run whose record can't be traced this way is held as one with no record is.
      A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
-     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
-     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     named job still queued or in progress. Unfinished and cancelled whole runs are always passed over before this product-evidence
+     check; the pull request's own running checks still block. **A completed, non-cancelled run that isn't product evidence is passed over
      only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
@@ -895,11 +896,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      more than one failed step holds, and the job's failure annotations (one extra read) must all
      show a network or runner cause, such as exit
      code 124 or a timeout, HTTP 429/5xx, a connection reset, DNS failure or a lost runner. Unknown
-     failures and missing/empty step data hold. Cancellation needs evidence no test/build step
-     started, and a step that failed before it is judged like any other; a never-assigned runner
-     also needs a nonempty step manifest. Cancelled runs are
-     inspected rather than hiding a test failure behind older green evidence; a cancelled run
-     with no jobs (cancelled before it started, including a replaced pending push) is passed over.
+     failures and missing/empty step data hold. A cancelled job in a completed, non-cancelled
+     run needs evidence no test/build step started, and a step that failed before it is judged
+     like any other; a never-assigned runner
+     also needs a nonempty step manifest. Unfinished and cancelled main runs are not evidence:
+     pass them over, regardless of their jobs, and judge the newest completed, non-cancelled
+     run. No completed evidence in the bounded history fails closed.
      An infra-only failure never holds. On a first attempt it adds `ALERT infra-only` to the
      merge-rule description (after any blocking reason, compacted) and to the detailed log;
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
