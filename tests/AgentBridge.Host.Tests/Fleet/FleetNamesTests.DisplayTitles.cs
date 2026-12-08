@@ -13,6 +13,7 @@ public sealed partial class FleetNamesTests
         LocalApi.Handler(service, Control(), callers)(client, "session.title", JsonSerializer.SerializeToElement(new { id = Id, title }));
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task Display_title_changes_reach_every_client_late_joiners_and_a_restarted_host_without_changing_fleet_names()
     {
         await CallAsync(new { id = Id, name = "Public fleet label" });
