@@ -288,7 +288,8 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    or is cancelled after keys may have gone, the journal records `unconfirmed` (code `deliveryFailed`), never `refused`. The same 150 s
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
-   or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   or a script's identity) and its target session, so only the same sender on the same peer host can read it, and only about that target.
+   A receiver from before #3891 does not bind the target, so there a request id reused for another session can read as the first one's outcome.
    Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
    Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile

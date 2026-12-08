@@ -190,11 +190,8 @@ public sealed class AgentLiteSender(
         if ((script ? !AgentCredentials.ValidScript(caller, machine)
             : caller.Kind != "session" || string.IsNullOrEmpty(caller.Session) || caller.Principal is not null)
             || !credentialLive(caller)) { return Unknown("lookup: " + NoCredential); }
-        var account = link.Account;
-        var ids = sent.Machine == link.Self ? [link.Self]
-            : link.Presence.Where(p => p.Kind == "host" && p.Id == sent.Machine).Select(p => p.Id).Distinct().ToList();
-        if (string.IsNullOrEmpty(account) || ids.Count == 0) { return Unknown("lookup: offline"); }
-        var peerId = ids[0];
+        var (account, peerId) = (link.Account, sent.Machine);
+        if (string.IsNullOrEmpty(account) || (peerId != link.Self && !link.Presence.Any(p => p.Kind == "host" && p.Id == peerId))) { return Unknown("lookup: offline"); }
         var signed = signer();
         if (!mode.On) { return Unknown("lookup: off"); }
         if (signed is not { } key) { return Unknown("lookup: " + NoSigner); }

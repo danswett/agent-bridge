@@ -96,12 +96,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Verification is the acceptance boundary: a kill before it refuses; an accepted delivery may finish.
         if (!mode.On) { return Refuse(Off, body.Request); }
         var key = channel.PeerId + "/" + body.Request;
+        // The journal answers only the same principal about the same target session: a reused id never reports another session's attempt (#3891).
+        var owner = body.Principal.SenderId + ">" + body.Target.Session;
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
-            return Replays.Peek(key, body.Principal.SenderId) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
+            return Replays.Peek(key, owner) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
                 : o.State == "refused" ? new LiteAck("receipt-refused", o.Code, body.Request, mode.KillEpoch)
                 : new LiteAck("receipt", o.State, body.Request, mode.KillEpoch);
         }
@@ -111,7 +113,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason };
         var query = deliver as ILiteReplayQuery;
         var replay = false;
-        switch (Replays.Add(key, out var generation, body.Principal.SenderId))
+        switch (Replays.Add(key, out var generation, owner))
         {
             case ReplayStore.Result.Seen:
                 if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
