@@ -887,11 +887,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      more than one failed step holds, and the job's failure annotations (one extra read) must all
      show a network or runner cause, such as exit
      code 124 or a timeout, HTTP 429/5xx, a connection reset, DNS failure or a lost runner. Unknown
-     failures and missing/empty step data hold. Cancellation needs evidence no test/build step
-     started, and a step that failed before it is judged like any other; a never-assigned runner
-     also needs a nonempty step manifest. Cancelled runs are
-     inspected rather than hiding a test failure behind older green evidence; a cancelled run
-     with no jobs (cancelled before it started, including a replaced pending push) is passed over.
+     failures and missing/empty step data hold. A cancelled job in a completed, non-cancelled
+     run needs evidence no test/build step started, and a step that failed before it is judged
+     like any other; a never-assigned runner
+     also needs a nonempty step manifest. Unfinished and cancelled main runs are not evidence:
+     pass them over, regardless of their jobs, and judge the newest completed, non-cancelled
+     run. No completed evidence in the bounded history fails closed.
      An infra-only failure never holds. On a first attempt it adds `ALERT infra-only` to the
      merge-rule description (after any blocking reason, compacted) and to the detailed log;
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
