@@ -145,9 +145,9 @@ The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
 `DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
 `Program` supplies the shared delivery gate to `LiteComposition`, which creates
 one composition, pump and notice sink, with shutdown wiring for that host run.
-`agentMessaging.laneDelivery` is **off by default in code**; a fresh install turns it on
-([host-config.md](../host-config.md), #5883), and an upgrade keeps its stored value.
-The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
+`agentMessaging.laneDelivery` is **on when absent** ([#6160](https://github.com/danswett/agent-bridge/issues/6160)), so a
+fresh install and an upgrade behave the same ([host-config.md](../host-config.md)); a person's explicit `false` stays off.
+The lane requires messaging on (not `"off"`) and `liteKill.On`, rechecked at dispatch;
 an unreadable setting leaves it off. An enabled lane whose journal cannot open
 refuses the send, never falls back to legacy typing.
 With the flag off, legacy Copilot delivery retains ordinary idle delivery and
@@ -382,7 +382,9 @@ sender-status propagation/reconnect handling, and Fleet's wait are separate rema
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
    cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
-   machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
+   machine off (the command exits 0 when it does; it exits 1 if messaging is still on afterwards), across restarts, until a start can write the setting off.
+   If the kill epoch itself cannot be saved, the command exits 1 even with the setting off, because the running
+   host pushes only the saved epoch and no other machine would be told; fix the folder and run it again. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
