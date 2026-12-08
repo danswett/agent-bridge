@@ -22,7 +22,10 @@ public static class SlotPreparation
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
     // Preparation has no activation side effects. Existing slots are only read, never repaired.
-    public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity)
+    public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity) =>
+        Prepare(root, version, package, digest, releaseIdentity, static path => PrivateFolder.Ensure(path, "slot staging", "no slot is prepared"));
+
+    internal static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, Action<string> secureStaging)
     {
         if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z")
             || version.Split('-')[0].Split('+')[0] == "0.0.0"
@@ -48,7 +51,7 @@ public static class SlotPreparation
         NoLinks(slots);
         Directory.CreateDirectory(slots);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
-        PrivateFolder.Ensure(staging, "slot staging", "no slot is prepared");
+        secureStaging(staging);
         try
         {
             foreach (var (name, entry) in files)

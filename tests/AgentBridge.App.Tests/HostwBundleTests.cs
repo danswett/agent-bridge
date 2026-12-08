@@ -162,12 +162,18 @@ public sealed class HostwBundleTests
     [InlineData("framework")]
     [InlineData("target")]
     [InlineData("graph")]
+    [InlineData("duplicate-name")]
+    [InlineData("roll-forward")]
+    [InlineData("roll-forward-shape")]
     public void Embedded_configuration_must_describe_the_complete_matching_self_contained_closure(string damage)
     {
         var bytes = damage switch
         {
             "framework" => Bundle(config: """{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}"""),
             "target" => Bundle(deps: Deps.Replace("win-x64", "win-arm64")),
+            "duplicate-name" => Bundle(config: Config.Replace("}]", """},{"name":"Microsoft.NETCore.App","version":"10.0.1"}]""")),
+            "roll-forward" => Bundle(config: Config.Replace("\"tfm\":", "\"rollForward\":\"unknown\",\"tfm\":")),
+            "roll-forward-shape" => Bundle(config: Config.Replace("\"tfm\":", "\"rollForward\":false,\"tfm\":")),
             _ => Bundle(deps: Deps.Replace("\"runtime\":", "\"dependencies\":{\"absent\":\"1.0\"},\"runtime\":")),
         };
         Assert.Throws<InvalidDataException>(() => Verify(bytes));
