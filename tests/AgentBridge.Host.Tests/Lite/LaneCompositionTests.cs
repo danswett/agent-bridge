@@ -186,6 +186,33 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void A_reoffer_after_host_restart_neither_duplicates_nor_drops_a_queued_message()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        DeliveryQueueItem Item(string body) => new(Guid.NewGuid(), "t", "t", new("user"), body,
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        var first = Item("first"); var second = Item("second");
+        using (var original = Create(recover: true))
+        {
+            foreach (var item in new[] { first, second })
+            { Assert.Equal(DeliveryOfferState.Queued, original.Offer(item.Request, "t", item.Sender, item.Body, () => true, durable: item).State); }
+        }
+        using var restarted = Create(recover: true);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var before = File.ReadAllBytes(journal);
+        // The relay reoffers an unacknowledged head after the host restarts; the journal binding answers it.
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Offer(first.Request, "t", first.Sender, first.Body, () => true, durable: first).State);
+        Assert.Equal(DeliveryOfferState.Refused, restarted.Offer(first.Request, "t", first.Sender, "changed", () => true,
+            durable: first with { Body = "changed" }).State);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        Assert.Equal(new[] { first.Request, second.Request }.Select(r => r.ToString("D")),
+            restarted.ReadQueue("t").Messages.Select(m => m.Request));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(root, "delivery-queue")).Length);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(second.Request, "t", second.Sender)!.State);
+    }
+
+    [Fact]
     public void The_real_journal_opens_once_with_its_private_key_and_observers_never_build_it()
     {
         if (!OperatingSystem.IsWindows()) { return; }
