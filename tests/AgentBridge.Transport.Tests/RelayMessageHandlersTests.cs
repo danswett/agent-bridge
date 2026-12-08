@@ -362,11 +362,12 @@ public class RelayMessageHandlersTests
                 principal = "principal", capsule = "AQID", account }));
         await Send(Sender, "a"); await Send(null, "b"); await Send(null, "c"); await Send(Host, "a", "8");
         await Send(123, "a"); await Send(null, "a", 8);
-        roster.Fail = true; await Send(Host, "a"); store.FailRead = true; await Send("not-a-host", "a"); store.FailRead = false;
+        roster.Fail = true; await Send(Host, "a"); store.FailRead = true; await Send("not-a-host", "a"); await Send(Host, "a\n");
+        store.FailRead = false;
         Assert.Equal(new (string?, string?)[]
         {
             (Sender, "target-unknown"), (null, "target-ambiguous"), (null, "target-other-account"),
-            (Host, "target-other-account"), (null, "bad-request"), (null, "bad-request"), (Host, "unavailable"), (null, "bad-request")
+            (Host, "target-other-account"), (null, "bad-request"), (null, "bad-request"), (Host, "unavailable"), (null, "bad-request"), (Host, "bad-request")
         }, peer.Replies.Select(reply => (reply.GetProperty("host").GetString(), reply.GetProperty("error").GetString())));
         Assert.Empty(store.Inner.Names);
         roster.Fail = false; await Send(null, "a");

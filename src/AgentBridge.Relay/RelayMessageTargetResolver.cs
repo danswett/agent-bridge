@@ -74,7 +74,7 @@ public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster,
         };
     }
 
-    static bool IsSession(string? session) =>
+    internal static bool IsSession(string? session) =>
         !string.IsNullOrWhiteSpace(session) && session.Length <= 256 && !session.Any(char.IsControl);
 
     static RelayMessageTargetResolution Fail(RelayMessageTargetProblem problem) => new(null, null, problem);

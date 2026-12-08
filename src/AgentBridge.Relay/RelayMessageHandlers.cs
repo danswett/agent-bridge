@@ -52,7 +52,9 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
                         capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
                     { throw new RelayQueueException("bad-request"); }
-                    if (resolve && (NotText(message, "host") || NotText(message, "account") || (target is not null && host is null)))
+                    // The resolver's session rule runs before the queue read, so a malformed session never reads storage.
+                    if (resolve && (NotText(message, "host") || NotText(message, "account") || (target is not null && host is null) ||
+                        !RelayMessageTargetResolver.IsSession(session)))
                     { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session!, Convert.FromBase64String(capsule));
