@@ -8,6 +8,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -173,6 +174,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -266,6 +268,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Another title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -382,6 +385,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -475,6 +479,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -577,6 +582,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -670,6 +676,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -764,6 +771,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -858,6 +866,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -953,6 +962,7 @@
         "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
         "agent": "copilot",
         "title": "Protocol vectors",
+        "displayTitle": "Shared title",
         "cwd": "C:\\src\\agent-bridge",
         "repository": "danswett/agent-bridge",
         "branch": "quality/protocol-vectors",
@@ -3823,6 +3833,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -3966,6 +3977,26 @@
         {
           "name": "minimal",
           "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {}
+          }
+        },
+        {
+          "name": "invalid-display-title",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "displayTitle": "bad​title"
+          },
+          "reads": {
             "id": "b7e1c2d3-0000-4000-8000-000000000001",
             "agent": "claude",
             "status": "idle",
@@ -4284,6 +4315,7 @@
           "json": {
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -4427,6 +4459,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "unknown",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -4573,6 +4606,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -4715,6 +4749,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -4861,6 +4896,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5003,6 +5039,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5149,6 +5186,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5291,6 +5329,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5437,6 +5476,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5542,6 +5582,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5664,6 +5705,7 @@
           "json": {
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -5811,6 +5853,7 @@
             "id": 42,
             "agent": "copilot",
             "title": "Protocol vectors",
+            "displayTitle": "Shared title",
             "cwd": "C:\\src\\agent-bridge",
             "repository": "danswett/agent-bridge",
             "branch": "quality/protocol-vectors",
@@ -7448,7 +7491,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7483,6 +7527,7 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "base": 41,
             "set": {
+              "displayTitle": "Another title",
               "status": "waiting",
               "statusSince": "2026-10-28T04:25:48.182Z",
               "updatedAt": "2026-10-28T04:25:48.182Z",
@@ -7556,6 +7601,7 @@
               "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
               "agent": "copilot",
               "title": "Protocol vectors",
+              "displayTitle": "Shared title",
               "cwd": "C:\\src\\agent-bridge",
               "repository": "danswett/agent-bridge",
               "branch": "quality/protocol-vectors",
@@ -7662,7 +7708,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7706,7 +7753,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7750,7 +7798,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7832,7 +7881,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7876,7 +7926,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7920,7 +7971,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -7959,7 +8011,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -8000,7 +8053,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [
@@ -8043,7 +8097,8 @@
               "activity": {
                 "turnCount": 5,
                 "currentTool": null
-              }
+              },
+              "displayTitle": null
             },
             "subagents": {
               "set": [

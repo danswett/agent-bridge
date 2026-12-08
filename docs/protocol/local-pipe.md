@@ -263,6 +263,15 @@ ancestry is read only in part, is anything else of the user's. An agent that sta
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
+## Person-set display titles (`session.title`)
+
+The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
+blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null` when cleared.
+Fresh caller classification refuses agents, MCP children and credentialed script principals.
+Unlike `session.rename`, a current person-pinned relay device may also call it.
+See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
+cross-device snapshots: the fleet name and the display title are separate.
+
 ## Person-set fleet names (`session.rename`, #1777)
 
 | Op | Data | Result |
