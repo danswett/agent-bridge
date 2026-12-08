@@ -178,11 +178,14 @@ public sealed class AutoUpdater
     const int StatusReadAttempts = 3;
     int statusReadFailures;
     DateTimeOffset? statusReadRetryAt;
+    DateTimeOffset? statusReadExhaustedAt;
     string? statusReadFailure;
     bool? observedWindowOpen;
     string? windowDecision;
     string? StatusRetryWaiting => statusReadRetryAt is not null
-        ? $"{statusReadFailure}; retrying inside the update window" : null;
+        ? $"{statusReadFailure}; {(Window.Held ? "updates are held on this machine"
+            : !InUpdateWindow(time.GetUtcNow()) ? $"it waits for the update window {Window.Label}"
+            : "retrying inside the update window")}" : null;
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
@@ -1209,7 +1212,7 @@ public sealed class AutoUpdater
 
     sealed class StatusReadDeferredException : Exception { }
 
-    void ResetStatusReadRetry() => (statusReadFailures, statusReadRetryAt, statusReadFailure) = (0, null, null);
+    void ResetStatusReadRetry() => (statusReadFailures, statusReadRetryAt, statusReadExhaustedAt, statusReadFailure) = (0, null, null, null);
 
     (string? Why, string? Code) StatusReadFailed(string failure)
     {
@@ -1218,6 +1221,7 @@ public sealed class AutoUpdater
         if (statusReadFailures >= StatusReadAttempts)
         {
             statusReadRetryAt = null;
+            statusReadExhaustedAt = time.GetUtcNow();
             log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted for this window");
             return (statusReadFailure, ManageReason.Unavailable);
         }
@@ -1235,7 +1239,11 @@ public sealed class AutoUpdater
         var retry = !asked && !local && BetweenTurns && Pending is not null && InUpdateWindow(time.GetUtcNow());
         if (retry)
         {
-            if (statusReadFailures >= StatusReadAttempts) { return (statusReadFailure, ManageReason.Unavailable); }
+            if (statusReadFailures >= StatusReadAttempts)
+            {
+                if (Window.AllDay && statusReadExhaustedAt is { } exhausted && time.GetUtcNow() - exhausted >= CheckEvery) { ResetStatusReadRetry(); }
+                else { return (statusReadFailure, ManageReason.Unavailable); }
+            }
             if (statusReadRetryAt is { } at && time.GetUtcNow() < at) { throw new StatusReadDeferredException(); }
             log($"auto-update: host status attempt {statusReadFailures + 1}/{StatusReadAttempts} for {Pending}");
         }

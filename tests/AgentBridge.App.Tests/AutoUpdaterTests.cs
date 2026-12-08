@@ -1642,6 +1642,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal(1, reads);
         Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window", auto.State.Waiting);
         Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
         Assert.Contains("the pipe is closed", Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal)));
 
@@ -1649,6 +1650,62 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.True(updater.Applied);
         Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_all_day_windows_exhausted_status_reads_resume_after_a_cooldown()
+    {
+        InstallBetweenTurns();
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        var failed = true;
+        host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
+        time.Advance(AutoUpdater.WaitAtMost);
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(2));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+        Assert.StartsWith("Needs you", auto.State.Waiting);
+
+        failed = false;
+        await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.True(reads > 3);
+        time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_hold_during_status_backoff_says_held_instead_of_retrying()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        AdvanceTo(WindowOpens.AddHours(1));
+        await auto.TickAsync();
+        prefs = prefs with { InstallHold = true };
+        time.Advance(TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+
+        Assert.Equal(1, reads);
+        Assert.Contains("updates are held", auto.State.Waiting);
+        Assert.DoesNotContain("retrying", auto.State.Waiting);
+        Assert.Empty(host.Sent(HostOps.Stop));
     }
 
     [Fact]

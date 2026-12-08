@@ -771,9 +771,12 @@ controls consume that same contract; this extraction does not disable or remove 
   installing, or the specific deferral reason (the closing line retains the last in-window decision).
   An automatic install's unreadable host status gets three consecutive attempts, with one- then
   two-minute backoffs driven by the existing ticks; each attempt and failure is logged. During these
-  retries the update stays staged without a status-failure "Needs you" reminder. No retry runs outside
-  the window; the next opening grants a fresh bound. Exhaustion defers further attempts until that
-  opening and permits the normal overdue reminder. A person's Hold does not suppress the edge logs.
+  retries the update stays staged without a status-failure "Needs you" reminder, including while
+  paused outside the window or by Hold; its waiting line names that pause rather than claiming to retry.
+  Automatic pre-install status probes run only inside the window; the next opening grants a fresh
+  bound. Exhaustion permits the normal overdue reminder and defers further attempts until that opening,
+  or for 30 minutes (`CheckEvery`) with **Any time**, whose window never closes.
+  A person's Hold does not suppress the edge logs.
   A successful read preserves the existing install checks; manual and device presses are unchanged.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
