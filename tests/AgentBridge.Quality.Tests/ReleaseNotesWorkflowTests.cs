@@ -4,6 +4,15 @@ namespace AgentBridge.Quality.Tests;
 
 public sealed class ReleaseNotesWorkflowTests
 {
+    [Fact]
+    public void Package_notes_no_longer_depend_on_a_legacy_script_or_its_regression_callers()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        Assert.False(File.Exists(Path.Combine(root, "build", "release-notes.ps1")));
+        Assert.DoesNotContain("release-notes.ps1",
+            File.ReadAllText(Path.Combine(root, "build", "test-publish-prerelease.ps1")));
+    }
+
     [Theory]
     [InlineData("app-full.yml", "app")]
     [InlineData("app-full.yml", "sign")]
