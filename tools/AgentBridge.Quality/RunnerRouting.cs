@@ -29,7 +29,7 @@ static partial class RunnerRouting
     internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
         + Guard + " && " + ProductCapacity + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
-    // What either plan producer may put in ci.yml product's matrix; both source pins hold the ordered map.
+    // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.
     internal static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     static readonly HashSet<string> Needed = [.. Conjuncts(Expr.Parse(Guard)).Select(c => c.ToString())];
@@ -283,28 +283,12 @@ static partial class RunnerRouting
         return all;
     }
 
-    // The native producer is the default source authority. Explicit legacy paths retain their PowerShell AST proof
-    // until the workflow and byte-oracle consumers retire. The parser never executes either target.
+    // The source pin parses the native producer without executing it.
     internal static List<string> ProductOsProblems(string repoRoot, string? plan = null)
     {
         plan ??= Path.Combine(repoRoot, "tools", "AgentBridge.Quality", "PlanCommand.cs");
-        var start = new System.Diagnostics.ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(repoRoot, "quality", "product-os-pin.ps1"), "-Plan", plan }) { start.ArgumentList.Add(arg); }
-        using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-        var error = process.StandardError.ReadToEndAsync();
-        var output = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        if (process.ExitCode != 0) { return [$"quality/product-os-pin.ps1 failed (exit {process.ExitCode}): {error.Result.Trim()}"]; }
-        try
-        {
-            using var doc = JsonDocument.Parse(output);
-            static List<string> Strings(JsonElement e) => e.ValueKind == JsonValueKind.Array ? [.. e.EnumerateArray().Select(x => x.GetString() ?? "")] : e.ValueKind == JsonValueKind.String ? [e.GetString()!] : [];
-            var problems = Strings(doc.RootElement.GetProperty("problems"));
-            var runners = Strings(doc.RootElement.GetProperty("runners"));
-            if (!runners.SequenceEqual(ProductRunners) || !runners.All(r => Hosted().IsMatch(r))) { problems.Add($"{Path.GetFileName(plan)}'s runner map is [{string.Join(", ", runners)}], not [{string.Join(", ", ProductRunners)}]"); }
-            return problems;
-        }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { return [$"quality/product-os-pin.ps1 wrote no readable result: {e.Message}"]; }
+        try { return ProductOsPin.Problems(File.ReadAllText(plan)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return [$"{Path.GetFileName(plan)} could not be read: {e.Message}"]; }
     }
 
     // The declared type of a workflow_dispatch input, or null when there is no such input or type.

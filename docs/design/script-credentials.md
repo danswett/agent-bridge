@@ -206,7 +206,10 @@ and the app's list above does not widen.
    binding (how that service is elevated is #1414's design to settle, not a terminal step). The mint is refused unless the
    task and every file it runs (its program, the script it names, each `--file` that script runs)
    are writable only by SYSTEM and Administrators; it records hashes of the task's definition
-   (actions, principal, triggers) and of each file. Accepting it needs a running instance of that
+   (actions, principal, triggers) and of each file. The definition hash includes a format/version
+   marker before its XML-escaped canonical fields. Legacy unversioned hashes are not accepted:
+   all existing task bindings must be re-minted through the app, even for unchanged definitions.
+   Accepting it needs a running instance of that
    task, as the Task Scheduler reports it, whose engine (the program it started) is an ancestor
    read in full up to the caller, with the task, ACLs and hashes unchanged. The engine must be the
    same process, not just the same pid: `IScriptTaskReader.RunningEngines(task)` returns each running
