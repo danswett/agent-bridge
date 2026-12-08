@@ -12,7 +12,7 @@ public sealed record DurableMessageEligibilityContext(string Account, string Tar
 
 public static class DurableMessageEligibility
 {
-    public static AdmittedDurableMessage Admit(DurableMessageBinding openedBinding, DurableMessageClaim claim,
+    public static AdmittedDurableMessage Admit(int signingVersion, DurableMessageBinding openedBinding, DurableMessageClaim claim,
         ReadOnlySpan<byte> body, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> deviceProof,
         DurableMessageEligibilityContext current)
     {
@@ -22,7 +22,7 @@ public static class DurableMessageEligibility
         var authority = new DurableMessageContext(current.Account, current.TargetHost, target.Session, target.Instance,
             current.SenderKey, current.SigningKey, current.TargetKey, current.Killed,
             current.SenderApproved, current.TargetApproved, null, default);
-        var admitted = DurableMessageAdmission.Authenticate(openedBinding, claim, body, signature, deviceProof,
+        var admitted = DurableMessageAdmission.Authenticate(signingVersion, openedBinding, claim, body, signature, deviceProof,
             authority, requireLaunchEvidence: false);
         if (admitted.Principal.Session != sender.Session || admitted.Principal.Instance != sender.Instance)
         { throw new CapsuleException("sender-incarnation"); }
