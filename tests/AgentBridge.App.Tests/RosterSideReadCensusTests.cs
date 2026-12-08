@@ -61,9 +61,10 @@ public sealed class RosterSideReadCensusTests
     public void A_new_read_in_an_existing_member_changes_its_count_and_comments_do_not_count()
     {
         string[] Read(string body) => Census([("src/Probe.cs",
-            "using AgentBridge.Host.Core; class Probe { void Decide(ISessionSource source) { " + body + " } }")]);
+            "using AgentBridge.Host.Core; class Probe { void Decide(ISessionSource source, System.IO.DirectoryInfo dir) { " + body + " } }")]);
         Assert.NotEqual(Read("source.Snapshot();"), Read("source.Snapshot(); source.Snapshot();"));
         Assert.Equal(Read("source.Snapshot();"), Read("source.Snapshot(); /* source.Get(\"ignored\"); */"));
+        Assert.NotEqual(Read("_ = dir.GetDirectories()[0];"), Read("_ = dir.GetDirectories()[0].GetDirectories();"));
     }
 
     [Theory]
@@ -78,6 +79,8 @@ public sealed class RosterSideReadCensusTests
     [InlineData("reader.Peek();", "StreamReader.Peek"), InlineData("stream.BeginRead(buffer, 0, 1, null, null);", "Stream.BeginRead"), InlineData("stream.EndRead(null!);", "Stream.EndRead"), InlineData("new BinaryReader(stream).PeekChar();", "BinaryReader.PeekChar")]
     [InlineData("if (CurrentSession is { }) { }", "unresolved:CurrentSession"), InlineData("if (IsLoaded) { }", "unresolved:IsLoaded"), InlineData("if (!IsLoaded) { }", "unresolved:IsLoaded")]
     [InlineData("if (CurrentSession == null) { }", "unresolved:CurrentSession"), InlineData("if (IsLoaded && true) { }", "unresolved:IsLoaded"), InlineData("_ = IsLoaded ? 1 : 0;", "unresolved:IsLoaded")]
+    [InlineData("foreach (var s in CurrentSessions) { }", "unresolved:CurrentSessions"), InlineData("foreach (var (id, value) in CurrentSessions) { }", "unresolved:CurrentSessions"), InlineData("_ = CurrentSessions[0];", "unresolved:CurrentSessions")]
+    [InlineData("content.ReadFromJsonAsync<object>();", "HttpContentJsonExtensions.ReadFromJsonAsync"), InlineData("HttpContentJsonExtensions.ReadFromJsonAsync<object>(content);", "HttpContentJsonExtensions.ReadFromJsonAsync")]
     [InlineData("derived.Read();", "SuppliedReader.Read"), InlineData("derivedFile.Read(buffer, 0, 1);", "SuppliedFile.Read")]
     [InlineData("xml.Read();", "XmlReader.Read"), InlineData("xml.ReadAsync();", "XmlReader.ReadAsync"), InlineData("_ = xml.Value;", "XmlReader.Value"), InlineData("new System.Xml.XPath.XPathDocument(\"session.xml\");", "file-open")]
     [InlineData("ledger.Read(\"request\");", "LaunchLedger.Read"), InlineData("status.Read();", "LaunchStatusLedger.Read")]
@@ -87,7 +90,7 @@ public sealed class RosterSideReadCensusTests
     public void Supplied_handles_link_metadata_and_request_delegates_cannot_hide_an_added_read(string body, string api)
     {
         string[] Read(string calls) => Census([("src/Probe.cs",
-            "using System; using System.IO; using System.Threading.Tasks; class Probe : Sdk.Client { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel, Stream stream, StreamReader reader, FileSystemWatcher watcher, FileSystemEventArgs change, SuppliedReader derived, SuppliedFile derivedFile, System.Xml.XmlReader xml, AgentBridge.Host.Mcp.McpTools.LaunchLedger ledger, AgentBridge.Host.Delivery.Launch.LaunchStatusLedger status, System.Net.WebSockets.WebSocket socket, System.Net.WebSockets.ClientWebSocket clientSocket, AgentBridge.Host.Shadow.IDaemonHomeAssistant ha, AgentBridge.Host.Shadow.CachedDaemonHomeAssistant cachedHa, AgentBridge.Host.Shadow.DaemonHaReader daemonHa, AgentBridge.Host.Core.Launch.LaunchRequestStore store, AgentBridge.Host.LaunchOwnerLog owners) { " + calls +
+            "using System; using System.IO; using System.Net.Http.Json; using System.Threading.Tasks; class Probe : Sdk.Client { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel, Stream stream, StreamReader reader, FileSystemWatcher watcher, FileSystemEventArgs change, SuppliedReader derived, SuppliedFile derivedFile, System.Xml.XmlReader xml, AgentBridge.Host.Mcp.McpTools.LaunchLedger ledger, AgentBridge.Host.Delivery.Launch.LaunchStatusLedger status, System.Net.WebSockets.WebSocket socket, System.Net.WebSockets.ClientWebSocket clientSocket, AgentBridge.Host.Shadow.IDaemonHomeAssistant ha, AgentBridge.Host.Shadow.CachedDaemonHomeAssistant cachedHa, AgentBridge.Host.Shadow.DaemonHaReader daemonHa, AgentBridge.Host.Core.Launch.LaunchRequestStore store, AgentBridge.Host.LaunchOwnerLog owners, System.Net.Http.HttpContent content) { " + calls +
             " } } abstract class ReaderBase : StreamReader { } abstract class SuppliedReader : ReaderBase { public override int Read() => 0; } abstract class SuppliedFile : FileStream { public override int Read(byte[] b, int o, int n) => 0; } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; } namespace AgentBridge.Host.Mcp { static class McpTools { public class LaunchLedger { public object Read(string request) => null!; } } } namespace AgentBridge.Host.Delivery.Launch { class LaunchStatusLedger { public object Read() => null!; } } namespace AgentBridge.Host.Shadow { interface IDaemonHomeAssistant { Task<object> ReadAsync(); } class CachedDaemonHomeAssistant : IDaemonHomeAssistant { public Task<object> ReadAsync() => null!; } class DaemonHaReader { public Task<object> ReadAsync() => null!; } } namespace AgentBridge.Host { class LaunchOwnerLog { public string OwnerOf(string session) => null!; } }")]);
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
@@ -190,6 +193,7 @@ public sealed class RosterSideReadCensusTests
                                 SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" ||
                                     simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } ||
                                     parent is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or IsPatternExpressionSyntax or PrefixUnaryExpressionSyntax or SwitchStatementSyntax or SwitchExpressionSyntax ||
+                                    parent is CommonForEachStatementSyntax each && each.Expression.Span.Contains(simple.Span) || parent is ElementAccessExpressionSyntax element && element.Expression.Span.Contains(simple.Span) ||
                                     parent is BinaryExpressionSyntax binary && (binary.Left.Span.Contains(simple.Span) || !binary.IsKind(SyntaxKind.IsExpression) && !binary.IsKind(SyntaxKind.AsExpression)) ||
                                     parent is AssignmentExpressionSyntax assignment && !assignment.Left.Span.Contains(simple.Span) ||
                                     model.GetTypeInfo(simple).ConvertedType is { TypeKind: TypeKind.Delegate } or { SpecialType: SpecialType.System_Object or SpecialType.System_Delegate or SpecialType.System_MulticastDelegate } => simple.Identifier.ValueText,
@@ -233,7 +237,7 @@ public sealed class RosterSideReadCensusTests
                                 member is IMethodSymbol or IPropertySymbol)
                                 Add(node, type.Name + "." + member.Name);
                             else if (member is IMethodSymbol { IsExtensionMethod: true } extension &&
-                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type.ToDisplayString() == "System.Net.Http.HttpClient")
+                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type.ToDisplayString() is "System.Net.Http.HttpClient" or "System.Net.Http.HttpContent")
                                 Add(node, type!.Name + "." + member.Name);
                             else if (member is IMethodSymbol native && native.GetAttributes().Any(attribute =>
                                 attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DllImportAttribute" or "System.Runtime.InteropServices.LibraryImportAttribute"))
@@ -284,7 +288,7 @@ public sealed class RosterSideReadCensusTests
                         FieldDeclarationSyntax field => field.Declaration.Variables.First().Identifier.ValueText,
                         _ => "<top-level>"
                     };
-                    sites[(tree.FilePath, node.SpanStart, api)] = tree.FilePath + "::" + owner + "." + name + "::" + api;
+                    sites[(tree.FilePath, node is MemberAccessExpressionSyntax access ? access.Name.SpanStart : node.SpanStart, api)] = tree.FilePath + "::" + owner + "." + name + "::" + api;
                 }
             }
         }
