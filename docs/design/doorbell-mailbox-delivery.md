@@ -381,7 +381,11 @@ versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`
 successful `inbox read` from that incarnation (a read with nothing unread also counts). Host
 capability advertisement and launch configuration alone never qualify. In `fleet` mode the launch
 prompt gives the agent its session id, asks it to run `inbox read --session-id <id>` once at
-start, and says the `owner` section carries its user's own words. Evidence ends with the
+start, and says the `owner` section carries its user's own words. (Built, #5942: `FleetInboxPrompt`
+opens a new fleet Copilot launch's non-empty prompt under `fleet` or `all`, adding `--profile <name>` on a host
+serving a named profile; a restore types nothing,
+so a restored incarnation proves its reader only through MCP or an `inbox read` it runs itself.)
+Evidence ends with the
 incarnation or when the registered MCP connection closes; already-mailboxed messages stay. No
 evidence: typed route.
 
