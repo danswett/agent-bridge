@@ -34,7 +34,7 @@ public sealed partial class ReplyClaimLedger
     readonly Action<string> sync;
     readonly Action<string, string, string> replace;
     readonly TimeProvider time;
-    readonly int maxClaims;
+    readonly int maxClaims, maxBytes;
     readonly long compactBytes;
     byte[]? frameKey;
     bool failed;
@@ -43,8 +43,10 @@ public sealed partial class ReplyClaimLedger
         : this(profileFolder, key, log, time, null) { }
     internal ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time,
         Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null, long compactBytes = MaxBytes / 2,
-        Action<string, string, string>? replace = null)
+        Action<string, string, string>? replace = null, int maxBytes = MaxBytes)
     {
+        if (maxBytes is < 1 or > MaxBytes) { throw new ArgumentOutOfRangeException(nameof(maxBytes)); }
+        this.maxBytes = maxBytes;
         this.compactBytes = compactBytes; this.replace = replace ?? ((source, target, backup) => File.Replace(source, target, backup));
         if (maxClaims is < 1 or > 4096) { throw new ArgumentOutOfRangeException(nameof(maxClaims)); }
         profile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder)); folder = Path.Combine(profile, FolderName);
@@ -157,7 +159,7 @@ public sealed partial class ReplyClaimLedger
     {
         file ??= path; CheckPrivate(file); CheckPrivate(folder);
         using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
-        if (stream.Length > MaxBytes) { throw new InvalidDataException("journal bound"); }
+        if (stream.Length > maxBytes) { throw new InvalidDataException("journal bound"); }
         var tip = marker with { Sequence = 0, Hash = Genesis };
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
         Dictionary<(string, string), Row> rows = [];
@@ -209,7 +211,7 @@ public sealed partial class ReplyClaimLedger
         CheckPrivate(path);
         using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
         {
-            if (stream.Length > MaxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
+            if (stream.Length > maxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
             stream.Seek(0, SeekOrigin.End);
             WriteFrame(stream, bytes); stream.Flush(true);
         }

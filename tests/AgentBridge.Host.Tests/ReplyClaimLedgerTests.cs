@@ -255,6 +255,34 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         Assert.Equal(ReplyClaimState.Delivered, Open().Acquire("s", "r2", Text, Attachments).State);
     }
 
+    [Fact]
+    public void Hard_bound_pressure_compacts_completed_claims_without_rewriting_a_live_snapshot()
+    {
+        var session = new string('s', 1024);
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 4096, maxBytes: 8192);
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var first = ledger.Acquire(session, "r1", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r1", first.Generation, delivered: true).State);
+        var second = ledger.Acquire(session, "r2", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r2", second.Generation, delivered: true).State);
+        var before = new FileInfo(Journal).Length;
+        Assert.InRange(before, 4096, 8192);
+        var third = ledger.Acquire(session, "r3", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Acquired, third.State);
+        var afterAcquire = new FileInfo(Journal).Length;
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r3", third.Generation, delivered: true).State);
+        Assert.True(afterAcquire < before);
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, first.Generation),
+            reopened.Acquire(session, "r1", Text, Attachments));
+        var snapshot = File.ReadAllBytes(Journal);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, second.Generation),
+            reopened.Acquire(session, "r2", Text, Attachments));
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, third.Generation),
+            reopened.Acquire(session, "r3", Text, Attachments));
+        Assert.Equal(snapshot, File.ReadAllBytes(Journal));
+    }
+
     [Theory]
     [InlineData("older"), InlineData("wrong-hash"), InlineData("incomplete-snapshot")]
     public void Operator_recovery_accepts_only_a_backup_that_covers_the_marker(string kind)

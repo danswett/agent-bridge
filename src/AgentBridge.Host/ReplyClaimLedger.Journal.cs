@@ -8,6 +8,7 @@ namespace AgentBridge.Host;
 // Journal recovery (docs/design/reply-deduplication.md, cut 1b): tail repair and fail-closed compaction.
 public sealed partial class ReplyClaimLedger
 {
+    const int MaxFrameBytes = 8192;
     // Opens a compacted journal. It links to the high-water it replaced, and Claims is the coverage proof: replay holds
     // unless every live claim the snapshot promised follows it, so a cut or partial copy cannot drop one.
     sealed record Snapshot(int V, long Sequence, string Previous, int Claims);
@@ -19,7 +20,7 @@ public sealed partial class ReplyClaimLedger
         if (stream.Length - stream.Position < head.Length) { return null; }
         stream.ReadExactly(head);
         var length = BinaryPrimitives.ReadInt32LittleEndian(head);
-        if (length is < 1 or > 8192) { throw new InvalidDataException("frame length"); }
+        if (length is < 1 or > MaxFrameBytes) { throw new InvalidDataException("frame length"); }
         if (stream.Length - stream.Position < length + 32L) { return null; }
         var bytes = new byte[length]; stream.ReadExactly(bytes);
         var tag = new byte[32]; stream.ReadExactly(tag);
@@ -43,7 +44,10 @@ public sealed partial class ReplyClaimLedger
     Replay Compacted(Replay state)
     {
         var live = state.Rows.Values.Where(Live).ToList();
-        return state.Length < compactBytes || state.Frames - live.Count <= live.Count ? state : Compact(state, live);
+        // Expiry/reacquire can append two frames; pressure must reclaim superseded rows even at a 1:1 dead/live ratio.
+        var pressure = state.Length > maxBytes - 2L * (MaxFrameBytes + 36);
+        return state.Length < compactBytes || state.Frames <= live.Count + 1
+            || (state.Frames - live.Count <= live.Count && !pressure) ? state : Compact(state, live);
     }
 
     // Never truncates the live journal: a crash before the replace leaves it whole, and one after leaves a snapshot
