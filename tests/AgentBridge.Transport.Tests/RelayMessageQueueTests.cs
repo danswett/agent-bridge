@@ -146,6 +146,30 @@ public class RelayMessageQueueTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task A_hostless_binding_is_fenced_from_previous_relays_that_would_rewrite_it_away(bool promoted)
+    {
+        var store = new Store(); var offer = Offer();
+        if (promoted) { await Queue(store).AcceptAsync("7", Host, offer); }
+        await Queue(store).AcceptHostlessAsync("7", Host, offer);
+        var name = Assert.Single(store.Inner.Names);
+        async Task<System.Text.Json.Nodes.JsonNode> Stored() =>
+            System.Text.Json.Nodes.JsonNode.Parse((await store.Inner.ReadAsync(name, default))!.Body)!;
+        // Previous relays read versions 2 and 3 only, and their entry has no Hostless member.
+        Assert.Equal(4, (await Stored())["Version"]!.GetValue<int>());
+        await Queue(store).AcknowledgeAsync("7", Host, offer.Request);
+        Assert.Equal(4, (await Stored())["Version"]!.GetValue<int>());
+        Assert.Equal((Host, new RelayMessageQueue.Receipt(offer.Request, "delivered-to-host")),
+            await Queue(store).AcceptHostlessAsync("7", Sender, offer));
+
+        // An unfenced host-less binding is not custody a retry can trust.
+        var stored = (await store.Inner.ReadAsync(name, default))!; var document = await Stored(); document["Version"] = 3;
+        await store.Inner.WriteAsync(name, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(document), stored.ETag, default);
+        await Code("unavailable", () => Queue(store).BoundAsync("7", offer));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task Conditional_writes_retain_racing_accepts_and_reject_a_conflicting_write(bool duplicate)
     {
         var store = new RaceStore(); var first = Offer(); var second = duplicate ? first : Offer();

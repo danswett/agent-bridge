@@ -150,7 +150,8 @@ relay's codec drops unknown fields and reads only document version 2, so a docum
 holding evidence is written, and stays, version 3 at the same name: an old
 replica's in-flight conditional write misses, and its retry or a rollback answers
 `unavailable` for that account instead of stripping evidence. A version-2 document
-holding evidence fails closed. This slice of
+holding evidence fails closed. Likewise a host-less binding (#5654) is written, and
+stays, version 4; version 4 without one, or one below version 4, fails closed. This slice of
 [5667](https://github.com/danswett/agent-bridge/issues/5667) is not a proof
 package or O1 schema migration, so OPEN O1 is still open.
 
