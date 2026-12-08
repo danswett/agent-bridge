@@ -238,9 +238,10 @@ key order is not part of the contract), numbers by value, `updated` stamps as a 
 
 The fixtures are pinned at agent-ha-bridge **`8b9f2f4`** (`Release 1.33.33`). agent-ha-bridge
 keeps shipping, so `.github/workflows/ha-contract-drift.yml` records the contract again from
-its `main` every day (and on demand) with `tools/ha-contract/Test-HaContractDrift.ps1`, which
-writes the recording outside the repository and compares it with the committed fixtures,
-ignoring only the commit each was recorded from. When something moved it opens, or brings up to
+its `main` every day (and on demand) with the retained `tools/ha-contract/Export-HaContract.ps1`,
+writing outside the repository. Native `ha-contract-compare` compares the recording with the
+committed fixtures, ignoring commit, dirty provenance and CRLF differences. Native
+`ha-contract-publish` opens, or brings up to
 date, **one issue labelled `parity`** with the diff (a comment only when agent-ha-bridge has
 moved to a new commit since, so it does not add one a day), and the run fails; an exporter that
 can no longer record (a ported function renamed or removed) is reported the same way. When the
@@ -252,7 +253,9 @@ It is read-only against agent-ha-bridge: a shallow checkout with no credentials 
 the exporter's syntax-tree loader and `git rev-parse`/`status`. Recording runs
 agent-ha-bridge's functions, which loading them from the syntax tree does not sandbox, so it is
 a job holding no credential at all; a second job, the only one allowed to write the issue, runs
-only this repository's script on what the first wrote, as data. Every run that may write the
+only this repository's native publisher on what the first wrote, as data. Exporter failure
+is exit 2 with the last 40 log lines; missing inputs or a failed comparison refuse publication
+instead of reusing an earlier summary. Every run that may write the
 issue shares one concurrency group, so two can never each open one.
 
 To re-pin, as its own pull request: regenerate from the new commit

@@ -802,7 +802,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
@@ -916,15 +916,20 @@ jobs:
           dotnet tool install vpk --version 1.2.161 --tool-path $tools @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tools | Add-Content $env:GITHUB_PATH
+      - name: Build native release notes and host identity tool
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Publish and pack
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TESTED: ${{ github.sha }}
         # -DeltaFrom: a delta from the latest release, so an installed copy downloads what changed
         # rather than the whole ~100 MB package. -ReleaseNotes: the commits since that release,
         # which an installed copy shows after it updates.
         run: |
-          ./build/release-notes.ps1 -Repository "${{ github.repository }}" -Commit "${{ github.sha }}" -Out out/app/notes.md
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime ${{ matrix.runtime }} -Out ${{ matrix.out }} -Release:($env:APP_RELEASE -eq 'true') -DeltaFrom "https://github.com/${{ github.repository }}" -ReleaseNotes out/app/notes.md
       - name: The publish folder, for the sign job
         # Uploaded as published, before anything below runs the app from it, so the sign job packs
@@ -937,8 +942,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
-      - name: Build native host identity reader
-        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
@@ -1192,8 +1195,9 @@ jobs:
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
     # holds the signing identity: the app jobs build and run the source, and publish writes to the
-    # repository, and neither can sign. Nor does this job build or run anything from the source:
-    # it packs the publish folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # repository, and neither can sign. This job builds the repo-side Quality tool for notes
+    # and metadata checks before Azure sign-in, never the app or host. It packs the publish
+    # folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
@@ -1251,16 +1255,21 @@ jobs:
         with:
           name: agent-bridge-windows-arm64-publish-${{ env.APP_VERSION }}
           path: out/app-arm64/publish
+      - name: Build native release notes tool
+        if: env.APP_SIGNING == 'true'
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Artifact Signing metadata, and the release notes
         # Which account and certificate profile sign; no credential: the dlib signs in through the
         # Azure CLI session azure/login opens below, and the key never leaves Azure's HSM. The
         # values are checked, so a missing variable fails here rather than signing nothing. The
-        # notes are the app jobs' (build/release-notes.ps1), made again here rather than taken
+        # notes are the app jobs' (native release-notes), made again here rather than taken
         # from them.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TESTED: ${{ github.sha }}
           SIGNING_ENDPOINT: ${{ vars.APP_SIGNING_ENDPOINT }}
           SIGNING_ACCOUNT: ${{ vars.APP_SIGNING_ACCOUNT }}
           SIGNING_PROFILE: ${{ vars.APP_SIGNING_PROFILE }}
@@ -1269,7 +1278,8 @@ jobs:
           . ./build/app-signing.ps1
           Assert-AppSignerEku $env:SIGNING_EKU
           New-AppSigningMetadata -Path "$env:RUNNER_TEMP/artifact-signing/metadata.json" -Endpoint $env:SIGNING_ENDPOINT -Account $env:SIGNING_ACCOUNT -CertificateProfile $env:SIGNING_PROFILE
-          ./build/release-notes.ps1 -Repository "${{ github.repository }}" -Commit "${{ github.sha }}" -Out out/app/notes.md
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Sign in to Azure (OIDC, no secret)
         if: env.APP_SIGNING == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -1479,7 +1489,7 @@ jobs:
     #    jobs rather than before them (#457);
     #  - pwa-site-csp: the Pages build's CSP, and that the Pages deploy waits for green main CI;
     #  - lab-scripts: the clean-VM lab's provisioning and runner-interface drafts, offline;
-    #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
+    #  - post-receipt: native receipt refusals, exact status bodies and a dry run, offline;
     #  - red-minutes: the native red-minutes figure's spell counting, offline;
     #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
@@ -1517,15 +1527,14 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-scripts.ps1
-      - name: The receipts App's posting script refuses bad input and signs offline
-        # A throwaway key and a dry run: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-post-receipt.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
         with:
           global-json-file: global.json
+      - name: The native receipts publisher refuses bad input and preserves exact status bodies
+        # A throwaway key and fake HTTP: nothing reaches GitHub or reads the real key.
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt')) }}
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
       - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
         # A stub gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
