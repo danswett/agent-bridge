@@ -112,6 +112,7 @@ static partial class SelfTest
             await CheckFeedbackEntry(window, Check);
             await CheckShell(window, main, Check);
             await CheckStatusLines(window, main, Check);
+            CheckFlowLayout(Check);
             await CheckCurrentTools(window, main, Check);
             await CheckUpdateBanner(window, main, Check, outFile);
 
