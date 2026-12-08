@@ -29,7 +29,7 @@ public sealed record Choice(string Value, string Label)
 // now (read-only: agent-ha-bridge runs there) is still listed, to show such a question read-only.
 public sealed partial class LaunchViewModel : Observable
 {
-    public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then restart its host and reload launch choices";
+    public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then reload launch choices, restarting its host first only if Settings asks";
     string WorkspaceApprovalHint => machine?.Host.Hello?.Machine.Os == "windows" ? ApproveHint : "agent-bridge-host workspace add <folder> at that machine";
     public const string ResumeIncompleteNotice = "Some sessions weren't checked in time. Reload choices to try again.";
     const string Key = "launch";

@@ -60,6 +60,18 @@ public sealed partial class SettingsTests
         Assert.True(settings.CanApproveWorkspace);
     }
 
+    [Fact]
+    public async Task Workspace_approval_the_host_applied_at_once_says_it_is_launchable_now_without_restart_guidance()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = false });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", "Project");
+        Assert.StartsWith("Folder approved.", settings.WorkspaceApprovalStatus);
+        Assert.Contains("reload launch choices", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("Restart under Host on this machine", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("not confirm", settings.WorkspaceApprovalStatus);
+    }
+
     [Theory]
     [InlineData("invalid-request", "simple name")]
     [InlineData("label-in-use", "different label")]

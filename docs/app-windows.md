@@ -182,8 +182,10 @@ there is no terminal step, relay approval or config writer in the app. A disconn
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
 Replies from an earlier host run cannot restore restart guidance after a restart.
-After a saved approval, use **Restart** under **Host on this machine** when safe, then
-reload launch choices; approval does not restart the host or existing sessions for you.
+When the host applies the approval at once (`restartRequired: false`), reload launch choices
+to start a session there. When it says a restart is needed, use **Restart** under **Host on
+this machine** when safe, then reload launch choices. Approval does not restart the host or
+existing sessions for you.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 

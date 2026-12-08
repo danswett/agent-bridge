@@ -21,6 +21,7 @@ public sealed partial class SettingsViewModel
 
     public const string WorkspaceApprovalScope = $"Approve only this exact folder for {Product.Name} to start sessions in. Subfolders are not included. This does not grant CLI folder trust, hook trust, Allow all permissions, or permission to answer trust prompts from another device.";
     public const string WorkspaceRestartGuidance = "Restart the host using Restart under Host on this machine when it is safe, then reload launch choices. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
+        public const string WorkspaceLiveGuidance = "The host applied it without a restart; reload launch choices to start a session there. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
 
     public void WorkspaceApprovalFailed() => WorkspaceApprovalStatus = "The folder picker or approval dialog could not open. Close other dialogs and try again on this machine.";
 
@@ -60,6 +61,7 @@ public sealed partial class SettingsViewModel
             WorkspaceApprovalStatus = reply switch
             {
                 { Result: "added", RestartRequired: true } => $"Folder approval saved. {WorkspaceRestartGuidance}",
+                { Result: "added", RestartRequired: false } => $"Folder approved. {WorkspaceLiveGuidance}",
                 { Result: "refused" } => reply.Code switch
                 {
                     "already-approved" => $"This folder is already approved. If it is missing from launch choices, {WorkspaceRestartGuidance}",
@@ -80,5 +82,6 @@ public sealed partial class SettingsViewModel
         });
     }
 
-    sealed record WorkspaceApprovalReply(string? Result = null, string? Code = null, bool RestartRequired = false);
+    // RestartRequired stays null when the host omits it, so a bare "added" is not treated as confirmed.
+    sealed record WorkspaceApprovalReply(string? Result = null, string? Code = null, bool? RestartRequired = null);
 }

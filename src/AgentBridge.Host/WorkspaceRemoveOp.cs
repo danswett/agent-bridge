@@ -5,7 +5,7 @@ namespace AgentBridge.Host;
 
 // host.workspace.list and host.workspace.remove (docs/protocol/local-pipe.md, #2694): the person in the app sees the approved folders with a baseline,
 // and removes one exact folder against it. Closed codes, every remove outcome audited. Who may call is LocalApi's guard. Workspaces are read at start,
-// so a removal applies after a restart. Nothing is approved, trusted or launched here.
+// so a removal applies after a restart, or when a later live host.workspace.add applies the list read back. Nothing is approved, trusted or launched here.
 internal static class WorkspaceRemoveOp
 {
     const string InvalidRequest = "invalid-request";

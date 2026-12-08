@@ -164,12 +164,12 @@ are refused with a reason. This slice adds no app view or launch-policy enforcem
 `host.workspace.add` approves a folder for launching, so the app needs no terminal; it is the
 same check as `agent-bridge-host workspace add` (`WorkspaceApproval`). Its data is exactly
 `{ "path": "<absolute path>", "label": "<optional>" }`: the exact folder only. The result is
-`{ "result": "added", "label", "path", "restartRequired": true }` or `{ "result": "refused", "code" }`,
+`{ "result": "added", "label", "path", "restartRequired": bool }` or `{ "result": "refused", "code" }`,
 the code one of `not-a-path`, `missing`, `system-folder`, `not-git`, `already-approved`,
 `label-in-use`, `too-many`, `unwritable`, `not-local` (a network share, or a drive that is not a
 fixed one of this machine), `busy` (the config file was being changed elsewhere for 10 seconds; try
 again), `invalid-request` or `config-unreadable`; no text from the
-request comes back. Workspaces are read when the host starts, so a new one applies after a restart.
+request comes back. A new workspace is applied to the running host at once when `config.json` reads back clean (`restartRequired` is false; the whole approved list is read back from the file, so a workspace edited by hand since the host started is applied with it); otherwise, or where the host cannot apply it, `restartRequired` is true.
 It is a person's act: a freshly classified local app without an agent credential. An agent, another
 process (the host CLI included), a script credential or a remote channel is refused with
 `person-only`. Every outcome writes one host-log audit line. Capability `host.workspaces`, in hello for the app only.
@@ -181,7 +181,7 @@ or changed entry changes it. `host.workspace.remove` takes exactly `{ "path": "<
 exact folder only, never one below it. The result is `{ "result": "removed", "label", "path", "baseline": "<the new one>", "restartRequired": true }` or
 `{ "result": "refused", "code" }`, the code one of `stale` (the list changed since the person looked: nothing is written, and the person's draft is kept
 for them to review), `not-approved` (the folder is not on the list), `not-a-path`, `unwritable`, `busy`, `invalid-request` or `config-unreadable`. A
-removal keeps every other setting and folder as written. Nothing is approved, trusted, restarted or launched; a removal applies after a restart. Both are
+removal keeps every other setting and folder as written. Nothing is approved, trusted, restarted or launched; a removal applies after a restart, or earlier when a later `host.workspace.add` is applied at once from the list read back. Both are
 a person's act, refused with `person-only` as `host.workspace.add` is, and every `remove` outcome writes one host-log audit line. Capability `host.workspaces`, in hello for the app only.
 
 `host.roster.pin` (#3450, same-PC trust) takes exactly `{ "account", "generation",
