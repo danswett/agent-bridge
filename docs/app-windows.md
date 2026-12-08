@@ -193,6 +193,10 @@ reload launch choices; approval does not restart the host or existing sessions f
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
+
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
 evidence and separately labelled current-run hook activity. **Check agents again** requests
