@@ -12,6 +12,7 @@ namespace AgentBridge.App.Core;
 public static class SlotPreparation
 {
     public sealed record Prepared(string RelativePath, string Version, PackageDigest Digest, string ManifestIdentity);
+    static readonly string[] HostwSidecars = ["agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json"];
     static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
         "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
         "AgentBridge.dll", "AgentBridge.deps.json", "AgentBridge.runtimeconfig.json",
@@ -144,9 +145,8 @@ public static class SlotPreparation
                 if (files.ContainsKey(parent))
                     throw new InvalidDataException($"Slot payload file is also an ancestor directory: {parent}.");
         foreach (var required in Required) Require(files, required);
-        var hostwSidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
-        var bundledHostw = !hostwSidecars.Any(files.ContainsKey);
-        if (!bundledHostw) foreach (var name in hostwSidecars) Require(files, name);
+        var bundledHostw = !HostwSidecars.Any(files.ContainsKey);
+        if (!bundledHostw) foreach (var name in HostwSidecars) Require(files, name);
         if (!bundledHostw)
         {
             using var helper = new PayloadStream(files["agent-bridge-hostw.exe"]);
@@ -191,7 +191,7 @@ public static class SlotPreparation
 
     static void Require(Dictionary<string, ZipArchiveEntry> files, string name)
     {
-        name = name.Replace('/', Path.DirectorySeparatorChar);
+        name = (Required.Concat(HostwSidecars).FirstOrDefault(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase)) ?? name).Replace('/', Path.DirectorySeparatorChar);
         if (!files.Remove(name, out var entry) || entry.Length == 0)
         { throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}."); }
         files.Add(name, entry); // Preserve the required disk spelling, not just the case-insensitive lookup.
