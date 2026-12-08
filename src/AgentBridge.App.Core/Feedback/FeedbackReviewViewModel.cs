@@ -13,6 +13,7 @@ public sealed class FeedbackReviewViewModel : Observable
     readonly IFeedbackBundleSource source;
     readonly FeedbackSendViewModel send;
     readonly IUiDispatcher ui;
+    readonly PreviousRun? recovery;
     readonly object gate = new();
     CancellationTokenSource? running;
     int generation;
@@ -27,13 +28,15 @@ public sealed class FeedbackReviewViewModel : Observable
 
     // sessionId and sessionTitle name the session whose last turns the option would attach; with no
     // session the option is unavailable.
-    public FeedbackReviewViewModel(IFeedbackBundleSource source, FeedbackSendViewModel send, string? sessionId = null, string? sessionTitle = null, IUiDispatcher? ui = null)
+    public FeedbackReviewViewModel(IFeedbackBundleSource source, FeedbackSendViewModel send, string? sessionId = null, string? sessionTitle = null, IUiDispatcher? ui = null, PreviousRun? recovery = null)
     {
         this.source = source;
         this.send = send;
         this.ui = ui ?? InlineDispatcher.Instance;
-        SessionId = sessionId;
-        SessionTitle = sessionTitle;
+        this.recovery = recovery;
+        SessionId = recovery is null ? sessionId : null;
+        SessionTitle = recovery is null ? sessionTitle : null;
+        rowsExpanded = recovery is not null;
         send.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(FeedbackSendViewModel.State)) { RegatherAfterSend(); } };
     }
 
@@ -106,7 +109,9 @@ public sealed class FeedbackReviewViewModel : Observable
             mine = ++generation;
             previous = running;
             cancel = running = new CancellationTokenSource();
-            request = new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null };
+            request = recovery is not null
+                ? new FeedbackRequest { Recovery = new(recovery, "", null, []) }
+                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null };
         }
         try { previous?.Cancel(); } catch (ObjectDisposedException) { }
         send.BeginGathering();

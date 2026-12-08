@@ -13,14 +13,24 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly FeedbackReviewViewModel? review;
     readonly FeedbackSendViewModel? send;
     readonly Func<Task<byte[]?>>? pickScreenshot;
+    readonly bool recovery;
     readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     bool closed;
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
-        string? sessionId = null, string? sessionTitle = null, Func<Task<byte[]?>>? pickScreenshot = null)
+        string? sessionId = null, string? sessionTitle = null, Func<Task<byte[]?>>? pickScreenshot = null, PreviousRun? recovery = null)
     {
         this.pickScreenshot = pickScreenshot;
+        this.recovery = recovery is not null;
         InitializeComponent();
+        if (this.recovery)
+        {
+            Title = "Report the previous app run";
+            RecoveryNotice.Text = source is not null && sender is not null
+                ? "The app did not close cleanly. Review the report below, then choose Send or Close. Nothing is sent automatically."
+                : "The app did not close cleanly. No report was collected or sent.";
+            RecoveryNotice.Visibility = Visibility.Visible;
+        }
         if (source is not null && sender is not null)
         {
             send = new FeedbackSendViewModel(sender, new QueueDispatcher(DispatcherQueue), announce: (_, urgent) =>
@@ -28,7 +38,7 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetLiveSetting(Result, urgent ? AutomationLiveSetting.Assertive : AutomationLiveSetting.Polite);
                 FrameworkElementAutomationPeer.CreatePeerForElement(Result)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             });
-            review = new FeedbackReviewViewModel(source, send, sessionId, sessionTitle, new QueueDispatcher(DispatcherQueue));
+            review = new FeedbackReviewViewModel(source, send, sessionId, sessionTitle, new QueueDispatcher(DispatcherQueue), recovery);
             ReviewControls.DataContext = review;
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
@@ -42,7 +52,7 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetName(close, "Close feedback");
             }
             review?.Start();
-            if (review is not null) { clock.Start(); Note.Focus(FocusState.Programmatic); }
+            if (review is not null) { clock.Start(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
         };
         Closed += (_, _) => Clear();
         Draw();
@@ -54,7 +64,8 @@ public sealed partial class FeedbackDialog : ContentDialog
     {
         Unavailable.Text = review is null ? FeedbackSenderFactory.UnavailableText : "";
         ReviewControls.Visibility = Ui.Show(review is not null);
-        var editable = send is { IsSending: false, State: not FeedbackSendState.Sent };
+        var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
+        Note.Visibility = Screenshot.Visibility = Turns.Visibility = Ui.Show(!recovery);
         Note.IsEnabled = RemoveScreenshot.IsEnabled = editable;
         Send.Visibility = Ui.Show(send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
         Send.IsEnabled = send?.CanSend == true;
