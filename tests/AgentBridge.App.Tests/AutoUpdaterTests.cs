@@ -5,6 +5,7 @@ using AgentBridge.App;
 using AgentBridge.App.Core;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -949,6 +950,36 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(processes.Started);
         // The other profile's probe is left to finish.
         Assert.Empty(other.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_native_mcp_client_needs_no_serving_host_hold_at_any_update_gate()
+    {
+        await StartAsync();
+        NativeHostProcesses.Observed mcp = new(8181, Path.Combine(app, "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" mcp", Make.T0);
+        var updating = Manager(packageNow: () => HostManager.HostsFromApp(app, [mcp]));
+        var applied = false;
+
+        await updating.StopAndApplyAsync(() => { }, () => applied = true);
+
+        Assert.True(applied);
+        Assert.DoesNotContain(8181, processes.Killed);
+    }
+
+    [Theory]
+    [InlineData("mcp", false, true)]
+    [InlineData("mcp", true, false)]
+    [InlineData("mcp --profile work", true, true)]
+    [InlineData("\"mcp\"", true, true)]
+    [InlineData("serve --profile work", true, true)]
+    public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
+    {
+        NativeHostProcesses.Observed observed = new(8181, image ? Path.Combine(app, "agent-bridge-host.exe") : null,
+            $"\"agent-bridge-host.exe\" {args}", started ? Make.T0 : null);
+        Assert.Contains(8181, HostManager.HostsFromApp(app, [observed]));
+        Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
     }
 
     [Fact]
@@ -5847,6 +5878,48 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal([2, 2, 2, 2, 3], counts);
         Assert.Equal(Make.T0 + TimeSpan.FromMinutes(22), retryAt);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_retry_stays_bound_to_the_release_selected_before_its_download_starts(bool anotherFailure)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherCheck = shared.CheckAsync();
+        Assert.False(otherCheck.IsCompleted);
+        Task? otherDownload = null;
+        var changed = false;
+        shared.Changed += () =>
+        {
+            if (changed || shared.Phase != UpdatePhase.Downloading) { return; }
+            changed = true;
+            // Settings' already-running check finishes after Install selected the failed release.
+            updater.Found = "0.3.0";
+            if (anotherFailure) { otherDownload = shared.DownloadAsync(_ => { }); }
+            else { updater.DownloadFails = null; }
+            updater.CheckGate.SetResult();
+        };
+        time.Advance(TimeSpan.FromMinutes(2));
+
+        await auto.Ask(UpdateAskKind.Install, Press);
+
+        Assert.Equal("0.3.0", await otherCheck);
+        if (anotherFailure)
+        {
+            Assert.NotNull(otherDownload);
+            await Assert.ThrowsAsync<IOException>(() => otherDownload);
+        }
+        Assert.Equal(anotherFailure ? 2 : 1, updater.Downloads);
+        Assert.Equal(anotherFailure ? Make.T0 + TimeSpan.FromMinutes(12) : (DateTimeOffset?)null, shared.RetryAt);
+        Assert.Null(shared.Ready);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }

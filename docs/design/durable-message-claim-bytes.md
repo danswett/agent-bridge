@@ -4,15 +4,17 @@ Part of [canonical claim bytes](https://github.com/danswett/agent-bridge/issues/
 under [relay custody](https://github.com/danswett/agent-bridge/issues/5062) and
 [agent messaging](https://github.com/danswett/agent-bridge/issues/728).
 
-**Status, Dec 7, 2026 PT: unwired .NET v2 codec, signing and proof, and the PWA codec implemented.**
+**Status, Dec 8, 2026 PT: unwired .NET v2 codec, signing and proof, and the PWA codec, signing and proof implemented.**
 This note specifies the language-independent replacement for serializer-dependent
 signing. It enables no capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
 cross-verify. This is the single proposed claim-byte contract, not another inbox,
 receipt or delivery design. Slices 1 (.NET codec), 2 (.NET v2 signature and
-device proof in `DurableMessageAdmission`) and 3 (the unwired JavaScript codec,
+device proof in `DurableMessageAdmission`), 3 (the unwired JavaScript codec,
 `pwa/js/durable-message-claim-bytes.js`, replaying the shared fixture in
-`pwa/test/unit/durable-message-claim-bytes.test.mjs`) are built; the table below
+`pwa/test/unit/durable-message-claim-bytes.test.mjs`) and 4 (unwired JavaScript
+signing and device proof, `pwa/js/durable-message-claim-proof.js`, whose
+WebCrypto-produced artifact both runtimes verify) are built; the table below
 records the pre-slice source.
 
 ## Existing implementation and boundaries
@@ -187,6 +189,8 @@ make the boundary unambiguous; the separately framed/versioned HKDF info prevent
 a relay-connect challenge from minting a durable claim proof.
 The receiver recomputes it from its target static key and trusted sender point.
 The proof is exactly 32 raw bytes and comparison is constant-time.
+The PWA snapshots the frame, HKDF info and MAC account bytes before its first
+await so caller mutation cannot mix values from different claims.
 
 The approved signing point and sender ECDH point come from trusted current
 account/roster evidence, never claim-supplied keys. Principal.Add and both host

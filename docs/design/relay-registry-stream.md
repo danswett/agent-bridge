@@ -5,7 +5,10 @@ then bootstraps the revisioned cache. A gap or buffer overflow requests another 
 snapshot reads never start I/O. `RegistryChanged` signals publication/invalidation.
 `StartRegistryStream()` also permits idempotent activation when attaching a host reader.
 Disconnect cancels pending work and fences late completions; a replacement client
-has new account-scoped memory. Unsupported relays expose `unsupported`, not a
+has new account-scoped memory. Start and stop serialize lifecycle admission, and
+start publishes its completion task before invoking subscription callbacks, so
+concurrent disposal cannot miss an in-flight bootstrap. Cancellation is checked
+before each baseline read. Unsupported relays expose `unsupported`, not a
 legacy network-read fallback. A bootstrap or replacement baseline interrupted by a
 gap, generation change or delta-buffer overflow is fetched once more without
 resubscribing. The cache stays unavailable until a complete baseline plus contiguous
