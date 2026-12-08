@@ -175,6 +175,14 @@ public sealed class AutoUpdater
     string? lastFailure;
     DateTimeOffset? idleSince;
     string? lastWhyNot;
+    const int StatusReadAttempts = 3;
+    int statusReadFailures;
+    DateTimeOffset? statusReadRetryAt;
+    string? statusReadFailure;
+    bool? observedWindowOpen;
+    string? windowDecision;
+    string? StatusRetryWaiting => statusReadRetryAt is not null
+        ? $"{statusReadFailure}; retrying inside the update window" : null;
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
@@ -423,7 +431,7 @@ public sealed class AutoUpdater
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // the backstop's time while every look waited on the probe.
-        return Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
     // The update line while the backstop skips for a question waiting: Creative's words on #719
@@ -510,6 +518,7 @@ public sealed class AutoUpdater
     // restarts goes as stale as a machine that is stuck, so both are told (#800, SRE on #719).
     string? NeedsYouWhy(DateTimeOffset now)
     {
+        if (statusReadRetryAt is not null) { return null; }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
         if (Ready is not null)
@@ -885,11 +894,16 @@ public sealed class AutoUpdater
 
     async Task TickOnceAsync()
     {
-        // Restart to update (or Settings' path) is installing outside the tick: nothing here may
-        // check, download or install meanwhile, nor take that install's flag or its press.
-        if (installing || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
+        var wasOpen = observedWindowOpen;
+        var window = Window;
+        var open = (window with { Held = false }).IsOpen(time.GetUtcNow());
+        observedWindowOpen = open;
+        if ((open && wasOpen != true) || !BetweenTurns || Pending is null) { ResetStatusReadRetry(); }
+        string? tickFailure = null;
         try
         {
+            // Restart to update and Settings own their install, including its flag and press.
+            if (installing || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
             SourceMoved();
             HoldOverIfCheckedSince();
             if (updater.InstalledVersion is null)
@@ -969,7 +983,12 @@ public sealed class AutoUpdater
             // Restart to update would refuse, or the host's status unreadable), as it is before any
             // install. Asked every minute while that refusal lasts, so its end is seen, and
             // otherwise every CheckEvery: a release simply waiting for Restart is no refusal.
-            if (why is null && !asked && Held is not null && foundAt is not null && now - WaitFrom(now) >= WaitAtMost
+            if (!asked && statusReadRetryAt is not null && BetweenTurns && InUpdateWindow(now))
+            {
+                why = await WhyNotNowAsync();
+            }
+            else if (why is null && !asked && Held is not null && foundAt is not null && now - WaitFrom(now) >= WaitAtMost
+                && (!BetweenTurns || InUpdateWindow(now))
                 && (lastWhyNot is not null || probedAt is not { } probed || now - probed >= CheckEvery))
             {
                 probedAt = now;
@@ -1058,15 +1077,33 @@ public sealed class AutoUpdater
             }
             finally { Volatile.Write(ref claimed, 0); }
         }
+        catch (StatusReadDeferredException) { Changed(); }
         // A check that cannot reach the network, a download cut off: tried again at the next check.
         // InstallAsync handles its own failures, so the installing flag is not this catch's.
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             // Said once, not at every press answered with the same failure.
+            tickFailure = e.Message;
             if (e.Message != lastFailure) { log($"auto-update: {e.Message}"); }
             lastFailure = e.Message;
             checkedAt = time.GetUtcNow();
             Changed();
+        }
+        finally
+        {
+            if (Pending is { } staged)
+            {
+                var reason = tickFailure ?? (manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1 ? "another install is already under way" : null)
+                    ?? StatusRetryWaiting ?? WhyNot() ?? lastWhyNot ?? lastProbe
+                    ?? (!BetweenTurns ? WaitsForRestart : PolicyUnchecked ? PolicyHold
+                        : FailedRetryAt(time.GetUtcNow()) is not null ? "a failed install is backing off" : Busyness());
+                var decision = installing ? $"installing {staged}" : $"not installing {staged}: {reason}";
+                if (open != wasOpen && (open || wasOpen == true))
+                {
+                    log($"auto-update: update window {(open ? "opened" : "closed")} ({window.Label}): {(open ? decision : windowDecision ?? decision)}");
+                }
+                if (open) { windowDecision = decision; }
+            }
         }
     }
 
@@ -1170,21 +1207,54 @@ public sealed class AutoUpdater
 
     async Task<string?> WhyNotNowAsync(bool asked = false) => (await VetAsync(asked)).Why;
 
+    sealed class StatusReadDeferredException : Exception { }
+
+    void ResetStatusReadRetry() => (statusReadFailures, statusReadRetryAt, statusReadFailure) = (0, null, null);
+
+    (string? Why, string? Code) StatusReadFailed(string failure)
+    {
+        statusReadFailure = $"the host's status could not be read: {failure}";
+        statusReadFailures++;
+        if (statusReadFailures >= StatusReadAttempts)
+        {
+            statusReadRetryAt = null;
+            log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted for this window");
+            return (statusReadFailure, ManageReason.Unavailable);
+        }
+        var backoff = TimeSpan.FromMinutes(1 << (statusReadFailures - 1));
+        statusReadRetryAt = time.GetUtcNow() + backoff;
+        log($"auto-update: {statusReadFailure}; retrying in {backoff.TotalMinutes:0} minute(s) inside the update window");
+        throw new StatusReadDeferredException();
+    }
+
     // Why not now, with it as an Update now's code (UpdateResult.Code): another profile running from
     // this installation other-profile, a machine read-only for other devices now read-only, and
     // anything else (a development copy, the host gone or its status unreadable) unavailable.
     async Task<(string? Why, string? Code)> VetAsync(bool asked = false, bool local = false)
     {
-        if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { return (why, ManageReason.Unavailable); }
+        var retry = !asked && !local && BetweenTurns && Pending is not null && InUpdateWindow(time.GetUtcNow());
+        if (retry)
+        {
+            if (statusReadFailures >= StatusReadAttempts) { return (statusReadFailure, ManageReason.Unavailable); }
+            if (statusReadRetryAt is { } at && time.GetUtcNow() < at) { throw new StatusReadDeferredException(); }
+            log($"auto-update: host status attempt {statusReadFailures + 1}/{StatusReadAttempts} for {Pending}");
+        }
+        if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
+        {
+            if (retry && statusReadRetryAt is not null) { return StatusReadFailed(why); }
+            return (why, ManageReason.Unavailable);
+        }
         HostStatus? fresh = host.Status;
         if (host.State == LinkState.Connected)
         {
             try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
+                if (retry) { return StatusReadFailed(e.Message); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
             }
+            if (retry) { ResetStatusReadRetry(); }
         }
         // A press from another device is not carried out on a machine that has become read-only
         // for other devices since (an automatic update still is: the rule guards other devices).
@@ -1208,6 +1278,7 @@ public sealed class AutoUpdater
         (checksHeldUntil, checksHeld) = (null, null);
         // The new source's release waits from when it is found.
         foundAt = null;
+        ResetStatusReadRetry();
         log("auto-update: the update source changed; it is checked afresh");
     }
 
@@ -1228,6 +1299,7 @@ public sealed class AutoUpdater
         // without it, and offering it would invite a restart that installs nothing.
         if (updater.Ready != found || found == Pending) { return; }
         Pending = found;
+        ResetStatusReadRetry();
         hostFailed = false;
         log($"auto-update: {found} downloaded; it waits for Restart to update");
     }
@@ -1686,6 +1758,7 @@ public sealed class AutoUpdater
             Changed();
             return already;
         }
+        catch (StatusReadDeferredException) { Changed(); return NotNow; }
         catch (InstallRefusedException e)
         {
             installing = false;

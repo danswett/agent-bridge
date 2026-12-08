@@ -1513,6 +1513,144 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     void AdvanceTo(DateTimeOffset at) => time.Advance(at - time.GetUtcNow());
 
+    [Theory]
+    [InlineData("manual", "Restart to update")]
+    [InlineData("between-turns", "question")]
+    [InlineData("hold", "updates are held")]
+    [InlineData("policy", "bad-release protection")]
+    [Trait("Category", "Network")]
+    public async Task A_staged_update_logs_one_decision_at_each_window_edge(string mode, string reason)
+    {
+        if (mode != "manual") { InstallBetweenTurns(); }
+        if (mode == "hold") { prefs = prefs with { InstallHold = true }; }
+        if (mode == "policy") { updater.HaltPolicy = new(null, Make.T0, false); }
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Waiting));
+        await auto.TickAsync();
+
+        AdvanceTo(WindowOpens);
+        await auto.TickAsync();
+        await auto.TickAsync();
+        var opened = Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal));
+        Assert.Contains("0.2.0", opened);
+        Assert.Contains(reason, opened);
+
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+        await auto.TickAsync();
+        var closed = Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal));
+        Assert.Contains(reason, closed);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_staged_update_with_readable_status_logs_installing_when_the_window_opens()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        updaterUi = new Recording([]);
+        await StartAsync();
+        await auto.TickAsync();
+
+        AdvanceTo(WindowOpens);
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains("installing 0.2.0", Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("the pipe is closed", 1)]
+    [InlineData("the status read timed out", 2)]
+    [InlineData("the pipe is closed", 3)]
+    [Trait("Category", "Network")]
+    public async Task An_unreadable_status_retries_with_backoff_inside_the_window_then_installs(string failure, int failOnRead)
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        host.On(HostOps.Status, _ => ++reads == failOnRead ? throw new IOException(failure) : host.Status);
+        AdvanceTo(WindowOpens.AddHours(1));
+
+        await auto.TickAsync();
+        Assert.Equal(failOnRead, reads);
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+        Assert.Contains(failure, auto.State.Waiting);
+        await auto.TickAsync();
+        Assert.Equal(failOnRead, reads);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("host status attempt 1/3", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("host status attempt 2/3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unreadable_status_reports_only_after_three_attempts_with_increasing_backoff()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        AdvanceTo(WindowOpens.AddHours(1));
+
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, reads);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, reads);
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        await auto.TickAsync();
+
+        Assert.Equal(3, reads);
+        Assert.StartsWith("Needs you", auto.State.Waiting);
+        Assert.Contains(log, l => l.Contains("host status attempt 3/3", StringComparison.Ordinal));
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_status_retry_pauses_when_the_window_closes_and_gets_a_fresh_bound_next_window()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        host.On(HostOps.Status, _ => ++reads == 1 ? throw new IOException("the pipe is closed") : host.Status);
+        AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+        await auto.TickAsync();
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+
+        Assert.Equal(1, reads);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.Contains("the pipe is closed", Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal)));
+
+        AdvanceTo(WindowOpens.AddDays(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Set_to_install_between_turns_a_release_outside_the_update_window_waits_for_it_says_so_and_installs_inside_it()
