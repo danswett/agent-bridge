@@ -9,10 +9,42 @@ namespace AgentBridge.Host;
 // MailboxReader is the only read path and binds the named session to the caller's ancestry; only inbox.commit acks.
 public sealed class InboxReadOps
 {
-    public const string Read = "inbox.read", Commit = "inbox.commit";
+    public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register";
     readonly MailboxReader reader;
 
     internal InboxReadOps(MailboxReader reader) => this.reader = reader;
+
+    // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
+    internal InboxReaders Readers { get; } = new();
+
+    // inbox.register: a bridge MCP server that serves read_inbox says it is its session's reader. Only an attributed agent
+    // connection for that session, whose ancestry binds to that session's live incarnation, may; the proof is that
+    // incarnation's for as long as this pipe stays open. `attributed` is the session of the channel's live agent credential.
+    internal static object HandleRegister(InboxReadOps? ops, IProtocolChannel channel, JsonElement data, string? attributed, Action<string>? log)
+    {
+        if (ops is null || channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
+        string? session, name; string?[] verbs;
+        try
+        {
+            if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1)
+                || data.EnumerateObject().Any(p => p.Name is not ("session" or "reader" or "verbs"))
+                || !data.TryGetProperty("session", out var s) || s.ValueKind != JsonValueKind.String
+                || !data.TryGetProperty("reader", out var r) || r.ValueKind != JsonValueKind.String
+                || !data.TryGetProperty("verbs", out var v) || v.ValueKind != JsonValueKind.Array || v.GetArrayLength() > 8
+                || v.EnumerateArray().Any(e => e.ValueKind != JsonValueKind.String))
+            { return Refuse("request", Register, log); }
+            (session, name, verbs) = (s.GetString(), r.GetString(), [.. v.EnumerateArray().Select(e => e.GetString())]);
+        }
+        catch (InvalidOperationException) { return Refuse("request", Register, log); }
+        // The host knows one reader version; anything else is not evidence it can use.
+        if (name != ProvenReaderGate.Capability || !verbs.Contains("read")) { return Refuse("reader", Register, log); }
+        if (attributed is null) { return Refuse("unattributed", Register, log); }
+        if (attributed != session) { return Refuse("session-mismatch", Register, log); }
+        if (ops.reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound) { return refused; }
+        ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"]));
+        log?.Invoke($"inbox reader registered: session={bound.Id}");
+        return new { registered = true };
+    }
 
     // ops is null until the mailbox is wired on this host (activation is #5865); a relay channel has no ancestry.
     internal static InboxReply Handle(InboxReadOps? ops, IProtocolChannel channel, string op, JsonElement data, Action<string>? log)
@@ -40,5 +72,35 @@ public sealed class InboxReadOps
     {
         log?.Invoke($"inbox read refused: reason={reason} op={op}");
         return new(Refused: reason);
+    }
+}
+
+// Live inbox-reader registrations, one per pipe. An incarnation stays proven while any of its registered pipes is open, so a
+// reconnecting MCP server's old pipe closing late does not end the new one's proof. Events are raised under the lock, so
+// ProvenReaderGate never sees a Closed overtake a later Advertised for the same incarnation.
+internal sealed class InboxReaders : IInboxReaderAdverts
+{
+    readonly object gate = new();
+    readonly Dictionary<LocalChannel, DoorbellTarget> open = [];
+
+    public event Action<InboxReaderAdvert>? Advertised;
+    public event Action<DoorbellTarget>? Closed;
+
+    internal void Add(LocalChannel channel, InboxReaderAdvert advert)
+    {
+        lock (gate)
+        {
+            if (!channel.IsOpen || !open.TryAdd(channel, advert.Incarnation)) { return; }
+            Advertised?.Invoke(advert);
+        }
+        _ = channel.Closed.ContinueWith(_ => End(channel), TaskScheduler.Default);
+    }
+
+    void End(LocalChannel channel)
+    {
+        lock (gate)
+        {
+            if (open.Remove(channel, out var target) && !open.ContainsValue(target)) { Closed?.Invoke(target); }
+        }
     }
 }
