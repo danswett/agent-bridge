@@ -1488,7 +1488,7 @@ jobs:
     #    jobs rather than before them (#457);
     #  - pwa-site-csp: the Pages build's CSP, and that the Pages deploy waits for green main CI;
     #  - lab-scripts: the clean-VM lab's provisioning and runner-interface drafts, offline;
-    #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
+    #  - post-receipt: native receipt refusals, exact status bodies and a dry run, offline;
     #  - red-minutes: the native red-minutes figure's spell counting, offline;
     #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
@@ -1526,15 +1526,14 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-scripts.ps1
-      - name: The receipts App's posting script refuses bad input and signs offline
-        # A throwaway key and a dry run: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-post-receipt.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
         with:
           global-json-file: global.json
+      - name: The native receipts publisher refuses bad input and preserves exact status bodies
+        # A throwaway key and fake HTTP: nothing reaches GitHub or reads the real key.
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt')) }}
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
       - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
         # A stub gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
