@@ -809,14 +809,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
      walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
      a separate finished run for every merged commit: the newest finished usable product
-     evidence decides, subject to the finished-run holds and reliance checks below. A
-     replaced pending run with no jobs proves nothing and is passed over; cumulative
+     evidence decides, subject to the finished-run holds and reliance checks below. An
+     unfinished or cancelled whole run proves nothing and is passed over before its jobs
+     are read, even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
-     **A run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
+     **A remaining completed run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
      failure when nothing readable is left), only when all of these hold: it was created over 15 minutes ago (a fresh run can 404 briefly, and
-     until then the judge errors as it always has); it is not completed, or ended `cancelled`, `success`, `neutral`, `skipped`, `stale` or
+     until then the judge errors as it always has); it ended `success`, `neutral`, `skipped`, `stale` or
      `action_required` (an ALLOW-list: a failure, a conclusion GitHub doesn't document, a completed run with none, and a run with no status are
      never skipped, so the unexpected fails closed); and a second read of its jobs, 3 seconds after the first, also failed. There is no memory
      between evaluations, so a run unreadable on both reads of one evaluation is skipped even if the outage was brief: that is the limit.
@@ -843,8 +844,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
      read only as itself, and from the cutoff on a run whose record can't be traced this way is held as one with no record is.
      A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
-     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
-     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     named job still queued or in progress. Unfinished and cancelled whole runs are always passed over before this product-evidence
+     check; the pull request's own running checks still block. **A completed, non-cancelled run that isn't product evidence is passed over
      only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
