@@ -7,8 +7,11 @@ Part of #5062 (https://github.com/danswett/agent-bridge/issues/5062).
 the separately scoped, inert C1 readiness selector described below.
 Q1 accepts queue-by-default and the safe-point/inbox/capped-exception rule.
 The 120-second, 15-minute and three-batch figures remain OPEN proposals.
-Q5 receipt/confirmation and proof-specific latch release remain **OPEN**.
-Nothing here enables a host setting, qualifies native queueing or wires runtime intake.
+**Dec 2026 (#6154):** Q5 is CLOSED below. Busy Copilot delivery of agent messages
+is wired behind `agentMessaging.copilotBusyQueue` (default off; see
+[host-config.md](../host-config.md)): normal = text, 300 ms, Ctrl+Q; urgent = Enter
+at most once per session per 60 s, else Ctrl+Q; idle = Enter. Doorbell rings must
+use the same `QueueSubmitPolicy.Choose` and steer budget. Other agents are unchanged.
 The [current delivery contract](../message-delivery.md) remains the implementation reference;
 normative changes must accompany a separately authorized activating PR.
 
@@ -112,7 +115,14 @@ alone cannot atomically exclude a person appearing in the read-to-key gap.
 No Ctrl+C, Escape, stop/cancel, forced submit or composer clearing is introduced.
 A possible paste/submit becomes `Unconfirmed`, never a claim of "nothing typed".
 
-## Q5 OPEN: exact receipt and proof-specific latch settlement
+## Q5 CLOSED: exact receipt and proof-specific latch settlement
+
+**Answer (#6154):** confirmation is only the matching transcript `user.message` with
+`delivery: "queued"` ([host-replies.md](../host-replies.md) working-session rules,
+#2468); a screen hint or successful keys never confirm. Without it the outcome stays
+`Unconfirmed` with the existing latch and no replay. No provider receipt,
+`AwaitingConsumption` state, 15-minute deadline or late text-match release is adopted;
+the proposals below are kept as history only and are not implemented.
 
 The 60-second confirmation timeout followed by a host-run target latch can freeze
 later messages even if a long-running tool eventually consumes the first steer.

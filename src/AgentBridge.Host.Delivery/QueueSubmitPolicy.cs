@@ -23,9 +23,33 @@ internal static class QueueSubmitPolicy
         Inputs.Keys.SelectMany(agent => Enum.GetValues<DeliveryTerminalKind>().Select(kind => (agent, kind)))
             .ToFrozenDictionary(key => key, key => key.agent == AgentKind.Claude ? QueueCapability.Unsupported : QueueCapability.Unknown);
 
+    // agentMessaging.copilotBusyQueue (#6154), set by the host around each delivery; off unless the owner turns it on.
+    static readonly AsyncLocal<bool> busyQueue = new();
+
+    public static IDisposable UseBusyQueue(bool on)
+    {
+        var prior = busyQueue.Value;
+        busyQueue.Value = on;
+        return new Restore(() => busyQueue.Value = prior);
+    }
+
     public static bool CanEnqueue(AgentKind agent, DeliveryTerminalKind kind) =>
         Inputs.GetValueOrDefault(agent)?.Enqueue is not null &&
-        Capabilities.GetValueOrDefault((agent, kind), QueueCapability.Unknown) == QueueCapability.Verified;
+        (Capabilities.GetValueOrDefault((agent, kind), QueueCapability.Unknown) == QueueCapability.Verified || (agent == AgentKind.Copilot && busyQueue.Value));
+
+    // The one key choice for agent messages and doorbell rings: an urgent send to a busy session that can queue steers (Enter) at
+    // most once a minute per session, and queues (Ctrl+Q for Copilot) after that.
+    public static SubmitKey? Choose(SteerBudget steers, string session, AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false)
+    {
+        var key = Select(agent, kind, idle, empty, urgent);
+        if (!urgent || idle != false || key is null || !CanEnqueue(agent, kind)) { return key; }
+        return steers.TrySpend(session) ? key : Inputs[agent].Enqueue;
+    }
+
+    sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
 
     public static SubmitKey? Select(AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false)
     {
@@ -33,5 +57,30 @@ internal static class QueueSubmitPolicy
         if (urgent) { return input.Steer; }
         if (idle == true) { return SubmitKey.Enter; }
         return CanEnqueue(agent, kind) ? input.Enqueue : null;
+    }
+}
+
+// Urgent steers per session: one in any 60 seconds.
+internal sealed class SteerBudget(TimeProvider time)
+{
+    static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
+    readonly Dictionary<string, DateTimeOffset> last = new(StringComparer.Ordinal);
+    readonly Lock gate = new();
+
+    public bool TrySpend(string session)
+    {
+        var now = time.GetUtcNow();
+        lock (gate)
+        {
+            if (last.TryGetValue(session, out var at) && now - at < Window) { return false; }
+            last[session] = now;
+            return true;
+        }
+    }
+
+    // A steer that typed nothing is given back; only the latest spend can be live inside the window.
+    public void Refund(string session)
+    {
+        lock (gate) { last.Remove(session); }
     }
 }

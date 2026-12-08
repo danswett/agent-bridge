@@ -151,6 +151,73 @@ public sealed class ReplyClearTests
     };
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_second_urgent_handoff_to_a_working_copilot_within_a_minute_queues_with_ctrl_q_only_when_on(bool on)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(on);
+        foreach (var words in new[] { "first", "second" })
+        {
+            h.Draft = "";
+            await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => words });
+        }
+        Assert.Equal(on ? [SubmitKey.Enter, SubmitKey.Queue] : [SubmitKey.Enter, SubmitKey.Enter], h.Submits);
+    }
+
+    [Fact]
+    public async Task A_queued_handoff_that_finds_copilot_idle_at_send_time_submits_with_enter()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "later", QueueSubmit = true });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+    }
+
+    [Fact]
+    public async Task A_refused_urgent_handoff_spends_no_steer()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var urgent = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "now" };
+        await h.Replier.ReplyAsync(urgent with { LimitHandoff = _ => false });
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+    }
+
+    [Fact]
+    public async Task An_urgent_handoff_that_types_nothing_gives_its_steer_back()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        var urgent = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "now" };
+        h.BeforeKeys = () => h.Draft = "a person's draft";
+        Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(urgent)).Outcome);
+        (h.BeforeKeys, h.Draft) = (null, "");
+        await h.Replier.ReplyAsync(urgent with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal([SubmitKey.Enter], h.Submits);
+    }
+
+    [Theory]
+    [InlineData("queued", AnswerOutcome.Delivered)]
+    [InlineData("steering", AnswerOutcome.Unconfirmed)]
+    public async Task A_ctrl_q_handoff_is_confirmed_only_by_a_queued_record(string delivery, AnswerOutcome expected)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        h.QueueDelivery = delivery;
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        Assert.True(h.Replier.Steers.TrySpend(Id));
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "queued words" });
+        Assert.Equal([SubmitKey.Queue], h.Submits);
+        Assert.Equal(expected, result.Outcome);
+    }
+
+    [Theory]
     [InlineData(false, "ctrl+c stop agents")]
     [InlineData(true, "ctrl+c stop agents")]
     [InlineData(true, "esc stop agents")]
@@ -876,7 +943,9 @@ public sealed class ReplyClearTests
         public string Folder => f.Root;
         public readonly List<string> Log = [];
         public readonly List<string> EmittedText = [];
+        public readonly List<SubmitKey> Submits = [];
         public string Draft = "unfinished draft";
+        public string QueueDelivery = "queued";
         public bool Shell, Stuck, Unresponsive, Unreadable, HelperPrompt;
         public bool RecordPrompt = true;
         public string? Footer, Output, HoldingFooter;
@@ -965,6 +1034,12 @@ public sealed class ReplyClearTests
                     {
                         Assert.Equal("", Draft);
                         Draft += send.Text; EmittedText.Add(send.Text);
+                    }
+                    if (send.Submit != SubmitKey.None) Submits.Add(send.Submit);
+                    if (send.Submit == SubmitKey.Queue)
+                    {
+                        if (RecordPrompt) Fixture.Append(events, Copilot.Event("user.message", new { content = Draft, attachments = Array.Empty<object>(), delivery = QueueDelivery }, 10));
+                        Draft = "";
                     }
                     if (send.Enter)
                     {

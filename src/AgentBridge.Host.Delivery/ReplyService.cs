@@ -132,6 +132,7 @@ public sealed partial class ReplyService : ISessionReplier
         this.log = log ?? (_ => { });
         this.gate = gate ?? throw new ArgumentNullException(nameof(gate));
         this.attachments = attachments;
+        Steers = new SteerBudget(options.Time);
         requests = new OutcomeMemory<ReplyResult>(options.Time, options.RememberFor, this.gate, () => Busy() with { KeyDisposition = ReplyKeyDisposition.NoKeysSent });
         if (options.PreRead && options.PlatformSupported)
         {
@@ -151,6 +152,8 @@ public sealed partial class ReplyService : ISessionReplier
     // that Enter would answer. The resume's transcript already exists, so the no-transcript-yet
     // check below never catches it. Set once the launcher exists (LaunchService.HeldForReply).
     public Func<string, string?>? LaunchHeld { get; set; }
+    // Urgent steers per session (#6154); the doorbell composer shares it through QueueSubmitPolicy.Choose.
+    internal SteerBudget Steers { get; }
 
     // Ends the late watches of replies that timed out (#1025) when the host stops, so none outlives it.
     public CancellationToken Stopping { get; set; }
@@ -483,6 +486,8 @@ public sealed partial class ReplyService : ISessionReplier
         long from;
         InjectionResult result;
         bool working;
+        var sent = SubmitKey.Enter;
+        var steered = false;
         const string retryChangedReason = "the retry is no longer current, so nothing was typed";
         var retryChanged = false;
         string? Freshness()
@@ -621,7 +626,18 @@ public sealed partial class ReplyService : ISessionReplier
                 if (request.LimitHandoff?.Invoke(CopilotInputBoxReader.Fit(box)) == false)
                 { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
-                keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };
+                var submit = keys.Sends[1].Submit;
+                // #6154: the key is chosen from the status at send time, after every refusal: an urgent send to a working session
+                // steers once a minute and queues within it; a queued send that finds the session idle submits with Enter.
+                if (!requireIdle && source.GetForDelivery(session.Id)?.Status is { } fresh and (SessionStatus.Idle or SessionStatus.Working))
+                {
+                    submit = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
+                        fresh == SessionStatus.Idle, true, urgent: !request.QueueSubmit) ?? submit;
+                    steered = !request.QueueSubmit && fresh == SessionStatus.Working && submit == SubmitKey.Enter
+                        && QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
+                }
+                sent = submit;
+                keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1] with { Submit = submit }] };
             }
             timeline.InjectStart();
             try
@@ -629,7 +645,7 @@ public sealed partial class ReplyService : ISessionReplier
                 request.KeysGoing?.Invoke();
                 result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
                     await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
-                if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
+                if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); if (steered) { Steers.Refund(session.Id); } }
             }
             catch (Exception e)
             {
@@ -652,6 +668,8 @@ public sealed partial class ReplyService : ISessionReplier
         log($"typed a reply into {Short(session.Id)} (pid {pid}){(staged.Count > 0 ? $" with {staged.Count} attachment(s)" : "")}: {keys.Describe()} -> {result.Status} {result.Detail}");
         bool Matches(string recorded) => request.HandoffText is not null
             ? string.Equals(words, recorded, StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
+        // A Ctrl+Q send is taken only when the transcript records it as queued (host-replies.md).
+        bool Took(CopilotPrompt p) => Matches(p.Content) && (sent != SubmitKey.Queue || p.Delivery == "queued");
         Seen? watched = null;
         return result.Status switch
         {
@@ -669,18 +687,18 @@ public sealed partial class ReplyService : ISessionReplier
                     // the fail-closed fence then runs after the scan, so even an unfinished line it read is still there to be seen.
                     if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
                     watched?.Observe();
-                    return FirstOf(since.Prompts, p => Matches(p.Content), p => p.At);
+                    return FirstOf(since.Prompts, Took, p => p.At);
                 },
                 async seen =>
                 {
                     // A lane handoff fences every look, so a transcript changed and put back still relinquishes its Enter.
                     if (request.HandoffText is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
-                    return Resumable(await ConfirmAsync(transcript, from, Matches, staged, timeline, seen), seen);
+                    return Resumable(await ConfirmAsync(transcript, from, Took, staged, timeline, seen), seen);
                 }),
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
-        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null || sent == SubmitKey.Queue
             || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
             || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
@@ -693,7 +711,7 @@ public sealed partial class ReplyService : ISessionReplier
             // MSGREL-4A: whatever this scan saw past `from` gives up the whole handoff's Enter before Unrecorded() measures,
             // so a file put back between the two still relinquishes (r4831281962); ScannedTo stops before an unfinished line.
             if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || (latch is not null && Jsonl.Length(transcript) != from)) { latch?.Advance(); }
-            return FirstOf(since.Prompts, p => Matches(p.Content), p => p.At).Found
+            return FirstOf(since.Prompts, Took, p => p.At).Found
                 ? true : since.Prompts.Count > 0 || since.SessionEnded || !since.Readable ? false : null;
         }
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
@@ -1175,7 +1193,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the transcript, from where it stood before the keys went, for the person's
     // prompt that is this reply.
-    async Task<ReplyResult> ConfirmAsync(string transcript, long from, Func<string, bool> matches, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
+    async Task<ReplyResult> ConfirmAsync(string transcript, long from, Func<CopilotPrompt, bool> matches, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
     {
         var started = options.Time.GetTimestamp();
         var other = false;
@@ -1189,7 +1207,7 @@ public sealed partial class ReplyService : ISessionReplier
             seen.Observe();
             foreach (var prompt in since.Prompts)
             {
-                if (!matches(prompt.Content)) { other = true; continue; }
+                if (!matches(prompt)) { other = true; continue; }
                 if (!TakePrompt(transcript, prompt.Offset)) { continue; }
                 seen.At ??= timeline.Elapsed();
                 timeline.Recorded(prompt.At);
