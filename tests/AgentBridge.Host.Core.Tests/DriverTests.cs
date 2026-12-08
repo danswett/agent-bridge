@@ -442,9 +442,11 @@ public class DriverTests
         Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
-    // An unreadable agent prompt, a reread repairing an owner's row, or prompts past the size budget.
+    // An unreadable agent prompt (torn even in its turn mark), a reread repairing an owner's row, or
+    // prompts past the size budget.
     [Theory]
     [InlineData("malformed")]
+    [InlineData("torn")]
     [InlineData("repaired")]
     [InlineData("budget")]
     public async Task Lost_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(string loss)
@@ -460,6 +462,7 @@ public class DriverTests
         drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Lost");
         if (loss == "repaired") { File.WriteAllText(events, File.ReadAllText(events).Replace(owner[..^2], owner, StringComparison.Ordinal)); }
         if (loss == "malformed") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
+        if (loss == "torn") { Fixture.Append(events, Copilot.User("continue", 3).Replace("\"user.message\"", "\"user.mess", StringComparison.Ordinal)); }
         if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
         await source.RefreshAsync();
         f.Time.Advance(TimeSpan.FromMinutes(11));

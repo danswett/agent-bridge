@@ -80,18 +80,20 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     protected virtual bool MayStartTurn(ReadOnlySpan<byte> line) => Turns?.MayStart(line) == true;
 
-    // An unreadable turn boundary makes reply ownership unknown until a readable boundary
+    // Any unreadable line may be a prompt, even one torn in its turn mark, so prompt evidence is
+    // lost. An unreadable turn boundary makes reply ownership unknown until a readable boundary
     // establishes it. History gives an unreadable prompt its own id, never the last prompt's.
     protected virtual void Unreadable(ReadOnlySpan<byte> line)
     {
-        if (MayStartTurn(line)) { PromptsLost?.Invoke(); UnreadableTurn(); }
+        PromptsLost?.Invoke();
+        if (MayStartTurn(line)) { UnreadableTurn(); }
     }
 
     protected virtual void UnreadableTurn() => S.TurnId = null;
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone. Its start cannot rule out a prompt.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); PromptsLost?.Invoke(); Unreadable(head); }
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
 
     void ILineSink.Skipped()
     {
