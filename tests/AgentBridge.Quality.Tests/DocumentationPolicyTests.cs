@@ -3,19 +3,22 @@ namespace AgentBridge.Quality.Tests;
 public class DocumentationPolicyTests
 {
     [Fact]
-    public void Beta_guide_names_the_message_tool_and_distinguishes_pending_setup_and_queue_controls()
+    public void Beta_guide_names_the_message_tool_and_distinguishes_setup_scope_and_pending_queue_controls()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var guide = File.ReadAllText(Path.Combine(root, "docs", "beta-guide.md"));
 
         Assert.Contains("`send_to_agent_session`", guide, StringComparison.Ordinal);
-        Assert.Contains("https://github.com/danswett/agent-bridge/pull/5429", guide, StringComparison.Ordinal);
-        Assert.Contains("not shipped here", guide, StringComparison.Ordinal);
+        Assert.Contains("Set up / Repair registers the Slipgates MCP server for Copilot (also Agency)", guide, StringComparison.Ordinal);
+        Assert.Contains("backs up an existing config", guide, StringComparison.Ordinal);
+        Assert.Contains("shows a notice", guide, StringComparison.Ordinal);
+        Assert.Contains("Registration is **user-wide**", guide, StringComparison.Ordinal);
         Assert.Contains("no queue-clear control yet", guide, StringComparison.Ordinal);
         Assert.Contains("MCP `read_inbox` is not exposed yet", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("it currently refuses `unavailable`", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("copilot mcp add", guide, StringComparison.Ordinal);
-        Assert.DoesNotContain("claude mcp add", guide, StringComparison.Ordinal);
+        Assert.Contains("Claude still needs manual registration", guide, StringComparison.Ordinal);
+        Assert.Contains("claude mcp add --transport stdio --scope user slipgates", guide, StringComparison.Ordinal);
     }
 
     [Fact]

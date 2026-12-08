@@ -218,6 +218,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **Set up / Repair registers the Slipgates MCP server for Copilot (also Agency).**
    It migrates an owned `agent-bridge` entry once, backs up an existing config before
    changing it in an owner-only file, and shows a notice; repeated repair leaves a correct entry unchanged.
+   Settings confirms the user-wide read scope first, then shows the registration or migration
+   and any prior-config backup path on the agent row.
    Claude still needs manual registration at your PC:
 
    ```powershell

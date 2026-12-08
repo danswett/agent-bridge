@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -118,6 +119,8 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
 
     bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
     string BackupPath => Path + ".slipgates-" + MigrationRecord.Hash(Before!) + ".bak";
+    public AgentMcpRegistrationNotice? Notice => OwnerAfter != null && Changed
+        ? new(Path, Before == null ? null : BackupPath, Migrating) : null;
     public void Describe(TextWriter output, bool dryRun = false)
     {
         if (OwnerAfter != null && Changed)

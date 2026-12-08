@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -23,6 +24,7 @@ public sealed class StandaloneHooks(
     // Set by Preflight, which every install and removal runs first.
     MigrationRecord.HookRecord? adopted;
     internal bool UsesMigratedHook => adopted is not null;
+    internal AgentMcpRegistrationNotice? McpRegistration { get; private set; }
     string Hook => adopted?.Path ?? Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
     string Runtime => Path.Combine(profile, "runtime");
     string CodexMarketplace => Path.Combine(HookFolder, "codex");
@@ -222,8 +224,9 @@ public sealed class StandaloneHooks(
         return settings.Launch;
     }
 
-    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
+    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default, bool registerMcp = true)
     {
+        McpRegistration = null;
         Preflight(agent, removing: false);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: false);
@@ -260,7 +263,7 @@ public sealed class StandaloneHooks(
         }
         if (agent == "codex") { ManagedInstructions.CheckNotShadowed(Path.Combine(homes.Codex, "AGENTS.override.md")); }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
-        var mcp = agent == "copilot" ? CopilotMcpRegistration.Plan(Home(agent), profile,
+        var mcp = agent == "copilot" && registerMcp ? CopilotMcpRegistration.Plan(Home(agent), profile,
             Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe"), install: true) : null;
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
@@ -291,6 +294,7 @@ public sealed class StandaloneHooks(
         DurableFile.Replace(owner, incomplete, ownerBefore);
         RefreshHook();
         mcp?.Apply(output);
+        McpRegistration = mcp?.Notice;
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -333,6 +337,7 @@ public sealed class StandaloneHooks(
 
     public async Task RemoveAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
     {
+        McpRegistration = null;
         Preflight(agent, removing: true);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: true);

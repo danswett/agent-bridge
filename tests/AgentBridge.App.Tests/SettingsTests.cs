@@ -746,6 +746,45 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.HasError);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Settings_shows_structured_mcp_migration_and_backup_without_echoing_backend_output(bool migrated, bool backup)
+    {
+        await ConnectedWith(FakeHost.StatusOf() with { Agents = new(Make.T0, [Agent("copilot", "Copilot CLI", ReadinessState.NeedsAction)]) });
+        var notice = new AgentMcpRegistrationNotice(@"C:\fixture\mcp-config.json", backup ? @"C:\fixture\mcp-config.json.bak" : null, migrated);
+        host.On(HostOps.AgentsSetup, data =>
+        {
+            Assert.True(data.Deserialize<AgentSetupRequest>(ProtocolJson.Options)!.RegisterMcp);
+            return new AgentSetupResult(true, "fixture private backend detail", true, notice);
+        });
+        host.On(HostOps.AgentsRefresh, _ => host.Status.Agents!);
+
+        await settings.SetUpAgentAsync("copilot");
+
+        var status = settings.Agents.Single().Status;
+        Assert.Contains(migrated ? "Migrated agent-bridge to slipgates" : "Registered slipgates", status, StringComparison.Ordinal);
+        Assert.Contains(notice.ConfigPath, status, StringComparison.Ordinal);
+        Assert.Contains(notice.BackupPath ?? "New config.", status, StringComparison.Ordinal);
+        Assert.DoesNotContain("private backend", status, StringComparison.Ordinal);
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Fact]
+    public void Copilot_and_Agency_setup_confirmation_discloses_the_user_wide_mcp_scope_and_owned_removal()
+    {
+        var confirmation = AgentWords.SetupConfirmation("copilot", remove: false);
+        Assert.Equal(confirmation, AgentWords.SetupConfirmation("agency", remove: false));
+        Assert.Contains("backing up an existing config", confirmation, StringComparison.Ordinal);
+        Assert.Contains("migrating an owned agent-bridge entry", confirmation, StringComparison.Ordinal);
+        Assert.Contains("without a token", confirmation, StringComparison.Ordinal);
+        Assert.Contains("folders and questions", confirmation, StringComparison.Ordinal);
+        Assert.Contains("user-wide scope", confirmation, StringComparison.Ordinal);
+        Assert.DoesNotContain("slipgates MCP", AgentWords.SetupConfirmation("claude", false), StringComparison.Ordinal);
+        Assert.Contains("owned slipgates MCP registration; prior config backups stay", AgentWords.SetupConfirmation("copilot", true), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_failed_post_setup_scan_preserves_the_mutation_outcome_and_shows_the_scan_error()
     {

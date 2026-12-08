@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using Microsoft.Extensions.Time.Testing;
 using Velopack;
 using Velopack.Locators;
@@ -16,6 +17,20 @@ public sealed class HostUpdatesTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(root)) { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task The_host_update_gate_exempts_only_readable_canonical_mcp_clients()
+    {
+        NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
+        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]),
+            (_, _) => Task.FromResult(true), CancellationToken.None));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
     }
 
     [Fact]

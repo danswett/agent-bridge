@@ -132,13 +132,13 @@ public static class HookCommands
     }
 
     internal static async Task<int> RunSetupAsync(StandaloneHooks setup, IEnumerable<string> agents, bool install,
-        bool dryRun, TextWriter output, TextWriter error, CancellationToken ct = default)
+        bool dryRun, TextWriter output, TextWriter error, CancellationToken ct = default, bool registerMcp = true)
     {
         try
         {
             foreach (var agent in agents)
             {
-                if (install) { await setup.InstallAsync(agent, dryRun, output, ct); }
+                if (install) { await setup.InstallAsync(agent, dryRun, output, ct, registerMcp); }
                 else { await setup.RemoveAsync(agent, dryRun, output, ct); }
             }
             return 0;

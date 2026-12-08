@@ -250,11 +250,13 @@ public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name =
 
 public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false);
 
-public sealed record AgentSetupRequest(string Agent, string Action);
+public sealed record AgentSetupRequest(string Agent, string Action, bool RegisterMcp = false);
 
 // A failure can leave owned, repairable partial work. Neither completion nor a restart is
 // evidence of authentication, hook trust or a successful fresh session.
-public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired);
+public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired, AgentMcpRegistrationNotice? McpRegistration = null);
+
+public sealed record AgentMcpRegistrationNotice(string ConfigPath, string? BackupPath, bool Migrated);
 
 public sealed record AgentInstallRequest(string Agent, bool AcceptAgreements = false);
 public sealed record AgentInstallResult(bool Completed, string Detail, string? Executable = null);

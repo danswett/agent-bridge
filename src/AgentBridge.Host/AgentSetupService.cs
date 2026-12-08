@@ -30,14 +30,14 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
             var restartWasRequired = RestartRequired;
             Volatile.Write(ref restartRequired, 1);
             var code = await HookCommands.RunSetupAsync(hooks, [agent], request.Action == "install",
-                dryRun: false, output, error, limit.Token);
+                dryRun: false, output, error, limit.Token, registerMcp: request.RegisterMcp);
             // Only a completed migrated Codex add can avoid a new restart; it cannot clear
             // a restart already needed by an earlier operation, including a partial failure.
             if (code == 0 && !restartWasRequired && agent == "codex" && request.Action == "install" && hooks.UsesMigratedHook)
             {
                 Volatile.Write(ref restartRequired, 0);
             }
-            return new AgentSetupResult(code == 0, output.ToString() + error.ToString(), RestartRequired);
+            return new AgentSetupResult(code == 0, output.ToString() + error.ToString(), RestartRequired, hooks.McpRegistration);
         }
         finally
         {

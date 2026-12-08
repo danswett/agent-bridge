@@ -507,7 +507,8 @@ a new host does not blindly restore remembered roster rows.
 not select processes to terminate. Agent images/arguments inside `current`
 do not make them another profile. A readable packaged `agent-bridge-host.exe mcp`
 with no extra arguments is a stateless stdio agent client, not a serving profile,
-and does not block updates. Unknown process identity, noncanonical MCP arguments
+and is excluded from both the app's serving-host hold inventory and the host's
+update gate. Unknown process identity, noncanonical MCP arguments
 and other profiles' serving hosts still block. `PackageHandoff` passes package/root arguments
 to external `Update.exe` through `InPlaceHandoff`; these tests cannot establish
 the external updater's termination scope or explain an incident.
@@ -1579,6 +1580,11 @@ or the previously documented manual native registration (same packaged command, 
 and tools, no saved environment). Before changing an existing config it writes a byte-exact,
 content-addressed `mcp-config.json.slipgates-<hash>.bak` beside it and reports the change and
 backup path. A repeated repair does not rewrite the config or create another backup.
+Settings shows this notice on the agent row using structured setup-result fields,
+not arbitrary backend output. Copilot/Agency confirmation discloses the user-wide MCP
+read scope before setup; removal confirms that owned MCP registration is removed too.
+MCP registration requires the local setup request's explicit opt-in; remote hooks-only
+repair neither creates nor migrates MCP config, and older apps do not implicitly opt in.
 Malformed config, conflicting old/new names,
 duplicate keys or an edited/foreign Bridge entry fail before setup writes anything.
 Inspect refused entries at the PC; do not remove an unrelated server to bypass setup.

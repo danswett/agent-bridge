@@ -999,7 +999,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install"), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: !remove && offered == "copilot"), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {

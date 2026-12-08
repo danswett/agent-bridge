@@ -47,9 +47,10 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         Write(original);
         var bytes = File.ReadAllBytes(Config);
         var service = new AgentSetupService(Setup, () => null);
-        var result = await service.ApplyAsync(new("agency", "install"));
+        var result = await service.ApplyAsync(new("agency", "install", RegisterMcp: true));
         Assert.True(result.Completed, result.Detail);
         Assert.Contains("Registered slipgates", result.Detail);
+        Assert.Equal(new AgentMcpRegistrationNotice(Config, Config + ".slipgates-" + MigrationRecord.Hash(bytes) + ".bak", false), result.McpRegistration);
         var servers = Read()["mcpServers"]!.AsObject();
         var entry = servers["slipgates"]!.AsObject();
         Assert.Equal(Path.Combine(root, "agent-bridge-host.exe"), (string?)entry["command"]);
@@ -66,9 +67,49 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     }
 
     [Fact]
-    public async Task A_new_config_is_removed_only_when_no_other_content_was_added()
+    public async Task Remote_hook_repair_never_registers_or_migrates_user_wide_mcp()
     {
         await Install();
+        Write(File.ReadAllText(Config).Replace("\"slipgates\":", "\"agent-bridge\":", StringComparison.Ordinal));
+        var before = File.ReadAllBytes(Config);
+        var owner = Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
+        var ownerBefore = File.ReadAllBytes(owner);
+        IntakeState.AgentHomes homes = new(Path.GetDirectoryName(Config)!, Path.Combine(root, "claude"), Path.Combine(root, "codex"));
+        var repair = new AgentSetupHookRepair(new AgentSetupService(Setup, () => null), homes, Profile);
+        Assert.Null(repair.NotOwned("copilot"));
+
+        var result = await repair.RepairAsync("copilot");
+
+        Assert.True(result.Completed, result.Detail);
+        Assert.Equal(before, File.ReadAllBytes(Config));
+        Assert.Equal(ownerBefore, File.ReadAllBytes(owner));
+        Assert.Null(result.McpRegistration);
+        File.Delete(Config);
+        File.Delete(owner);
+        result = await repair.RepairAsync("copilot");
+        Assert.True(result.Completed, result.Detail);
+        Assert.False(File.Exists(Config));
+        Assert.False(File.Exists(owner));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
+    }
+
+    [Fact]
+    public async Task A_failed_repair_does_not_repeat_a_previous_registration_notice()
+    {
+        var service = new AgentSetupService(Setup, () => null);
+        Assert.NotNull((await service.ApplyAsync(new("copilot", "install", RegisterMcp: true))).McpRegistration);
+        Write("invalid config");
+        var result = await service.ApplyAsync(new("copilot", "install", RegisterMcp: true));
+        Assert.False(result.Completed);
+        Assert.Null(result.McpRegistration);
+    }
+
+    [Fact]
+    public async Task A_new_config_is_removed_only_when_no_other_content_was_added()
+    {
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install", RegisterMcp: true));
+        Assert.True(result.Completed, result.Detail);
+        Assert.Equal(new AgentMcpRegistrationNotice(Config, null, false), result.McpRegistration);
         Assert.Single(Read()["mcpServers"]!.AsObject());
         await Remove();
         Assert.False(File.Exists(Config));
@@ -86,19 +127,22 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         var owner = Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
         if (!owned) File.Delete(owner);
         var original = File.ReadAllBytes(Config);
-        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        var service = new AgentSetupService(Setup, () => null);
+        var result = await service.ApplyAsync(new("copilot", "install", RegisterMcp: true));
         Assert.True(result.Completed, result.Detail);
         Assert.Null(Read()["mcpServers"]!["agent-bridge"]);
         Assert.NotNull(Read()["mcpServers"]!["slipgates"]);
         Assert.Contains("Migrated", result.Detail);
         Assert.Contains("backup", result.Detail);
+        Assert.Equal(new AgentMcpRegistrationNotice(Config, Config + ".slipgates-" + MigrationRecord.Hash(original) + ".bak", true), result.McpRegistration);
         Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
         Assert.Contains("/*legacy-note*/", File.ReadAllText(Config));
         var registered = File.ReadAllBytes(Config);
         var ownership = File.ReadAllBytes(owner);
-        result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        result = await service.ApplyAsync(new("copilot", "install", RegisterMcp: true));
         Assert.True(result.Completed, result.Detail);
         Assert.DoesNotContain("Migrated", result.Detail);
+        Assert.Null(result.McpRegistration);
         Assert.Equal(registered, File.ReadAllBytes(Config));
         Assert.Equal(ownership, File.ReadAllBytes(owner));
         Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
@@ -138,7 +182,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         var text = File.ReadAllText(Config);
         Write(text.Replace("\"mcpServers\":{", "\"mcpServers\":{\"agent-bridge\":{\"command\":\"foreign\"},", StringComparison.Ordinal));
         var original = File.ReadAllBytes(Config);
-        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install", RegisterMcp: true));
         Assert.False(result.Completed);
         Assert.Equal(original, File.ReadAllBytes(Config));
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"));
@@ -225,7 +269,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
             }
         }.ToJsonString());
         var original = File.ReadAllBytes(Config);
-        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install", RegisterMcp: true));
         Assert.True(result.Completed, result.Detail);
         Assert.NotNull(Read()["mcpServers"]!["slipgates"]!["env"]!["AGENT_BRIDGE_PROFILE"]);
         Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Config)!, "*.bak"))));
@@ -286,7 +330,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     {
         Write(original);
         var bytes = File.ReadAllBytes(Config);
-        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install", RegisterMcp: true));
         Assert.False(result.Completed);
         Assert.Equal(bytes, File.ReadAllBytes(Config));
         Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json")));
@@ -394,7 +438,7 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         File.CreateSymbolicLink(Config, target);
         if (dangling)
         {
-            var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+            var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install", RegisterMcp: true));
             Assert.False(result.Completed);
             Assert.False(File.Exists(target));
             Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json")));

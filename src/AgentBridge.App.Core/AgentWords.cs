@@ -85,10 +85,21 @@ public static partial class AgentWords
         : "the machine couldn't install it";
 
     // What a setup, repair or removal left, said on its row.
-    public static string SetupResult(bool remove, string? verb, AgentSetupResult result) => result.Completed
+    public static string SetupResult(bool remove, string? verb, AgentSetupResult result) => (result.Completed
         ? remove ? "Removed · sessions already running keep their hooks until they end"
             : $"{(verb == "Repair" ? "Repaired" : "Set up")} · {(result.RestartRequired ? "restart the bridge, then start a new session to check it" : "start a new session to check it")}" + RetiredNote(result.Detail)
-        : SetupFailed(remove, verb, result.Detail);
+        : SetupFailed(remove, verb, result.Detail)) + (result.McpRegistration is { } mcp
+            ? $" · {(mcp.Migrated ? "Migrated agent-bridge to slipgates" : "Registered slipgates")} MCP server in {mcp.ConfigPath}."
+                + (mcp.BackupPath is { } backup ? $" Prior config backup: {backup}." : " New config.")
+            : "");
+
+    public static string SetupConfirmation(string agent, bool remove) => (remove
+        ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+        : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically.")
+        + (agent is "copilot" or "agency" ? remove
+            ? " Also remove this profile's owned slipgates MCP registration; prior config backups stay."
+            : " Also register slipgates MCP for Copilot CLI and Agency in this user's config, backing up an existing config and migrating an owned agent-bridge entry. Any session of that CLI can read local session titles and latest answers without a token; content reads can include folders and questions. Continue only if you accept this user-wide scope."
+        : "");
 
     // A press the app refused because this bridge predates agent setup.
     public static string SetupUnsupported(bool remove, string? verb) =>
