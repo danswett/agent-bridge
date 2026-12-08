@@ -19,24 +19,27 @@ public sealed partial class MailboxActivationTests : IDisposable
     static readonly DateTimeOffset Started = new(2026, 12, 5, 19, 0, 0, TimeSpan.Zero);
     static readonly DoorbellTarget First = new(S, 42, Started.UtcTicks);
     static readonly string Ring = Doorbell.Format(new(1, 1, 1, 1, S))!;
-    CopilotDoorbellComposer Composer(Func<bool>? live = null) => new(source.Get, console, live);
+    CopilotDoorbellComposer Composer(Func<bool>? live = null) => new(source.Get, source.ProcessOf, console, live);
 
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
-    // Copilot CLI 1.0.105's rail box (ReplyFlowTests.CopilotIdle), empty or holding `line`, and its footer then.
-    static List<string> Box(string line = "", int width = 999) =>
-        ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", .. line.Length == 0 ? ["\u2503"] : System.Text.RegularExpressions.Regex.Matches(line, $"(.{{1,{width}}})(?: |$)").Select(m => $"\u2503 {m.Groups[1].Value}"), "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
+    // Copilot CLI 1.0.105's rail box (ReplyFlowTests.CopilotIdle), `cells` wide, empty or holding `line`, and its footer then.
+    static List<string> Box(string line = "", int width = 999, int cells = 120) =>
+        ["\u25CF Done.", "", "\u257B" + new string('\u2584', cells), .. line.Length == 0 ? ["\u2503"] : System.Text.RegularExpressions.Regex.Matches(line, $"(.{{1,{width}}})(?: |$)").Select(m => $"\u2503 {m.Groups[1].Value}"), "\u2579" + new string('\u2580', cells),
             line.Length == 0 ? " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab" : " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
 
     sealed class Sessions : ISessionSource
     {
         public SessionProcess? Process = new(42, Started);
         public Activity Activity = new();
+        public SessionStatus Status = SessionStatus.Idle;
+        public bool Transcript = true, Whole = true; // read, and not skimmed
+        public SessionStopSafetySnapshot? CaptureStopSafety() => new(1, null, [.. Snapshot().Select(s => new SessionStopSafety(s, Process, Transcript, Whole))]);
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed;
         public void Change() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, S, null, 1));
         public SessionProcess? ProcessOf(string id) => id == S ? Process : null;
-        public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id }];
+        public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id }];
         public Session? Get(string id) => Snapshot().FirstOrDefault(s => s.Id == id);
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -52,7 +55,13 @@ public sealed partial class MailboxActivationTests : IDisposable
         public readonly List<KeySend> Sent = [];
         public Action? AfterPaste;
         public (int Width, InjectionStatus? Enter) Next = (999, null);
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows, null));
+        public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        {
+            var screen = new ConsoleScreen(Rows, null);
+            if (Frames.TryDequeue(out var next)) { Rows = next; }
+            return Task.FromResult(screen);
+        }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var send = plan.Sends[0];
@@ -99,9 +108,8 @@ public sealed partial class MailboxActivationTests : IDisposable
         var composer = Composer();
         Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
         Assert.False(composer.SubmitOwnPrefix(S, "other", () => true));
-        var rows = console.Rows;
-        console.Rows = [.. Box(Ring, 60).Take(4), "\u2503", .. Box(Ring, 60).Skip(4)]; Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
-        (console.Rows, console.Next) = (rows, (999, enter));
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => false));
+        console.Next = (999, enter);
         Assert.Equal(keyed, composer.SubmitOwnPrefix(S, Ring, () => true));
         console.Next = (999, null);
         Assert.Equal(keyed == false, composer.SubmitOwnPrefix(S, Ring, () => true));
@@ -116,9 +124,31 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
         source.Process = new(43, Started);
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        source.Process = new(42, Started.AddSeconds(1)); // #6191: a reused pid is another incarnation
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
         source.Process = new(42, Started);
         Assert.False(Composer().SubmitOwnPrefix(S, Ring, () => true));
         Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    // #6191: recovery owns only its text read back exactly on one drawn row; a wrapped or gapped box spends it, as the handoff.
+    [Theory, InlineData(false), InlineData(true)]
+    public void Recovery_spends_its_ownership_on_a_box_not_read_back_exactly(bool gap)
+    {
+        var composer = Composer();
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        console.Rows = gap ? [.. Box(Ring).Take(3), "\u2503", .. Box(Ring).Skip(3)] : Box(Ring, 60);
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    // #6191: a paste draws over frames; Enter waits for the whole text, as the reply handoff does.
+    [Fact]
+    public void Enter_waits_for_a_paste_drawn_over_several_frames()
+    {
+        console.AfterPaste = () => { console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]); console.Frames.Enqueue(Box(Ring[..Ring.IndexOf(' ', 80)])); console.Frames.Enqueue(Box(Ring)); };
+        Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
     }
 
     [Fact]
@@ -148,12 +178,18 @@ public sealed partial class MailboxActivationTests : IDisposable
     [InlineData("paste-fence", "NotTyped", 0)]
     [InlineData("enter-fence", "Interrupted", 1)]
     [InlineData("foreign-after-paste", "Interrupted", 1)]
+    [InlineData("narrow", "NotTyped", 0)]
+    [InlineData("no-start", "NotTyped", 0)]
+    [InlineData("restarted-after-paste", "Interrupted", 1)]
     public void The_Copilot_composer_types_nothing_unsafe_and_never_submits_a_box_it_did_not_fill(string why, string keys, int sends)
     {
         if (why == "draft") { console.Rows = Box("a person's draft"); }
         if (why == "working") { console.Rows = [.. Box().Take(5), " \u25D0 Working esc interrupt \u00B7 ctrl+q enqueue"]; }
         if (why == "foreign-after-paste") { console.AfterPaste = () => console.Rows = Box("someone else's words"); }
         if (why == "no-process") { source.Process = null; }
+        if (why == "no-start") { source.Process = new(42, null); }
+        if (why == "narrow") { console.Rows = Box(cells: 40); } // #6191: the box could not show the doorbell whole
+        if (why == "restarted-after-paste") { console.AfterPaste = () => source.Process = new(42, Started.AddSeconds(1)); }
         Assert.Equal(keys, "" + Composer().Type(S, Ring, () => why != "paste-fence", () => why != "enter-fence"));
         Assert.Equal(sends, console.Sent.Count);
         Assert.DoesNotContain(console.Sent, s => s.Enter);
@@ -205,10 +241,10 @@ public sealed partial class MailboxActivationTests : IDisposable
         return (lane, new DeliveryDispatchPump(lane, source, _ => { }));
     }
 
-    async Task Send(LaneComposition lane, DeliveryDispatchPump pump, string words)
+    async Task Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
     {
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
-        var item = new DeliveryQueueItem(request, S, S, sender, words, "account", source.Process!, time.GetUtcNow());
+        var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
         Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State);
         await pump.WhenIdleAsync();
     }
@@ -224,6 +260,10 @@ public sealed partial class MailboxActivationTests : IDisposable
     [InlineData("proven", MessageDeliverySettings.All, "settled")]
     [InlineData("proven", MessageDeliverySettings.All, "lane-clear")]
     [InlineData("proven", MessageDeliverySettings.All, "unsettled")]
+    [InlineData("proven", MessageDeliverySettings.All, "settled-working")]
+    [InlineData("proven", MessageDeliverySettings.All, "unreadable")]
+    [InlineData("proven", MessageDeliverySettings.All, "skimmed")]
+    [InlineData("proven", MessageDeliverySettings.All, "clear-broken")]
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
@@ -243,10 +283,42 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Contains("private words", page.Text);
         if (then == "") { return; }
         mode = MessageDeliverySettings.Off;
-        source.Activity = new() { UserMessage = then is "settled" ? ring : "a person's words", TurnCount = 1 };
+        // #6191: a working turn has taken its message (TurnCount leaves it out); an unreadable transcript is unknown.
+        source.Activity = new() { UserMessage = then is "settled" or "settled-working" or "unreadable" or "skimmed" ? ring : "a person's words", TurnCount = then is "settled-working" ? null : 1 };
+        (source.Status, source.Transcript, source.Whole) = (then is "settled-working" ? SessionStatus.Working : SessionStatus.Idle, then is not "unreadable", then is not "skimmed");
         await Send("typed words");
         if (then is "lane-clear") { Assert.Empty(typed.Sent); time.Advance(TimeSpan.FromSeconds(121)); await Send("more typed words"); }
-        Assert.Equal(then is "unsettled" ? [] : [S], typed.Sent);
+        if (then is "clear-broken") // #6191: an unknown incarnation breaks the clear window, which starts again
+        {
+            time.Advance(TimeSpan.FromSeconds(100)); source.Process = new(42, null); await this.Send(lane, pump, "words", new(42, Started));
+            source.Process = new(42, Started); time.Advance(TimeSpan.FromSeconds(21)); await Send("more words");
+        }
+        Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" ? [] : [S], typed.Sent);
+    }
+
+    // #6191: a recovery Enter is held unless the ring's transcript, read again at the key, shows another message last.
+    [Theory, InlineData("other"), InlineData("shown"), InlineData("none")]
+    public async Task A_recovery_Enter_is_held_while_the_transcript_already_shows_the_ring(string said)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        console.Next = (999, InjectionStatus.NothingTyped);
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        var entered = console.Sent.Count(s => s.Enter);
+        (console.Next, mode, source.Activity) = ((999, null), MessageDeliverySettings.Off, new() { UserMessage = said switch { "shown" => Doorbell.Format(new(0, 1, 1, 1, S)), "other" => "a person's words", _ => null } });
+        await Send(lane, pump, "typed words");
+        Assert.Equal(said is "other" ? entered + 1 : entered, console.Sent.Count(s => s.Enter));
+    }
+
+    // #6191: the doorbell keys only the session's live incarnation, not one its records still owe.
+    [Fact]
+    public async Task A_doorbell_types_nothing_into_a_replacement_the_records_still_owe()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        source.Process = new(42, Started.AddSeconds(1)); // not yet observed, so the first stays proven
+        await Send(lane, pump, "private words", new(42, Started));
+        Assert.Empty(console.Sent);
     }
 
     [Fact]

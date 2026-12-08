@@ -39,7 +39,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal string[] RingingSessions() => journal.RingingSessions();
 
     // #5865: the transcript's latest user message and its turn position (null is unknown), and the clock for the clear window.
-    internal Func<string, (string? Text, long Position)?>? Seen { get; init; }
+    // #6191: only that incarnation's transcript, read whole: a stale or partial read is unknown.
+    internal Func<DoorbellTarget, (string? Text, long Position)?>? Seen { get; init; }
     internal TimeProvider Time { get; init; } = TimeProvider.System;
     // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
     internal Func<string, DoorbellTarget?>? Current { get; init; }
@@ -58,16 +59,18 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { return "doorbell-parked"; }
+        if (current is null && !ended) { clearSince.TryRemove(session, out _); return "doorbell-parked"; } // #6191: unknown breaks the window
         var target = rung;
-        var seen = Seen?.Invoke(session);
+        var seen = Seen?.Invoke(target);
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
-        bool? unconsumed = seen is { Text: { } said } ? said != Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session)) : null;
+        var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
         var now = Time.GetUtcNow();
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target));
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
+            && (Seen is null || Seen(target) is { Text: { } fresh } && fresh != rang)); // #6191: and its transcript, read again, shows it not taken
         if (result != "doorbell-parked") { clearSince.TryRemove(session, out _); }
         return result;
     }
@@ -104,8 +107,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
-        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid } m && new DoorbellTarget(session, pid,
-            m.StartedAt ?? 0) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && new DoorbellTarget(session, pid,
+            start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or re-ring backoff), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
@@ -114,6 +117,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
     // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter
     // (#5968). Returns the ringer's closed reason: "rung", "doorbell-parked" (keys unconfirmed), "composer-busy", ...
-    internal string Ring(DoorbellTarget target, Func<bool> paste, Func<bool> enter) =>
-        ringer.Ring(target, position(target.Session), still: paste, served: () => served(target.Session), enter: enter);
+    // #6191: each key also needs the target still the session's live bound incarnation, not only the records' owed one.
+    internal string Ring(DoorbellTarget target, Func<bool> paste, Func<bool> enter)
+    {
+        bool Live() => Current is null || Current(target.Session) == target;
+        return ringer.Ring(target, position(target.Session), still: () => paste() && Live(), served: () => served(target.Session), enter: () => enter() && Live());
+    }
 }

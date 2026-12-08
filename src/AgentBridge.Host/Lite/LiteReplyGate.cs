@@ -96,12 +96,19 @@ public static class LiteComposition
             var queue = new DeliveryQueueStore(folder);
             var store = new MailboxStore(folder, journal, queue, log, time, MailboxCaps.For(settings()));
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, new GateTrackedInjector(injector, gate), () => Writable() && on()); // #6191: and the lane's switch
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => Writable() && on()); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
             var delivery = new MailboxDelivery(() => Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
-                store, ringer, journal, s => source.Get(s)?.Activity?.TurnCount ?? 0,
+                store, ringer, journal, s => source.Get(s) is { } now ? Consumed(now) : 0,
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
-            { Seen = s => source.Get(s)?.Activity is { } a ? (a.UserMessage, a.TurnCount ?? 0) : null, Time = time, Current = adverts.Incarnation };
+            {
+                // #6191: from one capture, only when its transcript is read and its process is the ring's incarnation. A cold read
+                // skimmed past its window still parses the latest turns, so it is not required whole: that would park long sessions for good.
+                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is
+                    { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
+                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s)) : null,
+                Time = time, Current = adverts.Incarnation,
+            };
             opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
@@ -113,6 +120,9 @@ public static class LiteComposition
             return null;
         }
     };
+
+    // #6191: turns the session has taken, counting a working one (TurnCount leaves it out until it ends) that is not a notice.
+    static long Consumed(Session s) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && s.Activity is { Notice: null } ? 1 : 0);
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>
