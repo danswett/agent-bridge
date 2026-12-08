@@ -667,6 +667,25 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `inbox.register` (#6156)
+
+How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
+Right after an accepted `agent.hello` that gives it `inbox.read`, the MCP server sends:
+
+```json
+{ "id": 3, "op": "inbox.register", "data": { "session": "<id>", "reader": "inbox-reader v1", "verbs": ["read"] } }
+```
+
+The reply is `{ "registered": true }` or only `{ refused }`. The host records the proof only when the
+connection's live agent credential is for `session` and the caller's ancestry binds to that session's live
+incarnation, exactly as for `inbox.read`. The proof belongs to that incarnation and ends when the last pipe
+that registered it closes; messages already in the mailbox stay there. Refusal reasons: `unavailable` (no
+mailbox wired; activation is #5865), `request` (a field other than `session`, `reader` or `verbs`, a non-string
+`session` or `reader`, or `verbs` not an array of at most 8 strings), `reader` (not `inbox-reader v1` with
+`read`), `unattributed` (no live agent credential), `session-mismatch`, `ancestry-unreadable` or
+`ancestry-ambiguous`. The MCP server ignores a refusal or an older host's error; the session then stays on
+the typed route.
+
 ### The MCP server (`mcp/`)
 
 An agent reaches this pipe through `mcp/src/server.mjs`, an MCP server it starts as a stdio child

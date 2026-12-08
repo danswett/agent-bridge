@@ -376,7 +376,8 @@ leaf qualifies Claude's reader and adds it.
 
 **Proven reader.** A session is mailbox-capable only with evidence from the actual reader in that
 session's incarnation: either a live attributed bridge MCP server that registered itself as a
-versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`), or a
+versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`; the
+[`inbox.register`](../protocol/local-pipe.md#inboxregister-6156) pipe op, #6156), or a
 successful `inbox read` from that incarnation (a read with nothing unread also counts). Host
 capability advertisement and launch configuration alone never qualify. In `fleet` mode the launch
 prompt gives the agent its session id, asks it to run `inbox read --session-id <id>` once at
