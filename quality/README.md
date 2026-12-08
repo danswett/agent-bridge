@@ -27,6 +27,22 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### PowerShell retirement ratchet
+
+`agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
+`.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
+`quality/powershell-ceiling.txt` is one integer line, currently 85 at integrated main
+`61662db92466d3e5f8187d5d161c31c84963b7cb`. Stage script deletions and the lowered
+ceiling together: both the script count and ceiling come from the Git index, so
+unstaged ceiling edits or deletion do not affect the result. Counts above or below
+the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
+(default `origin/main`). A base without a ceiling uses its actual tracked count.
+Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
+failure, and 2 is invalid arguments. The command only reads local git and files:
+no fetch, script execution, workflow wiring or required-check change.
+Each Git child enforces `GIT_NO_LAZY_FETCH=1`, so missing objects in partial/blobless
+clones fail instead of being fetched implicitly, regardless of the caller's setting.
+
 ### Offline complete product-shard evidence
 
 `agent-bridge-quality product-shard-gate-offline --context context.json --results DIR`
