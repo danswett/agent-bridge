@@ -35,6 +35,8 @@ public interface ILogonTasks
     void Run(string name);
     // Whether an instance of the task is running; false when there is no such task.
     bool IsRunning(string name);
+    // Diagnostic observation: unavailable state must throw rather than look like an ended task.
+    bool ObserveRunning(string name) => Exists(name) && IsRunning(name);
     // Ends the task's running instance, if any.
     void Stop(string name);
 }
@@ -553,7 +555,7 @@ public sealed class HostManager
             return candidates.Length == 0 ? ProcessState(null) : $"{string.Join("; ", candidates)} (installation candidates)";
         });
         var launcherState = Read(() => ProcessState(CurrentLauncher()));
-        var taskState = Read(() => (tasks.Exists(TaskName) && tasks.IsRunning(TaskName)).ToString());
+        var taskState = Read(() => tasks.ObserveRunning(TaskName).ToString());
         var detail = string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"{message}; host {hostState}; launcher {launcherState}; task running {taskState}; elapsed wait {elapsed.TotalSeconds:0.###} s");
         Log(detail);
@@ -1165,6 +1167,11 @@ public sealed class WindowsLogonTasks : ILogonTasks
     const int CreateOrUpdate = 6;
     const int LogonInteractiveToken = 3;
     const int TaskStateRunning = 4;
+    const int FileNotFoundHResult = unchecked((int)0x80070002);
+    readonly object? providedFolder;
+
+    public WindowsLogonTasks() { }
+    internal WindowsLogonTasks(object folder) => providedFolder = folder;
 
     public bool Exists(string name) => Use(folder =>
     {
@@ -1200,17 +1207,23 @@ public sealed class WindowsLogonTasks : ILogonTasks
     });
 
     // IRegisteredTask.State: TASK_STATE_RUNNING while any instance of it runs.
-    public bool IsRunning(string name) => Use(folder =>
+    public bool IsRunning(string name) => Use(folder => ReadRunning(folder, name, diagnostic: false));
+
+    public bool ObserveRunning(string name) => Use(folder => ReadRunning(folder, name, diagnostic: true));
+
+    static bool ReadRunning(object folder, string name, bool diagnostic)
     {
         object? task;
         try { task = Call(folder, "GetTask", name); }
-        catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
+        catch (Exception e) when (e is FileNotFoundException
+            || e is COMException && (!diagnostic || e.HResult == FileNotFoundHResult)) { return false; }
         try { return Convert.ToInt32(Invoke(task!, "State", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture) == TaskStateRunning; }
         finally { Release(task); }
-    });
+    }
 
-    static T Use<T>(Func<object, T> act)
+    T Use<T>(Func<object, T> act)
     {
+        if (providedFolder is { } supplied) { return act(supplied); }
         var type = Type.GetTypeFromProgID("Schedule.Service") ?? throw new InvalidOperationException("Task Scheduler is not available");
         var service = Activator.CreateInstance(type)!;
         object? folder = null;

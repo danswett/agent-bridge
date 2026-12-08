@@ -1230,6 +1230,75 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.True(File.Exists(StopMarker));
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(unchecked((int)0x800706BA), false)]
+    [InlineData(unchecked((int)0x80070005), false)]
+    [InlineData(unchecked((int)0x800706BA), true)]
+    public async Task A_task_scheduler_lookup_failure_is_unknown_in_the_busy_error(int error, bool stateFailure)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var folder = stateFailure ? new ObservedTaskFolder(stateError: error) : new ObservedTaskFolder(lookupError: error);
+        var scheduler = new WindowsLogonTasks(folder);
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (COMException)", failed.Message);
+        Assert.DoesNotContain("private", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        if (!stateFailure)
+        {
+            Assert.False(scheduler.Exists(m.TaskName));
+            Assert.False(scheduler.IsRunning(m.TaskName));
+        }
+    }
+
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    {
+        public ObservedTask GetTask(string name) => lookupError is { } error
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
+            : new ObservedTask(state, stateError);
+    }
+
+    public sealed class ObservedTask(int state, int? error)
+    {
+        public int State => error is { } failure
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
+            : state;
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), 4, false)]
+    [InlineData(null, 3, false)]
+    [InlineData(null, 4, true)]
+    public void Task_diagnostics_distinguish_a_missing_or_ready_task_from_a_running_task(int? error, int state, bool running)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, state));
+
+        Assert.Equal(running, scheduler.ObserveRunning("test"));
+        Assert.Equal(running, scheduler.IsRunning("test"));
+        Assert.Equal(error is null, scheduler.Exists("test"));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Stopping_does_not_forcibly_end_a_host_that_will_not_exit()
