@@ -259,7 +259,8 @@ public sealed class ReplyClaimLedgerTests : IDisposable
     public void Hard_bound_pressure_compacts_completed_claims_without_rewriting_a_live_snapshot()
     {
         var session = new string('s', 1024);
-        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 4096, maxBytes: 8192);
+        // Retain two superseded frames before pressure compaction, even without a snapshot header.
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 6000, maxBytes: 8192);
         var ledger = Bounded(); Assert.True(ledger.Initialize());
         var first = ledger.Acquire(session, "r1", Text, Attachments);
         Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r1", first.Generation, delivered: true).State);
@@ -281,6 +282,53 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, third.Generation),
             reopened.Acquire(session, "r3", Text, Attachments));
         Assert.Equal(snapshot, File.ReadAllBytes(Journal));
+    }
+
+    [Fact]
+    public void Hard_bound_pressure_reclaims_one_superseded_row_without_a_snapshot_header()
+    {
+        var session = new string('s', 1024);
+        long compactedLength = 0;
+        ReplyClaimLedger Bounded() => new(folder, key, logs.Add, time, null, compactBytes: 4096, maxBytes: 8192,
+            replace: (source, target, backup) =>
+            { compactedLength = new FileInfo(source).Length; File.Replace(source, target, backup); });
+        var ledger = Bounded(); Assert.True(ledger.Initialize());
+        var claims = Enumerable.Range(1, 4).Select(n => ledger.Acquire(session, $"r{n}", Text, Attachments)).ToArray();
+        Assert.All(claims, claim => Assert.Equal(ReplyClaimState.Acquired, claim.State));
+        Assert.DoesNotContain("reply claim journal compacted", logs);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r1", claims[0].Generation, delivered: true).State);
+        var before = new FileInfo(Journal).Length;
+        Assert.InRange(before, 4096, 8192);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, "r2", claims[1].Generation, delivered: true).State);
+        Assert.InRange(compactedLength, 1, before - 1);
+        for (var n = 3; n <= 4; n++)
+        { Assert.Equal(ReplyClaimState.Delivered, ledger.Complete(session, $"r{n}", claims[n - 1].Generation, delivered: true).State); }
+        var reopened = Bounded(); Assert.True(reopened.Initialize());
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claims[0].Generation),
+            reopened.Acquire(session, "r1", Text, Attachments));
+        var snapshot = File.ReadAllBytes(Journal);
+        for (var n = 2; n <= 4; n++)
+        { Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claims[n - 1].Generation),
+            reopened.Acquire(session, $"r{n}", Text, Attachments)); }
+        Assert.Equal(snapshot, File.ReadAllBytes(Journal));
+    }
+
+    [Fact]
+    public void Snapshot_header_does_not_count_as_superseded_claim_history()
+    {
+        Assert.True(Open().Initialize());
+        var claim = Open().Acquire("s", "kept", Text, Attachments);
+        var dead = Open().Acquire("s", "dead", Text, Attachments);
+        Assert.Equal(ReplyClaimState.Released, Open().Release("s", "dead", dead.Generation, noKeysSent: true).State);
+        var ledger = Compacting();
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Claimed, claim.Generation),
+            ledger.Acquire("s", "kept", Text, Attachments));
+        Assert.Contains("reply claim journal compacted", logs);
+        Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "kept", claim.Generation, delivered: true).State);
+        var journal = File.ReadAllBytes(Journal);
+        Assert.Equal(new ReplyClaimResult(ReplyClaimState.Delivered, claim.Generation),
+            ledger.Acquire("s", "kept", Text, Attachments));
+        Assert.Equal(journal, File.ReadAllBytes(Journal));
     }
 
     [Theory]

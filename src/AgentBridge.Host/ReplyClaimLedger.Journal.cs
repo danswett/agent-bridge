@@ -44,10 +44,11 @@ public sealed partial class ReplyClaimLedger
     Replay Compacted(Replay state)
     {
         var live = state.Rows.Values.Where(Live).ToList();
+        var rowFrames = state.Frames - (state.HasSnapshot ? 1 : 0);
         // Expiry/reacquire can append two frames; pressure must reclaim superseded rows even at a 1:1 dead/live ratio.
         var pressure = state.Length > maxBytes - 2L * (MaxFrameBytes + 36);
-        return state.Length < compactBytes || state.Frames <= live.Count + 1
-            || (state.Frames - live.Count <= live.Count && !pressure) ? state : Compact(state, live);
+        return state.Length < compactBytes || rowFrames <= live.Count
+            || (rowFrames - live.Count <= live.Count && !pressure) ? state : Compact(state, live);
     }
 
     // Never truncates the live journal: a crash before the replace leaves it whole, and one after leaves a snapshot

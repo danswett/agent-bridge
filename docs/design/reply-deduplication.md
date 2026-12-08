@@ -180,6 +180,8 @@ Initialization or marker-write failure refuses before typing.
    The implementation considers compaction at 4 MiB and independently reclaims
    superseded frames near the 8 MiB hard bound, reserving room for an expiry and
    reacquisition pair even when dead history does not outnumber live claims.
+   Replay excludes a snapshot header from history counts only when one is present;
+   even one superseded row in a headerless journal can be reclaimed under pressure.
    An already all-live snapshot is not rewritten just for size pressure; live
    state is never evicted to make room. Compaction I/O failure holds all transactions,
    including duplicate lookups. A backup left by an interrupted replacement is

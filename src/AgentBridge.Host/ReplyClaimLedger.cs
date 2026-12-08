@@ -25,7 +25,7 @@ public sealed partial class ReplyClaimLedger
     sealed record Control(int V, string Profile, string Phase, long Sequence, string Hash);
     sealed record Row(int V, long Sequence, string Previous, string Session, string Request, string Text,
         string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State);
-    sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip, int Frames = 0, long Length = 0);
+    sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip, int Frames = 0, long Length = 0, bool HasSnapshot = false);
     readonly object gate = new();
     readonly string profile, folder, path, markerPath, migrationPath, binding;
     readonly P256KeyPair key;
@@ -164,6 +164,7 @@ public sealed partial class ReplyClaimLedger
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
         Dictionary<(string, string), Row> rows = [];
         int frames = 0, owed = 0;
+        var hasSnapshot = false;
         while (stream.Position < stream.Length)
         {
             var start = stream.Position;
@@ -179,6 +180,7 @@ public sealed partial class ReplyClaimLedger
                 var snapshot = JsonSerializer.Deserialize<Snapshot>(bytes, Json) ?? throw new InvalidDataException("missing snapshot");
                 if (snapshot.V != 1 || snapshot.Sequence < 1 || !Digest(snapshot.Previous) || snapshot.Claims < 0)
                 { throw new InvalidDataException("invalid snapshot"); }
+                hasSnapshot = true;
                 covered |= snapshot.Sequence - 1 == marker.Sequence && snapshot.Previous == marker.Hash;
                 tip = tip with { Sequence = snapshot.Sequence, Hash = Hash(bytes) }; owed = snapshot.Claims;
                 if (tip.Sequence == marker.Sequence && tip.Hash == marker.Hash) { covered = true; }
@@ -201,7 +203,7 @@ public sealed partial class ReplyClaimLedger
             if (marker.Phase != "active") { throw new InvalidDataException("nonempty genesis"); }
             stream.Flush(true); Save(markerPath, tip); // an appender that died before its disk flush can leave the tail cached only
         }
-        return new(rows, tip, frames, stream.Length);
+        return new(rows, tip, frames, stream.Length, hasSnapshot);
     }
 
     Replay Append(Replay state, Row row)
