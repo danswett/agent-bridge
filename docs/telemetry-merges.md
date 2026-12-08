@@ -24,6 +24,29 @@ be at most five minutes old and not in the future; it is preserved in output,
 not refreshed. `--now ISO8601` supplies an explicit evaluation clock only for
 snapshot replay; live reads refuse it. Duplicate properties and malformed timestamps fail.
 
+## Opt-in merged-PR KPIs
+
+`--pr-kpis` also ports the merged-PR count, rate, creation latency and size
+projections from Fleet `telemetry/github_kpis.ps1`. It uses the same bounded
+search and collection clock, adding `createdAt`, `additions` and `deletions`
+only when requested. Default hourly-only output and old snapshots are unchanged.
+
+The added `pr_kpis` object contains `merges`, `merges_per_hour` (rounded to two
+decimals over the exact window), `merges_last_24h`, `best_hour_merges`, and
+`created_to_merged_min` / `pr_size_lines` with `p50` and `p90`. Percentiles match
+the legacy sorted index `floor(p * (count - 1))`, rounded to one decimal
+with midpoint-to-even rounding. Size is additions plus deletions, not net lines.
+All projections clip to the same inclusive UTC window as the hourly buckets.
+`best_hour_merges` includes partial endpoint buckets.
+
+Incomplete collection makes the entire `pr_kpis` value JSON null (UNKNOWN).
+A complete empty window has zero counts/rate and null percentiles.
+`merges_last_24h` is null for windows shorter than one day, not a misleading
+partial count. KPI snapshots require offset-bearing `createdAt` no later than
+`mergedAt` and nonnegative integer additions/deletions on every row; missing or
+invalid metadata fails before output even for truncated or out-of-window rows.
+
 This slice does not migrate Fleet callers or delete the script, change installed
 tasks/OneDrive state, acquire host load/usage, enforce budgets or authorize launches.
+Open-PR/author KPIs, zero-hour counts and Actions/CI health remain unported.
 Those migration, retirement and product-only validation gates remain open.
