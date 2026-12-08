@@ -196,7 +196,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         // As LaunchProvenance does for unreadable provenance or any unfinished launch, including an unrelated one.
         public bool HasFleetLaunchProvenance(string session) => ++Lookups >= RecordedAtLookup || (LookupFails
             ? throw new InvalidOperationException("refused: an unfinished launch has no durable process binding")
-            : session == "recorded-session" && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null ||             RecordedCoordinatorRole is not null));
+            : session == "recorded-session" && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null || RecordedCoordinatorRole is not null));
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
         {
