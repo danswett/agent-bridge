@@ -116,7 +116,7 @@ public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetK
         if (record.Signature is { Length: > 72 }) { throw new RelayKeyException("signature"); }
     }
 
-    static bool Account(string? value) => value is { Length: > 0 and <= 20 } && value.All(c => c is >= '0' and <= '9') &&
+    internal static bool Account(string? value) => value is { Length: > 0 and <= 20 } && value.All(c => c is >= '0' and <= '9') &&
         (value.Length == 1 || value[0] != '0');
     static bool Id(string? value) => Wire.IsDeviceId(value) && value == value!.ToLowerInvariant();
     static string Name(string account, string host, string generation) => "message-keys/v1/" +
