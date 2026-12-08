@@ -1418,6 +1418,10 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         Config = settings.Launch,
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
         FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
+        // messageDelivery.mailbox, read fresh for each launch (#5942).
+        FleetInboxRead = () => serveFolder is not null && MailboxRouting.CoversFleetCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox),
+        // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).
+        HostProfile = profileName,
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
         HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).
