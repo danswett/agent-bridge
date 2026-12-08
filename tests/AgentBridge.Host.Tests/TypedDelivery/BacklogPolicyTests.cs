@@ -87,4 +87,42 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal("q=0 Quality 0 replaced 1", f.LastSummary);
         Assert.Throws<ArgumentException>(() => DeliveryPriorityRequest.Validate("normal", null, "bad topic!"));
     }
+
+    [Fact]
+    public async Task Offers_during_a_dispatch_still_supersede_queued_items_but_never_the_in_flight_one()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
+        f.Scheduler.Offer(ids[0], "target", Quality, "ci v1", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        f.BeforeLimit = () =>
+        {
+            f.BeforeLimit = null;
+            f.Scheduler.Offer(ids[1], "target", Quality, "ci v2", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+            f.Scheduler.Offer(ids[2], "target", Quality, "ci v3", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        };
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("ci v1", "q=1 Quality 1 replaced 1"), (f.LastFrame, f.LastSummary));
+        Assert.Equal((DeliveryOfferState.Dropped, "superseded"), (f.Scheduler.Query(ids[1], "target", Quality).State, f.Scheduler.Query(ids[1], "target", Quality).Reason));
+        Assert.Equal((ids[1].ToString("D"), DeliveryNoticeCause.Superseded), Assert.Single(f.Causes));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("ci v3", null), (f.LastFrame, f.LastSummary));
+    }
+
+    [Fact]
+    public async Task A_summary_too_long_for_every_sender_keeps_whole_parts_and_owes_the_rest_to_the_next_handoff()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var senders = "ABCD".Select(c => new DeliverySender("m/" + c, new string(c, 24))).ToArray();
+        foreach (var sender in senders)
+        {
+            f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "v1", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+            f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "v2", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        }
+        string Part(char c) => new string(c, 24) + " 0 replaced 1";
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal($"q=0 {Part('A')}, {Part('B')}", f.LastSummary);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live", () => true, verifiedPrincipal: Peer);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal($"q=0 {Part('C')}, {Part('D')}", f.LastSummary);
+    }
 }

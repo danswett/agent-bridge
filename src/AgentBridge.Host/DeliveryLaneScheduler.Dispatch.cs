@@ -14,6 +14,8 @@ internal sealed partial class DeliveryLaneScheduler
         Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
+    // Items an in-progress dispatch admitted; a topic supersede never replaces one of them.
+    readonly HashSet<(string, string)> inFlight = [];
     readonly HashSet<Guid> recoverable = [];
     readonly HashSet<Guid> damageRefused = [];
     // Refused payloads whose delete failed (say, a sharing violation): every dispatch pass retries them.
@@ -276,7 +278,7 @@ internal sealed partial class DeliveryLaneScheduler
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
+        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent; (string, string)[] admitted;
         List<LaneNotice> notices = [];
         try
         {
@@ -329,6 +331,7 @@ internal sealed partial class DeliveryLaneScheduler
                 batch = BatchFor(session, head);
                 if (batch.Length == 0) { return LaneResult.Waiting; }
                 item = head; submit = key; dispatching.Add(session);
+                admitted = batch.Select(member => (session, member.Header.Id)).ToArray(); inFlight.UnionWith(admitted);
             }
         }
         finally { foreach (var n in notices) { notice(n); } }
@@ -440,7 +443,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
-                dispatching.Remove(session);
+                dispatching.Remove(session); inFlight.ExceptWith(admitted);
                 if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
             }
         }

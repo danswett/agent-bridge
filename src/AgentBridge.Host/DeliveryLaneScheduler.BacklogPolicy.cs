@@ -25,8 +25,8 @@ internal sealed partial class DeliveryLaneScheduler
     void Supersede(string session, string id, string topic, DeliverySender sender, AgentPrincipal? principal, List<LaneNotice> notices)
     {
         var lane = sessions[session].Queueable;
-        if (lane.Count == 0 || lane[^1].Header.Id != id || dispatching.Contains(session)) { return; }
-        var at = lane.FindIndex(i => i.Topic == topic && i.Header.Id != id &&
+        if (lane.Count == 0 || lane[^1].Header.Id != id) { return; }
+        var at = lane.FindIndex(i => i.Topic == topic && i.Header.Id != id && !inFlight.Contains((session, i.Header.Id)) &&
             fences.TryGetValue((session, i.Header.Id), out var a) && a.Sender == sender && Equals(a.Principal, principal));
         if (at < 0) { return; }
         var old = lane[at];
@@ -65,16 +65,22 @@ internal sealed partial class DeliveryLaneScheduler
         if (dropped.Length == 0 || fits is null) { return null; }
         var waiting = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).ToArray() : [];
         var parts = waiting.Where(i => i.Sender == DeliveryClass.Agent).Select(i => Label(i.Header)).Concat(dropped.Select(d => d.Key.Label))
-            .Distinct().Order(StringComparer.Ordinal).Select(label =>
+            .Distinct().ToDictionary(label => label, label =>
             {
                 var (ttl, replaced) = dropped.FirstOrDefault(d => d.Key.Label == label).Value;
                 return $"{label} {waiting.Count(i => i.Sender == DeliveryClass.Agent && Label(i.Header) == label)}" +
                     (ttl > 0 ? $" expired {ttl}" : "") + (replaced > 0 ? $" replaced {replaced}" : "");
             });
-        var summary = Limits.KeepStart($"q={waiting.Length} " + string.Join(", ", parts), MaxSummary) ?? "";
+        // Only whole parts ride, senders with drops first, so the first one always does; the counts of any left out stay owed.
+        string Line(IEnumerable<string> labels) => $"q={waiting.Length} " + string.Join(", ", labels.Order(StringComparer.Ordinal).Select(l => parts[l]));
+        List<string> kept = [];
+        foreach (var label in parts.Keys.OrderBy(l => !dropped.Any(d => d.Key.Label == l)).ThenBy(l => l, StringComparer.Ordinal))
+        { if (kept.Count == 0 || Encoding.UTF8.GetByteCount(Line([.. kept, label])) <= MaxSummary) { kept.Add(label); } }
+        var summary = Limits.KeepStart(Line(kept), MaxSummary) ?? "";
+        var counted = dropped.Where(d => kept.Contains(d.Key.Label)).ToArray();
         // The widest frame this batch can get (stale and send-time markers included), with this exact summary.
         var text = Lite.LiteDeliver.Frame(principal, head.Header.Id, string.Join("  ", batch.Select(i => i.Body)), 0, true, summary);
-        return Encoding.UTF8.GetByteCount(text) <= Limits.ReplyText && fits(text) ? (summary, dropped) : null;
+        return Encoding.UTF8.GetByteCount(text) <= Limits.ReplyText && fits(text) ? (summary, counted) : null;
     }
 
     // Subtracts only what a summary reported, so drops counted since it was built still show next time.
