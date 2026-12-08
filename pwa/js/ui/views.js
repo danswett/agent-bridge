@@ -18,11 +18,12 @@ import { BRAND } from '../brand.js';
 import { sessionStatus } from '../status.js';
 import { glyph } from './glyph.js';
 import { loadBars } from '../load-bars.js';
+import { displayName } from '../protocol.js';
 
 const LONG_PRESS_MS = 500;
 // A finger that moves further than this is scrolling, not pressing.
 const LONG_PRESS_SLOP = 10;
-const titleOf = (card) => card.session.title || 'Untitled session';
+const titleOf = (card) => displayName(card.session);
 
 // Keeps one row per session, from every machine shown, in the person's order (session-order.js):
 // Pinned, then the rest, then an Ended group (ui.md §6.1); and each session's view in the session
@@ -134,7 +135,7 @@ export class SessionListView {
   matches(hostId, s) {
     if (!this.filter) { return true; }
     const m = this.machine(hostId);
-    return [s.title, s.repository, s.branch, s.cwd, s.agent, m.name].some((v) => typeof v === 'string' && v.toLowerCase().includes(this.filter))
+    return [displayName(s), s.repository, s.branch, s.cwd, s.agent, m.name].some((v) => typeof v === 'string' && v.toLowerCase().includes(this.filter))
       || matchesSessionId(this.filter, s.id);
   }
 
@@ -413,7 +414,7 @@ export class SessionListView {
       const m = this.machine(e.hostId);
       const when = ago(e.endedAt, now);
       return h('li', { class: 'ended', dataset: { id: e.session.id, hostId: e.hostId } },
-        h('span', { class: 'ended-title' }, e.session.title || 'Untitled session'),
+        h('span', { class: 'ended-title' }, displayName(e.session)),
         h('span', { class: 'ended-meta' }, [m.show ? m.name : null, when ? `ended ${when}` : null].filter(Boolean).join(' \u00b7 ')));
     }));
     return el;
@@ -527,11 +528,63 @@ export class SessionListView {
     this.#menu.show(card.element, [
       moveItem(-1), moveItem(1),
       { label: pinned ? 'Unpin' : 'Pin', run: () => this.#pin(card, !pinned) },
+      { label: 'Rename', run: () => this.#rename(card) },
       { label: 'Move to group', disabled: !!this.#groupReason(card), reason: this.#groupReason(card), run: () => this.#chooseGroup(card) },
       ...(this.order.groupFor(key) === null ? [] : [
         { label: 'Remove from group', disabled: !!this.#groupReason(card), reason: this.#groupReason(card), run: () => this.#setGroup(card, null) },
       ]),
-    ], { back: card.els.open, label: `${card.session.title || 'Session'}: actions` });
+    ], { back: card.els.open, label: `${titleOf(card)}: actions` });
+  }
+
+  #rename(card) {
+    this.#groupEditor?.close();
+    const phone = matchMedia('(max-width: 759px)').matches;
+    const id = `session-name-${crypto.randomUUID()}`;
+    const input = h('input', { id, class: 'text-input', value: titleOf(card), maxlength: 120, 'aria-describedby': `${id}-error` });
+    const error = h('p', { id: `${id}-error`, class: 'answer-error', role: 'alert', hidden: true });
+    const save = h('button', { type: 'submit', class: 'button' }, 'Save');
+    const reset = card.session.displayTitle ? h('button', { type: 'button', class: 'button secondary', onclick: () => send('') }, 'Reset to original') : null;
+    const form = h('form', { class: 'group-editor' },
+      h('label', { for: id }, 'Session name'), input, error, save,
+      h('button', { type: 'button', class: 'button secondary', onclick: () => close() }, 'Cancel'), reset);
+    const dialog = phone ? h('dialog', { class: 'row-menu-sheet', 'aria-label': 'Rename session' }, h('h2', {}, 'Rename session'), form) : null;
+    let closed = false, saving = false;
+    const close = (refocus = true, redraw = true) => {
+      closed = true;
+      if (this.#groupEditor === editor) { this.#groupEditor = null; }
+      dialog?.close(); dialog?.remove(); form.remove();
+      if (redraw) { this.schedule(); }
+      if (refocus) { (card.els.open.isConnected ? card.els.open : this.heading())?.focus({ preventScroll: true }); }
+    };
+    const send = async (title) => {
+      if (saving || closed) { return; }
+      saving = true;
+      for (const control of [input, save, reset].filter(Boolean)) { control.disabled = true; }
+      form.setAttribute('aria-busy', 'true');
+      try {
+        const context = this.answering(card.hostId);
+        if (!context?.setTitle) { throw new Error('the machine is not connected or its session list is not current'); }
+        await context.setTitle(card.session.id, title);
+        if (!closed) { close(); }
+      } catch (e) {
+        if (!closed) {
+          error.textContent = e.message; error.hidden = false;
+          input.setAttribute('aria-invalid', 'true');
+        }
+      } finally {
+        saving = false;
+        for (const control of [input, save, reset].filter(Boolean)) { control.disabled = false; }
+        form.removeAttribute('aria-busy');
+        if (!closed) { input.focus(); }
+      }
+    };
+    form.addEventListener('submit', (e) => { e.preventDefault(); void send(input.value); });
+    form.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
+    dialog?.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
+    const editor = { key: this.#keyOf(card), form: phone ? null : form, close };
+    this.#groupEditor = editor;
+    if (dialog) { document.body.append(dialog); dialog.showModal(); } else { this.render(); }
+    input.focus(); input.select();
   }
 
   #groupReason(card) {
@@ -1286,7 +1339,7 @@ function machineTile({ name, raw, bars, sessions = [], onSelect, onLaunch, more,
   const running = !raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions;
   const contents = h('div', { hidden: !expanded },
     sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}` },
-      sessions.map((session) => h('li', null, session.title || 'Untitled session'))) : null,
+      sessions.map((session) => h('li', null, displayName(session)))) : null,
     h('button', { type: 'button', class: 'button secondary small machine-running-view', 'aria-label': `View sessions on ${name}`, onclick: onSelect }, 'View sessions'));
   const toggle = h('button', { type: 'button', class: 'tile-running-toggle', 'aria-label': `Running, ${running} on ${name}`, 'aria-expanded': String(expanded), onclick: () => {
     contents.hidden = !contents.hidden;
@@ -1375,7 +1428,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, session.title])]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session)])]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null]), !!forget, [...restarting]]);
   const loadKey = JSON.stringify([...loads].map(([id, bars]) => [id, bars?.state, bars?.cpu, bars?.memory, measurementAge(bars)]));

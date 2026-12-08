@@ -538,6 +538,11 @@ export class SessionsPage {
     if (!link) { return null; }
     return {
       service: this.answers, replies: this.replies, stops: this.stops, hostId,
+      setTitle: (id, title) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.setTitle(id, title);
+      },
       showWindow: (id) => {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }

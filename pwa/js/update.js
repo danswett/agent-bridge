@@ -12,6 +12,7 @@
 // machine's own text (#826).
 import { ago } from './ui/time.js';
 import { clockTime, plainText } from './auth-state.js';
+import { displayName } from './protocol.js';
 
 export const UPDATE = Object.freeze({
   capability: 'update', get: 'update.get', subscribe: 'update.subscribe', event: 'update.state',
@@ -341,7 +342,7 @@ export function nowSheet({ machine, busy, nameOf = () => null, unchecked = false
 }
 
 // The name a session's row shows (a title, cleaned), or null when this device doesn't have it.
-export const sessionName = (s) => (s ? plainText(s.title, 120) ?? 'Untitled session' : null);
+export const sessionName = (s) => (s ? plainText(displayName(s), 120) ?? 'Untitled session' : null);
 
 // The polite announcement of an Update now's progress (Creative): once as each step starts, never
 // at each percent. key: the step it said last; returns { key, text } with text null when nothing

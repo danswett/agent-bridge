@@ -21,6 +21,7 @@ export const Ops = Object.freeze({
   sessionAnswer: 'session.answer',
   sessionReply: 'session.reply',
   sessionStop: 'session.stop',
+  sessionTitle: 'session.title',
   sessionHistory: 'session.history',
   pushSubscribe: 'push.subscribe',
   pushUnsubscribe: 'push.unsubscribe',
@@ -81,6 +82,14 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const obj = (v) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null);
 
 export const NO_TIME = '0001-01-01T00:00:00.000Z';
+
+export function displayName(s) { return s.displayTitle || s.title || 'Untitled session'; }
+
+export function readTitleResult(raw) {
+  const r = obj(raw);
+  if (!r || !str(r.id) || (r.displayTitle !== null && !displayTitle(r.displayTitle))) { return null; }
+  return { id: r.id, displayTitle: r.displayTitle };
+}
 
 export function readPrompt(raw) {
   const p = obj(raw);

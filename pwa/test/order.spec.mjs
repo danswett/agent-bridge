@@ -90,7 +90,7 @@ test('right-click, or Shift+F10, opens the row menu: pin and unpin, with pinned 
   await openDemo(page);
   await card(page, CODEX).locator('.row-main').click({ button: 'right' });
   const menu = card(page, CODEX).getByRole('menu');
-  await expect(menu.getByRole('menuitem')).toHaveText(['Move up', 'Move down', 'Pin', 'Move to group']);
+  await expect(menu.getByRole('menuitem')).toHaveText(['Move up', 'Move down', 'Pin', 'Rename', 'Move to group']);
   await expect(menu.getByRole('menuitem', { name: 'Move up' })).toBeFocused();
   // With a pointer its rows are a desktop menu's 32px, not a finger's 44 (A11), and a click
   // draws no focus ring (A12).
@@ -127,6 +127,80 @@ test('right-click, or Shift+F10, opens the row menu: pin and unpin, with pinned 
   await expect(card(page, CODEX).getByRole('menu')).toHaveCount(0);
   await expect(card(page, CODEX).locator('.row-main')).toBeFocused();
 });
+
+for (const width of [390, 1280]) {
+  test.describe(`session rename at ${width}px`, () => {
+    test.use({ viewport: { width, height: 800 } });
+    const editor = (page) => page.locator('.group-editor').filter({ has: page.getByLabel('Session name', { exact: true }) });
+    const rename = async (page) => {
+      await card(page, CODEX).locator('.row-main').press('Shift+F10');
+      await card(page, CODEX).getByRole('menuitem', { name: 'Rename', exact: true }).click();
+    };
+
+    test('Rename saves a new name, the card and the search show it, Reset restores the agent title', async ({ page }) => {
+      await openDemo(page);
+      const original = await card(page, CODEX).locator('.row-title').textContent();
+      await rename(page);
+      const form = editor(page), input = form.getByLabel('Session name', { exact: true });
+      await expect(input).toHaveValue(original);
+      await expect(input).toHaveAttribute('maxlength', '120');
+      if (width === 390) { await expect(page.getByRole('dialog', { name: 'Rename session', exact: true })).toBeVisible(); }
+      await input.fill('<b>Phone plan</b>');
+      await form.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(card(page, CODEX).locator('.row-title')).toHaveText('<b>Phone plan</b>');
+      await expect(card(page, CODEX).locator('.row-title b')).toHaveCount(0);
+      if (width === 390) { await page.getByRole('button', { name: 'Search sessions', exact: true }).click(); }
+      await page.locator('#search').fill('Phone plan');
+      await expect.poll(() => order(page)).toEqual([CODEX]);
+      await page.locator('#search').fill('');
+      if (width === 390) { await page.locator('#search').press('Escape'); }
+      await open(page, CODEX);
+      await expect(view(page, CODEX).locator('.session-title')).toHaveText('<b>Phone plan</b>');
+      if (width === 390) { await view(page, CODEX).locator('.session-bar .back').click(); }
+      await rename(page);
+      await expect(input).toHaveValue('<b>Phone plan</b>');
+      await form.getByRole('button', { name: 'Reset to original', exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(card(page, CODEX).locator('.row-title')).toHaveText(original);
+      if (width === 390) { await page.getByRole('button', { name: 'Search sessions', exact: true }).click(); }
+      await page.locator('#search').fill('Phone plan');
+      await expect(card(page, CODEX)).toBeHidden();
+    });
+
+    test('Rename refused by the host keeps the editor open with the error', async ({ page }) => {
+      await openDemo(page);
+      const original = await card(page, CODEX).locator('.row-title').textContent();
+      await page.evaluate(() => {
+        const host = window.agentBridgeDemo.host, receive = host.receive.bind(host);
+        host.receive = (t, message) => message.op === 'session.title'
+          ? t.deliver({ re: message.id, ok: false, error: 'This device needs a current person pin' }) : receive(t, message);
+      });
+      await rename(page);
+      const form = editor(page), input = form.getByLabel('Session name', { exact: true });
+      await input.fill('Keep this text');
+      await form.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(form.getByRole('alert')).toContainText('This device needs a current person pin');
+      await expect(input).toHaveValue('Keep this text');
+      await expect(card(page, CODEX).locator('.row-title')).toHaveText(original);
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(card(page, CODEX).locator('.row-main')).toBeFocused();
+    });
+
+    test('Rename rechecks the route when Save is pressed and sends nothing to a stale machine', async ({ page }) => {
+      await openDemo(page);
+      await rename(page);
+      await page.evaluate(() => { window.agentBridgeDemo.page.hosts.route = () => null; });
+      const form = editor(page);
+      await form.getByLabel('Session name', { exact: true }).fill('Not sent');
+      await form.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(form.getByRole('alert')).toHaveText('the machine is not connected or its session list is not current');
+      expect(await page.evaluate(() => window.agentBridgeDemo.host.calls.filter((op) => op === 'session.title'))).toEqual([]);
+      await expect(form.getByLabel('Session name', { exact: true })).toHaveValue('Not sent');
+    });
+  });
+}
 
 test('row menu keys describe the moves without changing their accessible names', async ({ page }) => {
   await openDemo(page);
@@ -174,7 +248,8 @@ for (const { state, id = CODEX, sort, filter, needsOnly, direction = 'up', reaso
     await expect(menu).toBeVisible();
     expect(await order(page)).toEqual(before);
     // Arrow navigation includes disabled items so their descriptions are discoverable.
-    for (let n = 0; n < 3 && !await item.evaluate((el) => el === document.activeElement); n++) {
+    const itemCount = await menu.getByRole('menuitem').count();
+    for (let n = 0; n < itemCount && !await item.evaluate((el) => el === document.activeElement); n++) {
       await page.keyboard.press('ArrowDown');
     }
     await expect(item).toBeFocused();
@@ -517,7 +592,7 @@ test.describe('on a phone', () => {
     await openDemo(page);
     await longPress(page, CODEX);
     const menu = card(page, CODEX).getByRole('menu');
-    await expect(menu.locator('.row-menu-label')).toHaveText(['Move up', 'Move down', 'Pin', 'Move to group']);
+    await expect(menu.locator('.row-menu-label')).toHaveText(['Move up', 'Move down', 'Pin', 'Rename', 'Move to group']);
     // The press doesn't open the session, and the menu fits on the screen with a finger-sized row.
     await expect(view(page, CODEX)).toBeHidden();
     const box = await menu.boundingBox();

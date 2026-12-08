@@ -38,7 +38,7 @@
 // time, or every machine at once.
 import { answerReasonCode, checkAnswer } from './answers.js';
 import { checkReply, typedForm } from './replies.js';
-import { readQuestion } from './protocol.js';
+import { readQuestion, readTitleResult } from './protocol.js';
 import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
@@ -334,6 +334,15 @@ export class DemoHost {
       case 'session.stop':
         if (!this.capabilities.includes('sessions.stop')) { break; }
         return this.#stop(data, reply);
+      case 'session.title': {
+        const session = this.sessions.get(data?.id);
+        const title = typeof data?.title === 'string' ? data.title.trim() || null : undefined;
+        const result = readTitleResult({ id: data?.id, displayTitle: title });
+        if (!session || !result) { return t.deliver({ re: id, ok: false, error: 'session.title needs a listed session and 1 to 120 plain-text characters; blank clears' }); }
+        const updatedAt = new Date(Math.max(Date.now(), Date.parse(session.updatedAt) + 1)).toISOString();
+        this.upsert({ ...session, displayTitle: title, updatedAt });
+        return reply(result);
+      }
       case LAUNCH.options:
         // A read-only host still says what waits on it (a folder-trust question), as a real one does.
         if (!this.capabilities.includes(LAUNCH.capability) && !this.machine.readOnly) { break; }
