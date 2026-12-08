@@ -88,11 +88,15 @@ public sealed class AgentLiteSender(
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
     }
 
+    internal static bool ValidRequest(string? request) =>
+        Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
+
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        // Off still echoes a valid caller ID, so the caller can correlate the failure with its request.
+        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ValidRequest(input.Request) ? input.Request! : ""); }
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
-        var request = Guid.NewGuid().ToString("D");
+        var request = input.Request ?? Guid.NewGuid().ToString("D");
         long issuedAt = 0;
         // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
         LiteOutcome Out(LiteKind kind, string? code)
@@ -102,6 +106,7 @@ public sealed class AgentLiteSender(
         }
         LiteOutcome ReceiverRefused(string code) { Remember(caller, request, input, issuedAt); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
 
+        if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
@@ -121,7 +126,7 @@ public sealed class AgentLiteSender(
         var peerId = ids[0];
         var signed = signer();
         // Making the key can wait up to 30 s on its file lock; messaging turned off or a caller that lapsed meanwhile signs nothing.
-        if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        if (!mode.On) { return Out(LiteKind.Off, "off"); }
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 

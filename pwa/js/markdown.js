@@ -638,7 +638,13 @@ function build(node, doc) {
     if (typeof a.title === 'string') { e.setAttribute('title', proseText(a.title)); }
   }
   if (node.tag === 'ol' && /^\d{1,9}$/.test(a.start ?? '')) { e.setAttribute('start', a.start); }
+  if (node.tag === 'th') { e.setAttribute('scope', 'col'); }
   if (CLASSES.has(a.class)) { e.className = a.class; }
+  if (node.tag === 'div' && a.class === 'md-table') {
+    e.setAttribute('tabindex', '0');
+    e.setAttribute('role', 'region');
+    e.setAttribute('aria-label', 'Scrollable table');
+  }
   for (const child of node.children ?? []) { e.append(build(child, doc)); }
   return e;
 }

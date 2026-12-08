@@ -88,8 +88,10 @@ says so in `app.log` and re-arms the watchdog: the next freeze is dumped too, an
 and the dump, runs on its own background thread: the UI thread only ever runs the no-op. A pause of more than 9 seconds between beats, and Windows' own resume
 notice (`ResumeNotifier`, a system callback with no window, so it works while the UI thread is blocked), discard the ping in flight and give the UI a full window
 again, and a debugger attached never dumps. A disk with less than 1 GB free gets no dump, and `app.log` says why. A separate log line records the UI's **last state** even when
-the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and pointer captures on those elements, by type and `x:Name` only
+the dump is skipped or fails, as of the last ping it answered: the open popup children, the focused element and every element holding a pointer capture, by type and `x:Name` only
 (never text, content, titles or values; a name that is not a plain identifier is not shown). Popup and capture lists show at most eight elements, with omitted counts.
+Capture holders are searched for in the window's and the open popups' visual trees, since a holder is often neither focused nor a popup root (a pane divider
+being dragged); the search stops after 4,096 elements (or 64 holders) and then says how many it searched, so an incomplete answer never reads as "none".
 The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
@@ -99,7 +101,17 @@ slice; recovery UI and the existing feedback submission remain separate work.
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No recovery production caller or recovery consent/send UI is added.
+After an unclean previous run, the real app offers the existing feedback dialog once
+the window is ready and brought to the foreground (a background start stays hidden).
+It waits while the configured sender's relay is not ready or another popup is open;
+if the dialog cannot open, the offer stays pending for the next ready foreground check.
+The recovery review starts expanded and shows the exact structured report; optional
+notes, screenshots and session turns are hidden. Send is an explicit press, never automatic;
+Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
+The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
+the prompt explains this and offers Close only, without collecting other feedback sources.
+Raw diagnostic text and machine/session identifiers remain excluded; the run marker's
+hang wiring and production feedback recipient provisioning are separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
@@ -703,6 +715,12 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+  The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
+  PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
+  It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
+  non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
+  It neither loads nor executes code nor validates signatures or release admission.
+  Existing PowerShell packaging callers remain unchanged.
 * **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
   what installs unasked, Install between turns and the host's version heal, goes only inside
   the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
@@ -1255,10 +1273,11 @@ connector's Install button on a machine the dashboard drives.
   case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
   refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
   without activating callers or retiring `build/app-channels.ps1`.
-* **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
-  first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
-  -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
-  `NotesMarkdown` for an installed copy to show after it updates.
+* **Release notes:** `agent-bridge-quality release-notes gather` and `render` produce notes
+  from commits since the latest release, newest first (GitHub's compare API; the commit alone
+  when that cannot be read), and `pack-app.ps1 -ReleaseNotes` packs them
+  (`vpk pack --releaseNotes`), so they are in the feed's `NotesMarkdown` for an installed copy
+  to show after it updates.
   The public GitHub release additionally carries GitHub-generated change notes: merged PRs,
   contributors and the full changelog, without the package notes' 15-commit cap.
   `publish-prerelease.ps1` generates these under its publish lock, comparing the previous
@@ -1456,12 +1475,16 @@ downloaded `Setup.exe` then meets SmartScreen and, where it is on, Smart App Con
 
 **How it signs.** In a job of its own, `sign`, which runs only for the commit `main` is at, after
 every check has passed (`publish-gate`), and with signing on. Signing is kept out of the jobs
-that build and run the source: the `app` jobs publish, pack and self-test unsigned, with no
+that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
 OIDC token and no Azure session, and with signing on each uploads its publish folder as it
-published it, before anything runs the app from it. The `sign` job builds and runs nothing from
-the source: it downloads both folders and packs each with `build/pack-app.ps1 -PackOnly`, which
-reads the folder it is given, checks its files, host build and architecture, and packs it,
-publishing nothing. There, `azure/login` signs in to Azure with the run's OIDC token: no secret,
+published it, before anything runs the app from it. The `sign` job downloads both folders,
+builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit, and runs its native
+`release-notes gather` and `release-notes render` commands before Azure sign-in. This is
+source build and execution inside the signing job, which already has `id-token: write` and
+the `signing` environment; being before sign-in does not remove that job-level authority.
+The app is never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
+downloaded folders, checks their files, host build and architecture, and packs them,
+publishing nothing. After notes generation, `azure/login` signs in to Azure with the run's OIDC token: no secret,
 password or certificate is stored anywhere, and the signing key never leaves Artifact Signing's
 HSM. `build/app-signing.ps1` writes the `metadata.json` (endpoint, account and certificate
 profile, and only the Azure CLI credential allowed), and `pack-app.ps1 -AzureTrustedSignFile`

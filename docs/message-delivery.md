@@ -1,8 +1,8 @@
 # Message delivery: envelope, lanes and journal (#2568)
 
-Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter, judged on a fresh screen and live state, logging `lane recovered` without confirming the original UUID. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. A send whose keys went but whose outcome is not delivered parks the lane even with no handoff proof (journal reason `typed-unconfirmed`, wire reason `composer-unverified`); it never types again, and only a positively empty composer read more than the 3 s screen age after the park unparks it. Until then its receipt reads `unconfirmed: typed-unconfirmed since <time>`. A send that proves no key went does not park. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Backlog expiry/coalescing remain the "4791 backlog policy" follow-up under [issue 4791](https://github.com/danswett/agent-bridge/issues/4791).
+Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter, judged on a fresh screen and live state, logging `lane recovered`; the original UUID is journaled delivered only once the transcript records its words, which every later lane pass reads without keys, even behind a person's draft or after an empty box freed the lane (a released lane is watched for 5 minutes, as long as the host's late watch), until another prompt, session end or an unreadable transcript (#6110). A recovery look at a box still drawing the start of the owned words keeps them for the next safe point, and each refused look logs `lane resume <request> refused=<why>`. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. A send whose keys went but whose outcome is not delivered parks the lane even with no handoff proof (journal reason `typed-unconfirmed`, wire reason `composer-unverified`); it never types again, and only a positively empty composer read more than the 3 s screen age after the park unparks it. Until then its receipt reads `unconfirmed: typed-unconfirmed since <time>`. A send that proves no key went does not park. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Backlog expiry/coalescing remain the "4791 backlog policy" follow-up under [issue 4791](https://github.com/danswett/agent-bridge/issues/4791).
 
-**One owner-approved extra Enter (Copilot, MSGREL-4A).** OWNER DECISION 2026-12-06 15:1x PT: "the host may press ONE more Enter on its OWN fully typed text ONLY when the composer holds EXACTLY its reserved words, after a transcript re-check, claimed once per attempt." It applies only to a whole Copilot handoff whose words and Enter were all written (count and fingerprint) but whose prompt was never recorded while the session stayed idle (a busy session queues it and clears the box); the lane parks `composer-unverified`. At its next safe point the host presses one fenced Enter only when all hold: the transcript still holds its pre-handoff boundary (same file and bytes) at exactly that length, measured on the opened stream, at every recovery step, at every confirmation-wait poll and every late-watch look and again just before the key (any advance, shrink, replacement, creation-time change, sighting of the record or read error relinquishes for good, even if the file is later put back); a fresh complete safe main box draws exactly the reserved words on one row (only the glyph and one padding space dropped; a hard newline, changed or leading whitespace, a wrapped or multi-row box, words ending in whitespace, or an unreadable box fail closed without keys); the session is idle with no question or uncertain worker and sender authority is current; and the attempt's one claim is unused. The claim is spent before the key, `lane recovered` is logged, and the original UUID stays unconfirmed. A trailing space a person adds draws as nothing and cannot be told apart: OWNER DECISION 2026-12-06 17:36 PT accepts this residual, and any visible edit still blocks the Enter. **Claude and Codex (MSGREL-4B)** get the same one Enter under the same transcript, claim, idle and authority fences, once the whole handoff's words were proven in the box just before its Enter went: the fresh box must be the input box alone on screen with one drawn input row reading exactly the prompt glyph (Claude `>`/`❯`, Codex `›`), one padding space and the reserved words, and the turn/dialog checks of the handoff itself still pass; an empty box releases the lane, other words park `foreign-draft`, and anything else parks `composer-unverified` without keys. On both paths the last fence runs inside the injector worker's attach (#5993): once attached, the worker asks the host before the Enter, and the host re-checks authority, uncertain workers, idleness and the transcript boundary there; any failure, refusal or lost answer ends the worker with no key. For Claude and Codex, once that Enter went the host watches the transcript from the handoff's own boundary, as the send's confirmation does; if the agent records the words, the parked sends are journaled delivered and the lane unparks (#4791 item 4), else it stays parked until a positively empty box.
+**One owner-approved extra Enter (Copilot, MSGREL-4A).** OWNER DECISION 2026-12-06 15:1x PT: "the host may press ONE more Enter on its OWN fully typed text ONLY when the composer holds EXACTLY its reserved words, after a transcript re-check, claimed once per attempt." It applies only to a whole Copilot handoff whose words and Enter were all written (count and fingerprint) but whose prompt was never recorded while the session stayed idle (a busy session queues it and clears the box); the lane parks `composer-unverified`. At its next safe point the host presses one fenced Enter only when all hold: the transcript still holds its pre-handoff boundary (same file and bytes) at exactly that length, measured on the opened stream, at every recovery step (including its first, keyless read for the record), at every confirmation-wait poll and every late-watch look and again just before the key (any advance, shrink, replacement, creation-time change, sighting of the record or read error relinquishes for good, even if the file is later put back); a fresh complete safe main box draws exactly the reserved words on one row (only the glyph and one padding space dropped; a hard newline, changed or leading whitespace, a wrapped or multi-row box, words ending in whitespace, or an unreadable box fail closed without keys); the session is idle with no question or uncertain worker and sender authority is current; and the attempt's one claim is unused. The claim is spent before the key, `lane recovered` is logged, and the original UUID stays unconfirmed unless the transcript records the words (#6110). A trailing space a person adds draws as nothing and cannot be told apart: OWNER DECISION 2026-12-06 17:36 PT accepts this residual, and any visible edit still blocks the Enter. **Claude and Codex (MSGREL-4B)** get the same one Enter under the same transcript, claim, idle and authority fences, once the whole handoff's words were proven in the box just before its Enter went: the fresh box must be the input box alone on screen with one drawn input row reading exactly the prompt glyph (Claude `>`/`❯`, Codex `›`), one padding space and the reserved words, and the turn/dialog checks of the handoff itself still pass; an empty box releases the lane, other words park `foreign-draft`, and anything else parks `composer-unverified` without keys. On both paths the last fence runs inside the injector worker's attach (#5993): once attached, the worker asks the host before the Enter, and the host re-checks authority, uncertain workers, idleness and the transcript boundary there; any failure, refusal or lost answer ends the worker with no key. For Claude and Codex, once that Enter went the host watches the transcript from the handoff's own boundary, as the send's confirmation does; if the agent records the words, the parked sends are journaled delivered and the lane unparks (#4791 item 4), else it stays parked until a positively empty box.
 Status, 2026-12-03 PT: Phase 1 S1-S6 include production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` is off by default in code, and a fresh install turns it on ([#5883](https://github.com/danswett/agent-bridge/issues/5883), see host-config.md); an upgrade keeps its stored value. Native queue qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 
@@ -31,6 +31,9 @@ The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-prior
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 Claude and unqualified Codex normal sends wait for positive idle and a strictly empty
 composer; the legacy Claude busy-queue switch cannot move them onto its mid-turn path.
+Positive idle also needs the screen's handoff checks: a stale Idle status over an
+interrupt/stop footer defers as `busy` before any reservation; a dialog hides the composer,
+so readiness reads unknown and delivery still waits.
 They share FIFO batching, journal reservation, authority/process-generation fences and
 draft deferrals. Handoff text is reserved before keys and confirms only by its exact
 new transcript prompt. Host handoffs never retry Enter, except the one owner-approved Enter above for Copilot, Claude and Codex handoffs; uncertainty never replays keys.
@@ -81,6 +84,32 @@ An incomplete process binding returns unknown (`null`), not a false clear signal
 R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
 like priority, checked against verified sender and persisted local AP1 PID/start;
 it is not signed data. S12a does not change the signed envelope or ship the flags.
+
+## Ruling deadline planning (part of https://github.com/danswett/agent-bridge/issues/5316)
+
+`RulingDeadlines` is an unwired, side-effect-free 15-minute planner over an existing
+`ReplyMarker`, with an injected clock. It returns the original question, its fixed
+deadline, a named current-owner route and, at expiry, a Chief escalation record
+keyed by the question correlation and deadline. Re-evaluation does not restart
+the clock. An attributable answer at or before the deadline prevents escalation;
+a later answer retains the expiration record and its ask-to-answer duration.
+The record describes a deadline crossing, not an attempted or delivered message.
+
+The caller must supply authenticated, fresh current-holder and Chief routes,
+including a verified successor when the original owner ended or handed over.
+Each route carries the device, full session and exact process incarnation;
+unknown PID/start bindings refuse a plan rather than routing by a short node.
+Routing changes preserve the original question's attribution and deadline.
+Missing/incomplete routes or nonchronological evidence refuse the plan. This
+planner neither verifies holder authority nor sends, clears or persists markers;
+`ReplyExpectations` remains their sole producer/store. A caller must retain the
+answer event and plan if it needs history after the marker clears.
+
+Production composition, the `awaitingAnswer` roster projection, authenticated
+successor resolution, explicit decision-by acknowledgements, durable escalation
+delivery/deduplication, the 30-minute owner card and KPI publication remain later
+slices. No automatic escalation, live routing, end-when-idle hold or completion
+of the issue's acceptance drill is claimed by this foundation.
 
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
 A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
@@ -150,15 +179,15 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
-Before reservation, the visible composer further bounds the batch using conservative UTF-8
-sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
+Before reservation, the visible composer further bounds the batch: the framed text must fit the Copilot CLI's visible input lines, max(3, (viewport height - 4) / 2) rows of the box's inner width but never more than the viewport height - 3 rows shown,
+word-wrapped as the CLI wraps (a space ends each line, a word that does not fit moves down, wide characters take two cells) (#6110); sizing never removes a still-fitting stale member.
 A head larger than a readable visible composer is refused once, before reservation or typing, as
-`tooLargeToVerify` (#5875), and later items drain; an unreadable (zero) budget keeps it pending.
+`tooLargeToVerify` (#5875), and later items drain; an unreadable box never refuses and keeps it pending.
 Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
 sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
 Nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
-footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working
+footer and mode, to the separately fenced Enter; while it passes every check and shows only the start of the words it is read again every 50 ms for up to 2 s, as Copilot draws a paste over several frames (#6110). A fresh narrow window rejects a working
 footer; an idle-required handoff retains its no-turn guard unless the background-only wait
 above was positively verified and remains so through Enter. Each fence snapshots shared
 settings once while checking every member's authority and revocation.
@@ -252,15 +281,23 @@ is a separate unwired, pure agent-message profile; it does not call the lite val
 Callers supply the binding used to open the capsule, its claim/body/evidence, and a
 trusted current snapshot (account, both device approvals, kill switches, exact target
 incarnation, applicable unexpired/unrevoked grant and roster-bound sender keys).
-The hostSign signs `Framing.F` of the ASCII label `agent-bridge durable message admission v1`
-and default UTF-8 JSON of `DurableMessageClaim`, in declaration order. The existing
+Callers pass the sender's explicit signing version; only claim-signing v2 admits and
+any other value refuses as `signing-version` before parsing, so nothing falls back to v1.
+The hostSign signs exactly the canonical v2 frame from `DurableMessageClaimBytes.Encode`
+([durable-message-claim-bytes.md](design/durable-message-claim-bytes.md)); the codec's own
+fixed refusals pass through. A v1 signature or proof never admits. The existing
+v2 frame signs explicit Credential/Launcher presence: null is distinct from empty.
+`DurableMessageEligibility.Admit` also takes the explicit v2 selector and admits
+normal live sessions without those launch fields or a grant; the legacy
+`DurableMessageAdmission.Admit` still requires both fields and its current grant.
+No launch metadata is synthesized. The existing
 `Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
-with SHA-256 of those framed bytes as salt/nonce. HKDF info is `Framing.F` of
-`agent-bridge durable message device proof v1`, account, sender-host and target-host
+with SHA-256 of that frame as salt/nonce. HKDF info is `Framing.F` of
+`agent-bridge durable message device proof v2`, account, sender-host and target-host
 UTF-8 bytes: relay-connect challenges cannot mint this proof. The MAC also binds
 the account. Strict low-S P-256 signatures and SHA-256 bind the
 principal, request, exact target, action and body. These are not lite envelopes.
-Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
+Fixed `CapsuleException.Code` refusals are `signing-version`, `binding`, `principal`, `action`, `signature`,
 `device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
 and `grant`; no refusal returns an admitted message. Device-key agreement failures
 (including an unavailable provider) refuse as `device-proof`. The result carries only a
