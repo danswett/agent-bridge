@@ -1348,7 +1348,8 @@ connector's Install button on a machine the dashboard drives.
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
-  host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
+  host it published with the native `host-build-identity` command and stops on reader failure
+  or if it is not the build asked for; the
   app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
@@ -1369,9 +1370,10 @@ connector's Install button on a machine the dashboard drives.
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
-  This is a build-flavor marker, not signing or publisher verification; existing
-  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
-  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
+  This is a build-flavor marker, not signing or publisher verification.
+  `pack-app.ps1` runs the native reader through the .NET 10 SDK, building the Quality
+  tool if needed; `publish-prerelease.ps1` and the retained script fixtures still use
+  `build/host-identity.ps1`. Neither reader loads or executes the host.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1502,13 +1504,16 @@ every check has passed (`publish-gate`), and with signing on. Signing is kept ou
 that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
 OIDC token and no Azure session, and with signing on each uploads its publish folder as it
 published it, before anything runs the app from it. The `sign` job downloads both folders,
-builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit, and runs its native
+builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
+metadata checks, and runs its native
 `release-notes gather` and `release-notes render` commands before Azure sign-in. This is
 source build and execution inside the signing job, which already has `id-token: write` and
 the `signing` environment; being before sign-in does not remove that job-level authority.
-The app is never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
+The app and host are never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
 downloaded folders, checks their files, host build and architecture, and packs them,
-publishing nothing. After notes generation, `azure/login` signs in to Azure with the run's OIDC token: no secret,
+publishing nothing. Its native metadata reader uses `dotnet run`, which can rebuild the Quality
+tool but never loads or executes the host. After notes generation, `azure/login` signs in to
+Azure with the run's OIDC token: no secret,
 password or certificate is stored anywhere, and the signing key never leaves Artifact Signing's
 HSM. `build/app-signing.ps1` writes the `metadata.json` (endpoint, account and certificate
 profile, and only the Azure CLI credential allowed), and `pack-app.ps1 -AzureTrustedSignFile`
