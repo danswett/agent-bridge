@@ -176,6 +176,18 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal(("doorbell-parked", "doorbell-parked", "doorbell-parked", 1), (ringer.Ring(target, 5), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Asked));
     }
 
+    // #6191: the lane's own fence (a cancelled pass or a changed target) holds the recovery Enter; that refusal keeps it.
+    [Fact]
+    public void The_lanes_fence_holds_a_recovery_Enter()
+    {
+        (composer.Keys, composer.Proof) = (DoorbellKeys.Interrupted, true);
+        using var journal = Journal();
+        var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 5));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, new(false, true, false, true, time.GetUtcNow()), () => false), composer.Entered));
+        Assert.Equal(("doorbell-parked", 1), (ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Entered));
+    }
+
     [Fact]
     public void A_crash_after_the_ring_flush_retires_only_on_positive_lane_clear_and_the_next_ring_is_a_fresh_pointer()
     {

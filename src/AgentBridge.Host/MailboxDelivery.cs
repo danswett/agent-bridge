@@ -41,23 +41,33 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // #5865: the transcript's latest user message and its turn position (null is unknown), and the clock for the clear window.
     internal Func<string, (string? Text, long Position)?>? Seen { get; init; }
     internal TimeProvider Time { get; init; } = TimeProvider.System;
-    readonly ConcurrentDictionary<string, DateTimeOffset> clearSince = new(StringComparer.Ordinal);
+    // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
+    internal Func<string, DoorbellTarget?>? Current { get; init; }
+    readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
 
-    // At a safe point, outside the scheduler lock: a pending ring settles on its own text in a later turn, or retires on the
-    // ringer's positive evidence (target ended, or idle, empty and unconsumed for its window). Unknown evidence keeps it pending.
-    internal string Settle(string session, bool ended, bool? idle, bool? empty)
+    // At a safe point, outside the scheduler lock: a pending ring settles on its own text in a later turn of its own incarnation,
+    // or retires on the ringer's positive evidence (target ended or replaced, or idle, empty and unconsumed for its window). Unknown
+    // evidence keeps it parked; `enter` fences a recovery Enter, which also needs the ring's incarnation still bound.
+    internal string Settle(string session, bool ended, bool? idle, bool? empty, Func<bool>? enter = null)
     {
+        foreach (var gone in clearSince.Keys.Except(journal.RingingSessions())) { clearSince.TryRemove(gone, out _); }
         if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
-        var target = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
+        var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
+        var current = Current is null ? rung : Current(session);
+        // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
+        if (current is not null && current != rung)
+        { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
+        if (current is null && !ended) { return "doorbell-parked"; }
+        var target = rung;
         var seen = Seen?.Invoke(session);
-        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(ring.Id, out _); return "ring-settled"; }
-        bool? unconsumed = seen is null ? null : seen.Value.Text != Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
+        bool? unconsumed = seen is { Text: { } said } ? said != Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session)) : null;
         var now = Time.GetUtcNow();
         var clear = !ended && idle == true && empty == true && unconsumed == true;
-        if (!clear) { clearSince.TryRemove(ring.Id, out _); }
-        var since = clear ? clearSince.GetOrAdd(ring.Id, now) : now;
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since));
-        if (result != "doorbell-parked") { clearSince.TryRemove(ring.Id, out _); }
+        var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
+        if (!clear) { clearSince.TryRemove(session, out _); }
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target));
+        if (result != "doorbell-parked") { clearSince.TryRemove(session, out _); }
         return result;
     }
 

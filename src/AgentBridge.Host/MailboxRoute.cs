@@ -65,12 +65,14 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
         };
     }
 
-    DoorbellTarget? Incarnation(string session) =>
+    internal DoorbellTarget? Incarnation(string session) =>
         source.ProcessOf(session) is { Id: > 0 } p ? new(session, p.Id, p.StartedAt?.UtcTicks ?? 0) : null;
 
-    internal void Read(string session)
+    // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
+    internal void Read(DoorbellTarget bound)
     {
-        if (Incarnation(session) is not { } target) { return; }
+        if (Incarnation(bound.Session) is not { } target || target != bound) { return; }
+        var session = bound.Session;
         if (read.TryGetValue(session, out var old) && old != target) { Closed?.Invoke(old); }
         read[session] = target;
         Advertised?.Invoke(new(target, ProvenReaderGate.Capability, ["read"]));

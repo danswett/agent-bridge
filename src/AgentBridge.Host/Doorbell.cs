@@ -139,7 +139,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     }
 
     // Re-checked at every safe point. Only positive evidence retires a pending ring; retirement marks nothing read or settled.
-    internal string Check(DoorbellTarget target, DoorbellLane lane)
+    // `enter` (#6191) is the lane's own fence, held up to a recovery Enter.
+    internal string Check(DoorbellTarget target, DoorbellLane lane, Func<bool>? enter = null)
     {
         lock (store.SessionLock(target.Session))
         {
@@ -164,7 +165,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                     if (unsure.TryRemove(ring.Id, out _))
                     {
                         var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) == true) { submitted[ring.Id] = 0; } }
+                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain)) == true) { submitted[ring.Id] = 0; } }
                         // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent.
                         finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }

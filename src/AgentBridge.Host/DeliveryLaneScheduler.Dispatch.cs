@@ -248,12 +248,16 @@ internal sealed partial class DeliveryLaneScheduler
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
-        // #5865: a pending ring settles or retires here, outside the lock, before its fence is judged.
+        bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
+            TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
+        // #5979: each call opens its own settings fence, as the typed path's Current() does.
+        bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
+        // #5865: a pending ring settles or retires here, outside the lock, before its fence is judged; a recovery Enter holds the doorbell's fence.
         if (Mailbox is { } ringing && ringing.Ringing(session) && !cancellation.IsCancellationRequested)
         {
             (bool? Idle, bool? Empty) seen;
             using (BeginFence?.Invoke()) { seen = screen(session); }
-            try { ringing.Settle(session, TargetFailure?.Invoke(session) is not null, seen.Idle, seen.Empty); }
+            try { ringing.Settle(session, TargetFailure?.Invoke(session) is not null, seen.Idle, seen.Empty, () => Fenced(() => true)); }
             finally { lock (sync) { LatchJournalUncertainty(); } }
         }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
@@ -266,10 +270,6 @@ internal sealed partial class DeliveryLaneScheduler
             // A parked result stays visible through RingParked.
             try
             {
-                bool Live() => !cancellation.IsCancellationRequested && !uncertain && !journal.Uncertain && !gate.HasUncertainWorker &&
-                    TargetFailure?.Invoke(session) is null && Adapter(session) == AgentKind.Copilot;
-                // #5979: each call opens its own settings fence, as the typed path's Current() does; RingReady's has ended.
-                bool Fenced(Func<bool> check) { using var fence = BeginFence?.Invoke(); return Live() && check(); }
                 return mail.Ring(doorbell, () => Fenced(() => screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
                     mail.Owed(session, rung: true) == doorbell), () => Fenced(() => mail.Owed(session, rung: true) == doorbell)) == "rung"
                     ? LaneResult.HandedOff : LaneResult.Waiting;

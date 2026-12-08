@@ -96,12 +96,12 @@ public static class LiteComposition
             var queue = new DeliveryQueueStore(folder);
             var store = new MailboxStore(folder, journal, queue, log, time);
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
-            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: { } pid } ? pid : null, new GateTrackedInjector(injector, gate), Writable);
+            var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, new GateTrackedInjector(injector, gate), Writable);
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
             var delivery = new MailboxDelivery(() => Writable() ? mode() : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
                 store, ringer, journal, s => source.Get(s)?.Activity?.TurnCount ?? 0,
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
-            { Seen = s => source.Get(s)?.Activity is { } a ? (a.UserMessage, a.TurnCount ?? 0) : null, Time = time };
+            { Seen = s => source.Get(s)?.Activity is { } a ? (a.UserMessage, a.TurnCount ?? 0) : null, Time = time, Current = adverts.Incarnation };
             opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
             return delivery;

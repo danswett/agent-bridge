@@ -14,8 +14,9 @@ public sealed class InboxReadOps
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
-    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the session's reader.
-    internal Action<string>? ReadBy { get; init; }
+    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the
+    // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
+    internal Action<DoorbellTarget>? ReadBy { get; init; }
 
     // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
     internal InboxReaders Readers { get; } = new();
@@ -67,7 +68,8 @@ public sealed class InboxReadOps
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
-        if (reader.Read(session, caller, through) is var reply && reply.Refused is null && session is not null) { ops.ReadBy?.Invoke(session); }
+        if (reader.Read(session, caller, through) is var reply && reply.Refused is null && reader.Resolve(session, caller, out _) is { } bound)
+        { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
         return reply;
     }
 

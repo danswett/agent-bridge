@@ -121,7 +121,7 @@ public sealed class InboxReadOpsTests : IDisposable
     public async Task Only_a_successful_read_names_its_session_as_a_proven_reader()
     {
         List<string> by = []; MailboxReader? opened = null;
-        var lazy = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(() => opened) { ReadBy = by.Add });
+        var lazy = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(() => opened) { ReadBy = t => by.Add(t.Session) });
         Assert.Equal(new InboxReply(Refused: "unavailable"), await Call("inbox.read", new { session = "s1" }, with: lazy));
         opened = reader;
         Offer("agent", "words");

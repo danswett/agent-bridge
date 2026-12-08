@@ -1,34 +1,48 @@
+using System.Collections.Concurrent;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-// #5865: the production doorbell keys for Copilot CLI sessions. The paste is held to an empty, safe composer with
-// the same footer evidence as a typed reply; Enter only follows a fresh read that holds exactly the doorbell text.
-internal sealed class CopilotDoorbellComposer(Func<string, int?> pid, IConsoleInjector injector, Func<bool>? live = null) : IDoorbellComposer
+// #5865: the production doorbell keys for Copilot CLI sessions. The paste is held to an empty composer the reply path
+// would type into (SubmitGuard.Ready: idle, or only background work) with the same footer evidence; Enter only follows
+// a fresh read that holds exactly the doorbell text.
+internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, IConsoleInjector injector, Func<bool>? live = null) : IDoorbellComposer
 {
+    static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };
+    // #6191: text this composer wrote whole into an incarnation's box with no Enter written, owned on write evidence as the
+    // reply handoff owns its words; recovery submits nothing else.
+    readonly ConcurrentDictionary<string, (int Pid, string Text)> owned = new(StringComparer.Ordinal);
+
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
-        if (pid(session) is not { } id || Read(id) is not { Box: { } box, State: { Working: false } state }) { return DoorbellKeys.NotTyped; }
+        owned.TryRemove(session, out _);
+        if (target(session) is not { ProcessId: { } id } now || Read(id) is not { Box: { } box, State: { } state } || !SubmitGuard.Ready(now, state))
+        { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
         var typed = Inject(id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), paste);
-        if (typed != InjectionStatus.Typed)
-        { return typed switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
-        return Submit(id, text, enter) switch
-        {
-            InjectionStatus.Typed => DoorbellKeys.Submitted,
-            InjectionStatus.NothingTyped => DoorbellKeys.Interrupted,
-            _ => DoorbellKeys.Uncertain,
-        };
+        if (typed?.Status != InjectionStatus.Typed)
+        { return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
+        var sent = Submit(now, id, text, enter);
+        if (sent is { Status: not InjectionStatus.Typed } && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
+            && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (id, text); }
+        return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
     }
 
-    public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) => pid(session) is not { } id ? false :
-        Submit(id, text, enter, InjectionStatus.NothingTyped) switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
-
-    // Null: no fresh read proved the composer holds exactly `text`, so no Enter was sent.
-    InjectionStatus? Submit(int id, string text, Func<bool> enter, InjectionStatus? refused = null)
+    // A sure refusal keeps the evidence for a later try; a landed or unknown Enter spends it.
+    public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
     {
-        if (Read(id) is not { State: { Main: true, Complete: true, Shell: false, Working: false } state } || !Holds(state.Content, text)) { return refused; }
+        if (target(session) is not { ProcessId: { } id } now || !owned.TryGetValue(session, out var mine) || mine != (id, text)) { return false; }
+        var sent = Submit(now, id, text, enter);
+        if (sent?.Status != InjectionStatus.NothingTyped) { owned.TryRemove(session, out _); }
+        return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
+    }
+
+    // Unheld: no fresh read proved the composer holds exactly `text`, so no Enter was sent; null is a throw (unknown).
+    InjectionResult? Submit(Session session, int id, string text, Func<bool> enter)
+    {
+        if (Read(id) is not { State: { Main: true, Complete: true, Shell: false } state } || !SubmitGuard.Ready(session, state) || !Holds(state.Content, text)) { return Unheld; }
         var footer = state.Rows[^1].Row + 1;
         return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
             [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), enter);
@@ -54,10 +68,10 @@ internal sealed class CopilotDoorbellComposer(Func<string, int?> pid, IConsoleIn
     }
 
     // A fence refusing right before the keys types nothing; a throw after the worker may have started is not known.
-    InjectionStatus? Inject(int id, KeySend send, Func<bool> fence)
+    InjectionResult? Inject(int id, KeySend send, Func<bool> fence)
     {
         string? Fence() => fence() && (live?.Invoke() ?? true) ? null : "not-current";
-        try { return Task.Run(() => injector.InjectAsync(id, new KeyPlan([send]) { Proceed = Fence, Final = Fence })).GetAwaiter().GetResult().Status; }
+        try { return Task.Run(() => injector.InjectAsync(id, new KeyPlan([send]) { Proceed = Fence, Final = Fence })).GetAwaiter().GetResult(); }
         catch (Exception) { return null; }
     }
 }
