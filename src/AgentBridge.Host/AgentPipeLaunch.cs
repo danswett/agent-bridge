@@ -206,8 +206,10 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         var asked = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("request", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
         if (!Guid.TryParseExact(asked, "D", out var id)) { throw new ArgumentException($"{StatusOp} needs the launch's request id, a UUID"); }
         var request = id.ToString("D");
-        var record = store.Get(Key(credentials.PrincipalOf(caller), request))
-            ?? throw new InvalidOperationException($"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
+        var key = Key(credentials.PrincipalOf(caller), request);
+        var record = store.Get(key) ?? throw new InvalidOperationException(store.Expired(key)
+            ? $"refused: requestUsed: launch request {request} of this caller has expired; its outcome is no longer kept and it is not launched again"
+            : $"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
             record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
     }
