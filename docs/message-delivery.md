@@ -281,15 +281,23 @@ is a separate unwired, pure agent-message profile; it does not call the lite val
 Callers supply the binding used to open the capsule, its claim/body/evidence, and a
 trusted current snapshot (account, both device approvals, kill switches, exact target
 incarnation, applicable unexpired/unrevoked grant and roster-bound sender keys).
-The hostSign signs `Framing.F` of the ASCII label `agent-bridge durable message admission v1`
-and default UTF-8 JSON of `DurableMessageClaim`, in declaration order. The existing
+Callers pass the sender's explicit signing version; only claim-signing v2 admits and
+any other value refuses as `signing-version` before parsing, so nothing falls back to v1.
+The hostSign signs exactly the canonical v2 frame from `DurableMessageClaimBytes.Encode`
+([durable-message-claim-bytes.md](design/durable-message-claim-bytes.md)); the codec's own
+fixed refusals pass through. A v1 signature or proof never admits. The existing
+v2 frame signs explicit Credential/Launcher presence: null is distinct from empty.
+`DurableMessageEligibility.Admit` also takes the explicit v2 selector and admits
+normal live sessions without those launch fields or a grant; the legacy
+`DurableMessageAdmission.Admit` still requires both fields and its current grant.
+No launch metadata is synthesized. The existing
 `Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
-with SHA-256 of those framed bytes as salt/nonce. HKDF info is `Framing.F` of
-`agent-bridge durable message device proof v1`, account, sender-host and target-host
+with SHA-256 of that frame as salt/nonce. HKDF info is `Framing.F` of
+`agent-bridge durable message device proof v2`, account, sender-host and target-host
 UTF-8 bytes: relay-connect challenges cannot mint this proof. The MAC also binds
 the account. Strict low-S P-256 signatures and SHA-256 bind the
 principal, request, exact target, action and body. These are not lite envelopes.
-Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
+Fixed `CapsuleException.Code` refusals are `signing-version`, `binding`, `principal`, `action`, `signature`,
 `device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
 and `grant`; no refusal returns an admitted message. Device-key agreement failures
 (including an unavailable provider) refuse as `device-proof`. The result carries only a
