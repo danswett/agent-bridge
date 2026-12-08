@@ -114,6 +114,46 @@ public sealed class RosterSideReadCensusTests
         Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:CurrentSession x2"], Read("await CurrentSession; await CurrentSession;"));
     }
 
+    [Theory]
+    [InlineData("_ = source[\"id\"];", "unresolved:this[]"), InlineData("_ = source?[\"id\"];", "unresolved:this[]")]
+    [InlineData("request(\"session.get\", null);", "wire:session.get"), InlineData("((request))(\"session.get\", null);", "wire:session.get")]
+    [InlineData("request(op: \"session.get\", data: null);", "wire:session.get"), InlineData("request(indirectOp, null);", "wire:<indirect>")]
+    [InlineData("ZipFile.OpenRead(\"session.zip\");", "ZipFile.OpenRead"), InlineData("ZipFile.Open(\"session.zip\", ZipArchiveMode.Read);", "ZipFile.Open")]
+    [InlineData("ZipFile.OpenAsync(\"session.zip\", ZipArchiveMode.Read);", "ZipFile.OpenAsync"), InlineData("entry.OpenAsync();", "ZipArchiveEntry.OpenAsync")]
+    [InlineData("ZipArchive.CreateAsync(stream, ZipArchiveMode.Read, false, null);", "ZipArchive.CreateAsync")]
+    [InlineData("new ZipArchive(stream);", "file-open"), InlineData("_ = archive.Entries;", "ZipArchive.Entries"), InlineData("archive.GetEntry(\"session\");", "ZipArchive.GetEntry")]
+    [InlineData("entry.Open();", "ZipArchiveEntry.Open"), InlineData("_ = entry.FullName;", "ZipArchiveEntry.FullName"), InlineData("_ = entry.Length;", "ZipArchiveEntry.Length")]
+    [InlineData("ZipFile.ExtractToDirectory(\"session.zip\", \"out\");", "ZipFile.ExtractToDirectory"), InlineData("entry.ExtractToFile(\"session\");", "ZipFileExtensions.ExtractToFile")]
+    [InlineData("launches.Capture(\"id\");", "LiteLaunchLog.Capture"), InlineData("launches.PermissionsOf(\"id\");", "LiteLaunchLog.PermissionsOf")]
+    [InlineData("known.PermissionsOf(\"id\");", "ILiteLaunches.PermissionsOf"), InlineData("known.HasForcedAskProof(\"id\");", "ILiteLaunches.HasForcedAskProof")]
+    [InlineData("other.PermissionsOf(\"id\");", "OtherLaunches.PermissionsOf"), InlineData("other.HasForcedAskProof(\"id\");", "OtherLaunches.HasForcedAskProof")]
+    public void Dynamic_archive_and_cached_launch_reads_cannot_hide_an_added_occurrence(string body, string api)
+    {
+        string[] Read(string calls) => Census([("src/Probe.cs", """
+            using System.IO; using System.IO.Compression; using AgentBridge.Host.Lite;
+            class Probe { void Decide(dynamic source, dynamic request, string indirectOp, Stream stream, ZipArchive archive, ZipArchiveEntry entry, LiteLaunchLog launches, ILiteLaunches known, OtherLaunches other) {
+            """ + calls + """
+            } }
+            namespace AgentBridge.Host.Lite {
+                interface ILiteLaunches { string PermissionsOf(string id); bool HasForcedAskProof(string id); }
+                class LiteLaunchLog : ILiteLaunches { public object Capture(string id) => null; public string PermissionsOf(string id) => null; public bool HasForcedAskProof(string id) => false; }
+                class OtherLaunches : ILiteLaunches { public string PermissionsOf(string id) => null; public bool HasForcedAskProof(string id) => false; }
+            }
+            """)]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
+    }
+
+    [Theory]
+    [InlineData("source[\"id\"]", "source[\"id\"][\"next\"]")]
+    [InlineData("source?[\"id\"]", "source?[\"id\"][\"next\"]")]
+    public void Chained_dynamic_indexers_have_distinct_census_positions(string once, string twice)
+    {
+        string[] Read(string expression) => Census([("src/Probe.cs", "class Probe { void Decide(dynamic source) { _ = " + expression + "; } }")]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:this[] x1"], Read(once));
+        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:this[] x2"], Read(twice));
+    }
+
     [Fact]
     public void Protocol_aliases_and_raw_file_reads_are_recorded_without_executing_them()
     {
@@ -201,13 +241,15 @@ public sealed class RosterSideReadCensusTests
                         var binding = model.GetSymbolInfo(node);
                         if (binding.Symbol is null && binding.CandidateSymbols.IsEmpty)
                         {
-                            var receiver = node switch { MemberAccessExpressionSyntax access => access.Expression, MemberBindingExpressionSyntax => node.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, _ => null };
+                            var receiver = node switch { MemberAccessExpressionSyntax access => access.Expression, ElementAccessExpressionSyntax access => access.Expression, MemberBindingExpressionSyntax or ElementBindingExpressionSyntax => node.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, _ => null };
+                            var kind = receiver is null ? TypeKind.Unknown : model.GetTypeInfo(receiver).Type?.TypeKind;
                             // Unbound bare names used as calls, arguments, values or method groups can be hidden reads too.
                             var parent = node.Ancestors().First(value => value is not (ParenthesizedExpressionSyntax or PostfixUnaryExpressionSyntax));
                             var readName = node switch
                             {
                                 MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
                                 MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText,
+                                ElementAccessExpressionSyntax or ElementBindingExpressionSyntax when kind == TypeKind.Dynamic => "this[]",
                                 SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" ||
                                     simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } ||
                                     parent is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax or AwaitExpressionSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or IsPatternExpressionSyntax or PrefixUnaryExpressionSyntax or SwitchStatementSyntax or SwitchExpressionSyntax ||
@@ -217,7 +259,6 @@ public sealed class RosterSideReadCensusTests
                                     model.GetTypeInfo(simple).ConvertedType is { TypeKind: TypeKind.Delegate } or { SpecialType: SpecialType.System_Object or SpecialType.System_Delegate or SpecialType.System_MulticastDelegate } => simple.Identifier.ValueText,
                                 _ => ""
                             };
-                            var kind = receiver is null ? TypeKind.Unknown : model.GetTypeInfo(receiver).Type?.TypeKind;
                             if (kind == TypeKind.Dynamic || readName.Length > 0 && readName is not ("GetType" or "GetHashCode" or "Equals" or "ToString"))
                                 Add(node, "unresolved:" + readName);
                         }
@@ -233,14 +274,19 @@ public sealed class RosterSideReadCensusTests
                                 Add(node, "SessionStore." + member.Name);
                             else if (Hierarchy(type).Any(baseType => baseType.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or
                                 "System.IO.Stream" or "System.IO.TextReader" or "System.IO.BinaryReader" or "System.Xml.XmlReader" or "System.Net.WebSockets.WebSocket" or
-                                "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs"))
+                                "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs" or "System.IO.Compression.ZipFile" or "System.IO.Compression.ZipArchive" or "System.IO.Compression.ZipArchiveEntry" or "System.IO.Compression.ZipFileExtensions"))
                             {
                                 if (member.Name.Contains("Read", StringComparison.Ordinal) || member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
                                     member.Name.StartsWith("Get", StringComparison.Ordinal) || member is IPropertySymbol or IEventSymbol || member.Name == "Create" && type?.ToDisplayString() == "System.Xml.XmlReader" ||
+                                    member.Name == "CreateAsync" && type?.ToDisplayString() == "System.IO.Compression.ZipArchive" ||
                                     Hierarchy(type).Any(baseType => baseType.ToDisplayString() == "System.Xml.XmlReader") && (member.Name.StartsWith("MoveTo", StringComparison.Ordinal) || member.Name is "IsStartElement" or "ResolveEntity") ||
-                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name is "Skip" or "SkipAsync" or "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
+                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name.StartsWith("Extract", StringComparison.Ordinal) || member.Name is "Skip" or "SkipAsync" or "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenAsync" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
                                     Add(node, type!.Name + "." + member.Name);
                             }
+                            else if (type is not null && (type.ToDisplayString() is "AgentBridge.Host.Lite.LiteLaunchLog" or "AgentBridge.Host.Lite.ILiteLaunches" ||
+                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Lite.ILiteLaunches")) &&
+                                member.Name is "Capture" or "PermissionsOf" or "HasForcedAskProof")
+                                Add(node, type.Name + "." + member.Name);
                             else if (member is IMethodSymbol parse && !parse.Name.StartsWith("Serialize", StringComparison.Ordinal) && parse.ContainingNamespace.ToDisplayString() is var space &&
                                 (space.StartsWith("System.Text.Json", StringComparison.Ordinal) && parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() == "System.IO.Stream") || space.StartsWith("System.Xml", StringComparison.Ordinal) && parse.Name is "Load" or "LoadAsync" or "Create" or "Deserialize" &&
                                 parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader" or "System.Xml.XmlReader" || parameter.Name is "uri" or "inputUri" or "filename")))
@@ -273,7 +319,7 @@ public sealed class RosterSideReadCensusTests
                     // Derived readers open through base(...) chaining, not `new`.
                     if (node switch { BaseObjectCreationExpressionSyntax => model.GetTypeInfo(node).Type, PrimaryConstructorBaseTypeSyntax primary => model.GetTypeInfo(primary.Type).Type, ConstructorInitializerSyntax => model.GetSymbolInfo(node).Symbol?.ContainingType, _ => null } is { } createdType)
                     {
-                        if (createdType.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader" or "System.Xml.XPath.XPathDocument") { Add(node, "file-open"); }
+                        if (createdType.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader" or "System.Xml.XPath.XPathDocument" or "System.IO.Compression.ZipArchive") { Add(node, "file-open"); }
                         else if (createdType.ToDisplayString() == "System.Diagnostics.ProcessStartInfo") { Add(node, "open:ProcessStartInfo"); }
                         else if (createdType.TypeKind == TypeKind.Error) { Add(node, "open:unresolved:" + createdType.Name); }
                     }
@@ -289,7 +335,8 @@ public sealed class RosterSideReadCensusTests
                             (method is { MethodKind: MethodKind.DelegateInvoke } && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Object)
                                 ? method.Parameters.FirstOrDefault(p => p.Type.SpecialType == SpecialType.System_String) : null);
                         var wireCall = operation is not null || name?.Identifier.ValueText is "CallAsync" or "CallOrderedAsync" or "RequestAsync" or "RequestOrderedAsync" or "ExtraAsync" ||
-                            name is GenericNameSyntax { Identifier.ValueText: "ReadAsync" };
+                            name is GenericNameSyntax { Identifier.ValueText: "ReadAsync" } ||
+                            call is not null && call.Expression is not (MemberAccessExpressionSyntax or MemberBindingExpressionSyntax) && model.GetTypeInfo(call.Expression).Type?.TypeKind == TypeKind.Dynamic;
                         if (!wireCall && name?.Identifier.ValueText == "HelloAsync") { Add(node, "wire:hello"); }
                         if (wireCall)
                         {
@@ -316,7 +363,8 @@ public sealed class RosterSideReadCensusTests
                         FieldDeclarationSyntax field => field.Declaration.Variables.First().Identifier.ValueText,
                         _ => "<top-level>"
                     };
-                    sites[(tree.FilePath, node is MemberAccessExpressionSyntax access ? access.Name.SpanStart : node.SpanStart, api)] = tree.FilePath + "::" + owner + "." + name + "::" + api;
+                    var position = node switch { MemberAccessExpressionSyntax access => access.Name.SpanStart, ElementAccessExpressionSyntax access => access.ArgumentList.SpanStart, ElementBindingExpressionSyntax access => access.ArgumentList.SpanStart, _ => node.SpanStart };
+                    sites[(tree.FilePath, position, api)] = tree.FilePath + "::" + owner + "." + name + "::" + api;
                 }
             }
         }
