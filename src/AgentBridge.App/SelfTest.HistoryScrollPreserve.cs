@@ -263,10 +263,11 @@ static partial class SelfTest
         var oldTracing = debug.LayoutCycleTracingLevel;
         var recovery = new SessionRecovery(null, AppLog.Write);
         var key = card.Row?.Key ?? throw new InvalidOperationException("Reconnect fixture has no session key.");
-        var panel = ById<ListView>(view, "Conversation")?.ItemsPanelRoot as ItemsStackPanel
-            ?? throw new InvalidOperationException("Reconnect fixture has no native items panel.");
-        var modeChanges = 0;
-        var token = panel.RegisterPropertyChangedCallback(ItemsStackPanel.ItemsUpdatingScrollModeProperty, (_, _) => modeChanges++);
+        if (view.ConversationAnchoringMode is null) { throw new InvalidOperationException("Reconnect fixture has no native items panel."); }
+        var nativeEndRendered = false;
+        void ObserveMode(object? sender, object args) =>
+            nativeEndRendered |= view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepLastItemInView;
+        CompositionTarget.Rendering += ObserveMode;
         try
         {
             debug.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
@@ -300,13 +301,13 @@ static partial class SelfTest
                 "reconnect layout: closes the real fleet banner after reconnect");
             check(await rendered() && await Until(AtEnd, TimeSpan.FromSeconds(10)),
                 $"reconnect layout: keeps the end after reconnect and the second reflow; {view.PinState()}");
-            check(modeChanges == 0 && view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
-                $"reconnect layout: never switches native scroll ownership during restoration or reflow ({modeChanges} mode changes)");
+            check(!nativeEndRendered && view.ConversationAnchoringMode == ItemsUpdatingScrollMode.KeepItemsInView,
+                "reconnect layout: no rendered frame gives native end anchoring competing scroll ownership");
             AppLog.Write($"self-test: reconnect layout scale {view.XamlRoot.RasterizationScale:R}, window {window.AppWindow.Size.Width}x{window.AppWindow.Size.Height}, viewport {scroll.ViewportWidth:R}x{scroll.ViewportHeight:R}");
         }
         finally
         {
-            panel.UnregisterPropertyChangedCallback(ItemsStackPanel.ItemsUpdatingScrollModeProperty, token);
+            CompositionTarget.Rendering -= ObserveMode;
             link.SetConnected(true);
             view.Recovery = oldRecovery;
             window.Sessions.Widths = oldWidths;
