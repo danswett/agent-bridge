@@ -1421,8 +1421,10 @@ public sealed partial class FleetStopTests : IDisposable
         public Func<Task>? BeforeSlot;
         public Action? BeforeFinal;
         public InjectionResult? Result;
-        public KeyPlan? Plan;
+        public List<KeyPlan> Plans = [];
         public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
+        // What the screen shows once keys are typed without a submit.
+        public IReadOnlyList<string>? Typed = ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
         public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "fixture" : null));
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -1430,10 +1432,12 @@ public sealed partial class FleetStopTests : IDisposable
             if (plan.Proceed?.Invoke() is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
             BeforeFinal?.Invoke();
             if (plan.Final?.Invoke() is { } final) { return new(InjectionStatus.NothingTyped, final); }
-            Plan = plan;
+            Plans.Add(plan);
             if (Result is not null) { return Result; }
-            Calls++; control.Exited = control.ExitOnTyping;
+            var submits = plan.Sends.Any(s => s.Submit != SubmitKey.None);
+            Calls++; control.Exited = control.ExitOnTyping && submits;
             if (Failure is not null) { throw Failure; }
+            if (!submits) { Screen = Typed; }
             return new(InjectionStatus.Typed, "fixture");
         }
     }

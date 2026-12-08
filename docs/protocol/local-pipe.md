@@ -667,8 +667,10 @@ Only `request`, `receipt`, optional `session` (its own id) and `confirm` (the se
 It is refused for a lead, a credential that is not live or not the session's running process, and a `receipt` this
 host did not record delivering for this credential's principal in memory (audit files are not proof; a restarted host
 remembers none). The stop is the audited `session.stop` with the agent as actor; `/exit` is typed only into a readable,
-empty Copilot input box, held to its rows and footer mode, and Enter is a separate send; the grant is rechecked before
-each, and a `/exit` that does not go through whole is refused, never terminated. Reply: `{ "outcome", "reason"?,
+empty Copilot input box, held to its rows and footer mode. The box is then re-read and must hold exactly `/exit` in a
+safe mode before a separate Enter, held to that relocated box, is sent; the grant is rechecked before each. A `/exit`
+that does not go through whole, or that cannot be typed (no typing turn, asking, not ready), is refused, never
+terminated. Reply: `{ "outcome", "reason"?,
 "confirm"?, "confirmSeconds"? }`; refusals are `refused` outcomes.
 
 ### `inbox.read` and `inbox.commit` (#5918)

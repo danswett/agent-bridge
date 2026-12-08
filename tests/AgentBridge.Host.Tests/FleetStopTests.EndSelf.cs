@@ -32,8 +32,10 @@ public sealed partial class FleetStopTests
         var handle = LocalApi.Handler(service ?? sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit ?? new AgentAuditLog(Folder));
         var json = JsonSerializer.SerializeToElement(await handle(channel, EndSelfCommand.Op, data as JsonElement? ?? JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
+        confirmToken = json.TryGetProperty("confirm", out var c) ? c.GetString() : null;
         return (json.GetProperty("outcome").GetString()!, json.TryGetProperty("reason", out var r) ? r.GetString() : null);
     }
+    string? confirmToken;
     StopRow[] StopRows() => [.. GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == Ops.SessionStop).Select(r => new StopRow(r.Gate!.Phase, r.Gate.ActorKind, r.Principal))];
     sealed record StopRow(string Phase, string Actor, string Principal);
 
@@ -162,7 +164,7 @@ public sealed partial class FleetStopTests
         else if (window == "final") { injector.BeforeFinal = () => credentials.RevokeSession(id, "fixture"); }
         else { control.ExitOnTyping = false; control.BeforeWait = () => credentials.RevokeSession(id, "fixture"); }
         Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt })).Outcome);
-        Assert.Equal((window == "graceful-wait" ? 1 : 0, 0), (injector.Calls, control.Terminations));
+        Assert.Equal((window == "graceful-wait" ? 2 : 0, 0), (injector.Calls, control.Terminations));
     }
 
     [Theory]
@@ -185,11 +187,64 @@ public sealed partial class FleetStopTests
         injector.Result = new(status, "screen");
         Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt = Delivered(self) })).Outcome);
         Assert.Equal(0, control.Terminations);
-        // "/exit" is typed held to the empty box and its footer; its Enter is a send of its own, so the grant is rechecked again.
-        Assert.Collection(injector.Plan!.Sends,
-            s => Assert.True(s is { Text: "/exit", Submit: SubmitKey.None, Expect.Count: 3, Checks.Count: > 0 }),
-            s => Assert.True(s is { Text: "", Submit: SubmitKey.Enter }));
-        Assert.NotNull(injector.Plan.Final);
+        // "/exit" is typed held to the empty box and its footer; its Enter is never sent until the box is read again.
+        var typed = Assert.Single(injector.Plans);
+        Assert.True(typed.Sends.Single() is { Text: "/exit", Submit: SubmitKey.None, Expect.Count: 3, Checks.Count: > 0 });
+        Assert.NotNull(typed.Final);
+    }
+
+    [Theory]
+    [InlineData("draft")]
+    [InlineData("shell")]
+    [InlineData("vim")]
+    [InlineData("unreadable")]
+    public async Task An_exit_whose_box_or_mode_changed_after_typing_is_never_submitted(string change)
+    {
+        var self = Self();
+        injector.Typed = change switch
+        {
+            "draft" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit now", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"],
+            "shell" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " Shell · Allow All · esc exit shell mode"],
+            "vim" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " -- NORMAL -- · Interactive · Allow All"],
+            _ => null,
+        };
+        Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt = Delivered(self) })).Outcome);
+        Assert.Equal((1, 0), (injector.Plans.Count, control.Terminations));
+    }
+
+    [Fact]
+    public async Task The_enter_holds_the_relocated_exit_box_read_after_typing()
+    {
+        var self = Self();
+        injector.Typed = ["  /exit   Exit the CLI", "", "╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
+        Assert.Equal("ended", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt = Delivered(self) })).Outcome);
+        var enter = Assert.Single(injector.Plans[1].Sends);
+        Assert.True(enter is { Text: "", Submit: SubmitKey.Enter });
+        Assert.Equal([2, 3, 4], enter.Expect!.Select(r => r.Row));
+        Assert.Contains(enter.Checks!, c => c is { Row: 3, Kind: ScreenCheck.NotStartingWith });
+        Assert.Contains(enter.Checks!, c => c is { Row: 5, Kind: ScreenCheck.WithoutParts });
+        Assert.NotNull(injector.Plans[1].Final);
+    }
+
+    [Theory]
+    [InlineData("slot-timeout")]
+    [InlineData("asking")]
+    public async Task A_self_end_that_cannot_type_exit_terminates_nothing(string why)
+    {
+        var self = Self();
+        var receipt = Delivered(self);
+        if (why == "slot-timeout") { await deliveryGate.WaitToTypeAsync(); }
+        else
+        {
+            source.Sessions[0] = source.Sessions[0] with { Question = new() { Id = "q1", Kind = QuestionKind.Form, Message = "fixture", AskedAt = Fixture.T0 } };
+            Assert.Equal("confirm", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt })).Outcome);
+        }
+        try
+        {
+            Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt, confirm = confirmToken })).Outcome);
+            Assert.Equal((0, 0), (injector.Calls, control.Terminations));
+        }
+        finally { if (why == "slot-timeout") { deliveryGate.DoneTyping(); } }
     }
 
     [Fact]
