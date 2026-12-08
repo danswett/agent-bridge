@@ -68,7 +68,7 @@ jobs:
     # A change to CI, the catalog, the selector or the build runs the whole ring, decided here
     # and not by the code it changes (#487). Packaging is narrowed only over a known range (#1910).
     # First, the catalog must be complete, or the selection could be silently wrong.
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -115,9 +115,25 @@ jobs:
           # two commits are enough. Main diffs from its last passed commit, which may be any
           # number of commits back, so it fetches the whole history.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Isolate reused main runner state
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+      - name: Main runner NuGet mirror
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -327,6 +343,10 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
+      - name: Stop plan build servers
+        if: always()
+        run: dotnet build-server shutdown
+
   runner-pool:
     name: runner pool
     # #5034: which Windows product shards the reserved self-hosted pools can take now (docs/design/ci-runners.md).
@@ -439,10 +459,9 @@ jobs:
           - { os: windows-11-arm, shard: 2 }
           - { os: windows-11-arm, shard: 3 }
           - { os: windows-11-arm, shard: 4 }
-    # Main gets ab-ci to itself: PR shards 3-4 queued main's shards behind them (median 13, max 52 minutes against
-    # hosted's 5 and 13, Dec 2), so a same-repo PR takes ab-ci for shards 3-4 only while AB_CI_PR_SHARDS is 'true'.
-    # With AB_CI_RUNNER_POOLS 'true' (#5034): disjoint ab-ci-main/ab-ci-pr pools, only shards runner-pool saw idle, the rest hosted.
-    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
+    # Same-repo PR shards 3-4 require AB_CI_PR_SHARDS; AB_CI_RUNNER_POOLS additionally admits only idle shards, the rest hosted.
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 4's job cap from cancelling its longer test step.

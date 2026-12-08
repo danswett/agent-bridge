@@ -53,15 +53,15 @@ public class CiNuGetMirrorTests
     }
 
     [Fact]
-    public void Only_a_self_hosted_product_or_app_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
+    public void Only_a_self_hosted_plan_product_or_app_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
     {
         var readers = Jobs().Children
             .SelectMany(job => Steps((YamlMappingNode)job.Value).Select(step => (Job: ((YamlScalarNode)job.Key).Value, Step: step)))
             .Where(s => (Scalar(s.Step, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal))
             .ToList();
 
-        // product, and app, readied for the pool (#4104): its publish and vpk restore through the same mirror config.
-        Assert.Equal(["app", "product"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
+        // The plan shares the product/app mirror bootstrap when its reserved main runner is reused.
+        Assert.Equal(["app", "plan", "product"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
         foreach (var (_, step) in readers)
         {
             Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));
@@ -70,11 +70,12 @@ public class CiNuGetMirrorTests
     }
 
     [Theory]
-    [InlineData("product")]
-    [InlineData("app")]
-    public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string name)
+    [InlineData("ci.yml", "product")]
+    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "plan")]
+    public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string file, string name)
     {
-        var steps = Steps((YamlMappingNode)Jobs().Children[new YamlScalarNode(name)]);
+        var steps = Steps((YamlMappingNode)Jobs(file).Children[new YamlScalarNode(name)]);
         var mirror = Assert.Single(steps, s => (Scalar(s, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal));
         var run = Scalar(mirror, "run")!;
         Assert.Equal("runner.environment == 'self-hosted'", Scalar(mirror, "if"));
@@ -97,12 +98,14 @@ public class CiNuGetMirrorTests
     }
 
     [Theory]
-    [InlineData("product")]
-    [InlineData("app")]
+    [InlineData("ci.yml", "product")]
+    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "plan")]
+    [InlineData("merge-rule.yml", "evaluate")]
     [Trait("Category", "Process")]
-    public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string name)
+    public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string file, string name)
     {
-        var steps = Steps((YamlMappingNode)Jobs().Children[new YamlScalarNode(name)]);
+        var steps = Steps((YamlMappingNode)Jobs(file).Children[new YamlScalarNode(name)]);
         var run = Scalar(Assert.Single(steps, s => (Scalar(s, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal)), "run")!;
         var folder = Fixture.ScratchFolder();
         try
@@ -116,6 +119,7 @@ public class CiNuGetMirrorTests
             };
             start.Environment["RUNNER_TEMP"] = folder;
             start.Environment["GITHUB_ENV"] = Path.Combine(folder, "exports");
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "outputs");
             start.Environment["AGENT_BRIDGE_NUGET_SOURCE"] = "https://packagefeedproxy.microsoft.io/feed";
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
                 "function dotnet { $global:LASTEXITCODE = 2 }\n" + run })

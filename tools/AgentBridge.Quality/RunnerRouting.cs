@@ -8,7 +8,8 @@ namespace AgentBridge.Quality;
 /// The routing guard for the self-hosted <c>ab-ci</c> runners (quality/README.md, "CI: speed, runners and what gates
 /// main"). agent-bridge is a public repository and those runners persist between jobs, so a job may take one only
 /// for a push or a pull request whose head is this repository: never a fork, and never in a workflow that
-/// <c>pull_request_target</c> or <c>workflow_run</c> can run. Each <c>runs-on</c> is read as a GitHub expression: every
+/// <c>pull_request_target</c> or <c>workflow_run</c> can run, except the pinned main-only merge-rule control jobs.
+/// Each <c>runs-on</c> is read as a GitHub expression: every
 /// value it can resolve to that may name a self-hosted runner must be reached only through both whole conjuncts of
 /// <see cref="Guard"/>, compared after normalizing spacing and parentheses. A runner group, a bare self-hosted label,
 /// or a runner named by something the workflow doesn't hold (a variable, an input, the event) is a violation. It fails
@@ -21,10 +22,9 @@ static partial class RunnerRouting
 {
     // The whole guard, as quality/README.md gives it. The repository variable lets one setting flip the pool off.
     internal const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
-    // Main has ab-ci to itself; same-repo PR shards 3-4 join it only while AB_CI_PR_SHARDS is 'true' (owner's switch back).
-    // With AB_CI_RUNNER_POOLS 'true' (#5034), each takes its disjoint pool only for a shard runner-pool saw idle.
-    internal const string ProductPools = "vars.AB_CI_RUNNER_POOLS != 'true' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'"
-        + " || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    // Disjoint labels also apply without inventory admission: PR shards must never occupy main's control runners.
+    internal const string ProductPools = "github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    internal const string TrustedMainControl = "${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || 'ubuntu-latest' }}";
     internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
     internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
         + Guard + " && " + ProductCapacity + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
@@ -81,6 +81,7 @@ static partial class RunnerRouting
             {
                 routes.AddRange(inputs.Children.Values.Where(v => Label().IsMatch(Text(v))));
             }
+            if (routes.Count == 1 && TrustedMainJob(file, name, job, routes[0])) { continue; }
             var whys = routes.Select(r => Unguarded(r, value => MaySelfHost(value, job, name, file))).OfType<string>().ToList();
             if (file == "ci.yml" && name == "product" && jobs.ContainsKey("product-complete")
                 && (runsOn is not YamlScalarNode { Value: { } route }
@@ -97,6 +98,23 @@ static partial class RunnerRouting
             foreach (var trigger in privileged) { problems.Add($"{file} job {name} can take a self-hosted runner in a workflow that a {trigger} can run"); }
         }
         return problems;
+    }
+
+    static bool TrustedMainJob(string file, string name, YamlMappingNode job, YamlNode route)
+    {
+        if (file != "merge-rule.yml" || name is not ("backstop" or "evaluate") || HasMergeKey(job)
+            || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedMainControl
+            || name == "evaluate" && (!job.Children.TryGetValue("environment", out var environment) || Text(environment) != "merge-rule")
+            || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
+        var commands = steps.Children.OfType<YamlMappingNode>().ToList();
+        var checkouts = commands.Where(s => s.Children.TryGetValue("uses", out var uses)
+            && Text(uses).StartsWith("actions/checkout@", StringComparison.OrdinalIgnoreCase)).ToList();
+        return checkouts.Count == 1 && !checkouts[0].Children.ContainsKey("if")
+            && !checkouts[0].Children.ContainsKey("continue-on-error")
+            && checkouts[0].Children.TryGetValue("with", out var options) && options is YamlMappingNode with
+            && with.Children.Count == 2 && with.Children.TryGetValue("ref", out var source) && Text(source) == "main"
+            && with.Children.TryGetValue("persist-credentials", out var persist) && Text(persist) == "false"
+            && commands.All(s => !s.Children.TryGetValue("run", out var run) || !Text(run).Contains("${{", StringComparison.Ordinal));
     }
 
     // Whether a job's runner may be anything but known hosted labels, guarded or not: CachePolicy's ab-ci test (B221 P1-2).

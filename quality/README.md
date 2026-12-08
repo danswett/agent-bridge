@@ -1309,22 +1309,34 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 **Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/4)`) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
-Windows SDK). **Main has `ab-ci` first:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs use `ab-ci`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 3-4 of a
-same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
+Windows SDK). **Main has a disjoint reservation:** with `AB_CI_SELF_HOSTED=true`, main push
+product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 3-4 of a
+same-repository PR require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
-shards queued behind them (#5034). This is the credential-free interim. Once the owner labels runners `ab-ci-main` (main)
-and `ab-ci-pr` (PR shards 3-4), provides `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and sets `AB_CI_RUNNER_POOLS=true`, each takes
-only its own pool and only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
+shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
+With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
+
+**Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
+main push `plan` and both Merge rule jobs (`backstop`, `evaluate`) require
+`[self-hosted, windows, x64, ab-ci, ab-ci-main]` when `AB_CI_SELF_HOSTED=true`.
+They do not wait for hosted PR capacity or the hosted inventory job. PR planning stays hosted;
+PR product work cannot take the main label, even with inventory admission off. This reserves capacity,
+not scheduler preemption: main product jobs can share it, and Linux/Arm workloads still use hosted capacity.
+Existing same-PR cancellation and latest-pending main coalescing remain unchanged. Merge rule admission
+coalesces duplicate head events, but never cancels an active writer or drops its queued recovery sweep.
+The master switch restores hosted routing for every job; missing main labels with the switch on queue,
+not silently spill control jobs back into the saturated hosted queue. SRE owns labels and capacity;
+this workflow change does not provision runners or enable switches.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:
   `vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)`,
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
-  reaches a self-hosted runner (the owner also set fork-PR approval to every external contributor). The repository
+  reaches a self-hosted runner except the two trusted-main Merge rule control jobs (the owner also set fork-PR approval to every external contributor). The repository
   variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
   workflow change. The routing lint pins the main-first shard rule and its `AB_CI_PR_SHARDS` switch as well as the fork guard. **Capacity first
 (proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
@@ -1335,7 +1347,11 @@ start within about a minute; a queue that grows is the signal to add runners or 
   expression: the pool is reachable only through `<guard> && <self-hosted label> || <hosted label>`, other `&&` conditions
   only narrowing. A swapped or chained fallback, a negated or widened guard, a label only tested, a runner group, a bare
   self-hosted label, a runner from a variable, input or event field, an unparseable file, and a self-hosted job where
-  `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
+  `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`).
+  The sole exception pins `merge-rule.yml`'s two job names, exact main-ref/master-switch route,
+  unconditional main-only checkout without persisted credentials or a repository override, no inline expression
+  interpolation in scripts, and the evaluator's protected `merge-rule` environment (`CiMainPriorityTests`).
+  Neither job executes PR source; the existing App-token scopes and serialized writer remain unchanged. It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
   matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.

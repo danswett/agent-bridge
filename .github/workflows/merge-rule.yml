@@ -96,7 +96,7 @@ concurrency:
 jobs:
   backstop:
     if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -113,6 +113,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           . ./quality/merge-rule-backstop.ps1
           $proceed = Test-MergeRuleBackstop -Repo $env:GITHUB_REPOSITORY -RunId $env:GITHUB_RUN_ID
           "proceed=$($proceed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -141,7 +143,16 @@ jobs:
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
       && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSBUILDDISABLENODEREUSE: '1'
+      DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_NOLOGO: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
     timeout-minutes: 10
     # The merge-rule App's key lives in this environment, which only main may deploy from
     # (docs/merge-rule-app.md): a pull request's own workflow can't reach it, so it can't post a
@@ -182,9 +193,28 @@ jobs:
           # Main's evaluator and rules, whatever the event; never the pull request's.
           ref: main
           persist-credentials: false
+      - name: Clean reused main runner workspace
+        shell: pwsh
+        run: |
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
+      - name: Main runner NuGet mirror
+        id: mirror
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          NUGET_PLUGINS_CACHE_PATH: ${{ runner.temp }}/nuget-plugins
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "config=$cfg" >> $env:GITHUB_OUTPUT
       # The built evaluator, kept per its own source: the key hashes everything the build reads
       # from main's checkout, so a hit is exactly what building would produce. Only main's
       # workflow runs here, in main's cache scope, so no pull request can plant a binary. A miss
@@ -198,6 +228,12 @@ jobs:
           key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'nuget.config', 'global.json') }}
       - name: Build main's evaluator
         if: vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true'
+        env:
+          RestoreConfigFile: ${{ steps.mirror.outputs.config }}
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          NUGET_PLUGINS_CACHE_PATH: ${{ runner.temp }}/nuget-plugins
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       # Minted after the build, so nothing the build runs holds it. It reads as well as posts: the
       # evaluator's reads on GITHUB_TOKEN drew on the repository's small Actions bucket and ran it out
@@ -217,6 +253,10 @@ jobs:
           permission-statuses: write
       - name: Judge and post merge-rule
         env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          NUGET_PLUGINS_CACHE_PATH: ${{ runner.temp }}/nuget-plugins
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
           GH_TOKEN: ${{ steps.app.outputs.token }}
           MERGE_RULE_POST_TOKEN: ${{ steps.app.outputs.token }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -249,3 +289,11 @@ jobs:
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
             "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Stop evaluator build servers
+        if: always()
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          NUGET_PLUGINS_CACHE_PATH: ${{ runner.temp }}/nuget-plugins
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+        run: dotnet build-server shutdown

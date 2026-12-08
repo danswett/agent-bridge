@@ -12,12 +12,12 @@ public sealed class CiRunnerRoutingTests
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
 
     [Theory]
-    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci")]
-    [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci")]
+    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main")]
+    [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci-main")]
     [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 2, "true", "true", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci")]
-    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "ab-ci-pr")]
     [InlineData("pull_request", 4, "true", "true", true, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 4, "false", "true", false, "windows-latest", "windows-latest")]
