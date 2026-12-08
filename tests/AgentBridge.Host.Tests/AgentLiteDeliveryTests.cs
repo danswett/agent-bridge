@@ -2061,6 +2061,24 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(keysGo ? 1 : 2, f.Typed.Count);
     }
     [Fact]
+    public async Task A_claimed_request_stopped_by_the_injector_after_keys_going_can_retry_once_after_reopening()
+    {
+        using var claims = new Claimed();
+        var keysGoing = false;
+        var f = new Fixture { Claims = claims.Open(), Outcome = AnswerOutcome.Refused, InjectorStops = true,
+            AfterKeys = () => keysGoing = true }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await Send(f));
+        Assert.True(keysGoing);
+        var refusedGeneration = Assert.Single(f.Typed).ClaimGeneration;
+        Assert.NotNull(refusedGeneration);
+        f.Claims = claims.Open(); f.InjectorStops = false; f.Outcome = AnswerOutcome.Delivered;
+        Assert.Equal(new LiteDelivery(true, null), await Send(f));
+        Assert.NotEqual(refusedGeneration, f.Typed[1].ClaimGeneration);
+        f.Claims = claims.Open();
+        Assert.Equal(new LiteDelivery(true, null), await Send(f));
+        Assert.Equal(2, f.Typed.Count);
+    }
+    [Fact]
     public async Task A_reused_request_id_with_other_text_or_an_unready_ledger_is_refused_before_any_gate()
     {
         using var claims = new Claimed(); using var unready = new Claimed();
