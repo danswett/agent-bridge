@@ -24,17 +24,23 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
 {
     public const int MaxDocumentBytes = 192 * 1024, MaxMessages = 1024, MaxCapsuleBytes = 16 * 1024;
     public const string Queued = "queued", DeliveredToHost = "delivered-to-host";
+    const int FencedVersion = 3;
     readonly TimeProvider clock = time ?? TimeProvider.System;
     public sealed record Offer(Guid Request, string SenderHost, string Principal, string Session, byte[] Capsule);
     public sealed record Receipt(Guid Request, string State, string? Reason = null);
     public sealed record Delivery(Offer Message, DateTimeOffset AcceptedAt);
     sealed record Entry(Guid Request, string TargetHost, string SenderHost, string Principal, string Session,
         string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State, DateTimeOffset? TerminalAt = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RelayMessageEvidence? Evidence = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Hostless = false);
     sealed record Document(int Version, List<Entry> Entries);
 
     public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default) =>
-        AcceptCore(account, host, offer, null, ct);
+        AcceptAsync(account, host, offer, null, ct);
+
+    // Evidence is written with the capsule or not at all. A replay keeps the first admission's evidence.
+    public Task<Receipt> AcceptAsync(string account, string host, Offer offer, RelayMessageEvidence? evidence,
+        CancellationToken ct = default) => AcceptCore(account, host, offer, evidence, null, ct);
 
     // A host-less put binds its request to the first host that accepted it, atomically with acceptance, so a retry
     // after the session moves returns that host's receipt rather than queueing the request in a second mailbox.
@@ -42,7 +48,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         CancellationToken ct = default)
     {
         var bound = new StrongBox<string>();
-        var receipt = await AcceptCore(account, host, offer, bound, ct);
+        var receipt = await AcceptCore(account, host, offer, null, bound, ct);
         return (bound.Value!, receipt);
     }
 
@@ -54,7 +60,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
         var (bind, _, digest) = Prepare(offer);
         return RunAsync<(string Host, Receipt Receipt)?>(async token =>
         {
-            var (_, document) = await ReadAsync(Name(account), token);
+            var (_, document) = await ReadAsync(Name(account), account, token);
             if (document.Entries.Find(e => host is null ? Binds(e, bind) :
                 e.TargetHost == host.ToLowerInvariant() && e.Request == bind.Request) is not { } e)
             { if (host is not null) { await CheckLegacyAsync(account, host, token); } return null; }
@@ -75,9 +81,16 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             Convert.ToHexString(SHA256.HashData(capsule)));
     }
 
-    Task<Receipt> AcceptCore(string account, string host, Offer offer, StrongBox<string>? bound, CancellationToken ct)
+    Task<Receipt> AcceptCore(string account, string host, Offer offer, RelayMessageEvidence? evidence,
+        StrongBox<string>? bound, CancellationToken ct)
     {
         (offer, var capsule, var digest) = Prepare(offer);
+        if (evidence is not null)
+        {
+            evidence = evidence with { Device = evidence.Device?.ToLowerInvariant()! };
+            if (!Binds(evidence, offer.SenderHost) || evidence.Account != account)
+            { throw new ArgumentException("Invalid relay message evidence.", nameof(evidence)); }
+        }
         string Route(List<Entry> entries) => (bound is null ? null : entries.Find(e => Binds(e, offer))?.TargetHost) ??
             host.ToLowerInvariant();
         return ChangeAsync(account, host, entries =>
@@ -99,7 +112,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             CheckAdmissionBounds(target, offer);
             CheckAccountBounds(entries, offer);
             entries.Add(new(offer.Request, mailbox, offer.SenderHost, offer.Principal, offer.Session,
-                digest, capsule, clock.GetUtcNow(), Queued, Hostless: bound is not null));
+                digest, capsule, clock.GetUtcNow(), Queued, Evidence: evidence, Hostless: bound is not null));
             return (new Receipt(offer.Request, Queued), true);
         }, ct, bound is null ? null : Route);
     }
@@ -183,11 +196,15 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             for (var attempt = 0; attempt < 4; attempt++)
             {
                 if (route is null) { await CheckLegacyAsync(account, host, token); }
-                var (stored, document) = await ReadAsync(name, token);
+                var (stored, document) = await ReadAsync(name, account, token);
                 // A host-less retry checks its bound host's legacy mailbox, not the one the roster resolves now.
                 if (route is not null) { await CheckLegacyAsync(account, route(document.Entries), token); }
                 var result = change(document.Entries);
                 if (!result.Changed) { return result.Receipt; }
+                // The previous relay's entry has no Evidence member, so any rewrite it made would silently drop
+                // evidence. It reads only version 2: a document holding evidence is written, and stays, version 3,
+                // so an old replica's in-flight write misses its ETag and its retry or a rollback fails closed.
+                if (document.Entries.Any(e => e.Evidence is not null)) { document = document with { Version = FencedVersion }; }
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
                 // Reserve 31 bytes for null becoming a maximum-length JSON terminal timestamp.
                 var retirementBytes = document.Entries.Where(e => e.State == Queued).Sum(e =>
@@ -198,14 +215,16 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             throw new RelayQueueException("unavailable");
         }, ct);
 
-    async Task<(StoredRoster? Stored, Document Document)> ReadDocumentAsync(string name, CancellationToken ct)
+    async Task<(StoredRoster? Stored, Document Document)> ReadDocumentAsync(string name, string account, CancellationToken ct)
     {
         var stored = await store.ReadAsync(name, ct);
         if (stored is null) { return (null, new(2, [])); }
         if (stored.Body.Length is 0 or > MaxDocumentBytes) { throw new InvalidDataException(); }
         var document = JsonSerializer.Deserialize<Document>(stored.Body);
-        if (document is not { Version: 2, Entries: not null } ||
-            document.Entries.GroupBy(e => e?.TargetHost).Any(g => g.Count() > MaxMessages))
+        if (document is not { Version: 2 or FencedVersion, Entries: not null } ||
+            document.Entries.GroupBy(e => e?.TargetHost).Any(g => g.Count() > MaxMessages) ||
+            // Evidence the previous relay could have rewritten was never fenced, so it is not custody.
+            (document.Version == 2 && document.Entries.Any(e => e?.Evidence is not null)))
         { throw new InvalidDataException(); }
         var ids = new HashSet<(string, Guid)>();
         foreach (var e in document.Entries)
@@ -216,7 +235,10 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 e.State is not (Queued or DeliveredToHost or FailedExpired or ExpiredRetention) ||
                 (e.State is DeliveredToHost or FailedExpired ? e.TerminalAt is null : e.TerminalAt is not null) ||
                 (e.State == Queued ? e.Capsule is not { Length: > 0 and <= MaxCapsuleBytes } ||
-                    Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null))
+                    Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null) ||
+                // Evidence is bound to the account whose document holds it; a moved entry is not custody. This
+                // is checked here so a foreign entry fails closed before expiry or retention rewrites anything.
+                (e.Evidence is not null && (!Binds(e.Evidence, e.SenderHost) || e.Evidence.Account != account)))
             { throw new InvalidDataException(); }
         }
         return (stored, document);
@@ -226,7 +248,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     {
         var name = Name(account, host);
         await CheckLegacyAsync(account, host, ct);
-        return await ReadAsync(name, ct);
+        return await ReadAsync(name, account, ct);
     }
 
     async Task<bool> CheckLegacyAsync(string account, string host, CancellationToken ct)
@@ -256,6 +278,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     static bool Text(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 256;
+    static bool Binds(RelayMessageEvidence evidence, string senderHost) =>
+        evidence.Profile == RelayMessageEvidence.HostSocketRoster && evidence.Device == senderHost;
     static string Name(string account, string host) => Wire.IsDeviceId(host) ? Name(account) :
         throw new ArgumentException("Invalid relay message mailbox.");
 

@@ -80,7 +80,7 @@ internal sealed partial class MailboxStore
     DateTimeOffset Cutoff()
     {
         // At most the 7-day blob retention, so an expired body is still there for a person's show.
-        if (caps.TtlMinutes is < 1 or > 7 * 24 * 60) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
+        if (caps.TtlMinutes is < 1 or > MessageDeliverySettings.MaxTtlMinutes) { throw new InvalidOperationException("Mailbox TTL is out of range."); }
         return time.GetUtcNow() - TimeSpan.FromMinutes(caps.TtlMinutes);
     }
 

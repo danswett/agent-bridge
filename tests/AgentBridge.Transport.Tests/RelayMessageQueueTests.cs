@@ -175,7 +175,7 @@ public class RelayMessageQueueTests
         Assert.Equal(code, (await Assert.ThrowsAsync<RelayQueueException>(operation)).Code);
 
     [Theory]
-    [InlineData("\"Version\":2", "\"Version\":3")]
+    [InlineData("\"Version\":2", "\"Version\":4")]
     [InlineData("\"TargetHost\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"TargetHost\":\"invalid\"")]
     [InlineData("\"State\":\"queued\"", "\"State\":\"unknown\"")]
     [InlineData("\"Capsule\":\"AQID\"", "\"Capsule\":\"AQQD\"")]
