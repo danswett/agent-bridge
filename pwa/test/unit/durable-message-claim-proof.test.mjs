@@ -52,6 +52,14 @@ test('the device proof keeps the leading zero of the shared secret and matches f
   assert.equal(await verifyDeviceProof(target, pub('sender'), claim(), fromHex(auth.proof)), true);
 });
 
+test('a device proof uses the original account when the claim changes while awaiting', async () => {
+  const sender = await pair('sender');
+  const c = claim();
+  const pending = deviceProof(sender, pub('target'), c);
+  c.binding.account = '8';
+  assert.equal(hex(await pending), auth.proof);
+});
+
 test('a device proof is refused for a changed proof, claim, account or key', async () => {
   const target = await pair('target');
   const proof = fromHex(auth.proof);

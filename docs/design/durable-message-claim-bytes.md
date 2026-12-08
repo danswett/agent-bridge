@@ -189,6 +189,8 @@ make the boundary unambiguous; the separately framed/versioned HKDF info prevent
 a relay-connect challenge from minting a durable claim proof.
 The receiver recomputes it from its target static key and trusted sender point.
 The proof is exactly 32 raw bytes and comparison is constant-time.
+The PWA snapshots the frame, HKDF info and MAC account bytes before its first
+await so caller mutation cannot mix values from different claims.
 
 The approved signing point and sender ECDH point come from trusted current
 account/roster evidence, never claim-supplied keys. Principal.Add and both host

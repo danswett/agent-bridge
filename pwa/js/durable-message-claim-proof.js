@@ -14,19 +14,19 @@ const PROOF_LABEL = utf8('agent-bridge-s4-relay-proof');
 export async function claimProofInput(claim) {
   const bytes = encodeClaim(claim);
   const b = claim.binding;
-  const info = frame(utf8(DEVICE_PROOF_DOMAIN), utf8(b.account), utf8(b.senderHost), utf8(b.targetHost));
-  return { frame: bytes, nonce: await sha256(bytes), info };
+  const account = utf8(b.account);
+  const info = frame(utf8(DEVICE_PROOF_DOMAIN), account, utf8(b.senderHost), utf8(b.targetHost));
+  return { frame: bytes, nonce: await sha256(bytes), info, account };
 }
 
 // local is a P256KeyPair (noise-p256.js); its dh throws for a peer that is not a curve point.
 export async function deviceProof(local, peer, claim) {
-  const { nonce, info } = await claimProofInput(claim);
+  const { nonce, info, account } = await claimProofInput(claim);
   const shared = await local.dh(peer);
   let key;
   try {
     const ikm = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
     key = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: nonce, info }, ikm, 256));
-    const account = utf8(claim.binding.account);
     const data = new Uint8Array(PROOF_LABEL.length + nonce.length + account.length);
     data.set(PROOF_LABEL, 0);
     data.set(nonce, PROOF_LABEL.length);
