@@ -32,6 +32,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     public const int RemovalReserveBytes = Entry.MaxRemoveBytes + MaxRemovalAncestors * Entry.MaxBytes;
     // The 78 KiB fixed-content budget expands to base64url plus escaped wrapper JSON in storage.
     const int RemovalStoredReserveBytes = RemovalReserveBytes * 4 / 3 + 4 * 1024;
+    // The append envelope must carry that same removal and its ancestors together.
+    public const int MaxAppendFrameBytes = RemovalStoredReserveBytes;
     public const int MaxOrdinaryStoredBytes = MaxStoredBytes - RemovalStoredReserveBytes;
     const int Retries = 5;
 

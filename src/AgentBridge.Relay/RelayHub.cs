@@ -348,9 +348,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             }
             if (frame is null) { return "closed"; }
             var (type, data) = frame.Value;
-            // Only sealed-record puts and a host's registry-put have larger, separate text bounds.
+            // These append/put messages have separate text bounds; other controls and binary do not.
             if (data.Length > Wire.MaxFrame && !(type == WebSocketMessageType.Text
-                && (data.AsSpan().StartsWith("{\"t\":\"records.put\""u8) || conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8))))
+                && (data.AsSpan().StartsWith("{\"t\":\"records.put\""u8) || conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8)
+                    || data.Length <= DeviceRoster.MaxAppendFrameBytes && data.AsSpan().StartsWith("{\"t\":\"roster-append\""u8))))
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
                 return "frame too large";
@@ -369,7 +370,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 try { m = JsonDocument.Parse(data).RootElement; } catch (JsonException) { continue; }
                 // Dispatch reads the last duplicate t, so the prefix alone is not enough.
                 var limit = m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var largeType) && largeType.ValueKind == JsonValueKind.String
-                    ? largeType.GetString() switch { "records.put" => Wire.MaxRecordFrame, "registry-put" when conn.Kind == "host" => RosterFields.MaxFrameBytes, _ => Wire.MaxFrame }
+                    ? largeType.GetString() switch { "records.put" => Wire.MaxRecordFrame, "roster-append" => DeviceRoster.MaxAppendFrameBytes, "registry-put" when conn.Kind == "host" => RosterFields.MaxFrameBytes, _ => Wire.MaxFrame }
                     : Wire.MaxFrame;
                 if (data.Length > limit)
                 {
