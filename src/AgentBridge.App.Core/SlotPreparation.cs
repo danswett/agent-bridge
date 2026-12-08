@@ -12,7 +12,6 @@ namespace AgentBridge.App.Core;
 public static class SlotPreparation
 {
     public sealed record Prepared(string RelativePath, string Version, PackageDigest Digest, string ManifestIdentity);
-    static readonly string[] HostwSidecars = ["agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json"];
     static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
         "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
         "AgentBridge.dll", "AgentBridge.deps.json", "AgentBridge.runtimeconfig.json",
@@ -51,9 +50,11 @@ public static class SlotPreparation
         NoLinks(slots);
         Directory.CreateDirectory(slots);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
-        secureStaging(staging);
+        if (Path.Exists(staging)) { throw new IOException("Slot staging path already exists."); }
+        Directory.CreateDirectory(staging);
         try
         {
+            secureStaging(staging);
             foreach (var (name, entry) in files)
             {
                 var target = Path.Combine(staging, name);
@@ -122,9 +123,11 @@ public static class SlotPreparation
     static PayloadStream Metadata(ZipArchiveEntry entry) => entry.Length <= 4 * 1024 * 1024 ? new(entry)
         : throw new InvalidDataException("Slot metadata exceeds the size limit.");
 
-    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw, HashSet<string> RequiredPaths) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
+    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw, HashSet<string> RequiredPaths) Payload(
+        ZipArchive zip, string version, Func<string, string?> releaseIdentity)
     {
         const string prefix = "lib/app/";
+        var sidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
         if (zip.Entries.Count > 10000) throw new InvalidDataException("Slot archive exceeds the entry limit.");
         long expanded = 0;
         var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
@@ -142,23 +145,25 @@ public static class SlotPreparation
                 || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
                 throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}");
             if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) continue;
-            files.Add(entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar), entry);
+            var name = entry.FullName[prefix.Length..];
+            files.Add((Required.Concat(sidecars).FirstOrDefault(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase)) ?? name).Replace('/', Path.DirectorySeparatorChar), entry);
         }
         foreach (var path in files.Keys)
             for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
                 if (files.ContainsKey(parent))
                     throw new InvalidDataException($"Slot payload file is also an ancestor directory: {parent}.");
         foreach (var required in Required) Require(files, required, requiredPaths);
-        var bundledHostw = !HostwSidecars.Any(files.ContainsKey);
-        if (!bundledHostw) foreach (var name in HostwSidecars) Require(files, name, requiredPaths);
-        if (!bundledHostw)
+        var separateHelper = sidecars.Any(files.ContainsKey);
+        if (separateHelper) foreach (var name in sidecars) Require(files, name, requiredPaths);
+        if (separateHelper)
         {
             using var helper = new PayloadStream(files["agent-bridge-hostw.exe"]);
             if (HostwBundle.HasEmbeddedBundle(helper)) { throw new InvalidDataException("Slot helper mixes embedded and sidecar layouts."); }
         }
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
-        if (manifests.Length != 1) { throw new InvalidDataException("Slot package requires its release manifest."); }
-        using var manifest = Metadata(manifests[0]);
+        if (manifests.Length != 1 || manifests[0].Length > 4 * 1024 * 1024)
+            throw new InvalidDataException("Slot metadata requires one bounded release manifest.");
+        using var manifest = new PayloadStream(manifests[0]);
         using var xml = XmlReader.Create(manifest, new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
         var metadata = XDocument.Load(xml).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
         if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
@@ -166,13 +171,15 @@ public static class SlotPreparation
             || !string.Equals(releaseIdentity(actualVersion), version, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Slot package identity/version does not match the requested release.");
         string? runtimeTarget = null;
-        foreach (var executable in new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" })
+        foreach (var executable in separateHelper ? new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" }
+            : new[] { "AgentBridge", "agent-bridge-host" })
         {
-            if (executable == "agent-bridge-hostw" && bundledHostw) { continue; } // Its embedded closure is mandatory after extraction.
             using var configStream = Metadata(files[executable + ".runtimeconfig.json"]);
             using var config = JsonDocument.Parse(configStream, new() { AllowDuplicateProperties = false });
             HostwBundle.RequireSelfContained(config.RootElement);
-            using var stream = Metadata(files[executable + ".deps.json"]);
+            var entry = files[executable + ".deps.json"];
+            if (entry.Length > 4 * 1024 * 1024) throw new InvalidDataException("Slot dependency metadata exceeds its limit.");
+            using var stream = new PayloadStream(entry);
             using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
             var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
             if (target is null || (!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
@@ -181,7 +188,7 @@ public static class SlotPreparation
             runtimeTarget = target;
             foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) Require(files, name, requiredPaths);
         }
-        return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, bundledHostw, requiredPaths);
+        return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, !separateHelper, requiredPaths);
     }
 
     static void Require(Dictionary<string, ZipArchiveEntry> files, string name, HashSet<string> requiredPaths)
@@ -190,8 +197,6 @@ public static class SlotPreparation
         requiredPaths.Add(name);
         if (!files.TryGetValue(name, out var entry) || entry.Length == 0)
             throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}.");
-        if (Required.Concat(HostwSidecars).Contains(name.Replace(Path.DirectorySeparatorChar, '/'), StringComparer.Ordinal))
-        { files.Remove(name); files.Add(name, entry); }
     }
 
     static void Validate(string directory, Dictionary<string, ZipArchiveEntry> expected, string runtime, bool bundledHostw, HashSet<string> requiredPaths)

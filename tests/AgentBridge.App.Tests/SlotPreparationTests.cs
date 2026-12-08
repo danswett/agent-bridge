@@ -8,19 +8,13 @@ public sealed partial class SlotPreparationTests
     SlotPreparation.Prepared Prepare(string? version = null, PackageDigest? digest = null) =>
         SlotPreparation.Prepare(Root, version ?? Version, Package, digest ?? Digest, static v => v == " v0.2.0+build " ? Version : v);
 
+    public static TheoryData<string> InvalidVersions => new()
+    {
+        "../escape", @"..\escape", "two/parts", @"two\parts", "..", "0.2..0",
+        "/absolute", @"C:\absolute", @"\\server\share", "0.2.0:stream", "0.0.0", "0.3.0"
+    };
     [Theory]
-    [InlineData("../escape")]
-    [InlineData(@"..\escape")]
-    [InlineData("two/parts")]
-    [InlineData(@"two\parts")]
-    [InlineData("..")]
-    [InlineData("0.2..0")]
-    [InlineData("/absolute")]
-    [InlineData(@"C:\absolute")]
-    [InlineData(@"\\server\share")]
-    [InlineData("0.2.0:stream")]
-    [InlineData("0.0.0")]
-    [InlineData("0.3.0")]
+    [MemberData(nameof(InvalidVersions))]
     public void Invalid_or_mismatched_release_identities_are_rejected_before_writing(string version)
     {
         MakePackage();

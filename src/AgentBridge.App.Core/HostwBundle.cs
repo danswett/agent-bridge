@@ -37,17 +37,19 @@ internal static class HostwBundle
 
     internal static void RequireSelfContained(JsonElement config)
     {
+        HashSet<string> names = new(StringComparer.Ordinal);
         if (config.ValueKind != JsonValueKind.Object || !config.TryGetProperty("runtimeOptions", out var options) || options.ValueKind != JsonValueKind.Object
             || options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
             || !options.TryGetProperty("includedFrameworks", out var frameworks) || frameworks.ValueKind != JsonValueKind.Array
             || !frameworks.EnumerateArray().All(f => f.ValueKind == JsonValueKind.Object
-                && f.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString())
+                && f.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) && names.Add(n.GetString()!)
                 && f.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && Version.TryParse(v.GetString()?.Split('-', '+')[0], out var parsed) && parsed.Build >= 0 && parsed.Revision < 0
                 && System.Text.RegularExpressions.Regex.IsMatch(v.GetString()!, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", System.Text.RegularExpressions.RegexOptions.NonBacktracking))
             || options.TryGetProperty("additionalProbingPaths", out var probing) && probing.ValueKind != JsonValueKind.String
                 && (probing.ValueKind != JsonValueKind.Array || !probing.EnumerateArray().All(p => p.ValueKind == JsonValueKind.String))
-            || !frameworks.EnumerateArray().Any(f => f.ValueKind == JsonValueKind.Object && f.TryGetProperty("name", out var name)
-                && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App"))
+            || options.TryGetProperty("rollForward", out var roll) && (roll.ValueKind != JsonValueKind.String
+                || !new[] { "Disable", "LatestPatch", "Minor", "LatestMinor", "Major", "LatestMajor" }.Contains(roll.GetString(), StringComparer.OrdinalIgnoreCase))
+            || !names.Contains("Microsoft.NETCore.App"))
         { throw new InvalidDataException("Runtime configuration is not self-contained."); }
     }
 

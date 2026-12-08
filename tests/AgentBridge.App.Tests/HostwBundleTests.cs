@@ -10,7 +10,7 @@ public sealed class HostwBundleTests
     internal const string Target = "net10/win-x64";
     internal const string Host = "agent-bridge-hostw";
     const string Deps = """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"hostw/1":{"runtime":{"agent-bridge-hostw.dll":{},"System.Private.CoreLib.dll":{},"dependency.dll":{}},"native":{"coreclr.dll":{},"clrjit.dll":{}}}}}}""";
-    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0-preview.1+build.2"}],"additionalProbingPaths":"packages"}}""";
+    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0-preview.1+build.2"}],"additionalProbingPaths":"packages","rollForward":"lAtEsTpAtCh"}}""";
     internal static PackageDigest Digest(byte[] bytes) => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(bytes)));
 
     // Synthetic PE/bundle bytes following .NET 10's published v6 manifest format; never executable.
@@ -172,8 +172,8 @@ public sealed class HostwBundleTests
             "framework" => Bundle(config: """{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}"""),
             "target" => Bundle(deps: Deps.Replace("win-x64", "win-arm64")),
             "duplicate-name" => Bundle(config: Config.Replace("}]", """},{"name":"Microsoft.NETCore.App","version":"10.0.1"}]""")),
-            "roll-forward" => Bundle(config: Config.Replace("\"tfm\":", "\"rollForward\":\"unknown\",\"tfm\":")),
-            "roll-forward-shape" => Bundle(config: Config.Replace("\"tfm\":", "\"rollForward\":false,\"tfm\":")),
+            "roll-forward" => Bundle(config: Config.Replace("\"lAtEsTpAtCh\"", "\"unknown\"")),
+            "roll-forward-shape" => Bundle(config: Config.Replace("\"lAtEsTpAtCh\"", "false")),
             _ => Bundle(deps: Deps.Replace("\"runtime\":", "\"dependencies\":{\"absent\":\"1.0\"},\"runtime\":")),
         };
         Assert.Throws<InvalidDataException>(() => Verify(bytes));
