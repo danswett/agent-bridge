@@ -197,7 +197,7 @@ function WorkflowGate(
     [int]$TotalCount = 0, [switch]$AncestryError, [string]$Trigger = 'schedule',
     [switch]$NoCandidate, [string]$MainStatus = 'ahead', [switch]$MainError, [string]$AppAtRoot = 'true',
     [switch]$FullLane, [switch]$NoFullRun, [string]$FullEvent = 'workflow_run', [string]$FullBranch = 'main',
-    [switch]$MalformedHistory, [switch]$RollbackToolError, [switch]$GateToolError
+    [switch]$MalformedHistory, [switch]$RollbackToolError, [switch]$GateToolError, [string[]]$Files = @('pwa/index.html')
 ) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) "pages-gate-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $dir | Out-Null
@@ -219,7 +219,7 @@ function WorkflowGate(
         $historyPath = @{ workflow_runs = @($runs); total_count = [Math]::Max($TotalCount, @($runs).Count) }
         $fencePath = @{ status = $relation }
         "compare/$sha...main" = @{ status = $MainStatus }
-        "compare/$live...$sha" = @{ status = 'ahead'; files = @(@{ filename = 'pwa/index.html' }) }
+        "compare/$live...$sha" = @{ status = 'ahead'; files = @($Files | ForEach-Object { @{ filename = $_ } }) }
         'pages' = @{ html_url = 'https://pages.invalid/' }
     }
     if ($MalformedHistory) { $replies[$historyPath].total_count = '0' }
@@ -305,6 +305,8 @@ if (-not $refused) { throw 'an unexpected native gate exit did not fail the gate
 if ((WorkflowGate $manual -AncestryError) -ne 'skip') { throw 'failed ancestry lookup cleared the rollback fence' }
 if ((WorkflowGate @($resume) -TotalCount 101) -ne 'skip') { throw 'truncated history cleared the rollback fence' }
 if ((WorkflowGate @()) -ne 'deploy') { throw 'a history with no rollback in it held the deploy (no rollback was ever made, #4369)' }
+if ((WorkflowGate @() -Files @('--notes.md', '--rollback-status', 'pwa/index.html')) -ne 'deploy') { throw 'an unrelated option-like root path blocked a Pages change' }
+if ((WorkflowGate @() -Files @('--notes.md')) -ne 'skip') { throw 'an unrelated option-like root path caused a Pages deploy' }
 foreach ($trigger in @('schedule', 'workflow_run')) {
     if ((WorkflowGate $manual -Trigger $trigger) -ne 'skip') { throw "$trigger bypassed the rollback fence" }
     if ((WorkflowGate @() -Trigger $trigger -NoCandidate) -ne 'skip') { throw "$trigger deployed without an eligible candidate" }
