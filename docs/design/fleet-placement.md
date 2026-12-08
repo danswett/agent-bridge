@@ -65,7 +65,8 @@ For [old-host detection](https://github.com/danswett/agent-bridge/issues/5899),
 minimum; placement uses its executing release. A CLI/host without release metadata,
 or source `hello.machine.dev`, cannot establish release-feature parity: minimum and
 compatibility are `unknown`, with explicit warnings and observed versions retained.
-An unreadable source version falls back to the CLI baseline with a stderr warning.
+An unreadable source version falls back to the CLI baseline; stderr warnings name
+the source host, observed build (or unknown), and effective minimum.
 Release ordering normalizes three components to revision zero, ignores build
 metadata and ranks prereleases below the corresponding stable release.
 

@@ -157,6 +157,7 @@ public sealed class FleetListCommandTests
         if (dev) { Assert.Contains("release build baseline unknown", error.ToString()); }
         else if (known) { Assert.Empty(error.ToString()); }
         if (!known) { Assert.Contains("source host build unknown", error.ToString()); Assert.Contains(minimum, error.ToString()); }
+        if (dev || !known) { Assert.Contains($"host={A}; observed={(version is string { Length: > 0 } ? version : "unknown")}; minimum={minimum}", error.ToString()); }
     }
 
     [Theory, InlineData(false), InlineData(true)]
@@ -177,12 +178,12 @@ public sealed class FleetListCommandTests
             var code = await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
                 output, error, "fixture-token", (op, _) => Task.FromResult(op switch
                 {
-                    "hello" => Json(new { machine = new { hostVersion = "0.1.10000.0", dev } }),
+                    "hello" => Json(new { machine = new { id = A, hostVersion = "0.1.10000.0", dev } }),
                     "fleet.list" => Page([], [Row(A, "0.1.9999.0"), Row(B, "0.1.10000.0"), Row(new string('c', 32), null)]),
                     _ => Json(new { })
                 }), localMinimum: "0.1.0");
             Assert.Equal(0, code);
-            if (dev) { Assert.Contains("release build baseline unknown", error.ToString()); }
+            if (dev) { Assert.Contains($"release build baseline unknown (development source host or CLI); host={A}; observed=0.1.10000.0; minimum=unknown", error.ToString()); }
             else { Assert.Empty(error.ToString()); }
             if (json)
             {

@@ -56,11 +56,13 @@ public static partial class FleetListCommands
             {
                 var sourceVersion = host.TryGetProperty("hostVersion", out var version) && version.ValueKind == JsonValueKind.String
                     ? version.GetString()! : "";
+                var sourceId = host.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : "unknown";
+                var observedVersion = string.IsNullOrWhiteSpace(sourceVersion) ? "unknown" : sourceVersion;
                 if (host.TryGetProperty("dev", out var dev) && dev.ValueKind == JsonValueKind.True) { minimum = "unknown"; }
                 else if (FleetHostBuild.Numeric(sourceVersion) is not null)
                 { minimum = minimum == "unknown" ? minimum : FleetHostBuild.Minimum(sourceVersion, minimum); }
-                else { error.WriteLine($"fleet list: source host build unknown; minimum={minimum} (CLI baseline)"); }
-                if (minimum == "unknown") { error.WriteLine("fleet list: release build baseline unknown (development source host or CLI); minimum=unknown"); }
+                else { error.WriteLine($"fleet list: source host build unknown; host={sourceId}; observed={observedVersion}; minimum={minimum} (CLI baseline)"); }
+                if (minimum == "unknown") { error.WriteLine($"fleet list: release build baseline unknown (development source host or CLI); host={sourceId}; observed={observedVersion}; minimum={minimum}"); }
             }
             stage = AgentProtocol.Hello;
             if (string.IsNullOrWhiteSpace(token)) { throw new HostErrorException("refused: no session credential in AGENT_BRIDGE_TOKEN"); }
