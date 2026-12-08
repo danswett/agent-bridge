@@ -234,7 +234,13 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         var changed = false;
         // Entries set aside over a budget or cap: a later removal in this append may need them as
         // evidence, and then they are kept with it, ahead of it.
-        var aside = new List<(int Index, Entry Entry)>();
+        var aside = new List<(List<int> Indices, Entry Entry)>();
+        void SetAside(int index, Entry entry)
+        {
+            var previous = aside.FindIndex(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
+            if (previous < 0) { aside.Add(([index], entry)); }
+            else { aside[previous].Indices.Add(index); }
+        }
         foreach (var (index, entry) in parsed)
         {
             // Replay only this entry's unstored ancestors. Other refused branches must not affect
@@ -268,27 +274,26 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 if (refusal is not null)
                 {
                     results[index] = results[index] with { Verdict = "refused", Reason = refusal };
-                    if (aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash))) { aside.Add((index, entry)); }
+                    SetAside(index, entry);
                     continue;
                 }
-                foreach (var (ai, ae) in evidence)
+                foreach (var (indices, ae) in evidence)
                 {
-                    results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence);
-                    aside.RemoveAll(a => a.Index == ai);
+                    foreach (var ai in indices) { results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence); }
+                    aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(ae.Hash));
                 }
-                foreach (var (ai, _) in aside.Where(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
+                foreach (var (indices, _) in aside.Where(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
                 {
-                    results[ai] = results[index];
+                    foreach (var ai in indices) { results[ai] = results[index]; }
                 }
                 aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
                 kept = next.Entries;
                 replay.AddRange(additions);
                 changed = true;
             }
-            else if (offered.Verdict == Verdict.Refused && verifier.Graph.Find(entry.Hash) is not null &&
-                aside.All(a => !a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
+            else if (offered.Verdict == Verdict.Refused && verifier.Graph.Find(entry.Hash) is not null)
             {
-                aside.Add((index, entry));
+                SetAside(index, entry);
             }
         }
         return (results, changed ? new Stored(1, generation, kept, stored?.Mode) : null);

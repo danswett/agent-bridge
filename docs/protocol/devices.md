@@ -583,7 +583,7 @@ Both messages are text frames from an admitted device of any kind, counted again
   Removals can use the full hard cap; once that reserve is spent, a removal that
   would exceed 224 KiB is still refused `cap`. Each entry is judged separately:
   a refused ordinary entry does not roll back an accepted removal in the same append.
-  If a refused entry succeeds on retry in that append, its original result is updated
+  If a refused entry succeeds on retry in that append, all its refused result slots are updated
   and later children use its stored copy, not a second copy as unstored evidence.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
