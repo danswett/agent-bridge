@@ -874,7 +874,7 @@ suites:
     select: always
     platforms: [linux-x64]
     runner: hosted
-    command: see ha-contract-drift.yml (daily, against agent-ha-bridge main)
+    command: see ha-contract-drift.yml (daily export, native ha-contract-compare and ha-contract-publish)
     where: ha-contract-drift.yml
     status: exists
 
@@ -887,7 +887,7 @@ suites:
     # fixtures, run at the fixtures' pinned agent-ha-bridge commit, must reproduce them exactly.
     platforms: [win-x64]
     runner: hosted
-    triggers: [tools/ha-contract/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
+    triggers: [tools/ha-contract/**, tools/AgentBridge.Quality/**, tests/AgentBridge.Quality.Tests/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
     command: see ha-contract-drift.yml (pull_request)
     where: ha-contract-drift.yml
     status: exists
