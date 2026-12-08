@@ -23,12 +23,17 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     public string Box { get; private set; } = "";
     public string HostTyped { get; private set; } = "";
     public List<string> Recorded { get; } = [];
+    // #6110, as Copilot CLI 1.0.122 draws: Lag screen reads after each paste show only part of it.
+    public int Lag { get; set; }
 
     bool armed = fault != ComposerFault.None;
     bool working, picker, unreadable, turn = fault == ComposerFault.StaleIdleTurn;
-    int second = 20;
+    int second = 20, lagging, undrawn;
 
     public void Settle() => working = picker = unreadable = turn = false;
+
+    // The next reads show the box half drawn, as a redraw after a turn does.
+    public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
 
     // Claude Code draws its suggestion unless its documented switch, which wins over promptSuggestionEnabled, is false in
     // its environment (code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off).
@@ -39,11 +44,12 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     // Claude Code's ruled prompt, Codex's prompt line and Copilot CLI's bordered box, as the agents drew them. Claude's dim
     // suggestion is drawn as plain text because ConsoleScreen carries no cell attributes, so the worker cannot tell it from
     // typed words: the console's legacy attributes have no faint bit to return.
-    string[] Rows() => turn && Draw() is var rows ? [.. rows[..^1], rows[^1] + " · esc to interrupt"] : Draw();
+    string[] Rows(string? drawn = null) =>
+        turn && Draw(drawn) is var rows ? [.. rows[..^1], rows[^1] + " · esc to interrupt"] : Draw(drawn);
 
-    string[] Draw()
+    string[] Draw(string? drawn)
     {
-        var lines = Box.Split('\n');
+        var lines = (drawn ?? Box).Split('\n');
         if (agent == AgentKind.Claude)
         {
             var first = Box.Length > 0 ? "> " + lines[0] : Suggests ? "> Try \"fix lint errors\"" : ">";
@@ -57,17 +63,29 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                     ? "  ? for shortcuts                                1 warning · f2 to view" : "                                                1 warning · f2 to view"];
         }
         var columns = Width - 4;
-        var wrapped = lines.SelectMany(line => line.Length == 0 ? [""] : Enumerable.Range(0, (line.Length + columns - 1) / columns)
-            .Select(i => line.Substring(i * columns, Math.Min(columns, line.Length - i * columns))));
-        string[] rows = [.. Enumerable.Repeat("", 8), "\u257B" + new string('\u2584', Width - 1), .. wrapped.Select(s => "\u2503 " + s),
+        var wrapped = lines.SelectMany(line => Wrap(line + " ", columns)).ToList();
+        string[] rows = [.. Enumerable.Repeat("", 8), "\u257B" + new string('\u2584', Width - 1), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select(s => "\u2503 " + s),
             "\u2579" + new string('\u2580', Width - 1), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
             working ? " Working \u00B7 esc interrupt" : Box.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
         return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
     }
 
+    // Copilot CLI 1.0.122's `DUe`: each line with a space added, broken after its last space that fits (a space at the edge
+    // stays on its row), a word too long for a row cut. The box shows its last max(3, (height - 4) / 2) rows (`Ne`).
+    static IEnumerable<string> Wrap(string line, int columns)
+    {
+        for (int cut; line.Length > columns; line = line[(cut > 0 ? cut : columns)..])
+        {
+            cut = line[columns] == ' ' ? columns + 1 : line.LastIndexOf(' ', columns - 1) + 1;
+            yield return line[..(cut > 0 ? cut : columns)];
+        }
+        yield return line;
+    }
+
     // As the worker reports a window it cannot read: a screen with no rows and the reason, never an exception.
     public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
-        Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6)) : new ConsoleScreen([.. Rows().Select(Worker.Read)], null));
+        Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6))
+            : new ConsoleScreen([.. Rows(lagging-- > 0 ? Box[..^undrawn] : null).Select(Worker.Read)], null));
 
     // As the worker: Proceed, then for each send the attached worker's Final ("ready", "go"; #5993) and its Expect and
     // Checks against the screen as it is at that send. A send held to
@@ -103,6 +121,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                 evidence.Read($"writing {i}");
                 Box += send.Text;
                 HostTyped += send.Text;
+                (lagging, undrawn) = (Lag, send.Text.Length / 2);
                 wrote = true;
                 evidence.Read($"wrote {i}");
                 AfterText(send.Text);
