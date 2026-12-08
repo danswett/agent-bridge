@@ -22,6 +22,36 @@ public sealed class RegistryContractTests
         RosterFields.Check(JsonSerializer.SerializeToElement(record), "machine", out _, out _, out _);
 
     [Theory]
+    [InlineData("model", "\"gpt-6.1-sol\"", null)]
+    [InlineData("model", "\"opus[1m]\"", null)]
+    [InlineData("model", "null", "bad-record")]
+    [InlineData("model", "\"\"", "bad-record")]
+    [InlineData("model", "42", "bad-record")]
+    [InlineData("model", "\"private prompt text\"", "bad-record")]
+    [InlineData("model", "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":200000,\"usedTokens\":50000,\"percent\":25,\"coverage\":\"complete\"}", null)]
+    [InlineData("contextUse", "{\"windowTokens\":9223372036854775807,\"usedTokens\":0,\"percent\":0,\"coverage\":\"partial\"}", null)]
+    [InlineData("contextUse", "{\"windowTokens\":0,\"usedTokens\":0,\"percent\":0,\"coverage\":\"unknown\"}", null)]
+    [InlineData("contextUse", "null", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":-1,\"usedTokens\":0,\"percent\":0,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":-1,\"percent\":0,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":9223372036854775808,\"usedTokens\":0,\"percent\":0,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0.5,\"percent\":50,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":101,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":-1,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":1e309,\"coverage\":\"complete\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":0,\"coverage\":\"guessed\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":0}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":0,\"coverage\":\"complete\",\"prompt\":\"private\"}", "bad-record")]
+    [InlineData("contextUse", "{\"windowTokens\":1,\"usedTokens\":0,\"percent\":0,\"percent\":0,\"coverage\":\"complete\"}", "bad-record")]
+    public void Model_and_context_vectors_accept_only_bounded_known_shapes(string field, string raw, string? error)
+    {
+        var record = Record();
+        var json = JsonSerializer.Serialize(record).Replace("\"state\":\"working\"", $"\"{field}\":{raw},\"state\":\"working\"", StringComparison.Ordinal);
+        Assert.Equal(error, RosterFields.Check(JsonSerializer.Deserialize<JsonElement>(json), "machine", out _, out _, out _));
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("2026-11-17T18:00:00Z")]
     [InlineData("2024-02-29T23:59:59Z")]

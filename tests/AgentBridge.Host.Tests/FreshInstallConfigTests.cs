@@ -3,7 +3,8 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// #5883: lane delivery is on for a fresh install only; an upgraded profile keeps what it had, and the kill still wins.
+// #5883: a fresh install is seeded with lane delivery on; an upgraded profile's file is never written but reads on too unless
+// it says false (#6160), and the kill still wins.
 public sealed class FreshInstallConfigTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "fresh-install-" + Guid.NewGuid().ToString("N"));
@@ -34,12 +35,13 @@ public sealed class FreshInstallConfigTests : IDisposable
     [InlineData(LiteKill.FileName)]
     [InlineData("intake.json")]
     [InlineData("migration.json")]
-    public void An_upgraded_profile_without_a_config_file_is_left_alone_and_lane_delivery_stays_off(string marker)
+    public void An_upgraded_profile_without_a_config_file_is_left_alone_and_lane_delivery_is_on_like_a_fresh_install(string marker)
     {
         File.WriteAllText(Path.Combine(root, marker), "{}");
         Assert.False(FreshInstallConfig.SeedIfFresh(root));
         Assert.False(File.Exists(Config));
-        Assert.False(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
+        // #6160: the read default, not a write, gives an upgraded host the same host queue a fresh install has.
+        Assert.True(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
     }
 
     [Theory]
@@ -62,18 +64,19 @@ public sealed class FreshInstallConfigTests : IDisposable
     public void Serve_seeds_only_the_default_profile(string? profile, bool seeded)
     {
         Assert.Equal(seeded, FreshInstallConfig.SeedForServe(profile, root));
-        Assert.Equal(seeded, HostSettings.CurrentAgentMessaging(root).LaneDelivery);
+        Assert.Equal(seeded, File.Exists(Config));
+        Assert.True(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
     }
 
     [Fact]
-    public void A_write_that_cannot_happen_leaves_no_file_and_lane_delivery_off()
+    public void A_write_that_cannot_happen_leaves_no_file_and_the_default_on()
     {
         var said = new List<string>();
         using (HostConfigFile.Lock(root)) { Assert.False(FreshInstallConfig.SeedIfFresh(root, said.Add)); }
         Assert.False(File.Exists(Config));
         Assert.Empty(Directory.GetFiles(root, "*.tmp"));
-        Assert.Contains(said, line => line.Contains("left off"));
-        Assert.False(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
+        Assert.Contains(said, line => line.Contains("not seeded"));
+        Assert.True(HostSettings.CurrentAgentMessaging(root).LaneDelivery);
     }
 
     [Fact]
