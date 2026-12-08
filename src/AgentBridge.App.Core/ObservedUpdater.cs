@@ -92,7 +92,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         }
     }
 
-    public async Task<string?> CheckAsync()
+    public Task<string?> CheckAsync() => CheckAsync(pressed: false);
+    public async Task<string?> CheckAsync(bool pressed)
     {
         Interlocked.Increment(ref checks);
         Raise();
@@ -103,7 +104,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             // Attempted, whatever comes of it: a feed that fails is asked at the next check, not at every tick.
             deferred = false;
             var from = Bound();
-            var found = await inner.CheckAsync();
+            var found = await inner.CheckAsync(pressed);
             // A check that finished after its source changed answers for the old one.
             if (Bound() != from) { return Offered(found); }
             if (Found != found) { (Bytes, Total) = (null, null); }
@@ -121,9 +122,9 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         }
     }
 
-    public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryNow: false);
+    public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
 
-    internal async Task DownloadAsync(Action<int> progress, bool retryNow)
+    internal async Task DownloadAsync(Action<int> progress, string? retryRelease)
     {
         Interlocked.Increment(ref downloads);
         Progress ??= 0;
@@ -142,13 +143,17 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             // Read after the queue wait: a halt may have arrived since the check.
             RefuseHalted(found);
             RefuseHalted(inner.Ready);
-            // The one waited for downloaded the release the last check found: nothing to do.
-            if (inner.Ready is not null) { return; }
             var from = Source;
             var release = Found;
+            if (retryRelease is not null && retryRelease != release)
+            {
+                throw new InvalidOperationException($"the update to {retryRelease} changed; check for updates again");
+            }
+            // The one waited for downloaded the release the last check found: nothing to do.
+            if (inner.Ready is not null) { return; }
             (Bytes, Total) = (null, null);
             var now = time.GetUtcNow();
-            if (!retryNow && failed is { } f && f.Release == release && now - f.At < HoldAfter(f.Times))
+            if (retryRelease is null && failed is { } f && f.Release == release && now - f.At < HoldAfter(f.Times))
             {
                 throw new DownloadHeldException($"downloading {release} failed {Words.Ago(f.At, now)}; trying again soon");
             }
