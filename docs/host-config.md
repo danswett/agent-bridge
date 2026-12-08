@@ -950,8 +950,13 @@ instead of as a task of its own:
   or the agent installed with no settings file found or searchable under it) are a Dev Box that
   cannot be kept awake: with keep-awake on, every pass is `failed` and says so, and the app keeps
   showing the section with the alarm.
-* **As whom.** The Azure CLI's sign-in: `az account get-access-token --resource
-  https://devcenter.azure.com`, run with no window (`az.cmd` through `cmd.exe`). Dev Center's
+* **As whom.** The tenant and owning user in the agent's `devBoxDataplaneId`, not the Azure CLI's
+  default account. Each pass reads `az account list --all`, tries only that tenant's cached
+  subscriptions with explicit `--subscription` and `--tenant` on `az account get-access-token
+  --resource https://devcenter.azure.com`, and checks the token's tenant/user against the identity
+  before sending it. A missing sign-in or mismatched token fails visibly; there is no default-account
+  fallback and no `az account set`, login or account change. Run with no window (`az.cmd` through
+  `cmd.exe`). Dev Center's
   developer API under `users/me` is the only scope that lets a user skip or delay their own Dev
   Box's actions; nothing on the Dev Box agent is reconfigured. The token is never logged.
 * **What a pass does.** It lists this Dev Box's actions (`api-version=2024-02-01`) and, for each
@@ -991,6 +996,13 @@ instead of as a task of its own:
   `stood-back` with the scheduler unreadable add `THIS DEV BOX MAY HIBERNATE WHEN DISCONNECTED`,
   on every pass. The app's Settings shows the switch on a Dev Box only, with the last pass and the
   next, and those in red (`devBox` in the host's status, [local-pipe.md](protocol/local-pipe.md)).
+  Failed or blocked passes also publish `health.devBoxKeepAwake` (`may-hibernate`) through the
+  existing signed machine-health envelope, so `fleet.list` shows **Dev Box may hibernate** even
+  with no sessions. No diagnostics, account IDs or token bytes enter that warning. It is refreshed
+  at each roster heartbeat and expires with the existing 60-second health window. Only relays
+  advertising `rosterDevBoxKeepAwakeV1` receive the new member; older relays still get the
+  original health fields and the app's local alarm is unchanged. A later successful pass clears
+  it; a busy lock or diagnostic dry run cannot. Disabling keep-awake stops publishing it.
 
 ```
 agent-bridge-host devbox status

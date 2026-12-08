@@ -16,11 +16,12 @@ public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTi
 }
 
 // Informational only: never a grant or an update command.
-public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null)
+public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null, HealthObservation? DevBoxKeepAwake = null)
 {
     public const string RelayCapability = "rosterMachineHealthV1";
     // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
     public const string LaneDeliveryCapability = "rosterLaneDeliveryV1";
+    public const string DevBoxKeepAwakeCapability = "rosterDevBoxKeepAwakeV1";
     public static readonly TimeSpan LiveWindow = TimeSpan.FromSeconds(60);
 
     public static bool IsVersion(string value) => value.Length <= 64 && Regex.IsMatch(value,
@@ -35,7 +36,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
     static MachineHealth? Check(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object) { return null; }
-        HealthObservation? version = null, update = null;
+        HealthObservation? version = null, update = null, devBox = null;
         LaneDeliveryStop? lane = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in value.EnumerateObject())
@@ -49,7 +50,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 lane = new(reason.GetString()!, since, observed);
                 continue;
             }
-            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState")
+            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState" or "devBoxKeepAwake")
                 || p.Value.ValueKind != JsonValueKind.Object
                 || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "value"])
                 || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } text
@@ -61,13 +62,18 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 if (!IsVersion(word)) { return null; }
                 version = new(word, at);
             }
-            else
+            else if (p.Name == "updateState")
             {
                 if (word is not ("current" or "pending" or "failed")) { return null; }
                 update = new(word, at);
             }
+            else
+            {
+                if (word != "may-hibernate") { return null; }
+                devBox = new(word, at);
+            }
         }
-        return seen.Count == 0 ? null : new(version, update, lane);
+        return seen.Count == 0 ? null : new(version, update, lane, devBox);
     }
 
     static DateTimeOffset? Stamp(JsonElement stamp) =>
@@ -78,7 +84,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         HealthObservation? Keep(HealthObservation? observation) =>
             observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
         var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
-        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane);
-        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null ? null : fresh;
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake));
+        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.DevBoxKeepAwake is null ? null : fresh;
     }
 }

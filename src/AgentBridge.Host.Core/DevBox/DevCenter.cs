@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.Host.Core.DevBox;
@@ -39,7 +40,7 @@ public sealed class DevCenterHttp(TimeSpan timeout) : IDevCenterHttp, IDisposabl
 // to do, when there is none.
 public interface IDevCenterToken
 {
-    Task<string> GetAsync(CancellationToken cancellationToken = default);
+    Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default);
 }
 
 public sealed class DevBoxException(string message) : Exception(message);
@@ -53,15 +54,57 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
     public const string Resource = "https://devcenter.azure.com";
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(90);
 
-    public async Task<string> GetAsync(CancellationToken cancellationToken = default)
+    public async Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default)
     {
         var az = findAz() ?? throw new DevBoxException("the Azure CLI (az) was not found; install it and run 'az login' as this user");
-        var result = await runner.RunAsync(az, ["account", "get-access-token", "--resource", Resource, "--query", "accessToken", "-o", "tsv"], Timeout, cancellationToken);
-        if (!result.Ran) { throw new DevBoxException($"the Azure CLI ({az}) could not be started"); }
-        if (result.TimedOut) { throw new DevBoxException($"the Azure CLI did not answer within {Timeout.TotalSeconds:F0} s"); }
-        var token = result.ExitCode == 0 ? result.Output.Trim() : "";
-        if (token.Length == 0) { throw new DevBoxException("No Dev Center token. Run 'az login' as this user."); }
-        return token;
+        if (string.IsNullOrWhiteSpace(identity.TenantId) || string.IsNullOrWhiteSpace(identity.UserObjectId))
+        { throw new DevBoxException("the Dev Box identity does not name its tenant and owning user; no token was requested"); }
+        var accounts = await Run(["account", "list", "--all", "-o", "json"]);
+        if (accounts.Length == 0) { throw new DevBoxException("No Dev Center token. Run 'az login' as this user."); }
+        try
+        {
+            using var doc = JsonDocument.Parse(accounts);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) { throw new JsonException(); }
+            foreach (var account in doc.RootElement.EnumerateArray())
+            {
+                if (!string.Equals(Text(account, "tenantId"), identity.TenantId, StringComparison.OrdinalIgnoreCase)
+                    || Text(account, "id") is not { Length: > 0 } subscription) { continue; }
+                // --tenant alone still uses the default account's username. Select a cached
+                // subscription explicitly, without changing az's default, then check its owner.
+                var token = await Run(["account", "get-access-token", "--subscription", subscription, "--tenant", identity.TenantId,
+                    "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
+                if (Owns(token, identity)) { return token; }
+            }
+        }
+        catch (JsonException) { throw new DevBoxException("the Azure CLI account list could not be read; no Dev Center call was made"); }
+        throw new DevBoxException("No Dev Center token for this Dev Box's tenant and owning user. Run 'az login' as this user.");
+
+        async Task<string> Run(IReadOnlyList<string> args)
+        {
+            var result = await runner.RunAsync(az, args, Timeout, cancellationToken);
+            if (!result.Ran) { throw new DevBoxException($"the Azure CLI ({az}) could not be started"); }
+            if (result.TimedOut) { throw new DevBoxException($"the Azure CLI did not answer within {Timeout.TotalSeconds:F0} s"); }
+            return result.ExitCode == 0 ? result.Output.Trim() : "";
+        }
+    }
+
+    static string? Text(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+
+    // Routing check only, not signature validation: Dev Center authenticates the token. Never
+    // send a token for another signed-in user, and never include token bytes in an error.
+    static bool Owns(string token, DevBoxIdentity identity)
+    {
+        var parts = token.Split('.');
+        if (parts.Length != 3) { return false; }
+        try
+        {
+            var payload = parts[1].Replace('-', '+').Replace('_', '/');
+            using var claims = JsonDocument.Parse(Convert.FromBase64String(payload.PadRight((payload.Length + 3) / 4 * 4, '=')));
+            return string.Equals(Text(claims.RootElement, "tid"), identity.TenantId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Text(claims.RootElement, "oid"), identity.UserObjectId, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is FormatException or JsonException) { return false; }
     }
 
     // az on PATH (this process's, then the user's and the machine's, read afresh: a host started
