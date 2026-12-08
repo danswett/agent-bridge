@@ -54,13 +54,13 @@ internal sealed class MailboxReader
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
 
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
-    internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null) => Locked(session, caller, (bound, alive) =>
+    internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
         var limit = long.MaxValue;
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
-        return Serve(bound, limit);
+        var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } return reply; // #6191: under the read's locks
     });
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a

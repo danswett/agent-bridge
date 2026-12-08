@@ -64,13 +64,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var seen = Seen?.Invoke(target);
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
-        bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
+        // #6191: a prompt consumed after the ring ends its input episode (the box may hold a person's recall of the pointer), so
+        // recovery ownership is given up for good, on this read and on the one right before the key.
+        bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
+        Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
         var now = Time.GetUtcNow();
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
         var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
-            && (Seen is null || Seen(target) is { Text: { } fresh } && fresh != rang)); // #6191: and its transcript, read again, shows it not taken
+            && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result != "doorbell-parked") { clearSince.TryRemove(session, out _); }
         return result;
     }

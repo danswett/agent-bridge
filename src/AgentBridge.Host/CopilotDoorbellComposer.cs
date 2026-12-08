@@ -51,16 +51,18 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
 
     // Unheld: no fresh read proved the composer holds exactly `text`, so no Enter was sent; null is a throw (unknown). #6191: a paste
     // draws over several frames, so while the box shows a start of the text it is read again, up to Redraw, as the reply handoff
-    // does. Recovery reads once and needs the text exactly on one drawn row; an unreadable or any other box spends its ownership.
+    // does. Recovery reads once and needs the text exactly on one drawn row; a box still drawing a start of it keeps its
+    // ownership for a later look, as the handoff's "incomplete"; an unreadable or any other box spends it.
     InjectionResult? Submit(Session session, int id, string text, Func<bool> enter, bool recovery)
     {
         var started = Stopwatch.GetTimestamp();
         CopilotInputBoxState? state;
         while ((state = Read(id)?.State) is { Main: true, Complete: true, Shell: false } && !recovery && Left(state.Content, text) > 0
             && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
-        if (state is not { Main: true, Complete: true, Shell: false } || recovery && !Exact(state, text)) { return recovery ? Lost : Unheld; }
-        if (!SubmitGuard.Ready(session, state) || Left(state.Content, text) != 0)
-        { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= 0 && left < text.Length ? Unheld : Lost; }
+        if (state is not { Main: true, Complete: true, Shell: false }) { return recovery ? Lost : Unheld; }
+        var inexact = recovery && !Exact(state, text);
+        if (inexact || !SubmitGuard.Ready(session, state) || Left(state.Content, text) != 0)
+        { return Left(string.Join('\n', state.Content.Split('\n').Where(r => r.Length > 0)), text) is var left && left >= (inexact ? 1 : 0) && left < text.Length ? Unheld : Lost; }
         var footer = state.Rows[^1].Row + 1;
         return Inject(id, new KeySend("", SubmitKey.Enter, 0, 0, state.Rows,
             [.. Mode(footer, state, held: true), new(state.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]), enter);

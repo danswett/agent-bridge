@@ -133,6 +133,16 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(["s1"], by);
     }
 
+    // #6191: the advert names the incarnation the read served, though the roster moves before any second lookup.
+    [Fact]
+    public async Task A_read_names_the_incarnation_it_served_though_the_roster_moves_after()
+    {
+        InboxSession first = new("s1", new(42, started), "account"); var now = first; List<DoorbellTarget> by = []; Offer("agent", "words");
+        var moving = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => (now = first with { Process = new(42, started.AddMilliseconds(500)) }) is not null, () => [now], logs.Add);
+        Assert.Null((await Call("inbox.read", new { session = "s1" }, with: LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(moving) { ReadBy = by.Add }))).Refused);
+        Assert.Equal([new DoorbellTarget("s1", 42, started.UtcTicks)], by);
+    }
+
     [Fact]
     public async Task No_reader_a_non_pipe_channel_or_a_malformed_request_is_refused_before_anything_is_read()
     {

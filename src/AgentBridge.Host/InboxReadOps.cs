@@ -68,7 +68,9 @@ public sealed class InboxReadOps
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
-        if (reader.Read(session, caller, through) is var reply && reply.Refused is null && reader.Resolve(session, caller, out _) is { } bound)
+        // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
+        InboxSession? served = null;
+        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound)
         { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
         return reply;
     }

@@ -10,9 +10,7 @@ public sealed partial class MailboxActivationTests
     public async Task Typed_delivery_behind_a_doorbell_holds_on_unknown_evidence_and_goes_once_the_ring_retires(string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
-        var (lane, pump) = Open(reader: true);
-        using var owned = lane;
-        await using var pumping = pump;
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
         await Send(lane, pump, "private words");
         Assert.Equal((0, 2), (typed.Sent.Count, console.Sent.Count)); // mailed: one doorbell and its Enter
         mode = MessageDeliverySettings.Off;

@@ -30,21 +30,16 @@ public sealed partial class MailboxActivationTests : IDisposable
 
     sealed class Sessions : ISessionSource
     {
-        public SessionProcess? Process = new(42, Started);
-        public Activity Activity = new();
-        public SessionStatus Status = SessionStatus.Idle;
+        public SessionProcess? Process = new(42, Started); public Activity Activity = new(); public SessionStatus Status = SessionStatus.Idle;
         public bool Transcript = true, Whole = true; // read, and not skimmed
         public SessionStopSafetySnapshot? CaptureStopSafety() => new(1, null, [.. Snapshot().Select(s => new SessionStopSafety(s, Process, Transcript, Whole))]);
-        public long Revision => 0;
-        public event EventHandler<SessionChange>? Changed;
+        public long Revision => 0; public event EventHandler<SessionChange>? Changed;
         public void Change() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, S, null, 1));
         public SessionProcess? ProcessOf(string id) => id == S ? Process : null;
         public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id }];
         public Session? Get(string id) => Snapshot().FirstOrDefault(s => s.Id == id);
-        public SessionList List(string? cursor = null) => throw new NotSupportedException();
-        public SessionSubscription Subscribe() => throw new NotSupportedException();
-        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public SessionList List(string? cursor = null) => throw new NotSupportedException(); public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask; public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -52,8 +47,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     sealed class Console : IConsoleInjector
     {
         public volatile List<string> Rows = Box();
-        public readonly List<KeySend> Sent = [];
-        public Action? AfterPaste;
+        public readonly List<KeySend> Sent = []; public Action? AfterPaste;
         public (int Width, InjectionStatus? Enter) Next = (999, null);
         public readonly Queue<List<string>> Frames = new(); // each read after the first draws the next
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
@@ -87,8 +81,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     [Fact]
     public void A_wrapped_doorbell_is_still_its_own_text_and_takes_Enter()
     {
-        console.Next = (60, null);
-        Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
+        console.Next = (60, null); Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
     }
 
     // #6191: the reply path types into a box with only background agents running, and so does the doorbell.
@@ -143,6 +136,15 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
+    // #6191: a recovery read catching the paste still drawing keeps ownership; the next exact look takes the Enter.
+    [Fact]
+    public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
+    {
+        var composer = Composer(); Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        console.Rows = Box(Ring); Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
+    }
+
     // #6191: a paste draws over frames; Enter waits for the whole text, as the reply handoff does.
     [Fact]
     public void Enter_waits_for_a_paste_drawn_over_several_frames()
@@ -172,22 +174,15 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("draft", "NotTyped", 0)]
-    [InlineData("working", "NotTyped", 0)]
-    [InlineData("no-process", "NotTyped", 0)]
-    [InlineData("paste-fence", "NotTyped", 0)]
-    [InlineData("enter-fence", "Interrupted", 1)]
-    [InlineData("foreign-after-paste", "Interrupted", 1)]
-    [InlineData("narrow", "NotTyped", 0)]
-    [InlineData("no-start", "NotTyped", 0)]
-    [InlineData("restarted-after-paste", "Interrupted", 1)]
+    [InlineData("draft", "NotTyped", 0), InlineData("working", "NotTyped", 0), InlineData("no-process", "NotTyped", 0), InlineData("paste-fence", "NotTyped", 0)]
+    [InlineData("enter-fence", "Interrupted", 1), InlineData("foreign-after-paste", "Interrupted", 1), InlineData("narrow", "NotTyped", 0)]
+    [InlineData("no-start", "NotTyped", 0), InlineData("restarted-after-paste", "Interrupted", 1)]
     public void The_Copilot_composer_types_nothing_unsafe_and_never_submits_a_box_it_did_not_fill(string why, string keys, int sends)
     {
         if (why == "draft") { console.Rows = Box("a person's draft"); }
         if (why == "working") { console.Rows = [.. Box().Take(5), " \u25D0 Working esc interrupt \u00B7 ctrl+q enqueue"]; }
         if (why == "foreign-after-paste") { console.AfterPaste = () => console.Rows = Box("someone else's words"); }
-        if (why == "no-process") { source.Process = null; }
-        if (why == "no-start") { source.Process = new(42, null); }
+        if (why is "no-process" or "no-start") { source.Process = why == "no-start" ? new(42, null) : null; }
         if (why == "narrow") { console.Rows = Box(cells: 40); } // #6191: the box could not show the doorbell whole
         if (why == "restarted-after-paste") { console.AfterPaste = () => source.Process = new(42, Started.AddSeconds(1)); }
         Assert.Equal(keys, "" + Composer().Type(S, Ring, () => why != "paste-fence", () => why != "enter-fence"));
@@ -198,8 +193,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     [Fact]
     public void A_successful_read_proves_only_the_current_incarnation_and_a_new_process_closes_it()
     {
-        var adverts = new InboxReaderAdverts(source);
-        var gate = new ProvenReaderGate(adverts);
+        var adverts = new InboxReaderAdverts(source); var gate = new ProvenReaderGate(adverts);
         var first = new DoorbellTarget(S, 42, Started.UtcTicks);
         Assert.False(gate.Proven(first));
         adverts.Read(first); Assert.True(gate.Proven(first));
@@ -218,10 +212,8 @@ public sealed partial class MailboxActivationTests : IDisposable
             DeliveryWatch? watch = null) { Sent.Add(request.Id); throw new InvalidOperationException("typed"); }
     }
 
-    readonly Typed typed = new();
-    string mode = MessageDeliverySettings.All;
-    int ttl = 60; bool laneOn = true; DeliveryJournal? journal; readonly List<string> logs = [];
-    MailboxReader? opened;
+    readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
+    int ttl = 60; bool laneOn = true; DeliveryJournal? journal; readonly List<string> logs = []; MailboxReader? opened;
 
     // The lane with the host's mailbox, and its pump; `reader` proves the first incarnation before any offer.
     (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false)
@@ -268,9 +260,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
         mode = setting;
-        var (lane, pump) = Open(reader == "proven", then == "read-only");
-        using var owned = lane;
-        await using var pumping = pump;
+        var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words);
         await Send("private words");
         if (reader != "proven" || setting == MessageDeliverySettings.Off || then == "read-only")
@@ -296,8 +286,9 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" ? [] : [S], typed.Sent);
     }
 
-    // #6191: a recovery Enter is held unless the ring's transcript, read again at the key, shows another message last.
-    [Theory, InlineData("other"), InlineData("shown"), InlineData("none")]
+    // #6191: a recovery Enter is held unless the ring's transcript, read again at the key, shows another message last, and
+    // given up once a prompt was consumed after the ring: the box's exact pointer may then be a person's recall of it.
+    [Theory, InlineData("other"), InlineData("shown"), InlineData("none"), InlineData("later")]
     public async Task A_recovery_Enter_is_held_while_the_transcript_already_shows_the_ring(string said)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -305,7 +296,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
         await Send(lane, pump, "private words");
         var entered = console.Sent.Count(s => s.Enter);
-        (console.Next, mode, source.Activity) = ((999, null), MessageDeliverySettings.Off, new() { UserMessage = said switch { "shown" => Doorbell.Format(new(0, 1, 1, 1, S)), "other" => "a person's words", _ => null } });
+        (console.Next, mode, source.Activity) = ((999, null), MessageDeliverySettings.Off, new() { UserMessage = said switch { "shown" => Doorbell.Format(new(0, 1, 1, 1, S)), "other" or "later" => "a person's words", _ => null }, TurnCount = said == "later" ? 1 : null });
         await Send(lane, pump, "typed words");
         Assert.Equal(said is "other" ? entered + 1 : entered, console.Sent.Count(s => s.Enter));
     }

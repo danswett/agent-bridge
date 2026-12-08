@@ -63,6 +63,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
+    readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
+    internal void Relinquish(string ring) => unowned[ring] = 0;
 
     // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
     // #5968: the doorbell takes the session claim and the one typing slot that typed replies use, so no reply interleaves with it;
@@ -155,7 +157,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
-            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id))
+            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id))
             {
                 var claim = Guid.NewGuid();
                 if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
