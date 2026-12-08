@@ -53,6 +53,7 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
+    public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
@@ -294,6 +295,8 @@ public sealed class SessionService
     {
         switch (op)
         {
+            case DisplayTitles.Op:
+                return await (SessionTitles ?? throw new InvalidOperationException("refused: display-title storage is unavailable")).SetAsync(source, data, Time);
             case Ops.Hello:
                 {
                     // Computed for each hello, so it says what is true now: agent-ha-bridge

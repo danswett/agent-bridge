@@ -185,6 +185,13 @@ public static class LocalApi
             catch (JsonException) { throw new ArgumentException($"{op} needs a session"); }
             catch (ArgumentException e) { throw new InvalidOperationException($"refused: {e.Message}"); }
         }
+        if (op == DisplayTitles.Op)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (caller.Kind is not (CallerKind.App or CallerKind.HostCli) || credentials?.IsCredentialed(channel) == true)
+            { throw Refuse(op, caller, "only the person in the app or host command line may set a display title", log); }
+            return await sessions.HandleAsync(channel, op, data);
+        }
         if (op == Fleet.FleetNames.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
