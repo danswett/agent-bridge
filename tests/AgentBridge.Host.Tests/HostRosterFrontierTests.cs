@@ -54,6 +54,25 @@ public sealed class HostRosterFrontierTests : IDisposable
     }
 
     [Fact]
+    public void Retained_admissions_stay_within_committed_order_and_preserve_refusal_reporting()
+    {
+        var reader = Reader();
+        Assert.Equal("verified", Update(reader, "G", "B"));
+        w.Now = RosterVerifier.Probation + TimeSpan.FromSeconds(1);
+        w.Add("C", "B", "C", "B");
+        w.Add("D", "B", "D", "C");
+        var relay = Relay("G", "B", "D", "C", "C", "B");
+        var check = reader.Update(relay with { Entries = [.. relay.Entries, "unreadable"] }, RosterFixture.Account);
+        Assert.Equal("verified", check.Outcome);
+        Assert.Equal((1, 4, 1, 1), (check.Accepted, check.Duplicate, check.Refused, check.Unreadable));
+        Assert.Contains(Invalid.Parent, check.Reasons);
+        Assert.True(reader.Verified!.Serving.ContainsKey(w.Id("C")));
+        using var snapshot = JsonDocument.Parse(File.ReadAllBytes(FrontierPath));
+        Assert.Equal(snapshot.RootElement.GetProperty("order").EnumerateArray().Select(h => h.GetString()),
+            reader.Verified.Graph.Nodes.Select(n => Codec.Base64Url(n.Hash)));
+    }
+
+    [Fact]
     public void An_older_reader_cannot_overwrite_another_readers_accepted_frontier()
     {
         var older = Reader();
@@ -224,25 +243,10 @@ public sealed class HostRosterFrontierTests : IDisposable
         Assert.False(File.Exists(FrontierPath));
     }
 
-    [Fact]
-    public void Failed_atomic_replacement_keeps_the_old_frontier_and_membership_and_removes_the_private_temp()
-    {
-        var reader = Reader();
-        Assert.Equal("verified", Update(reader, "G", "B"));
-        var before = File.ReadAllBytes(FrontierPath);
-        w.Add("C", "G", "C", "B");
-        reader.BeforeFrontierCommit = () => throw new IOException("secret-marker");
-        Assert.Equal("frontier-store", Update(reader, "G", "B", "C"));
-        Assert.Equal(before, File.ReadAllBytes(FrontierPath));
-        Assert.False(reader.Verified!.Serving.ContainsKey(w.Id("C")));
-        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
-        reader.BeforeFrontierCommit = null;
-        Assert.Equal("verified", Update(reader, "G", "B", "C"));
-        Assert.True(reader.Verified.Serving.ContainsKey(w.Id("C")));
-    }
-
-    [Fact]
-    public void Failed_temp_cleanup_cannot_replace_the_frontier_store_refusal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Failed_replacement_preserves_frontier_and_membership_even_when_cleanup_fails(bool cleanupFails)
     {
         var reader = Reader();
         Assert.Equal("verified", Update(reader, "G", "B"));
@@ -252,9 +256,12 @@ public sealed class HostRosterFrontierTests : IDisposable
         string? temporary = null;
         reader.BeforeFrontierCommit = () =>
         {
-            temporary = Assert.Single(Directory.GetFiles(folder, "*.tmp"));
-            File.Delete(temporary);
-            Directory.CreateDirectory(temporary);
+            if (cleanupFails)
+            {
+                temporary = Assert.Single(Directory.GetFiles(folder, "*.tmp"));
+                File.Delete(temporary);
+                Directory.CreateDirectory(temporary);
+            }
             throw new IOException("secret-marker");
         };
         try
@@ -262,10 +269,13 @@ public sealed class HostRosterFrontierTests : IDisposable
             Assert.Equal("frontier-store", Update(reader, "G", "B", "C"));
             Assert.Same(verified, reader.Verified);
             Assert.Equal(before, File.ReadAllBytes(FrontierPath));
+            Assert.False(reader.Verified!.Serving.ContainsKey(w.Id("C")));
+            if (!cleanupFails) { Assert.Empty(Directory.GetFiles(folder, "*.tmp")); }
         }
         finally { if (temporary is not null) { Directory.Delete(temporary); } }
         reader.BeforeFrontierCommit = null;
         Assert.Equal("verified", Update(reader, "G", "B", "C"));
+        Assert.True(reader.Verified!.Serving.ContainsKey(w.Id("C")));
     }
 
     public void Dispose()

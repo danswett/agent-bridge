@@ -88,8 +88,13 @@ public sealed partial class HostRosterReader
 
         // Validate independently before offering anything to the retained, probation-bearing reader.
         if (CommitFrontier(relay, out var result) is { } issue) { return Failure(issue); }
-        if (Verified is not null) { return HostRoster.Read(relay, account, clock, Verified,
-            result.Verifier!.Graph.Nodes.Select(n => Codec.Base64Url(n.Hash)).ToArray()).Check; }
+        if (Verified is not null)
+        {
+            var committed = relay with { Entries = [.. result.Verifier!.Graph.Nodes.Select(n => n.Entry.Canonical())] };
+            var check = HostRoster.Read(committed, account, clock, Verified).Check;
+            return check with { Entries = result.Check.Entries, Duplicate = check.Duplicate + result.Check.Duplicate,
+                Refused = result.Check.Refused, Unreadable = result.Check.Unreadable, Reasons = result.Check.Reasons };
+        }
         Verified = result.Verifier;
         return result.Check;
     }
