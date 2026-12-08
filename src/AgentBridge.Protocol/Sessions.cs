@@ -559,6 +559,10 @@ public sealed record Activity
     public string? ResponseTurn { get; init; }
     // The main reply's session.history response-part id; updates to it remain one message.
     public string? ResponseId { get; init; }
+    // Which reply the main reply is (#4245): an opaque hash of its message identity (record identity when absent), equal only for updates of one reply.
+    // Present whether or not ResponseId is (the host cannot always say which history part a reply is), so a client with no id can still tell a new
+    // reply from an update without inferring anything from its text (#2667). Equality only; not an id of anything.
+    public string? ResponseRef { get; init; }
     public int? TurnCount { get; init; }
     public int? Compactions { get; init; }
     // Work the session started that outlives its own turn, still running. Absent when there
@@ -930,6 +934,9 @@ public sealed record ReplyRequest
     public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
     [JsonIgnore]
     public bool QueueSubmit { get; init; }
+    // Host-only (#6154): set by the lane scheduler from the item's urgent priority; it alone may spend a working session's steer.
+    [JsonIgnore]
+    public bool Urgent { get; init; }
     // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
     // Mode, RequireIdle, sender labels and message text cannot supply this authority.
     [JsonIgnore]
