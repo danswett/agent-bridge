@@ -30,7 +30,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsAppUpdate = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -96,8 +96,14 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
-            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
-                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null };
+            if (observedHealth is not null && !relaySupportsAppUpdate) { observedHealth = observedHealth with { AppUpdate = null }; }
+            var healthContent = observedHealth is null ? null : new
+            {
+                hostVersion = observedHealth.HostVersion?.Value,
+                updateState = observedHealth.UpdateState?.Value,
+                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null,
+                appUpdate = observedHealth.AppUpdate,
+            };
             var truncated = usable.Length > 64;
             int? total = truncated ? usable.Length : null;
             var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);

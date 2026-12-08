@@ -24,6 +24,27 @@ public sealed partial class FleetListTests
 
     const string First = """{"include":"content","page":{}}""";
 
+    [Fact]
+    public async Task Cursor_pages_recheck_app_facts_authority_without_duplicating_historical_facts_in_live_health()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var trusted = true;
+        var facts = new RosterAppUpdate("0.1.123", null, "idle", Started);
+        roster.Machines = [new FleetMachine(Device, true,
+            [new("node-1", null, "idle", Started), new("node-2", null, "idle", Started)],
+            HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started))
+            { HealthReader = () => trusted ? new(new("0.1.123", Started), null, AppUpdate: facts) : null }];
+        var op = PagingOp(clock); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, """{"page":{"size":1}}""");
+        var machine = first.GetProperty("machines")[0];
+        Assert.Equal("idle", machine.GetProperty("appUpdate").GetProperty("state").GetString());
+        Assert.False(machine.GetProperty("health").TryGetProperty("appUpdate", out _));
+        trusted = false;
+        var second = await List(op, chan, Next(first.GetProperty("page").GetProperty("next").GetString()!));
+        Assert.Equal("unknown", second.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
+    }
+
     // Another live agent's credential, accepted on the given connection.
     Chan Second(Chan chan)
     {

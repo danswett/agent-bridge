@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Microsoft.Extensions.Time.Testing;
@@ -33,6 +34,36 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         return Task.CompletedTask;
     }
     Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    [Fact]
+    public async Task App_reports_wake_publication_and_reconnect_refreshes_without_retimestamping_held_facts()
+    {
+        var updates = new AgentBridge.Host.UpdateService("0.1.123", time: clock);
+        var app = new ChannelStub();
+        updates.Report(app, new UpdateReport(new UpdateState { Current = "0.1.123" }));
+        publication = new(source, "machine", true, time: clock, health: updates.RosterHealth);
+        updates.RosterChanged += publication.MetadataCommitted;
+        var heartbeat = clock.Expect(20000);
+        running = publication.RunAsync(Put, disconnected.Task, stop.Token, relaySupportsHealth: true, relaySupportsAppUpdate: true);
+        await Read(); await heartbeat;
+        var coalescing = clock.Expect(75);
+        updates.Report(app, new UpdateReport(new UpdateState { Current = "0.1.123", Available = "0.1.124", Downloaded = true }));
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        Assert.Equal("staged", (await Read()).GetProperty("health").GetProperty("appUpdate").GetProperty("state").GetString());
+        await publication.PollAsync(Put, force: true, relaySupportsHealth: true, relaySupportsAppUpdate: true);
+        Assert.Equal(clock.GetUtcNow().AddMilliseconds(-75), (await Read()).GetProperty("health").GetProperty("appUpdate").GetProperty("at").GetDateTimeOffset());
+    }
+
+    sealed class ChannelStub : AgentBridge.Transport.IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => true;
+        public Task Closed { get; } = new TaskCompletionSource().Task;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
 
     [Fact]
     public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()

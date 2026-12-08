@@ -161,6 +161,11 @@ to, request, at}`, `bytes`, `total`, `downloaded`, `mode`, `checksHeldUntil`, `p
 (host `back`; old host: `current` on reconnect, by inference). Waiting is Creative's waiting line before
 Installing, never a step. Health bars read "Not measured while updating" from state 7 to 10.
 
+The informational roster/CLI projection is the smaller signed `appUpdate` observation
+([wire contract](../protocol/roster.md)): running and confirmed staged app versions, state and report
+timestamp, with failure code/step only. Offline rows retain the reader's last-known observation and
+last-seen; older hosts are unknown. This publishes no remote update action or rolling-order policy.
+
 **Thresholds.** `slow` at 3 minutes: three times a normal restart (`PAUSE_LINE`, update.js:310), and
 Creative's card c (Keep waiting; Try again reconnects and sends no press). `didNotComeBack` at 10: the
 app's own `HostWatch.Window`, so the phone never declares failure before the machine could. The 90 s

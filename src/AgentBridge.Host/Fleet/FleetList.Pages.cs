@@ -131,6 +131,7 @@ public sealed partial class FleetList
             {
                 Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()),
                 SessionsByState = current.SessionsByState,
+                AppUpdate = current.AppUpdate,
             }).ToList() };
 
     // Keep machines whole when both bounds permit; otherwise split their rows in the unpaged order.

@@ -298,6 +298,22 @@ the added field. No rollout or new action authority is claimed.
   resumes. The host sends it only when `ready` also advertises `rosterLaneDeliveryV1`, because older relays refuse an
   unknown health member; extra members or other values reject the record. `fleet.list` shows it as the machine's
   `attention`, `lane delivery stopped: <value> since <UTC time>`, under the same 60-second freshness rule.
+  With the additional `rosterAppUpdateV1` capability, signed health may contain `appUpdate`:
+  `{version?, stagedVersion?, state, at, code?, step?}`. Versions use the bounded release syntax above;
+  `version` is the app's reported running version, never inferred from `hostVersion`, and
+  `stagedVersion` requires a confirmed downloaded release, not merely an available offer.
+  `state` is `idle`, `staged`, `installing`, `failed` or `updated`. Installing wins over prior outcomes;
+  checking/downloading ignore historical outcomes; otherwise failed/refused wins over staged, then updated.
+  Failed requires lowercase/hyphen `code` and `step` (at most 32 characters each; unavailable codes are
+  `unknown`). No failure prose, paths or release notes are included. Unknown/duplicate/invalid members reject health.
+  `at` is when the host first observed these facts, unchanged by progress-only reports or heartbeats.
+  Changed app facts wake publication; legacy coarse health keeps its existing heartbeat cadence.
+  Reconnect forces a fresh signed record. No app report means absent facts; app disconnect retains historical facts.
+  `fleet.list` and `fleet list --json` expose these as per-machine `appUpdate`, or `{state:"unknown"}` for
+  old/unverified rows. Unlike live health, historical app facts survive offline with machine `lastSeen`,
+  within the existing 24-hour in-memory reader cache; reconnect/account changes clear that cache.
+  They remain signed-key/machine/membership checked on every read, and timestamps over 60 seconds ahead
+  are omitted. An offline observation is last-known, not a claim that the app is running now.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

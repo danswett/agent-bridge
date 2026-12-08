@@ -163,7 +163,7 @@ public sealed partial class RelayFleetRoster
         var selected = id is null ? view!.Machines : view!.Index.Find(id, machine);
         var machines = selected.Where(m => members?.Contains(m.Id) != false).Select(m =>
             view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
-                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }
+                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false, HealthReader = null, Health = null }
                 : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)
                     ? m with { Online = false, Verified = false, HasRegistryRecord = false } : m).ToImmutableArray();
         return Task.FromResult(new FleetRosterSnapshot(current.AccountId, machines)

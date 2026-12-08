@@ -16,7 +16,8 @@ public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTi
 }
 
 // Informational only: never a grant or an update command.
-public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null)
+public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null,
+    RosterAppUpdate? AppUpdate = null)
 {
     public const string RelayCapability = "rosterMachineHealthV1";
     // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
@@ -37,9 +38,16 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         if (value.ValueKind != JsonValueKind.Object) { return null; }
         HealthObservation? version = null, update = null;
         LaneDeliveryStop? lane = null;
+        RosterAppUpdate? app = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in value.EnumerateObject())
         {
+            if (p.Name == "appUpdate")
+            {
+                if (!seen.Add(p.Name) || RosterAppUpdate.Read(p.Value) is not { } facts) { return null; }
+                app = facts;
+                continue;
+            }
             if (p.Name == "laneDelivery")
             {
                 if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object
@@ -67,7 +75,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 update = new(word, at);
             }
         }
-        return seen.Count == 0 ? null : new(version, update, lane);
+        return seen.Count == 0 ? null : new(version, update, lane, app);
     }
 
     static DateTimeOffset? Stamp(JsonElement stamp) =>
@@ -78,7 +86,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         HealthObservation? Keep(HealthObservation? observation) =>
             observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
         var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
-        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane);
-        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null ? null : fresh;
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, AppUpdate?.Known(now));
+        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.AppUpdate is null ? null : fresh;
     }
 }
