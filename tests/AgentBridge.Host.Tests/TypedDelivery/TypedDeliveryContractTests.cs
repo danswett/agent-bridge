@@ -194,6 +194,46 @@ public sealed class TypedDeliveryContractTests
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
     }
 
+    // #5724 cut 3: the reply-claim ledger outlives the host. The replier remembers a delivered request only in memory, so main
+    // typed the same signed send a second time when it was replayed after a host restart.
+    [Fact]
+    public async Task A_delivered_request_resent_after_a_host_restart_is_answered_from_the_claim_ledger_and_never_typed_again()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None);
+        var profile = Directory.CreateTempSubdirectory("typed-claims-").FullName;
+        using var key = AgentBridge.Transport.P256KeyPair.Generate();
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(Guid.NewGuid().ToString("D"), "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(Body)), 0, 0), []);
+        // Each send is a freshly started host: a new replier and receiver over the claim ledger read back from disk.
+        async Task<LiteDelivery> StartedHostSends()
+        {
+            var claims = new ReplyClaimLedger(profile, key, _ => { });
+            Assert.True(claims.Initialize());
+            var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+                PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+            var launches = new LiteLaunchLog(source.ProcessOf);
+            launches.Launched(id, new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.AllowAll });
+            var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+                { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
+                fixture.Time, _ => () => true, () => "acct") { Claims = claims };
+            return await deliver.DeliverAsync(envelope, Body, default);
+        }
+        try
+        {
+            Assert.Equal(new LiteDelivery(true, null), await StartedHostSends());
+            Assert.Equal(new LiteDelivery(true, null), await StartedHostSends());
+            Assert.True(Assert.Single(console.Recorded).Contains(Body), console.HostTyped);
+        }
+        finally { Directory.Delete(profile, true); }
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
