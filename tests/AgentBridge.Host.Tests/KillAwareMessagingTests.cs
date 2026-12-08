@@ -111,4 +111,33 @@ public sealed class KillAwareMessagingTests : IDisposable
         Assert.Contains("killed", output.ToString());
         Assert.False(LiteKill.IsOn(folder));
     }
+
+    [Fact]
+    public async Task A_kill_whose_epoch_could_not_be_saved_fails_because_no_other_machine_will_be_told()
+    {
+        // The setting takes "off", but the epoch file cannot be written (its temporary file's path is taken by a folder). The
+        // running host pushes only the saved epoch, so before this the command said "killed" while the fleet was never told.
+        File.WriteAllText(Config, """{ "version": 1, "agentMessaging": { "remote": "own-account" } }""");
+        Directory.CreateDirectory($"{Record}.{Environment.ProcessId}.tmp");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await AgentCommands.RunAsync(["agents", "lite", "kill"], folder, () => false, output, error));
+        Assert.Empty(output.ToString());
+        Assert.Contains("could not be saved", error.ToString());
+        Assert.Equal(0, LiteKill.RecordedEpoch(folder));
+        Assert.False(LiteKill.IsOn(folder));   // this machine is still off
+    }
+
+    [Theory]
+    [InlineData(null, 0L)]
+    [InlineData("not json", 0L)]
+    [InlineData("""{ "epoch": 0 }""", 0L)]
+    [InlineData("""{ "epoch": 1700000000 }""", 1700000000L)]
+    [InlineData("""{ "epoch": 1700000000, "held": true }""", 1700000000L)]
+    public void The_recorded_epoch_is_the_saved_one_and_anything_unreadable_is_none(string? record, long epoch)
+    {
+        if (record is not null) { File.WriteAllText(Record, record); }
+        File.WriteAllText(Config, "{}");
+        Assert.Equal(epoch, LiteKill.RecordedEpoch(folder));
+    }
 }

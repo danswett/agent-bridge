@@ -8,8 +8,11 @@ namespace AgentBridge.Host;
 //   mailbox  which Copilot CLI sessions may have messages put in their mailbox behind a doorbell (MailboxRouting):
 //            "off" (the default) mailboxes none, "fleet" only fleet-launched sessions, "all" every Copilot CLI
 //            session. Only `config set messageDelivery.mailbox` at the machine sets it (refused inside an agent session).
+//   ttlMinutes  how long an unread agent or system message (urgent included) waits in a mailbox before it expires:
+//            a whole number of minutes from 1 to 10080 (7 days), default 60. Owner words never expire. Set the same way.
 //
-// A value this build does not have, a section that is not an object or a key it does not know is read as off, and said so.
+// A value this build does not have, a section that is not an object or a key it does not know is read as off
+// (and the TTL as 60), and said so.
 public sealed record MessageDeliverySettings
 {
     public const string Off = "off", Fleet = "fleet", All = "all";
@@ -17,6 +20,11 @@ public sealed record MessageDeliverySettings
     public static readonly MessageDeliverySettings Default = new();
 
     public string Mailbox { get; init; } = Off;
+
+    // The mailbox keeps a closed message's blob for 7 days, so no unread message may outlive that.
+    public const int MaxTtlMinutes = 7 * 24 * 60;
+
+    public int TtlMinutes { get; init; } = 60;
 
     public static (MessageDeliverySettings Settings, IReadOnlyList<string> Problems) Read(JsonElement? section)
     {
@@ -27,14 +35,21 @@ public sealed record MessageDeliverySettings
             problems.Add("messageDelivery is not an object, so messageDelivery.mailbox is off");
             return (Default, problems);
         }
-        problems.AddRange(s.EnumerateObject().Where(p => p.Name != "mailbox")
+        problems.AddRange(s.EnumerateObject().Where(p => p.Name is not ("mailbox" or "ttlMinutes"))
             .Select(p => $"messageDelivery.{Limits.KeepStart(p.Name, 40)} is not a setting, so messageDelivery.mailbox is off"));
-        if (!s.TryGetProperty("mailbox", out var mailbox) || mailbox.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (mailbox.ValueKind != JsonValueKind.String || mailbox.GetString() is not (Off or Fleet or All))
+        var read = Default;
+        if (s.TryGetProperty("ttlMinutes", out var ttl) && ttl.ValueKind != JsonValueKind.Null)
         {
-            problems.Add("messageDelivery.mailbox is not \"off\", \"fleet\" or \"all\", the modes this host has, so it is off");
-            return (Default, problems);
+            if (ttl.ValueKind != JsonValueKind.Number || !ttl.TryGetInt32(out var minutes) || minutes is < 1 or > MaxTtlMinutes)
+            { problems.Add($"messageDelivery.ttlMinutes is not a whole number of minutes from 1 to {MaxTtlMinutes}, so messageDelivery.mailbox is off"); }
+            else { read = read with { TtlMinutes = minutes }; }
         }
-        return (problems.Count == 0 ? new MessageDeliverySettings { Mailbox = mailbox.GetString()! } : Default, problems);
+        if (s.TryGetProperty("mailbox", out var mailbox) && mailbox.ValueKind != JsonValueKind.Null)
+        {
+            if (mailbox.ValueKind != JsonValueKind.String || mailbox.GetString() is not (Off or Fleet or All))
+            { problems.Add("messageDelivery.mailbox is not \"off\", \"fleet\" or \"all\", the modes this host has, so it is off"); }
+            else { read = read with { Mailbox = mailbox.GetString()! }; }
+        }
+        return (problems.Count == 0 ? read : Default, problems);
     }
 }
