@@ -197,6 +197,7 @@ Reset-Scenario
 $s.commits = @{ 'a054' = (PR 24 'CLOSED' 'a054' 'b54') }; $s.runs = @{ queued = @((Run 54 2 -Pr 0 -Head 'a054' -Branch 'b54')) }; $s.refuse = @(54)
 $out = Sweep
 Assert ($s.forced.Count -eq 0 -and $out.Failed -eq 0) 'a dead-weight run that refuses a plain cancel is logged, never forced, never a failure'
+Assert (@($out.Lines | Where-Object { $_ -match '^warning: run 54 .*gh: Conflict \(HTTP 409\)' }).Count -eq 1) 'a dead-weight cancellation warning retains gh diagnostics'
 Reset-Scenario
 $s.prQueryFails = $true; $s.commits = @{ 'a055' = (PR 25 'MERGED' 'a055' 'b55') }; $s.runs = @{ queued = @((Run 55 2 -Pr 0 -Head 'a055' -Branch 'b55')) }
 $out = Sweep
@@ -372,6 +373,7 @@ foreach ($age in 45, 90) {
         (($s.cancelled + $s.forced) -join ',') -eq '821' -and
         @($s.calls | Where-Object { $_ -match '/runs/820/' }).Count -eq 1 -and
         @($out.Lines | Where-Object { $_ -match 'warning: run 820 .*HTTP 409.*skipped' }).Count -eq 1) "HTTP 409 at age $age is logged and skipped once, and the next eligible run is still cancelled"
+    Assert (@($out.Lines | Where-Object { $_ -match 'warning: run 820 .*gh: Conflict \(HTTP 409\)' }).Count -eq 1) "HTTP 409 at age $age retains gh diagnostics in its warning"
 }
 
 foreach ($code in 400, 401, 403, 500) {
@@ -383,7 +385,21 @@ foreach ($code in 400, 401, 403, 500) {
         $out = Sweep
         Assert ($out.Failed -eq 1 -and $out.Acted -eq 0 -and
             @($s.calls | Where-Object { $_ -match '/runs/830/' }).Count -eq 1) "HTTP $code from $kind cancellation fails, even with misleading moot-run wording"
+        Assert (@($out.Lines | Where-Object { $_ -match '^FAILED to stop run 830 ' -and
+            $_.Contains($s.cancelErrors[[long]830]) }).Count -eq 1) "HTTP $code from $kind cancellation retains gh diagnostics in its failure"
     }
+}
+
+foreach ($kind in 'plain', 'force', 'dead-weight') {
+    Reset-Scenario
+    $s.runs = @{ queued = @((Run 831 $(if ($kind -eq 'force') { 90 } else { 45 }) -Head 'a831'), (Keeper)) }
+    if ($kind -eq 'dead-weight') { $s.commits['a831'] = (PR 1 'CLOSED' 'a831' 'br831') }
+    $s.cancelErrors[[long]831] = "gh: Forbidden (HTTP 403)`r`n`t$([char]0)$('x' * 400)diagnostic-tail"
+    $out = Sweep
+    $line = @($out.Lines | Where-Object { $_ -match '^FAILED to stop run 831 ' })
+    Assert ($out.Failed -eq 1 -and $line.Count -eq 1 -and
+        $line[0] -match 'gh: Forbidden \(HTTP 403\) x' -and $line[0] -notmatch '\p{C}|diagnostic-tail' -and
+        $line[0].Length -lt 450 -and $line[0] -match '\[truncated\]$') "$kind cancellation logs a bounded single-line diagnostic without control characters"
 }
 
 # Real gh writes failures to stderr, unlike the in-process fake above.
@@ -431,6 +447,7 @@ if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }
         $exitCode = $LASTEXITCODE
         Assert ($exitCode -eq $(if ($code -eq 409) { 0 } else { 1 }) -and
             ($output -join "`n") -match $(if ($code -eq 409) { 'warning:.*skipped' } else { '::error title=merge-rule sweep::' })) "the workflow step exits correctly after a final native HTTP $code cancellation error"
+        Assert (($output -join "`n") -match "(warning:|FAILED to stop).*gh: Cannot cancel a workflow run that has not been queued yet\. \(HTTP $code\)") "the workflow log retains native HTTP $code stderr diagnostics"
     }
     # Dot directories are hidden on Linux; exercise the same cleanup requirement on Windows.
     if ($IsWindows) { (Get-Item -LiteralPath (Join-Path $scratch '.sweep')).Attributes = [IO.FileAttributes]::Hidden }

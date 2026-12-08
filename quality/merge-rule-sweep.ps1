@@ -24,7 +24,8 @@
   A run past twice its limit is force-cancelled; a re-run younger than its limit (aged by its own attempt) is never
   acted on at all. HTTP 409 means the run is not cancellable: it is logged and skipped, never retried or failed.
   A run GitHub says was never queued (the Nov 11 ghosts) is remembered in -GhostFile and never called again;
-  a run older than 7 days is skipped with no call. Only other errors fail the sweep.
+  a run older than 7 days is skipped with no call. Only other errors fail the sweep. Cancellation warnings and failures
+  include a single-line gh diagnostic excerpt, capped at 300 characters plus a truncation marker.
   The first read's x-ratelimit-remaining must say at least 150: fewer, and the
   sweep stops after one warning line (exit 0) so it never starves the merge-rule judge; missing or garbled, it stops the
   same way but the run fails, so an unreadable header is never a silent pass. Budget: at most 15 runs
@@ -63,6 +64,12 @@ function Get-SweepMoot($Call) {
     if ($text -match 'has not been queued yet') { return 'HTTP 409: GitHub says it was never queued' }
     if ($text -match 'is completed|already completed') { return 'HTTP 409: GitHub says it already completed' }
     'HTTP 409: run is not cancellable'
+}
+
+function Get-SweepDiagnostic($Call) {
+    $text = (($Call.Output -join ' ') -replace '\s+', ' ' -replace '\p{C}', '').Trim()
+    if ($text.Length -gt 300) { return $text.Substring(0, 300) + ' [truncated]' }
+    $text
 }
 
 function Invoke-SweepGh {
@@ -201,9 +208,10 @@ function Invoke-MergeRuleSweep([string]$Repository, [int]$WaitingMaxMinutes, [in
             $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/cancel"
             if ($call.Ok) { $acted++; $lines += "cancelled $what"; continue }
             $moot = Get-SweepMoot $call
+            $diagnostic = Get-SweepDiagnostic $call
             if ($moot -match 'never queued') { $newGhosts += [long]$run.id }
-            if ($moot) { $skipped++; $lines += "warning: $($what): $moot; skipped" }
-            else { $failed++; $lines += "FAILED to stop $what" }
+            if ($moot) { $skipped++; $lines += "warning: $($what): $moot; skipped; $diagnostic" }
+            else { $failed++; $lines += "FAILED to stop $($what): $diagnostic" }
             continue
         }
         if ($age -le $entry.Limit) { continue }
@@ -222,12 +230,13 @@ function Invoke-MergeRuleSweep([string]$Repository, [int]$WaitingMaxMinutes, [in
         $call = Invoke-SweepGh api -X POST "repos/$Repository/actions/runs/$($run.id)/$action"
         $done = $call.Ok
         $moot = if (-not $done) { Get-SweepMoot $call } else { '' }
+        $diagnostic = if (-not $done) { Get-SweepDiagnostic $call } else { '' }
         if ($done) { $lines += "$(if ($action -eq 'cancel') { 'cancelled' } else { 'force-cancelled' }) $what" }
         if ($moot) {
             if ($moot -match 'never queued') { $newGhosts += [long]$run.id }
-            $skipped++; $lines += "warning: $($what): $moot; skipped"; continue
+            $skipped++; $lines += "warning: $($what): $moot; skipped; $diagnostic"; continue
         }
-        if ($done) { $acted++ } else { $failed++; $lines += "FAILED to stop $what" }
+        if ($done) { $acted++ } else { $failed++; $lines += "FAILED to stop $($what): $diagnostic" }
     }
     # Remember the ghosts still listed, so the file stays as small as GitHub's own list of them.
     if ($GhostFile -and -not $DryRun) {
