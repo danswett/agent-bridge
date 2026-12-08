@@ -251,6 +251,10 @@ internal sealed partial class DeliveryLaneScheduler
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
+        // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
+        List<LaneNotice> expired = [];
+        lock (sync) { if (!uncertain) { Expire(session, expired); } }
+        foreach (var n in expired) { notice(n); }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
@@ -279,7 +283,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 using var snapshot = BeginFence?.Invoke();
-                if (!uncertain) { DropRefused(session); Expire(session, notices); }
+                if (!uncertain) { DropRefused(session); }
                 if (admission is null || uncertain || dispatching.Contains(session) || Mailbox?.Ringing(session) == true || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
@@ -331,6 +335,7 @@ internal sealed partial class DeliveryLaneScheduler
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
         var tooLarge = false;
         string? summary = null;
+        KeyValuePair<(string Session, string Label), (int Ttl, int Replaced)>[]? counted = null;
         Func<string, bool>? geometry = null;
         bool Current()
         {
@@ -371,7 +376,8 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     foreach (var member in handedOff) { RemoveItem(session, member.Header.Id); }
                 }
-                summary = authority.Principal is { } principal ? Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) : null;
+                if (authority.Principal is { } principal && Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) is { } built)
+                { (summary, counted) = built; }
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
                     ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
             }
@@ -394,6 +400,7 @@ internal sealed partial class DeliveryLaneScheduler
             var typedUnconfirmed = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
             lock (sync)
             {
+                if (counted is not null && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent) { Retire(counted); }
                 foreach (var member in handedOff)
                 {
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;

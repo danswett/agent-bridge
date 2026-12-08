@@ -32,21 +32,42 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Fact]
     public async Task A_190_item_backlog_types_the_live_items_with_one_expired_count_per_sender_never_190_turns()
     {
-        using var f = new Fake(dispatch: true, batch: true);
+        using var f = new Fake(dispatch: true, batch: true)
+        { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
         for (var i = 0; i < 190; i++)
         { f.Scheduler.Offer(Guid.NewGuid(), "target", i % 3 == 0 ? Sre : Quality, "old " + i, () => true, verifiedPrincipal: Peer); }
         f.Clock.Advance(TimeSpan.FromHours(4));
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 1", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 2", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Sre, "live 3", () => true, verifiedPrincipal: Peer with { Session = "sess-10" });
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
         Assert.Equal((1, "live 1  live 2"), (f.Dispatches, f.LastFrame));
         Assert.Equal("q=1 Quality 0 expired 126, SRE 1 expired 64", f.LastSummary);
         Assert.Equal(190, f.Causes.Count(c => c.Cause == DeliveryNoticeCause.Expired));
         // The summary rides the host's provenance line, never the sender's text; a bracket cannot close it early.
         Assert.EndsWith(" · q=1 SRE 1 · not typed by your user] live", LiteDeliver.Frame(Peer, "r", "live", summary: "q=1 SRE 1]"), StringComparison.Ordinal);
+        // No key went, so the counts are still owed; once keys go they retire.
+        f.DispatchResult = new(AnswerOutcome.Delivered);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(("live 3", null), (f.LastFrame, f.LastSummary));
+        Assert.Equal(("live 3", "q=0 Quality 0 expired 126, SRE 0 expired 64"), (f.LastFrame, f.LastSummary));
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 4", () => true, verifiedPrincipal: Peer);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(("live 4", null), (f.LastFrame, f.LastSummary));
+    }
+
+    [Fact]
+    public async Task A_parked_lane_still_expires_its_queued_backlog()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "typed", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        var queued = Guid.NewGuid();
+        f.Scheduler.Offer(queued, "target", Quality, "queued", () => true);
+        f.Screen = (false, false);
+        f.Clock.Advance(TimeSpan.FromHours(4));
+        await f.Next();
+        Assert.True(f.Scheduler.CanResume("target"));
+        Assert.Equal(DeliveryOfferState.Dropped, f.Scheduler.Query(queued, "target", Quality).State);
     }
 
     [Fact]

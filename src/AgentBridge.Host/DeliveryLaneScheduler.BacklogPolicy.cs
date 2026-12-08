@@ -57,13 +57,12 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     // One line for the next typed handoff after a drop: how many still wait, and per sender what waits, expired or was replaced.
-    // It rides only if the frame still fits with a full-length one; otherwise its counts wait for a later handoff.
-    string? Summary(string session, AgentPrincipal principal, Item head, IEnumerable<Item> batch, Func<string, bool>? fits)
+    // It rides only if read geometry proves the frame still fits with it; its counts retire only once keys may have gone (Retire).
+    (string Text, KeyValuePair<(string Session, string Label), (int Ttl, int Replaced)>[] Counted)? Summary(
+        string session, AgentPrincipal principal, Item head, IEnumerable<Item> batch, Func<string, bool>? fits)
     {
         var dropped = drops.Where(d => d.Key.Session == session).ToArray();
-        var text = Lite.LiteDeliver.Frame(principal, head.Header.Id, string.Join("  ", batch.Select(i => i.Body)), 0, true, new string('x', MaxSummary));
-        if (dropped.Length == 0 || Encoding.UTF8.GetByteCount(text) > Limits.ReplyText || fits?.Invoke(text) == false) { return null; }
-        foreach (var d in dropped) { drops.Remove(d.Key); }
+        if (dropped.Length == 0 || fits is null) { return null; }
         var waiting = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).ToArray() : [];
         var parts = waiting.Where(i => i.Sender == DeliveryClass.Agent).Select(i => Label(i.Header)).Concat(dropped.Select(d => d.Key.Label))
             .Distinct().Order(StringComparer.Ordinal).Select(label =>
@@ -72,6 +71,19 @@ internal sealed partial class DeliveryLaneScheduler
                 return $"{label} {waiting.Count(i => i.Sender == DeliveryClass.Agent && Label(i.Header) == label)}" +
                     (ttl > 0 ? $" expired {ttl}" : "") + (replaced > 0 ? $" replaced {replaced}" : "");
             });
-        return Limits.KeepStart($"q={waiting.Length} " + string.Join(", ", parts), MaxSummary);
+        var summary = Limits.KeepStart($"q={waiting.Length} " + string.Join(", ", parts), MaxSummary) ?? "";
+        // The widest frame this batch can get (stale and send-time markers included), with this exact summary.
+        var text = Lite.LiteDeliver.Frame(principal, head.Header.Id, string.Join("  ", batch.Select(i => i.Body)), 0, true, summary);
+        return Encoding.UTF8.GetByteCount(text) <= Limits.ReplyText && fits(text) ? (summary, dropped) : null;
+    }
+
+    // Subtracts only what a summary reported, so drops counted since it was built still show next time.
+    void Retire(KeyValuePair<(string Session, string Label), (int Ttl, int Replaced)>[] counted)
+    {
+        foreach (var (key, (ttl, replaced)) in counted)
+        {
+            var (t, r) = drops.GetValueOrDefault(key);
+            if (t <= ttl && r <= replaced) { drops.Remove(key); } else { drops[key] = (Math.Max(t - ttl, 0), Math.Max(r - replaced, 0)); }
+        }
     }
 }
