@@ -1,3 +1,6 @@
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
 using AgentBridge.Relay;
 using AgentBridge.Roster;
 using Microsoft.Extensions.DependencyInjection;
@@ -203,9 +206,9 @@ public class DeviceRosterTests
         throw new InvalidOperationException("Could not construct an exact-size signed entry");
     }
 
-    static async Task<(World World, MemoryRosterStore Store, DeviceRoster Roster, Entry Parent)> FullOrdinaryLog()
+    static async Task<(World World, MemoryRosterStore Store, DeviceRoster Roster, Entry Parent)> FullOrdinaryLog(string account = RosterFixture.Account)
     {
-        var w = new World();
+        var w = new World { AccountId = account };
         w.Genesis();
         w.Add("+H", "G", "H", "G");
         var store = new MemoryRosterStore();
@@ -228,6 +231,61 @@ public class DeviceRosterTests
             parent = entry;
         }
         throw new InvalidOperationException("Ordinary entries never reached their storage cap");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task Maximum_removals_with_unstored_ancestors_reach_the_reserve_over_the_socket(int ancestors)
+    {
+        var (w, store, _, parent) = await FullOrdinaryLog("1");
+        await using var relay = await TestRelay.StartAsync(o =>
+        {
+            o.TokenKey = Convert.ToBase64String(new byte[32]);
+            o.Roster.DevicesStore = store;
+            o.Roster.Time = new FakeTimeProvider(DateTimeOffset.UnixEpoch + w.Now);
+        });
+        var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
+        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var entries = new List<string>();
+        for (var i = 0; i < ancestors; i++)
+        {
+            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
+            entries.Add(parent.Canonical());
+        }
+        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes).Canonical());
+        var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "client");
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        device.Relay.Unhandled += m => { if (m.GetProperty("t").GetString() == "roster-append-result") { reply.TrySetResult(m); } };
+        var data = JsonSerializer.SerializeToUtf8Bytes(new { t = "roster-append", id = 1, entries, padding = "" });
+        if (ancestors == 4)
+        {
+            data = JsonSerializer.SerializeToUtf8Bytes(new { t = "roster-append", id = 1, entries, padding = new string(' ', 108 * 1024 - data.Length) });
+        }
+        Assert.InRange(data.Length, Transport.Wire.MaxFrame + 1, 108 * 1024);
+        await device.Relay.SendRawAsync(data, WebSocketMessageType.Text);
+        Assert.Same(reply.Task, await Task.WhenAny(reply.Task, device.Relay.Completion).WaitAsync(TimeSpan.FromSeconds(10)));
+        var results = (await reply.Task).GetProperty("results").EnumerateArray().ToArray();
+        Assert.All(results, r => Assert.Equal("accepted", r.GetProperty("verdict").GetString()));
+        Assert.All(results.Take(ancestors), r => Assert.Equal("evidence", r.GetProperty("reason").GetString()));
+        Assert.Equal(before.Concat(entries), (await roster.GetAsync(w.AccountId))!.Entries);
+        Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G")));
+        Assert.Equal(DeviceRoster.Admission.Removed, await roster.AdmissionAsync(w.AccountId, w.Id("H")));
+    }
+
+    [Theory]
+    [InlineData("roster-append", 108 * 1024 + 1)]
+    [InlineData("roster-append\",\"t\":\"roster-get", Transport.Wire.MaxFrame + 1)]
+    [InlineData("records.put\",\"t\":\"roster-append", 108 * 1024 + 1)]
+    public async Task Roster_append_frames_obey_their_own_bound_and_the_final_message_type(string type, int size)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "client");
+        var prefix = "{\"t\":\"" + type + "\",\"padding\":\"";
+        var data = Encoding.UTF8.GetBytes(prefix + new string('x', size - prefix.Length - 2) + "\"}");
+        await device.Relay.SendRawAsync(data, WebSocketMessageType.Text);
+        await device.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(CloseCodes.TooLarge, (int?)device.Relay.CloseStatus);
     }
 
     [Theory]
