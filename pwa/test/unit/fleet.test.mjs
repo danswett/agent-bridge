@@ -659,7 +659,6 @@ function withRegistry(hostsById) {
   const { connection, hosts, fleet } = fleetWith(hostsById);
   connection.registry = new FleetRegistryView({ now: () => wall.t, mono: () => wall.t });
   const heard = [];
-  connection.on('registry', () => {});
   fleet.onChange(() => heard.push(1));
   const put = (machine, sessions, seq = 1) => {
     connection.registry.applyChanged({ t: 'registry-changed', machine, online: true,
@@ -670,14 +669,18 @@ function withRegistry(hostsById) {
   return { connection, hosts, fleet, wall, heard, put, session };
 }
 
-test("a machine nothing else has counted shows the registry's count, labelled unverified, and the row is redrawn", async () => {
-  const { fleet, heard, put, session } = withRegistry({ a: { fail: true } });
+test("a registry-only count is labelled unverified, redrawn, and discarded at sign-out", async () => {
+  const { connection, fleet, heard, put, session } = withRegistry({ a: { fail: true } });
   fleet.probe();
   await fleet.idle();
   assert.equal(fleet.status('a'), '');
   put('a', [session(1), session(2)]);
   assert.equal(fleet.status('a'), '2 sessions · unverified');
   assert.ok(heard.length > 0);
+  fleet.clear();
+  assert.equal(fleet.status('a'), '');
+  assert.equal(fleet.facts('a'), null);
+  assert.deepEqual(connection.registry.snapshot(), []);
 });
 
 test('a live registry record beats an older probe count, and keeps the host version from the probe', async () => {
