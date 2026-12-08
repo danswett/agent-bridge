@@ -74,6 +74,9 @@ public sealed class PowerShellRatchetCommandTests
     [InlineData("100\n99\n")]
     [InlineData("100\n\n")]
     [InlineData("2147483648")]
+    [InlineData("100\0")]
+    [InlineData("100\0\n")]
+    [InlineData("100\0\r\n")]
     public void Malformed_current_or_base_ceiling_fails_closed(string malformed)
     {
         var current = Run(100, malformed, 100, "100\n");

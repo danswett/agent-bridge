@@ -76,7 +76,8 @@ static class PowerShellRatchetCommand
     {
         var number = text.EndsWith("\r\n", StringComparison.Ordinal) ? text[..^2]
             : text.EndsWith('\n') ? text[..^1] : text;
-        if (!int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var ceiling))
+        if (!number.All(char.IsAsciiDigit) ||
+            !int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var ceiling))
             throw new FormatException($"{CeilingPath} must contain one nonnegative integer line.");
         return ceiling;
     }
