@@ -455,6 +455,7 @@ const BUILDS = {
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
+  RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',

@@ -16,7 +16,8 @@ public sealed record LiteAck(
     [property: JsonPropertyName("request")] string Request,
     [property: JsonPropertyName("killEpoch")] long KillEpoch,
     // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
-    [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null);
+    [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null,
+    [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null);
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
 public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
@@ -129,7 +130,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention)); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
-            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
+            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime())
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
         // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);

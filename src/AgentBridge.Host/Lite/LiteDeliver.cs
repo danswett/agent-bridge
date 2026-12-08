@@ -370,6 +370,7 @@ public sealed class LiteDeliver(
             DeliveryOfferState.Delivered => LiteKind.Delivered,
             _ => LiteKind.Refused,
         },
+        At = status.State == DeliveryOfferState.Delivered ? status.At?.ToUniversalTime() : null,
     };
 
     // Any gate allowing is enough; one that throws allows nothing.
