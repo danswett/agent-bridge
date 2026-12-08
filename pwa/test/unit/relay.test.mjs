@@ -15,9 +15,9 @@ const mac = async (secret, ...parts) => {
 
 // A relay's end of the socket: early, it sends the challenge as the socket opens when asked to.
 // Every message either way is noted, in order, to count round trips after the opening.
-function fakeRelay({ early, feedback = 0 }) {
+function fakeRelay({ early, feedback = 0, capabilities } = {}) {
   const flights = [];
-  const relay = { flights, url: null, proofOk: null, feedbackRequest: null, socket: null, frames: [] };
+  const relay = { flights, url: null, proofOk: null, feedbackRequest: null, socket: null, frames: [], registryGets: [] };
   class FakeSocket {
     readyState = 0;
     constructor(url) {
@@ -46,6 +46,7 @@ function fakeRelay({ early, feedback = 0 }) {
       const m = JSON.parse(data);
       (relay.sent ??= []).push(m.t);
       if (m.t === 'hello') {
+        relay.hello = m;
         this.pub = unhex(m.pub);
         if (!(early && relay.url.endsWith('?admit=1'))) { this.#reply({ t: 'challenge', eph: hex(this.eph.public), nonce: hex(this.nonce), account: '1' }); }
       } else if (m.t === 'proof') {
@@ -56,11 +57,13 @@ function fakeRelay({ early, feedback = 0 }) {
           : await mac(secret, utf8.encode('agent-bridge-s4-relay-proof'), this.nonce, utf8.encode('1'));
         relay.proofOk = m.mac === expected;
         this.#reply(relay.proofOk
-          ? { t: 'ready', device, account: '1', login: 'octo', ...(feedback ? { feedback: { max: feedback } } : {}) }
+          ? { t: 'ready', device, account: '1', login: 'octo', capabilities, ...(feedback ? { feedback: { max: feedback } } : {}) }
           : { t: 'refused' });
       } else if (m.t === 'feedback-put') {
         relay.feedbackRequest = m;
         this.#reply({ t: 'feedback-result', id: m.id, url: 'https://blob.example/once', expires: '2026-11-07T01:00:00Z' });
+      } else if (m.t === 'registry-get') {
+        relay.registryGets.push(m.id);
       }
     }
 
@@ -131,22 +134,24 @@ test('a probe goes to this device itself, which the relay routes back, and its e
 });
 
 test('watching the registry subscribes first, then gets, and hands registry frames on in order', async (t) => {
-  const { relay, FakeSocket } = fakeRelay({ early: true });
+  const { relay, FakeSocket } = fakeRelay({ early: true, capabilities: ['registryStreamV1'] });
   const real = globalThis.WebSocket;
   globalThis.WebSocket = FakeSocket;
   t.after(() => { globalThis.WebSocket = real; });
   const key = await P256KeyPair.generate();
   const r = await new Relay({ base: 'https://relay.example', key, deviceId: await deviceIdOf(key.public), name: 'Phone' }).connect('token');
   const got = [];
-  r.onRegistry = (m) => got.push(m.t);
+  r.onRegistry = (m, bytes) => got.push([m.t, bytes]);
 
   r.watchRegistry();
   assert.deepEqual(relay.sent.slice(-2), ['registry-subscribe', 'registry-get']);
   r.watchRegistry(false);
   assert.deepEqual(relay.sent.slice(-2), ['registry-get', 'registry-get'], 'asking again does not subscribe twice');
-  for (const m of [{ t: 'registry', known: [] }, { t: 'registry-changed', machine: 'a', removed: true }]) {
-    relay.socket.onmessage({ data: JSON.stringify(m) });
-  }
+  assert.deepEqual(relay.registryGets, [1, 2]);
+  assert.deepEqual(r.capabilities, ['registryStreamV1']);
+  assert.equal(relay.hello.registry.maxFrameBytes, 131072);
+  const frames = [{ t: 'registry', known: [] }, { t: 'registry-changed', machine: 'a', name: '\u00e9', removed: true }].map((m) => ` ${JSON.stringify(m)} `);
+  for (const data of frames) { relay.socket.onmessage({ data }); }
   await new Promise((resolve) => { setTimeout(resolve, 10); });
-  assert.deepEqual(got, ['registry', 'registry-changed']);
+  assert.deepEqual(got, frames.map((data) => [JSON.parse(data).t, utf8.encode(data).byteLength]));
 });

@@ -79,12 +79,12 @@ function fakeHosts() {
   };
 }
 
-function fleetWith(hostsById, { now = () => 0 } = {}) {
+function fleetWith(hostsById, { now = () => 0, doc = null } = {}) {
   const connection = fakeConnection(hostsById);
   const hosts = fakeHosts();
   const book = new UsageBook();
   // Looked at every minute, as the app did before #610: what these tests count is the looking.
-  const fleet = new FleetStatus({ connection, hosts, book, me: 'me', now, doc: null, probeEveryMs: 60000, makeClient: fakeClient(connection) });
+  const fleet = new FleetStatus({ connection, hosts, book, me: 'me', now, doc, probeEveryMs: 60000, makeClient: fakeClient(connection) });
   return { connection, hosts, book, fleet };
 }
 
@@ -712,4 +712,34 @@ test("a machine shown keeps its live channel count over the registry's", async (
   store.upsert({ id: 's1', agent: 'copilot', status: 'idle', updatedAt: '2026-10-28T20:00:00.000Z', activity: {} });
   put('a', [session(1), session(2), session(3)]);
   assert.equal(fleet.status('a'), '1 session · 0.1.0');
+});
+
+test('a disconnected relay cannot make a fresh registry count beat the last probe', async () => {
+  const { connection, fleet, put, session } = withRegistry({ a: { machine: { sessions: 3 }, capabilities: [] } });
+  fleet.probe(); await fleet.idle();
+  put('a', [session(1)]);
+  connection.ready = false;
+  assert.equal(fleet.status('a'), '3 sessions');
+});
+
+test('quiet registry rows redraw at freshness and cache expiry, catch up on foreground return, and stop on clear', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const doc = { visibilityState: 'visible', listeners: [], addEventListener(type, fn) { this.listeners.push(fn); } };
+  const { fleet, connection } = fleetWith({}, { now: () => 0, doc });
+  let time = Date.now();
+  connection.registry = new FleetRegistryView({ now: () => time, mono: () => time });
+  connection.registry.applyChanged({ machine: 'a', online: true, record: { machine: 'a', epoch: '0123456789abcdef', seq: 1, at: new Date(time).toISOString(), sessions: [] } });
+  let drawn = '';
+  fleet.onChange(() => { drawn = fleet.status('a'); });
+  fleet.start(); connection.emit('registry');
+  assert.equal(drawn, '0 sessions · unverified');
+  time += 60_001; t.mock.timers.tick(60_001);
+  assert.equal(drawn, '0 sessions · stale · unverified');
+  doc.visibilityState = 'hidden'; doc.listeners.forEach((fn) => fn());
+  time += 24 * 3600_000;
+  doc.visibilityState = 'visible'; doc.listeners.forEach((fn) => fn());
+  assert.equal(drawn, '');
+  fleet.clear();
+  drawn = 'cleared'; t.mock.timers.tick(24 * 3600_000);
+  assert.equal(drawn, 'cleared');
 });

@@ -78,6 +78,19 @@ export class FleetRegistryView {
     }));
   }
 
+  nextExpiry() {
+    this.snapshot();
+    let delay = Infinity;
+    for (const e of this.#machines.values()) {
+      if (!e.held) { continue; }
+      delay = Math.min(delay, CACHE_AGE_MS - (this.mono() - e.held.seen));
+      if (e.online && e.held.live && Math.abs(e.held.at - this.now()) <= LIVE_WINDOW_MS) {
+        delay = Math.min(delay, e.held.at + LIVE_WINDOW_MS + 1 - this.now());
+      }
+    }
+    return delay;
+  }
+
   #entry(id) {
     let e = this.#machines.get(id);
     if (!e) { e = { listed: false, online: false, name: null, lastSeen: null, held: null }; this.#machines.set(id, e); }

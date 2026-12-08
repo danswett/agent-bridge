@@ -20,7 +20,7 @@ function page(extra = {}) {
 }
 
 // refuse(n): an error the nth relay (from 0) is refused with while connecting, if any.
-function connected({ busy = () => false, winExtra = {}, now = undefined, refuse = () => null } = {}) {
+function connected({ busy = () => false, winExtra = {}, now = undefined, refuse = () => null, capabilities = ['registryStreamV1'] } = {}) {
   const { win, show } = page(winExtra);
   const relays = [];
   const makeRelay = () => {
@@ -29,8 +29,9 @@ function connected({ busy = () => false, winExtra = {}, now = undefined, refuse 
       open: false,
       closed: null,
       onClose: null,
+      capabilities,
       watched: 0,
-      watchRegistry() { this.watched++; },
+      watchRegistry() { return ++this.watched; },
       async connect() { const e = refuse(n); if (e) { throw e; } this.open = true; return this; },
       close(code, reason) { this.open = false; this.closed = { code, reason }; this.onClose?.({ code, reason }); },
     };
@@ -476,16 +477,17 @@ test('the registry is watched once per relay socket and its frames build one sna
   const at = new Date().toISOString();
   const record = { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] };
   // A get reply is applied whole, when its `known` frame arrives; a change is applied at once.
-  relays[0].onRegistry({ t: 'registry', machine, name: 'box', online: true, lastSeen: at, record });
+  relays[0].onRegistry(registryPart(machine, { record }, at));
   assert.deepEqual(conn.registry.snapshot(), []);
-  relays[0].onRegistry({ t: 'registry', known: [] });
+  relays[0].onRegistry(registryKnown());
   assert.equal(conn.registry.snapshot()[0].live, true);
-  relays[0].onRegistry({ t: 'registry-changed', machine, removed: true });
+  relays[0].onRegistry({ t: 'registry-changed', machine, removed: true, generation: '0123456789abcdef', revision: 6 });
   assert.deepEqual(conn.registry.snapshot(), []);
   assert.equal(events.length, 2);
 });
 
-const registryPart = (machine, extra = {}, at = new Date().toISOString()) => ({ t: 'registry', machine, name: 'box', online: true, lastSeen: at, record: { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] }, ...extra });
+const registryPart = (machine, extra = {}, at = new Date().toISOString()) => ({ t: 'registry', id: 1, part: 1, of: 1, generation: '0123456789abcdef', revision: 5, machine, name: 'box', online: true, lastSeen: at, record: { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] }, ...extra });
+const registryKnown = (extra = {}) => ({ t: 'registry', id: 1, known: [], generation: '0123456789abcdef', revision: 5, ...extra });
 
 test('a change heard while the get reply arrives outlives that snapshot, unless at or below its watermark', async () => {
   for (const [revision, left] of [[6, 0], [5, 1]]) {
@@ -493,7 +495,7 @@ test('a change heard while the get reply arrives outlives that snapshot, unless 
     await conn.start();
     relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', { generation: '0123456789abcdef', revision: 5 }));
     relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision });
-    relays[0].onRegistry({ t: 'registry', known: [], generation: '0123456789abcdef', revision: 5 });
+    relays[0].onRegistry(registryKnown());
     relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision: 5 });
     assert.equal(conn.registry.snapshot().length, left);
   }
@@ -508,14 +510,93 @@ for (const ending of ['drop', 'stop']) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     relays[0].onRegistry({ t: 'registry', id: 1, error: 'slow-down' });
     t.mock.timers.tick(1000);
-    relays[0].onRegistry({ t: 'registry', id: 1, error: 'too-large-for-client-update-needed' });
+    relays[0].onRegistry({ t: 'registry', id: 2, error: 'too-large-for-client-update-needed' });
     t.mock.timers.tick(60_000);
     assert.equal(relays[0].watched, 2);
     assert.match(logs.join('\n'), /slow-down[\s\S]*too-large-for-client-update-needed/);
-    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
-    relays[0].onRegistry({ t: 'registry', known: [] });
-    if (ending === 'stop') { conn.stop(); } else { relays[0].close(1006, 'gone'); }
+    conn.stop(); await conn.start();
+    relays[1].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+    relays[1].onRegistry(registryKnown());
+    assert.equal(conn.registry.snapshot()[0].live, true);
+    if (ending === 'stop') { conn.stop(); } else { relays[1].close(1006, 'gone'); }
     assert.equal(conn.registry.snapshot()[0].live, false);
     conn.stop();
   });
 }
+
+for (const buffered of [false, true]) {
+  test(`stream revisions advance in ${buffered ? 'buffered replay' : 'live changes'}; duplicates cannot undo offline, and gaps resync`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { conn, relays } = connected();
+    await conn.start();
+    const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+    const online = { ...registryPart(machine), t: 'registry-changed', revision: 6 };
+    r.onRegistry(registryPart(machine));
+    if (!buffered) { r.onRegistry(registryKnown()); }
+    r.onRegistry(online);
+    r.onRegistry({ ...online, revision: 7, online: false, record: null });
+    r.onRegistry(online);
+    if (buffered) { r.onRegistry(registryKnown()); }
+    assert.equal(conn.registry.snapshot()[0].live, false);
+    r.onRegistry({ ...online, revision: 9 });
+    assert.equal(conn.registry.snapshot()[0].live, false);
+    t.mock.timers.tick(1000);
+    assert.equal(r.watched, 2);
+    r.onRegistry(registryPart(machine, { id: 2, revision: 9 }));
+    r.onRegistry(registryKnown({ id: 2, revision: 9 }));
+    assert.equal(conn.registry.snapshot()[0].live, true);
+    conn.stop();
+  });
+}
+
+test('a changed generation invalidates before publication and an old get cannot complete the resync', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+  r.onRegistry(registryPart(machine)); r.onRegistry(registryKnown());
+  r.onRegistry({ ...registryPart(machine), t: 'registry-changed', generation: 'fedcba9876543210', revision: 1 });
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  t.mock.timers.tick(1000);
+  r.onRegistry(registryPart(machine)); r.onRegistry(registryKnown());
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  conn.stop();
+});
+
+for (const extra of [{ of: 2 }, { revision: 4 }, { generation: 'fedcba9876543210' }, { part: 2 }]) {
+  test(`an incomplete or inconsistent baseline (${JSON.stringify(extra)}) is never published`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { conn, relays } = connected();
+    await conn.start();
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', extra)); relays[0].onRegistry(registryKnown());
+    assert.deepEqual(conn.registry.snapshot(), []);
+    t.mock.timers.tick(1000);
+    assert.equal(relays[0].watched, 2);
+    conn.stop();
+  });
+}
+
+test('an unsupported legacy stream cannot publish an unordered baseline that resurrects a removal', async () => {
+  const { conn, relays } = connected({ capabilities: [] });
+  await conn.start();
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+  relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true });
+  relays[0].onRegistry({ t: 'registry', known: [] });
+  assert.deepEqual(conn.registry.snapshot(), []);
+  assert.equal(relays[0].watched, 0);
+  conn.stop();
+});
+
+test('bootstrap overflow releases pending changes, cancels retries on disconnect, and cannot republish', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  const r = relays[0], change = { ...registryPart('aaaaaaaaaaaaaaaa'), t: 'registry-changed', revision: 6 };
+  r.onRegistry(change, 2 * 1024 * 1024);
+  r.onRegistry({ ...change, revision: 7 }, 1);
+  r.onRegistry(registryPart('aaaaaaaaaaaaaaaa')); r.onRegistry(registryKnown());
+  assert.deepEqual(conn.registry.snapshot(), []);
+  conn.stop();
+  t.mock.timers.tick(60_000);
+  assert.equal(r.watched, 1);
+});

@@ -23,6 +23,7 @@ import { USAGE, machineFacts, machineStatus } from './usage.js';
 import { UPDATE, underWay } from './update.js';
 import { SIGN_IN_DEVICES, readSignInDevices } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
+import { isPageHidden, watchPageVisibility } from './ui/ticker.js';
 
 export const PROBE_EVERY_MS = 5 * 60 * 1000;
 export const REFRESH_EVERY_MS = 60 * 1000;
@@ -64,6 +65,8 @@ export class FleetStatus {
   // draws its row once the hold has lasted HELD_ROW_MS.
   #heldAt = new Map();
   #heldTimers = new Map();
+  #registryTimer = null;
+  #registryUnwatch = null;
   // hosts: a HostSession (host-session.js): links() for the machines shown, link(id), shows(id)
   // and refresh(id).
   // probeEveryMs: how often each machine is looked at. refreshEveryMs: how often a machine shown
@@ -75,7 +78,7 @@ export class FleetStatus {
     Object.assign(this, { connection, hosts, book, me, probeEveryMs, refreshEveryMs, fastMs, now, doc, makeClient });
     connection.on('presence', () => { this.probe(); this.#retime(); });
     connection.on('ready', () => this.probe());
-    connection.on('registry', () => this.#emit());
+    connection.on('registry', () => { this.#emit(); this.#registryExpiry(); });
     hosts.onChange(() => this.#onHosts());
     hosts.sessions.onChange(() => { this.#watchHeld(); this.#emit(); });
     doc?.addEventListener?.('visibilitychange', () => {
@@ -92,6 +95,21 @@ export class FleetStatus {
   start() {
     this.#started = true;
     this.#startTimer();
+    this.#registryUnwatch ??= watchPageVisibility(() => {
+      if (!isPageHidden(this.doc)) { this.#emit(); }
+      this.#registryExpiry();
+    }, this.doc);
+    this.#registryExpiry();
+  }
+
+  #registryExpiry() {
+    clearTimeout(this.#registryTimer);
+    this.#registryTimer = null;
+    if (!this.#started || isPageHidden(this.doc)) { return; }
+    const delay = this.connection.registry?.nextExpiry();
+    if (Number.isFinite(delay)) {
+      this.#registryTimer = setTimeout(() => { this.#emit(); this.#registryExpiry(); }, Math.max(1, delay));
+    }
   }
 
   #startTimer() {
@@ -216,7 +234,8 @@ export class FleetStatus {
     const reg = this.connection.registry?.snapshot().find((x) => x.id === id && x.record);
     const m = this.#machines.get(id) ?? (reg ? { hostVersion: null, dev: false, sessions: null } : null);
     if (!m) { return null; }
-    const from = !live && reg && (reg.live || m.sessions === null) ? (reg.live ? 'live' : 'stale') : null;
+    const registryLive = this.connection.ready && reg?.live;
+    const from = !live && reg && (registryLive || m.sessions === null) ? (registryLive ? 'live' : 'stale') : null;
     const count = reg?.record.truncated && Number.isInteger(reg.record.total) ? reg.record.total : reg?.record.sessions.length;
     return { ...m, sessions: live ? link.store.size : from ? count : m.sessions, registry: from, held: live && this.#heldLong(id) ? link.store.held?.reason : null };
   }
@@ -279,6 +298,10 @@ export class FleetStatus {
     this.#generation++;
     this.#started = false;
     this.#stopTimer();
+    clearTimeout(this.#registryTimer);
+    this.#registryTimer = null;
+    this.#registryUnwatch?.();
+    this.#registryUnwatch = null;
     this.#machines.clear();
     this.#queued.clear();
     this.#viewed.clear();
