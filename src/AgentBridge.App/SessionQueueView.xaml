@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="AgentBridge.App.SessionQueueView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:AgentBridge.App"
+    xmlns:core="using:AgentBridge.App.Core">
+    <StackPanel Spacing="12" AutomationProperties.AutomationId="SessionQueue">
+        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
+                   TextWrapping="Wrap" Text="{x:Bind Card.Queue.Note, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
+        <ItemsControl ItemsSource="{x:Bind Card.Queue.Messages, Mode=OneWay}" IsTabStop="False">
+            <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="core:QueueMessageRow">
+                    <StackPanel Spacing="4" Margin="0,0,0,16">
+                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="Sender (unverified)" />
+                        <TextBlock Style="{StaticResource AbTypeRow}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Text="{x:Bind Sender}" />
+                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
+                                   TextWrapping="Wrap" Text="{x:Bind QueuedTime}" AutomationProperties.Name="{x:Bind QueuedTime}" />
+                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Metadata}" />
+                        <TextBlock Style="{StaticResource AbTypeRow}" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                                   Text="{x:Bind Preview}" />
+                        <Button Content="Copy text (preview only)" Click="OnCopy"
+                                AutomationProperties.Name="Copy text (preview only)" AutomationProperties.AutomationId="CopyQueuePreview" />
+                    </StackPanel>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <TextBlock Style="{StaticResource AbTypeMeta}" Text="{x:Bind local:SessionQueueView.CopyNotice(Copier.Label), Mode=OneWay}"
+                   AutomationProperties.LiveSetting="Polite" />
+    </StackPanel>
+</UserControl>

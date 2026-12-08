@@ -11,6 +11,13 @@ and `quality/test-revert-culprit.ps1`, migrates the workflow to the native comma
 and keeps native parity tests. The rows/counts below retain the pinned baseline;
 retirement closure awaits this slice's merged receipt, not runtime activation.
 
+Post-cut source retirement in this slice:
+[`5567`](https://github.com/danswett/agent-bridge/issues/5567) removes
+`tools/agents/wake-watch.ps1`; native Quality `wake-watch` and its parity tests
+remain. No repository workflow or script calls the removed source.
+The counts, path rows and states below retain their pinned snapshot; this note
+does not claim a merged retirement receipt or installed-copy cleanup.
+
 ## Scope, counts and closure
 
 At this cut, `git ls-files` finds **100 tracked `.ps1`/`.psm1` files outside
@@ -204,8 +211,8 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `tools/agents/wake-watch.ps1` | Conditional repo-event wake watch | Legacy documented agent interface | `wake-watch` [PR 4966][p4966]; script/caller retirement remains | [4952][i4952] | not started |
 | `tools/ha-contract/Export-HaContract.ps1` | Record legacy daemon contract via isolated stubs | Drift checker, HA fixture regeneration | FP archive/export boundary; recorded comparison does not replace exporter | [4958][i4958] | not started |
 | `tools/ha-contract/Export-HaPublication.ps1` | Record legacy publication fixture | Manual fixture regeneration | FP archive exporter or gated retirement | [4958][i4958] | not started |
-| `tools/ha-contract/Publish-HaContractDrift.ps1` | Maintain one parity issue from drift outcome | `ha-contract-drift.yml` | `ha-contract-publish` [PR 5201][p5201]; workflow/source cutover remains | [4958][i4958] | not started |
-| `tools/ha-contract/Test-HaContractDrift.ps1` | Export then compare legacy/current fixtures | `ha-contract-drift.yml` | `ha-contract-compare` [PR 5201][p5201] handles recorded input only; export boundary remains | [4958][i4958] | not started |
+| `tools/ha-contract/Publish-HaContractDrift.ps1` | Maintain one parity issue from drift outcome | `ha-contract-drift.yml` | Native `ha-contract-publish`; scheduled report keeps its issue-only credentials | [4958][i4958] | retired in source; hosted cutover proof pending |
+| `tools/ha-contract/Test-HaContractDrift.ps1` | Export then compare legacy/current fixtures | `ha-contract-drift.yml` | Native `ha-contract-compare`, including exit-2 exporter failures; fixtures and exporter retained | [4958][i4958] | retired in source; hosted cutover proof pending |
 | `tools/lab/forms-soak/Invoke-FormsSoak.ps1` | Isolated forms console/screen-reader rig | Forms-soak README/task recipe | QL native harness, not product acceptance or live-run permission | [4956][i4956] | not started |
 | `tools/lab/forms-soak/Redaction.ps1` | Redact rig output | Forms rig, companion fixtures | QL shared native redactor | [4956][i4956] | not started |
 | `tools/lab/forms-soak/Test-Redaction.ps1` | Redaction secret-shape fixtures | CI and Quality catalog | QL native redaction regression tests | [4956][i4956] | not started |
