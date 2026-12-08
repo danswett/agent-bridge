@@ -76,27 +76,36 @@ public static class SendCommands
             if (text is { Length: > LiteAgentSend.MaxText })
             {
                 error.WriteLine($"send: refused; textTooLong: text is over {LiteAgentSend.MaxText} characters");
-                return Finish(new("refused", "textTooLong", ""), byId ? 1 : 2);
+                return Finish(new("refused", "textTooLong", ""));
             }
             if (string.IsNullOrWhiteSpace(text) ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
-            { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
+            { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
             var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
-            return Finish(result.Reply, result.Exit);
+            return Finish(result.Reply);
         }
         catch (ArgumentException)
-        { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", ""), byId ? 1 : 2); }
+        { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", "")); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
         {
             error.WriteLine($"send: not sent; {e.GetType().Name}");
-            return Finish(new("refused", "notSent", ""), 1);
+            return Finish(new("refused", "notSent", ""));
         }
 
-        int Finish(LiteSendReply reply, int exit)
+        int Finish(LiteSendReply reply)
         {
-            output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
+            // CLI vocabulary is independent of the shared MCP/wire outcomes.
+            var (outcome, exit) = reply.Outcome switch
+            {
+                "delivered" => ("acknowledged", 0),
+                "pending" or "queued" => ("queued", 6),
+                "refused" or "off" or "undeliverable" => ("refused", 1),
+                "unconfirmed" or "discarded" => ("unconfirmed", 2),
+                _ => throw new JsonException(),
+            };
+            output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
             return exit;
         }
     }
