@@ -120,8 +120,9 @@ same caller, target and message uses the existing send path: a lane-enabled rece
 can answer from its recorded outcome, while a legacy or lane-off receiver can refuse
 `replay`, which says nothing about the first attempt. A new ID is a new send.
 This is not a read-only receipt lookup: an unseen or no-longer-retained ID can send,
-so never substitute a new ID after an uncertain outcome. Existing host outcomes and
-exit codes remain unchanged. The CLI adds no operation, state, outcome code, automatic reoffer,
+so never substitute a new ID after an uncertain outcome. Request IDs leave host/wire
+outcomes unchanged; CLI outcomes and exits follow the four-outcome contract above.
+The CLI adds no operation, state, outcome code, automatic reoffer,
 durable claim or cross-transport fallback
 ([scope](https://github.com/danswett/agent-bridge/issues/6086)).
 
