@@ -24,7 +24,8 @@ static class RecoveryFeedback
             if (run.Hang is { SecondsStalled: var seconds } && double.IsFinite(seconds) && seconds >= 0) { w.WriteNumber("SecondsStalled", seconds); }
             else { w.WriteNull("SecondsStalled"); }
             w.WriteString("ExceptionType", ExceptionType(run.Crash));
-            w.WriteNull("HResult"); // Legacy markers contain no typed HResult; never infer one.
+            if (run.CrashHResult is { } hresult) { w.WriteNumber("HResult", hresult); }
+            else { w.WriteNull("HResult"); }
             w.WriteEndObject();
             w.WriteEndObject();
         }

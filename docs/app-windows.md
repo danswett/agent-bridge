@@ -127,6 +127,9 @@ recovery report includes the hang time and duration even if no dump could be wri
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+New crash markers retain the outer exception's typed HResult for the structured preview
+and encrypted report. Legacy markers without that field report null; diagnostic text
+is never parsed to recover an HResult.
 After an unclean previous run, the real app offers the existing feedback dialog once
 the window is ready and brought to the foreground (a background start stays hidden).
 It waits while the configured sender's relay is not ready or another popup is open;
