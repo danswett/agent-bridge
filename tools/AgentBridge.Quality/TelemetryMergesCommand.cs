@@ -7,17 +7,27 @@ namespace AgentBridge.Quality;
 static class TelemetryMergesCommand
 {
     const string Usage = """
-          telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE] [--pr-kpis]
+          telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE]
+                           [--pr-kpis] [--lifecycle-kpis]
               Read-only hourly UTC merged-PR telemetry; no Actions reads or PowerShell.
               Snapshots require repository, collection clock, window and completeness provenance.
               --pr-kpis adds merge rates, creation latency and PR-size percentiles; incomplete is null.
+              --lifecycle-kpis adds creation-to-ready, ready-to-merge and final-commit latency.
         """;
     const int Limit = 1000;
-    static string Query(bool includeKpis) => $$"""
+    const string LifecycleFields = """
+        createdAt
+        ready: timelineItems(last:1, itemTypes:[READY_FOR_REVIEW_EVENT]) {
+          nodes { ... on ReadyForReviewEvent { createdAt } } pageInfo { hasNextPage }
+        }
+        commits(last:1) { nodes { commit { committedDate } } pageInfo { hasNextPage } }
+        """;
+    static string Query(bool includeKpis, bool includeLifecycle) => $$"""
         query($search:String!, $cursor:String) {
           search(query:$search, type:ISSUE, first:100, after:$cursor) {
             issueCount pageInfo { hasNextPage endCursor }
             nodes { ... on PullRequest { id mergedAt {{(includeKpis ? "createdAt additions deletions" : "")}}
+              {{(includeLifecycle ? LifecycleFields : "")}}
               repository { nameWithOwner } } }
           }
         }
@@ -31,8 +41,15 @@ static class TelemetryMergesCommand
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         var includeKpis = false;
+        var includeLifecycle = false;
         for (var i = 0; i < args.Count; i++)
         {
+            if (args[i] == "--lifecycle-kpis")
+            {
+                if (includeLifecycle) throw new ArgumentException("--lifecycle-kpis must be unique.");
+                includeLifecycle = true;
+                continue;
+            }
             if (args[i] == "--pr-kpis")
             {
                 if (includeKpis) throw new ArgumentException("--pr-kpis must be unique.");
@@ -64,7 +81,7 @@ static class TelemetryMergesCommand
             using var snapshot = options.TryGetValue("--snapshot", out var file)
                 ? JsonDocument.Parse(CiSpeedCommand.ReadSnapshot(file, "merge telemetry"),
                     new JsonDocumentOptions { AllowDuplicateProperties = false })
-                : Capture(github ?? GhCli.Instance, repo, days, now, includeKpis);
+                : Capture(github ?? GhCli.Instance, repo, days, now, includeKpis, includeLifecycle);
             var root = snapshot.RootElement;
             if (!string.Equals(CiSpeedCommand.Text(root, "repo", true), repo, StringComparison.OrdinalIgnoreCase))
                 throw new FormatException("Merge telemetry snapshot names another repository.");
@@ -84,12 +101,14 @@ static class TelemetryMergesCommand
             var times = new List<DateTimeOffset>();
             var latencies = new List<double>();
             var sizes = new List<double>();
+            var lifecycle = new Lifecycle();
             var since = stamp.AddDays(-days);
             foreach (var row in rows.EnumerateArray())
             {
                 if (!ids.Add(CiSpeedCommand.Text(row, "id", true)!))
                     throw new FormatException("Merge telemetry snapshot contains duplicate PRs.");
                 var merged = CiSpeedCommand.Clock(row, "mergedAt", true)!.Value.ToUniversalTime();
+                if (includeLifecycle) lifecycle.Add(row, merged, since, stamp);
                 if (includeKpis)
                 {
                     var created = CiSpeedCommand.Clock(row, "createdAt", true)!.Value;
@@ -125,6 +144,7 @@ static class TelemetryMergesCommand
                     created_to_merged_min = Percentiles(latencies),
                     pr_size_lines = Percentiles(sizes)
                 };
+            if (includeLifecycle) report["lifecycle_kpis"] = lifecycle.Report(truncated);
             output.WriteLine(JsonSerializer.Serialize(report));
             return 0;
         }
@@ -146,14 +166,58 @@ static class TelemetryMergesCommand
         return new { p50 = At(0.5), p90 = At(0.9) };
     }
 
-    static JsonDocument Capture(IGitHub github, string repo, double days, DateTimeOffset now, bool includeKpis)
+    sealed class Lifecycle
+    {
+        readonly List<double> createdToReady = [];
+        readonly List<double> readyToMerged = [];
+        readonly List<double> headToMerged = [];
+        bool complete = true;
+
+        internal void Add(JsonElement row, DateTimeOffset merged, DateTimeOffset since, DateTimeOffset stamp)
+        {
+            var created = CiSpeedCommand.Clock(row, "createdAt", true)!.Value;
+            var events = Latest(row, "ready", out var readyComplete);
+            var commits = Latest(row, "commits", out var headComplete);
+            var ready = events.GetArrayLength() == 0 ? created
+                : CiSpeedCommand.Clock(events[0], "createdAt", true)!.Value;
+            var head = commits.GetArrayLength() == 0 ? (DateTimeOffset?)null
+                : CiSpeedCommand.Clock(Field(commits[0], "commit", JsonValueKind.Object), "committedDate", true);
+            if (created > merged || ready < created || ready > merged)
+                throw new FormatException("PR lifecycle clocks are out of order.");
+            if (merged < since || merged > stamp) return;
+            complete &= readyComplete && headComplete && head.HasValue && head <= merged;
+            createdToReady.Add((ready - created).TotalMinutes);
+            readyToMerged.Add((merged - ready).TotalMinutes);
+            if (head.HasValue) headToMerged.Add((merged - head.Value).TotalMinutes);
+        }
+
+        static JsonElement Latest(JsonElement row, string name, out bool complete)
+        {
+            var connection = Field(row, name, JsonValueKind.Object);
+            complete = !Boolean(Field(connection, "pageInfo", JsonValueKind.Object), "hasNextPage");
+            var nodes = Field(connection, "nodes", JsonValueKind.Array);
+            if (nodes.GetArrayLength() > 1)
+                throw new FormatException($"PR lifecycle {name} must contain at most the latest record.");
+            return nodes;
+        }
+
+        internal object? Report(bool truncated) => truncated || !complete ? null : new
+        {
+            created_to_ready_min = Percentiles(createdToReady),
+            ready_to_merged_min = Percentiles(readyToMerged),
+            final_head_to_merged_min = Percentiles(headToMerged)
+        };
+    }
+
+    static JsonDocument Capture(IGitHub github, string repo, double days, DateTimeOffset now,
+        bool includeKpis, bool includeLifecycle)
     {
         var rows = new List<JsonElement>();
         var variables = new Dictionary<string, object>
         {
             ["search"] = $"repo:{repo} is:pr is:merged merged:>={now.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}"
         };
-        var query = Query(includeKpis);
+        var query = Query(includeKpis, includeLifecycle);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         var truncated = false;
         int? total = null;

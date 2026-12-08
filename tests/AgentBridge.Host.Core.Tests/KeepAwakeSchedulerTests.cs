@@ -9,7 +9,7 @@ using Xunit.Abstractions;
 public sealed class KeepAwakeSchedulerTests(ITestOutputHelper output)
 {
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-09-30T22:00:00Z");
-    static readonly DevBoxIdentity Box = new(new Uri("https://fake.devcenter.azure.com"), "fake-project", "fake-box");
+    static readonly DevBoxIdentity Box = new(new Uri("https://fake.devcenter.azure.com"), "fake-project", "fake-box", "fake-tenant", "fake-user");
 
     [Fact]
     public async Task Real_clock_movement_during_registration_does_not_create_retry_timers()
@@ -196,7 +196,7 @@ public sealed class KeepAwakeSchedulerTests(ITestOutputHelper output)
 
     sealed class Token : IDevCenterToken
     {
-        public Task<string> GetAsync(CancellationToken cancellationToken = default) => Task.FromResult("fake-token");
+        public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default) => Task.FromResult("fake-token");
     }
 
     sealed class Http(Action? called) : IDevCenterHttp

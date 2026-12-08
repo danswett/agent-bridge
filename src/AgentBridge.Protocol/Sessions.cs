@@ -929,11 +929,17 @@ public sealed record ReplyRequest
     public Action? KeysGoing { get; init; }
     [JsonIgnore]
     public Func<string>? HandoffText { get; init; }
+    // Host-only (#6158): the lane's backlog summary for the provenance line, read after HandoffText.
+    [JsonIgnore]
+    public Func<string?>? HandoffSummary { get; init; }
     // Host-only: given whether a text fits the visible composer (null when unreadable), trims the handoff to it; false holds an oversized head before reservation.
     [JsonIgnore]
     public Func<Func<string, bool>?, bool>? LimitHandoff { get; init; }
     [JsonIgnore]
     public bool QueueSubmit { get; init; }
+    // Host-only (#6154): set by the lane scheduler from the item's urgent priority; it alone may spend a working session's steer.
+    [JsonIgnore]
+    public bool Urgent { get; init; }
     // Host-only provenance, rechecked when consumed. No producer means Unknown, not Steer;
     // Mode, RequireIdle, sender labels and message text cannot supply this authority.
     [JsonIgnore]

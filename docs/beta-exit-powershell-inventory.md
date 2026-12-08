@@ -17,13 +17,14 @@ Post-cut source retirement in this slice:
 remain. No repository workflow or script calls the removed source.
 The counts, path rows and states below retain their pinned snapshot; this note
 does not claim a merged retirement receipt or installed-copy cleanup.
+The retired source-pin parser row is omitted; its baseline counts remain unchanged and its guard/adapter are native.
 
 ## Scope, counts and closure
 
 At this cut, `git ls-files` finds **100 tracked `.ps1`/`.psm1` files outside
 `src/`**: `.github` 3, `build` 29, `infra` 1, `ops` 1, `quality` 52,
 `spikes` 4, `tools` 10. The [issue's original tree][baseline] had 131:
-**131 - 38 deleted + 7 added = 100**. Tables below account for all 100 current
+**131 - 38 deleted + 7 added = 100**. Tables below retain the baseline's remaining
 paths and all 38 deletions. The seven additions are not unexplained count drift:
 
 | Added path since original tree | Introducing merged PR |
@@ -171,7 +172,6 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | `pages-gate` evaluator [PR 5181][p5181]; caller/removal remain | [4956][i4956] | not started |
 | `quality/plan.ps1` | Project selector output into CI job outputs | CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294], script retirement remains | [4956][i4956] | not started |
 | `quality/post-receipt.ps1` | Exact-head receipt batch publication | Approved repo-side publisher; offline CI tests | `post-receipt` [PR 4965][p4965]; approved publisher cutover is separate | [4952][i4952] | not started |
-| `quality/product-os-pin.ps1` | Check allowed runner-routing source shape | `ProductOsPinTests` | QA native static source/runner guard, not removal of the pin | [4956][i4956] | not started |
 | `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
 | `quality/product-test-shards.ps1` | Execute selected shard and record outcome | Product jobs in `ci.yml` | QA native shard executor; filter/command primitives are not whole parity | [4956][i4956] | not started |
 | `quality/red-minutes.ps1` | Fetch runs and calculate red spells | Revert helper, catalog, fixtures | `red-minutes` [PR 5004][p5004]; caller/removal remain | [4956][i4956] | not started |

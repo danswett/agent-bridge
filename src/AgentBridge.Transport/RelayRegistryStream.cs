@@ -11,11 +11,13 @@ internal sealed class RelayRegistryStream
     readonly Func<CancellationToken, Task> subscribe;
     readonly Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read;
     readonly Action<string> failed;
-    int started, stopped;
+    readonly object lifecycle = new();
+    bool started, stopped;
+    Task completion = Task.CompletedTask;
     string? error = "not-ready";
     public RelayRegistrySnapshot? Snapshot => cache.Snapshot;
     public string? Error => Volatile.Read(ref error) ?? (Snapshot is null ? "resync" : null);
-    public Task Completion { get; private set; } = Task.CompletedTask;
+    public Task Completion { get => Volatile.Read(ref completion); private set => Volatile.Write(ref completion, value); }
     public event Action? Changed;
 
     public RelayRegistryStream(Func<CancellationToken, Task> subscribe,
@@ -27,9 +29,14 @@ internal sealed class RelayRegistryStream
 
     public void Start(bool supported)
     {
-        if (Volatile.Read(ref stopped) != 0 || Interlocked.Exchange(ref started, 1) != 0) { return; }
-        if (!supported) { Volatile.Write(ref error, "unsupported"); return; }
-        Completion = RunAsync();
+        lock (lifecycle)
+        {
+            if (stopped || started) { return; }
+            started = true;
+            if (!supported) { Volatile.Write(ref error, "unsupported"); return; }
+            // Publish ownership before callbacks can block or Stop can begin disposal.
+            Completion = Task.Run(RunAsync);
+        }
     }
 
     public void ApplyChanged(JsonElement frame)
@@ -48,6 +55,7 @@ internal sealed class RelayRegistryStream
             var retried = false;
             while (true)
             {
+                stop.Token.ThrowIfCancellationRequested();
                 var frames = await read(stop.Token).WaitAsync(stop.Token);
                 if (!cache.CompleteBaseline(lease, frames, out var interrupted))
                 {
@@ -81,7 +89,11 @@ internal sealed class RelayRegistryStream
 
     public void Stop()
     {
-        if (Interlocked.Exchange(ref stopped, 1) != 0) { return; }
+        lock (lifecycle)
+        {
+            if (stopped) { return; }
+            stopped = true;
+        }
         stop.Cancel();
         cache.Invalidate();
         if (Error is null or "not-ready" or "resync") { Volatile.Write(ref error, "disconnected"); }
