@@ -36,4 +36,11 @@ on the next normal pass. Until a pass verifies the pin, the fleet gate refuses. 
 reports the relay roster and does not feed the pinned reader: a pinned host in off mode keeps
 the fleet gate refusing. Later fetch or verification failures keep the last verified roster.
 
-**Rollback (per host):** delete `roster-pin.json` and restart the host; `roster-pin show` then prints `unpinned`.
+**Deliberate local trust reset (per host, person only):** stop the host before deleting
+`roster-pin.json`, `roster-frontier.json` and `roster-frontier.json.lock`, then restart;
+`roster-pin show` prints `unpinned`. Deleting the frontier discards relay-rollback
+protection: this is not recovery from a relay regression. Re-pin only after comparing
+the trusted genesis again. Keeping an old frontier intentionally refuses a different
+identity or older chain (`pin-readback`), without repairing or replacing that frontier.
+Do not delete `roster-transition.json` or its replay/clock state; resetting a previously
+authorized transition requires its separate person-authorized recovery procedure.

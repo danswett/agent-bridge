@@ -881,6 +881,8 @@ public sealed class HostRosterPinTests : IDisposable
     static readonly JsonSerializerOptions CamelCase = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     public void Dispose()
     {
+        File.Delete(Path.Combine(folder, "roster-frontier.json"));
+        File.Delete(Path.Combine(folder, "roster-frontier.json.lock"));
         File.Delete(TransitionPath);
         File.Delete(TransitionPath + ".lock");
         File.Delete(PathName);

@@ -649,7 +649,7 @@ Not in this slice: the handshake's empty introduction and the `transport` member
 The file is at most 4,096 bytes, owner-only, not a link, and has exactly
 `account`, `generation`, `genesis` and `heads`: the account id, a lowercase-hex generation,
 the full base64url genesis hash and one to four distinct hashes in head order.
-The reader has no write or creation API. `HostRosterPinWriter` (#3450) alone creates the
+The reader never writes or creates this pin. `HostRosterPinWriter` (#3450) alone creates the
 record, from a person's genesis (an 8-byte fingerprint compared out of band, or a 32-byte hash
 from a later app or enrollment caller): one v3 (capSign) genesis, for this account and the relay's generation,
 matching in fixed time, a chain with no refused entry, written atomically and never over a pin,
@@ -658,29 +658,33 @@ enrollment exchange, `HostEnrollment.Finish` (`host.enroll.finish`, below).
 
 A matching snapshot retains one verifier, including its probation clock. A different
 account, generation or genesis is `pin-mismatch`; heads not including or descending from
-all pinned and in-process accepted heads are `head-regress`. Neither replaces retained state.
+all pinned, in-process and durably accepted heads are `head-regress`. Neither replaces retained state.
 A missing pin reports `unpinned` and gives no trusted reader; a damaged, inaccessible,
 oversize or public pin reports the fixed `pin-unreadable` code. A failed sync reports
 `no-roster` without discarding the retained reader.
 
 This reader enables no mode by itself and refuses no operation. The OFF verifier never feeds it
-and explicitly reports `unpinned`; only observe mode (next section) does. Durable advancement of
-accepted heads remains follow-up work; this reader never advances a disk pin or claims rollback
-protection beyond it after restart.
+and explicitly reports `unpinned`; observe and enforce feed it. Accepted heads persist separately
+in owner-only `roster-frontier.json` ([format and recovery limits](../design/roster-v2-transition.md#accepted-observe-frontier)).
+The reader verifies the chain against the pin and every stored head, then flushes and atomically
+replaces that frontier under an exclusive writer lease before publishing membership.
+Pin-writer read-back also records this frontier, even with the serving host in off mode;
+it does not feed that host's retained reader. The original pin remains unchanged.
 
 ### Observe mode
 
 `security.roster` = `observe` (#3450, default `off`) feeds the relay's roster to `HostRosterReader`
 on each connection and again about every five minutes while connected (plus or minus 20 percent;
 doubling after each failed pass, up to 40 minutes), because the relay sends hosts no notice when
-the device roster changes. It is read-only: it never creates, writes, expands or re-pins
-`roster-pin.json`, and the only decision it moves is the pinned, verified roster that fleet
+the device roster changes. It never creates, writes, expands or re-pins
+`roster-pin.json`; it persists accepted heads separately, and the only decision it moves is the pinned, verified roster that fleet
 membership and the fleet-target gate read. A failed fetch, signature, account, generation or
 genesis leaves an unverified reader unverified, so those refuse; with no pin they behave as today.
 The host logs one line per change of state with a closed code (`verified`, `unpinned`, `no-roster`,
-`pin-mismatch`, `head-regress`, `pin-unreadable`, `not-verified` or `unavailable`), never the
-roster's contents. A restart re-verifies from the pin, so a relay serving an older valid roster
-after a restart is not detected across restarts; this matters for removals only (follow-up #3460).
+`pin-mismatch`, `head-regress`, `pin-unreadable`, `frontier-store`, `not-verified` or `unavailable`), never the
+roster's contents. A restart also requires the stored frontier, so an older valid roster
+cannot restore removed devices. Failed persistence leaves prior membership unchanged.
+Local whole-store restoration or deletion across restarts is not prevented.
 Pin creation and enforce mode are separate slices.
 
 ### Fail-closed transition persistence foundation (#2288, slice 2b-1)

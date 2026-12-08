@@ -5,13 +5,14 @@ namespace AgentBridge.Host;
 // security.roster on each relay connection (#3450, brief 181). Off is today's one-shot report and never
 // touches the retained reader. Observe feeds the relay's roster to HostRosterReader.Update on connect and
 // again about every five minutes while connected, because the relay sends hosts no notice when the device
-// roster changes. Read-only: roster-pin.json is never created, written or advanced here, and the only
+// roster changes. roster-pin.json is never created, written or advanced here; the reader persists
+// verified heads separately before publication. The only
 // decision this moves is what HostRosterReader.Pinned hands the fleet gate. A failed fetch, signature,
 // account or generation leaves an unverified reader unverified, so the gate keeps refusing.
 internal sealed class HostRosterObserve(HostRosterReader reader, Func<string> mode, Func<TimeSpan> clock, Action<string> log,
     TimeProvider? time = null, Func<double>? random = null)
 {
-    static readonly HashSet<string> Codes = ["verified", "no-roster", "pin-mismatch", "head-regress", "pin-unreadable"];
+    static readonly HashSet<string> Codes = ["verified", "no-roster", "pin-mismatch", "head-regress", "pin-unreadable", "frontier-store"];
     readonly object sync = new();
     string? state;
 

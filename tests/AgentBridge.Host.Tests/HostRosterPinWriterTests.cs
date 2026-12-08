@@ -61,11 +61,25 @@ public sealed class HostRosterPinWriterTests : IDisposable
     public async Task A_capSign_genesis_writes_a_four_field_pin_that_show_prints_as_one_untrusted_line()
     {
         Assert.Equal("pinned", Write(Source(Typed.ToUpperInvariant()), Relay()));
+        Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(PinPath)!, "roster-frontier.json")));
         using var pin = JsonDocument.Parse(File.ReadAllBytes(PinPath));
         Assert.Equal(["account", "generation", "genesis", "heads"], pin.RootElement.EnumerateObject().Select(p => p.Name));
         Assert.Equal("verified", new HostRosterReader(PinPath, () => w.Now).Update(Relay(), RosterFixture.Account).Outcome);
         var (exit, output, _) = await Cli("show", null);
         Assert.Equal((0, $"UNTRUSTED genesis fingerprint: {Typed}{Environment.NewLine}"), (exit, output));
+    }
+
+    [Fact]
+    public void A_stale_frontier_refuses_a_new_pin_without_repairing_the_frontier()
+    {
+        Assert.Equal("pinned", Write(Source(), Relay()));
+        var path = Path.Combine(Path.GetDirectoryName(PinPath)!, "roster-frontier.json");
+        var text = File.ReadAllText(path).Replace(RosterFixture.Account, "another-account");
+        File.WriteAllText(path, text);
+        File.Delete(PinPath);
+        Assert.Equal("pin-readback", Write(Source(), Relay()));
+        Assert.False(File.Exists(PinPath));
+        Assert.Equal(text, File.ReadAllText(path));
     }
 
     [Fact]

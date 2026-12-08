@@ -8,7 +8,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-// Live observe integration is a separate slice. The disk pin is created only by HostRosterPinWriter
+// The disk pin is created only by HostRosterPinWriter
 // from a person's genesis and never created or advanced by a relay snapshot. While none is held the
 // reader looks for it again (a stat) on each verify, so a pin written while serving takes effect
 // without a restart; once held it is never re-read or replaced.
@@ -93,6 +93,7 @@ public sealed partial class HostRosterReader
             return Failure("pin-mismatch");
         }
         if (pin.Heads.Concat(Verified?.Heads ?? []).Any(h => !Descends(candidate, h))) { return Failure("head-regress"); }
+        if (CommitFrontier(candidate) is { } issue) { return Failure(issue); }
         if (Verified is not null) { return HostRoster.Read(relay, account, clock, Verified).Check; }
         Verified = candidate;
         return check;
