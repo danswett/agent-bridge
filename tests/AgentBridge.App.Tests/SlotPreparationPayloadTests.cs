@@ -28,7 +28,7 @@ public sealed partial class SlotPreparationTests : IDisposable
             using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + name).Open());
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
                 ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
-                : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}]}}"""
+                : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["packages"]}}"""
                 : "verified " + name);
         }
         using (var writer = new StreamWriter(zip.CreateEntry("release.nuspec").Open()))
@@ -54,10 +54,12 @@ public sealed partial class SlotPreparationTests : IDisposable
     [InlineData(@"lib/app/nested\escape")]
     [InlineData("/absolute")]
     [InlineData("lib/app/agentbridge.exe")]
+    [InlineData("lib/app/link.__symlink")]
     public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
     {
         MakePackage(extra: entry);
         Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Slot));
     }
 
@@ -89,6 +91,7 @@ public sealed partial class SlotPreparationTests : IDisposable
     {
         MakePackage(extra: "lib/app/link", attributes: unchecked((int)attributes));
         Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Throws<InvalidDataException>(() => Prepare());
     }
 
     [Theory]
@@ -97,6 +100,7 @@ public sealed partial class SlotPreparationTests : IDisposable
     {
         MakePackage(omit: missing);
         Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Slot));
     }
     public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
@@ -156,8 +160,8 @@ public sealed partial class SlotPreparationTests : IDisposable
             using var helper = zip.CreateEntry("lib/app/agent-bridge-hostw.exe").Open();
             helper.Write(HostwBundleTests.Bundle(omit: complete ? null : "dependency.dll"));
         }
-        if (complete) ReadPayload();
-        else Assert.Throws<InvalidDataException>(ReadPayload);
+        if (complete) Assert.Equal(Prepare(), Prepare());
+        else Assert.Throws<InvalidDataException>(() => Prepare());
     }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);

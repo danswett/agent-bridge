@@ -28,37 +28,6 @@ public sealed partial class SlotPreparationTests
         Assert.False(Directory.Exists(Root));
     }
 
-    [Theory]
-    [InlineData("lib/app/../escape")]
-    [InlineData("lib/app/C:/escape")]
-    [InlineData(@"lib/app/nested\escape")]
-    [InlineData("/absolute")]
-    [InlineData("lib/app/agentbridge.exe")]
-    [InlineData("lib/app/link.__symlink")]
-    public void Publication_rejects_unsafe_or_case_colliding_archive_paths(string entry)
-    {
-        MakePackage(extra: entry);
-        Assert.Throws<InvalidDataException>(() => Prepare());
-        Assert.False(Directory.Exists(Slot));
-    }
-
-    [Theory]
-    [InlineData(0xA1FF0000)] // Unix symbolic link.
-    [InlineData(0x00000400)] // Windows reparse point.
-    public void Publication_does_not_extract_archive_links(uint attributes)
-    {
-        MakePackage(extra: "lib/app/link", attributes: unchecked((int)attributes));
-        Assert.Throws<InvalidDataException>(() => Prepare());
-    }
-
-    [Theory]
-    [MemberData(nameof(MissingFiles))]
-    public void Publication_never_creates_incomplete_slots(string missing)
-    {
-        MakePackage(omit: missing);
-        Assert.Throws<InvalidDataException>(() => Prepare());
-        Assert.False(Directory.Exists(Slot));
-    }
     [Fact]
     public void A_package_with_the_wrong_digest_never_becomes_a_slot()
     {
@@ -193,6 +162,8 @@ public sealed partial class SlotPreparationTests
     [InlineData("AgentBridge", "shape")]
     [InlineData("AgentBridge", "duplicate")]
     [InlineData("AgentBridge", "version")]
+    [InlineData("AgentBridge", "version-shape")]
+    [InlineData("AgentBridge", "version-invalid")]
     [InlineData("agent-bridge-host", "member")]
     [InlineData("agent-bridge-hostw", "probing")]
     [InlineData("AgentBridge", "probing-array")]
@@ -204,6 +175,8 @@ public sealed partial class SlotPreparationTests
             "malformed" => "not JSON", "missing" => """{"runtimeOptions":{}}""",
             "shape" => """{"runtimeOptions":null}""",
             "version" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
+            "version-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":false}]}}""",
+            "version-invalid" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"not-a-version"}]}}""",
             "member" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}]}}""",
             "probing" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":false}}""",
             "probing-array" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["ok",false]}}""",
@@ -272,6 +245,11 @@ public sealed partial class SlotPreparationTests
         MakePackage(omit: "agent-bridge-host.exe", extra: "lib/app/Agent-Bridge-Host.exe");
         ReplaceEntry("AgentBridge.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Agent-Bridge-Host.exe":{}}}}}}"""));
         ReplaceEntry("agent-bridge-hostw.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Dependency.dll":{}}}}}}"""));
+        using (var zip = ZipFile.OpenRead(Package))
+        {
+            var required = SlotPreparation.Payload(zip, Version, static v => v).RequiredPaths;
+            Assert.Contains("dependency.dll", required); Assert.Contains("Dependency.dll", required);
+        }
         File.WriteAllText(Path.Combine(temp, "case-probe"), "");
         if (!File.Exists(Path.Combine(temp, "CASE-PROBE"))) { Assert.Throws<InvalidDataException>(() => Prepare()); return; }
         Prepare();

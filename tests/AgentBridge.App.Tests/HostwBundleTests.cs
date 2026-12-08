@@ -10,7 +10,7 @@ public sealed class HostwBundleTests
     internal const string Target = "net10/win-x64";
     internal const string Host = "agent-bridge-hostw";
     const string Deps = """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"hostw/1":{"runtime":{"agent-bridge-hostw.dll":{},"System.Private.CoreLib.dll":{},"dependency.dll":{}},"native":{"coreclr.dll":{},"clrjit.dll":{}}}}}}""";
-    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}]}}""";
+    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0-preview.1+build.2"}],"additionalProbingPaths":"packages"}}""";
     internal static PackageDigest Digest(byte[] bytes) => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(bytes)));
 
     // Synthetic PE/bundle bytes following .NET 10's published v6 manifest format; never executable.

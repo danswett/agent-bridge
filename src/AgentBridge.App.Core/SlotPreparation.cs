@@ -36,10 +36,10 @@ public static class SlotPreparation
             ?? throw new PackageMismatchException("Slot preparation refused: package bytes do not match the release digest.");
         BoundArchive(held);
         using var zip = new ZipArchive(held, ZipArchiveMode.Read);
-        var (files, manifestIdentity, runtime, bundledHostw) = Payload(zip, version, releaseIdentity);
+        var (files, manifestIdentity, runtime, bundledHostw, requiredPaths) = Payload(zip, version, releaseIdentity);
         Prepared Winner()
         {
-            Validate(destination, files, runtime, bundledHostw);
+            Validate(destination, files, runtime, bundledHostw, requiredPaths);
             return new(relative, version, digest, manifestIdentity);
         }
         if (Directory.Exists(destination)) { return Winner(); }
@@ -61,7 +61,7 @@ public static class SlotPreparation
                 input.CopyTo(output);
                 output.Flush(flushToDisk: true);
             }
-            Validate(staging, files, runtime, bundledHostw);
+            Validate(staging, files, runtime, bundledHostw, requiredPaths);
             NoLinks(destination);
             try { Directory.Move(staging, destination); }
             catch (IOException) when (Directory.Exists(destination)) { return Winner(); }
@@ -119,34 +119,35 @@ public static class SlotPreparation
     static PayloadStream Metadata(ZipArchiveEntry entry) => entry.Length <= 4 * 1024 * 1024 ? new(entry)
         : throw new InvalidDataException("Slot metadata exceeds the size limit.");
 
-    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
+    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity, string Runtime, bool BundledHostw, HashSet<string> RequiredPaths) Payload(ZipArchive zip, string version, Func<string, string?> releaseIdentity)
     {
         const string prefix = "lib/app/";
         if (zip.Entries.Count > 10000) throw new InvalidDataException("Slot archive exceeds the entry limit.");
         long expanded = 0;
         var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        var requiredPaths = new HashSet<string>(StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in zip.Entries)
         {
             if (entry.Length < 0 || entry.Length > 512L * 1024 * 1024 || expanded > 1024L * 1024 * 1024 - entry.Length)
-            { throw new InvalidDataException("Slot archive exceeds the expanded size limits."); }
+                throw new InvalidDataException("Slot archive exceeds the expanded size limits.");
             expanded += entry.Length;
             var path = entry.FullName.TrimEnd('/');
             if (!SlotPayloadRules.SafeRelative(path) || !names.Add(path)
                 || path.EndsWith(".__symlink", StringComparison.OrdinalIgnoreCase)
                 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0
                 || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
-            { throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}"); }
-            if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) { continue; }
+                throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}");
+            if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) continue;
             files.Add(entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar), entry);
         }
         foreach (var path in files.Keys)
             for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
                 if (files.ContainsKey(parent))
                     throw new InvalidDataException($"Slot payload file is also an ancestor directory: {parent}.");
-        foreach (var required in Required) Require(files, required);
+        foreach (var required in Required) Require(files, required, requiredPaths);
         var bundledHostw = !HostwSidecars.Any(files.ContainsKey);
-        if (!bundledHostw) foreach (var name in HostwSidecars) Require(files, name);
+        if (!bundledHostw) foreach (var name in HostwSidecars) Require(files, name, requiredPaths);
         if (!bundledHostw)
         {
             using var helper = new PayloadStream(files["agent-bridge-hostw.exe"]);
@@ -160,7 +161,7 @@ public static class SlotPreparation
         if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
             || metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "version")?.Value is not { } actualVersion
             || !string.Equals(releaseIdentity(actualVersion), version, StringComparison.OrdinalIgnoreCase))
-        { throw new InvalidDataException("Slot package identity/version does not match the requested release."); }
+            throw new InvalidDataException("Slot package identity/version does not match the requested release.");
         string? runtimeTarget = null;
         foreach (var executable in new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" })
         {
@@ -173,34 +174,28 @@ public static class SlotPreparation
             var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
             if (target is null || (!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
                 || (runtimeTarget is not null && runtimeTarget != target))
-            { throw new InvalidDataException("Slot runtime closures must target the same Windows architecture."); }
+                throw new InvalidDataException("Slot runtime closures must target the same Windows architecture.");
             runtimeTarget = target;
-            foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) { Require(files, name); }
+            foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) Require(files, name, requiredPaths);
         }
-        if (bundledHostw)
-        {
-            using var contents = new PayloadStream(files["agent-bridge-hostw.exe"]);
-            using var image = new MemoryStream();
-            contents.CopyTo(image);
-            image.Position = 0;
-            var digest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(image)));
-            HostwBundle.Verify(image, digest, runtimeTarget ?? throw new InvalidDataException("Missing slot runtime target."));
-        }
-        return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, bundledHostw);
+        return (files, "AgentBridgeApp/" + actualVersion, runtimeTarget!, bundledHostw, requiredPaths);
     }
 
-    static void Require(Dictionary<string, ZipArchiveEntry> files, string name)
+    static void Require(Dictionary<string, ZipArchiveEntry> files, string name, HashSet<string> requiredPaths)
     {
-        name = (Required.Concat(HostwSidecars).FirstOrDefault(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase)) ?? name).Replace('/', Path.DirectorySeparatorChar);
-        if (!files.Remove(name, out var entry) || entry.Length == 0)
-        { throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}."); }
-        files.Add(name, entry); // Preserve the required disk spelling, not just the case-insensitive lookup.
+        name = name.Replace('/', Path.DirectorySeparatorChar);
+        requiredPaths.Add(name);
+        if (!files.TryGetValue(name, out var entry) || entry.Length == 0)
+            throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}.");
+        if (Required.Concat(HostwSidecars).Contains(name.Replace(Path.DirectorySeparatorChar, '/'), StringComparer.Ordinal))
+        { files.Remove(name); files.Add(name, entry); }
     }
 
-    static void Validate(string directory, Dictionary<string, ZipArchiveEntry> expected, string runtime, bool bundledHostw)
+    static void Validate(string directory, Dictionary<string, ZipArchiveEntry> expected, string runtime, bool bundledHostw, HashSet<string> requiredPaths)
     {
         var pending = new Stack<string>([directory]);
         var matched = new HashSet<string>(expected.Comparer);
+        var paths = expected.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray();
         while (pending.TryPop(out var folder))
         {
             NoLinks(folder);
@@ -210,7 +205,10 @@ public static class SlotPreparation
                 var name = Path.GetRelativePath(directory, path);
                 if (Directory.Exists(path))
                 {
-                    if (!expected.Keys.Any(n => n.StartsWith(name + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    var prefix = name + Path.DirectorySeparatorChar;
+                    var at = Array.BinarySearch(paths, prefix, StringComparer.OrdinalIgnoreCase);
+                    if (at < 0) at = ~at;
+                    if (at == paths.Length || !paths[at].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     { throw new InvalidDataException($"Existing slot has an unexpected directory: {name}"); }
                     pending.Push(path); continue;
                 }
@@ -225,7 +223,7 @@ public static class SlotPreparation
             }
         }
         if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
-        foreach (var name in expected.Keys)
+        foreach (var name in requiredPaths)
             if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); }
     }
 
@@ -236,14 +234,14 @@ public static class SlotPreparation
         public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
         public override int Read(Span<byte> buffer)
         {
-            if (buffer.IsEmpty) { return 0; }
+            if (buffer.IsEmpty) return 0;
             var read = source.Read(buffer[..(int)Math.Min(buffer.Length, remaining + 1)]);
             if (read > remaining || read == 0 && remaining != 0)
-            { throw new InvalidDataException("Slot archive content differs from its declared size."); }
+                throw new InvalidDataException("Slot archive content differs from its declared size.");
             remaining -= read;
             return read;
         }
-        protected override void Dispose(bool disposing) { if (disposing) { source.Dispose(); } base.Dispose(disposing); }
+        protected override void Dispose(bool disposing) { if (disposing) source.Dispose(); base.Dispose(disposing); }
         public override bool CanRead => source.CanRead;
         public override bool CanSeek => false;
         public override bool CanWrite => false;
