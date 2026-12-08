@@ -10,7 +10,11 @@ namespace AgentBridge.Host;
 internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk, Damaged }
 
 // Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
-internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60);
+internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60)
+{
+    // The TTL is config.json's messageDelivery.ttlMinutes; the byte caps are fixed.
+    internal static MailboxCaps For(MessageDeliverySettings settings) => new() { TtlMinutes = settings.TtlMinutes };
+}
 
 // Per-session mailbox over the delivery journal (the authority) and DeliveryQueueStore (the only body
 // store). The index file is a cache for later readers and is never read back for a decision.
@@ -35,9 +39,9 @@ internal sealed partial class MailboxStore
     readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
     readonly HashSet<Guid> trimmed = [];
 
-    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null)
+    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time) { }
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps) { }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
         Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
