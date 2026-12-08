@@ -95,6 +95,22 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await page.addInitScript(() => Object.defineProperties(navigator, { standalone: { value: true }, userAgentData: { value: null }, userAgent: { value: 'iPhone' } }));
     });
 
+    for (const action of ['Enter', 'Send']) test(`${action} returns to latest without submitting a keyboard jump's draft or losing focus`, async ({ page }) => {
+      const v = await session(page);
+      const reply = v.locator('form.reply'), input = reply.getByRole('textbox', { name: 'Reply' });
+      await input.fill('kept draft');
+      await wheel(page, v, -Math.round((await client(v)) * 3));
+      await expect(pill(v)).toBeVisible();
+      if (action === 'Enter') { await pill(v).focus(); await pill(v).press('Enter'); } else {
+        await reply.getByRole('button', { name: 'Send' }).click();
+        await expect(reply).toHaveAttribute('data-reply', 'delivered');
+      }
+      await expect.poll(() => gap(v)).toBeLessThan(4);
+      await expect(pill(v)).toBeHidden();
+      if (action === 'Enter') { await expect(pane(v)).toBeFocused(); await expect(input).toHaveValue('kept draft'); }
+      expect(await page.evaluate(() => window.agentBridgeDemo.host.replyLog.length)).toBe(action === 'Enter' ? 0 : 1);
+    });
+
     test('it shows only more than a screen above the end, above the reply box, a 44 px target, in no layout', async ({ page }) => {
       const v = await session(page);
       await expect(pill(v)).toBeHidden();

@@ -1844,7 +1844,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed() });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump() });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
@@ -2033,7 +2033,10 @@ export class SessionCard {
     if (e.jump.textContent !== text) { e.jump.textContent = text; }
     e.jump.toggleAttribute('data-question', question);
     if (e.jump.hidden === state.away) {
-      if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else { leave(e.jump, 'listItem'); e.jump.hidden = true; }
+      if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else {
+        if (e.jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+        leave(e.jump, 'listItem'); e.jump.hidden = true;
+      }
     }
     this.#placeJump();
     this.#syncWaiting();
