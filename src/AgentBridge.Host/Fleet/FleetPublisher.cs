@@ -21,6 +21,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     long? lastSent;
     string? lastContent;
     bool invalidOffersReported;
+    bool invalidModelContextReported;
     public int SkippedInvalidIds { get; private set; }
     internal TimeSpan UntilHeartbeat => lastSent is { } at ? TimeSpan.FromSeconds(20) - clock.GetElapsedTime(at) : TimeSpan.FromSeconds(20);
 
@@ -29,7 +30,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsScreenProof = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsScreenProof = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -60,6 +61,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             }
             else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var invalidModelContext = relaySupportsModelContext && ordered.Any(e =>
+                e.Session.Model is { } model && !RosterModelContext.ValidModel(model) || e.Session.ContextUse is { Valid: false });
+            if (invalidModelContext && !invalidModelContextReported) { log?.Invoke("fleet model/context: invalid metadata omitted"); }
+            invalidModelContextReported = invalidModelContext;
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
@@ -77,6 +82,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
                         sessionRole = fields.SessionRole,
                         displayRole = fields.DisplayRole,
+                        model = relaySupportsModelContext && RosterModelContext.ValidModel(s.Model) ? s.Model : null,
+                        contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
                         fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
                         state,
                         since,

@@ -538,6 +538,7 @@ const NOT_REPLAYED = {
   ClearedComposer: 'a guarded clear\'s host-only escrow: no producer or PWA presentation yet (#804)',
   ComposerInput: 'what a refused reply shows of a full Copilot box: no PWA presentation yet (#804 slice 3)',
   DeliverySender: 'local authenticated sender helper, never accepted from the reply wire (#2568)',
+  ContextWindowUse: 'host-only measurement; signed roster metadata is replayed by fleet-registry-reader.test.mjs (#5723)',
   DeliveryHeader: 'local envelope metadata; the PWA has no delivery parser yet (#2568)',
   DeliveryEntry: 'local parser result; the PWA has no delivery parser yet (#2568)',
   RelayMessageCorrelation: 'local bound-operation helper; no PWA typed relay client yet (#5566)',
