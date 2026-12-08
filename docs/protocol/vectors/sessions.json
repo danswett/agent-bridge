@@ -3824,6 +3824,41 @@
       ],
       "refused": []
     },
+    "ContextWindowUse": {
+      "direction": "local",
+      "valid": [
+        {
+          "name": "measured-partial",
+          "json": {
+            "windowTokens": 9223372036854775807,
+            "usedTokens": 1,
+            "percent": 25.5,
+            "coverage": "partial"
+          }
+        },
+        {
+          "name": "unknown-coverage",
+          "json": {
+            "windowTokens": 0,
+            "usedTokens": 0,
+            "percent": 0,
+            "coverage": "unknown"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-coverage",
+          "json": {
+            "windowTokens": 9223372036854775807,
+            "usedTokens": 1,
+            "percent": 25.5,
+            "coverage": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "Session": {
       "direction": "host",
       "valid": [

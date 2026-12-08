@@ -221,6 +221,8 @@ public static class LocalApi
             if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit); }
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit); }
             if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
+            if (op == InboxReadOps.Register)
+            { return InboxReadOps.HandleRegister(mailbox, channel, data, mailbox is null ? null : credentials?.Of(channel) is { Kind: "session" } held ? held.Session : null, log); }
             // Pipe only, and Windows only for now (§3.4): a relay channel never reaches this handler.
             if (op == AgentProtocol.Hello)
             {

@@ -473,6 +473,9 @@ public static class ProtocolVectors
             .Valid("unreadable", new SignInDevices(SignInDeviceStates.Unreadable, []));
         var transcriptObservation = new TranscriptObservation(T1, "file-size", MachineId);
         f.Record<TranscriptObservation>(Host).Valid("file-metadata", transcriptObservation);
+        f.Record<ContextWindowUse>("local")
+            .Valid("measured-partial", new ContextWindowUse(long.MaxValue, 1, 25.5, "partial"))
+            .Valid("unknown-coverage", new ContextWindowUse(0, 0, 0, "unknown"));
         f.Record<Session>(Host)
             .Valid("full", FullSession with { DisplayTitle = "Shared title" })
             .Valid("minimal", MinimalSession)

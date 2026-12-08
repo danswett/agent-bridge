@@ -463,7 +463,8 @@ session, code, queuedAt, changedAt, keptUntil }`. `launched` is a started sessio
 after completion (`keptUntil`). It needs a live
 credential with `read+reply+launch` scope; otherwise, a request id that is not a UUID, a damaged or
 unavailable launch request record, or an id this caller has no kept record of (another caller's id,
-one that expired, one never sent) is refused. A pipe launch that was launching when the host stopped
+one never sent) is refused. The caller's own id whose outcome has expired is refused `requestUsed`;
+it is never launched again. A pipe launch that was launching when the host stopped
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
@@ -693,6 +694,25 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 29 | refused for a reason this command does not know |
 | 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
+
+### `inbox.register` (#6156)
+
+How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
+Right after an accepted `agent.hello` that gives it `inbox.read`, the MCP server sends:
+
+```json
+{ "id": 3, "op": "inbox.register", "data": { "session": "<id>", "reader": "inbox-reader v1", "verbs": ["read"] } }
+```
+
+The reply is `{ "registered": true }` or only `{ refused }`. The host records the proof only when the
+connection's live agent credential is for `session` and the caller's ancestry binds to that session's live
+incarnation, exactly as for `inbox.read`. The proof belongs to that incarnation and ends when the last pipe
+that registered it closes; messages already in the mailbox stay there. Refusal reasons: `unavailable` (no
+mailbox wired; activation is #5865), `request` (a field other than `session`, `reader` or `verbs`, a non-string
+`session` or `reader`, or `verbs` not an array of at most 8 strings), `reader` (not `inbox-reader v1` with
+`read`), `unattributed` (no live agent credential), `session-mismatch`, `ancestry-unreadable` or
+`ancestry-ambiguous`. The MCP server ignores a refusal or an older host's error; the session then stays on
+the typed route.
 
 ### The MCP server (`mcp/`)
 
