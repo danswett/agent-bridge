@@ -161,6 +161,12 @@ after the layout event rather than in it, because setting the panel's scroll mod
 layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
 #3716's anchoring, not yet a proven fix).
 
+Flowing labels and button rows measure children only during measure, never during
+arrange. Wrapped text can desire less width than it was offered; measuring it again
+at that narrower arranged width can invalidate its parent's measure on every pass
+and produce a layout cycle (#3782). A real width change still remeasures wrapped
+children, while arrange places their already-measured sizes.
+
 Scrolling upward releases the conversation's end pin and resumes drawing undrawn cached
 turns even while the pointer remains over the conversation. Older drawing still waits for
 the latest exchange's first frame and pauses during active navigation or scrolling.
@@ -186,6 +192,10 @@ After a saved approval, use **Restart** under **Host on this machine** when safe
 reload launch choices; approval does not restart the host or existing sessions for you.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -1240,7 +1250,7 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
   minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
