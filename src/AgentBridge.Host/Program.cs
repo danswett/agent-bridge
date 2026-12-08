@@ -891,7 +891,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
-        PersonMailbox = laneComposition is null ? null : new(laneComposition, source, () => identity.Account?.AccountId, TimeProvider.System),
+        PersonMailbox = laneComposition is null ? null : new(laneComposition, source, () => identity.Account?.AccountId, new ReadOnlyGate(g5, ReadOnlyReason()), TimeProvider.System),
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,

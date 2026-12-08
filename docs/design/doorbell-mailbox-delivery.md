@@ -39,6 +39,7 @@ the existing `from` classification, unchanged: `owner` (the owner's HA user or p
 to send never promotes a sender to `owner`. Typed delivery remains only as the fallback (section 5).
 A person's own `session.reply` (the app, the host CLI or a current person pin, without attachments or
 a clear) is offered as `owner`, bound to the session's incarnation and the signed-in account (#5874).
+A read-only host (`delivery.readOnly`, G5) refuses it before filing and holds earlier mail unannounced until it may type.
 A wired lane that cannot choose a route (refused, stopped, journal in doubt) refuses it and types nothing; a
 same-device repeat with other words is refused. After a restart a wired lane loads its journal before it looks at the
 UUID, so a retry of mail filed earlier is never typed, even with the mailbox since turned off or no reader proven yet;

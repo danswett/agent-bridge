@@ -1,4 +1,5 @@
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 
@@ -8,10 +9,11 @@ namespace AgentBridge.Host;
 // person device) is owner mail when the lane would leave it untyped: the mailbox is chosen, or the shared store refuses,
 // so the cap holds on both routes. A wired lane that cannot choose (refused, stopped, journal in doubt) refuses and types
 // nothing. Otherwise null, and the reply keeps today's typed path, attachments and clear included.
-// Authority is the session's incarnation and the signed-in account, never the sending channel, which may close first.
+// Authority is the session's incarnation, the signed-in account and a writable host (delivery.readOnly, G5), never the
+// sending channel, which may close first.
 // If the route turns typed between the look and the offer, the lane types the words on its own typed route, and the
 // answer carries no mailboxed stage.
-internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource source, Func<string?> account, TimeProvider time)
+internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource source, Func<string?> account, IAgentHaBridgeProbe readOnly, TimeProvider time)
 {
     // Longer than ReplyService remembers a settled reply (15 minutes after it settles), with room for one still in flight.
     static readonly TimeSpan RouteFor = TimeSpan.FromHours(24);
@@ -56,13 +58,14 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         { return Route(id, mailed: false); }
         var body = DeliveryEnvelope.NormalizeBody(request.Text!);
         var durable = new DeliveryQueueItem(id, request.Id, request.Id, sender, body, signedIn, process, time.GetUtcNow());
+        if (readOnly.Active() is { } refused) { return new(AnswerOutcome.Refused, refused); }
         var chosen = lane.PersonRoute(durable);
         if (chosen == MessageRoute.Typed) { return Route(id, mailed: false); }
         if (chosen == MessageRoute.Refused) { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
         // As LiteDeliver: only a known other account or incarnation revokes; signed out or an unknown start time holds.
         bool Revoked() => account() is { Length: > 0 } now && now != signedIn ||
             source.ProcessOf(request.Id) is { Id: > 0, StartedAt: not null } live && live != process;
-        bool Current() => account() == signedIn && source.ProcessOf(request.Id) == process &&
+        bool Current() => readOnly.Active() is null && account() == signedIn && source.ProcessOf(request.Id) == process &&
             source.GetForDelivery(request.Id) is { ProcessId: { } still } && still == pid;
         Route(id, mailed: true);
         var offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable);

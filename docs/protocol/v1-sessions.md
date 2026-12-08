@@ -1199,8 +1199,8 @@ A person's reply (the app, the host CLI or a current person pin) with no attachm
 this way only where the lane would not type it: the mailbox is chosen, or the shared store refuses (`refused`).
 Its `delivered` is the session's committed read. A repeat from the same device with the same words answers from the
 mailbox; a repeat with other words or from anyone else is `refused`, and none is typed. Where lane delivery is wired but
-cannot choose a route (refused, stopped, or its journal in doubt), the reply is `refused` and nothing is typed. If the
-route turns typed just before filing, the lane types the words itself and the answer carries no `mailboxed` stage.
+cannot choose a route (refused, stopped, or its journal in doubt), or the host is read-only, the reply is `refused` and nothing
+is typed. If the route turns typed just before filing, the lane types the words itself and the answer carries no `mailboxed` stage.
 Every other reply keeps the typed path above.
 
 A stage may stay unchanged. `typed` may go directly to `delivered`, including when

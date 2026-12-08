@@ -23,8 +23,10 @@ public sealed class PersonReplyMailboxTests : IDisposable
     readonly List<byte[]> appended = [];
     LaneComposition lane;
     DeliveryJournal? journal;
+    MailboxDelivery? mailbox;
     string mode = MessageDeliverySettings.All;
     bool failAppend, failOpen;
+    string? readOnly, g5;
     Exception fault = new IOException("disk full");
 
     public PersonReplyMailboxTests()
@@ -53,7 +55,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
             {
                 var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
                     blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
-                return new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
+                return mailbox = new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
                     new DoorbellRinger(store, j, new NoComposer(), time, _ => { }, gate), j, _ => 1, _ => null, _ => new HashSet<Guid>());
             },
         };
@@ -62,7 +64,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
     public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
     SessionService Service(Func<string?>? account = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
-    { PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), time) };
+    { PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time) };
 
     static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer) =>
         service.HandleAsync(new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: () => intent);
@@ -154,14 +156,17 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Empty(replier.Typed);
     }
 
-    // Wired but undecidable (journal not opened, pump stopped, journal in doubt): the lane refuses, and nothing is typed.
+    // Wired but undecidable (journal not opened, pump stopped, journal in doubt), or read-only (delivery.readOnly, G5): refused, nothing typed.
     [Theory]
     [InlineData("open")]
     [InlineData("stopped")]
     [InlineData("uncertain")]
     [InlineData("stopped late")]
+    [InlineData("read-only")]
+    [InlineData("g5")]
     public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
     {
+        (readOnly, g5) = (why == "read-only" ? "read-only" : null, why == "g5" ? "agent-ha-bridge is running" : null);
         var service = Service();
         if (why == "open") { failOpen = true; }
         if (why == "stopped") { lane.ObservePump(() => false); }
@@ -176,6 +181,18 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" })).Outcome);
         Assert.Empty(replier.Typed);
         Assert.Empty(Mail());
+    }
+
+    // Mail filed while the host may type is not announced while it is read-only (G5), and is again once it may type.
+    [Fact]
+    public async Task Mail_filed_before_the_host_turns_read_only_is_held_until_it_may_type_again()
+    {
+        await Reply(Service(), "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" });
+        Assert.True(mailbox!.Authorized(S));
+        g5 = "agent-ha-bridge is running";
+        Assert.False(mailbox.Authorized(S));
+        g5 = null;
+        Assert.True(mailbox.Authorized(S));
     }
 
     // The reader's proof ends between the look and the offer: the lane queues the words to type, never reported as mail.
@@ -223,6 +240,8 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Equal(2, replier.Typed.Count);
         Assert.Empty(Mail());
     }
+
+    sealed class G5(Func<string?> reason) : IAgentHaBridgeProbe { public string? Active() => reason(); }
 
     sealed class Replier : ISessionReplier
     {
