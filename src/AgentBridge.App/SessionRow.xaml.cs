@@ -229,6 +229,39 @@ public sealed partial class SessionRow : UserControl
         FillGroupMenu(row);
     }
 
+    async void OnRename(object sender, RoutedEventArgs e)
+    {
+        if (Card is not { } card) { return; }
+        var box = new TextBox { Text = card.Title, AcceptsReturn = false, MaxLength = 120 };
+        AutomationProperties.SetName(box, "Session title");
+        box.SelectAll();
+        var note = new TextBlock { Text = "Up to 120 characters. Leave blank to use the original title.", TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        var reset = new Button { Content = "Reset to original", Visibility = card.HasDisplayTitle ? Visibility.Visible : Visibility.Collapsed };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Rename session", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            Content = new StackPanel { Spacing = 8, Children = { box, note, reset } },
+        };
+        var pending = false;
+        async Task Save(string title)
+        {
+            if (pending) { return; }
+            pending = true;
+            box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = false;
+            try
+            {
+                note.Text = await card.RenameAsync(title);
+                if (note.Text.Length == 0) { dialog.Hide(); }
+            }
+            finally { pending = false; box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = true; }
+        }
+        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await Save(box.Text); };
+        reset.Click += async (_, _) => await Save("");
+        await dialog.ShowAsync();
+    }
+
     // Move to group: each group with its count, the row's own checked, then New group... (G5b).
     void FillGroupMenu(RowActions? row)
     {
