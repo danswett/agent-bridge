@@ -49,12 +49,13 @@ public sealed partial class SessionDriver
             if (discarded) { expectedPrompts.Clear(); }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
             var attributed = new List<(string, string?)>();
-            if (discarded || (expected is not null && openingPrompt is null))
+            if (discarded || expected is not null)
             {
                 // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
                 // After lost evidence, a seen owner prompt read again too; a known agent's keeps its sender.
                 foreach (var prompt in discarded ? prompts : fresh)
                 {
+                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false)) { continue; }
                     if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
                 }
             }

@@ -1437,7 +1437,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
             driver = _drivers.Shown(full.Id);
             (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
-            if (full.Activity.Turn is { } observedTurn && _drivers.For(full.Id).AttributionFor(observedTurn) is { } from)
+            if (entry.Tracker.PromptTurn is { } observedTurn && _drivers.For(full.Id).AttributionFor(observedTurn) is { } from)
             { (agentsPrompt, agentLabel) = from; }
             lock (_gate)
             {

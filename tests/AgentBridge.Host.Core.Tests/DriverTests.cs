@@ -54,6 +54,42 @@ public class DriverTests
         Assert.False(d.PromptIsAgents);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_resumed_Codex_launch_keeps_its_sender_when_the_prompt_arrives_after_the_turn_start(bool split)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 100, events);
+        f.Processes.Run(AgentKind.Codex, 100);
+        var padding = new string('x', 1000);
+        Fixture.Append(events, Codex.Line("session_meta", new { id = Id, timestamp = Copilot.At(0), cwd = "/work/codex" }, 0),
+            Codex.Event(new { type = "task_started" }, 1), Codex.Event(new { type = "user_message", message = "Fix the build" }, 1),
+            Codex.Event(new { type = "task_complete", last_agent_message = padding }, 2));
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), "Fix the build", resumed: true, Principal);
+        Fixture.Append(events, Codex.Event(new { type = "task_started" }, 10));
+        if (split) { await source.RefreshAsync(); }
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Fixture.Append(events, Codex.Event(new { type = "user_message", message = "Fix the build" }, 11));
+        await source.RefreshAsync();
+        await CheckSender();
+        File.WriteAllText(events, File.ReadAllText(events).Replace(padding, "short", StringComparison.Ordinal));
+        await source.RefreshAsync();
+        await CheckSender();
+
+        async Task CheckSender()
+        {
+            Assert.Equal((UserMessageFrom.Agent, Principal), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
+            var history = await source.HistoryAsync(Id, null, 20);
+            Assert.Null(history.Turns![0].Prompt!.From);
+            Assert.Equal((UserMessageFrom.Agent, Principal), (history.Turns[1].Prompt!.From, history.Turns[1].Prompt!.Label));
+        }
+    }
+
     [Fact]
     public void Restoring_an_arm_invalidates_the_prompt_awaiting_the_replaced_word_match()
     {
@@ -420,9 +456,13 @@ public class DriverTests
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData(" OWNER DIFFERENT")]
-    public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix)
+    [InlineData("", false, false)]
+    [InlineData(" OWNER DIFFERENT", false, false)]
+    [InlineData("", true, false)]
+    [InlineData(" OWNER DIFFERENT", true, false)]
+    [InlineData("", false, true)]
+    [InlineData(" OWNER DIFFERENT", false, true)]
+    public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix, bool malformed, bool launch)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -432,14 +472,18 @@ public class DriverTests
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         await source.RefreshAsync();
         var prefix = new string('a', Limits.UserMessage);
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, prefix + " AGENT EXPECTED", "Wrong");
-        Fixture.Append(events, Copilot.User(prefix + suffix, 10), Copilot.TurnStart(11));
+        if (launch) { drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), prefix + " AGENT EXPECTED", resumed: true, Principal); }
+        else { drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, prefix + " AGENT EXPECTED", "Wrong"); }
+        var boundary = Copilot.TurnStart(11);
+        Fixture.Append(events, Copilot.User(prefix + suffix, 10), malformed ? boundary[..^2] : boundary);
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         Fixture.Append(events, Copilot.User(prefix + " AGENT EXPECTED", 20));
         await source.RefreshAsync();
-        Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal(malformed || launch ? (UserMessageFrom?)null : UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
     // An unreadable agent prompt (torn even in its turn mark), a reread repairing an owner's row, or

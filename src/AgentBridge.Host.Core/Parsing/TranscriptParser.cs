@@ -16,12 +16,15 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     bool _completePrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
     internal event Action<DriverPrompt>? PromptRead;
+    // The shown prompt's readable record survives a later boundary losing activity.turn.
+    internal string? PromptTurn { get; private set; }
     // A prompt may be in bytes that were never read or could not be parsed.
     internal event Action? PromptsLost;
 
     public virtual void Reset()
     {
         S.Reset();
+        PromptTurn = null;
         _record = null;
         _completePrefix = true;
     }
@@ -70,7 +73,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected string? RecordId => _line.IsEmpty ? null : Conversation.TurnIds.Of(_line.Span);
     protected void TurnStarts(UserMessageFrom? from = null)
     {
-        S.TurnId = RecordId;
+        S.TurnId = PromptTurn = RecordId;
         if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from)); }
     }
 

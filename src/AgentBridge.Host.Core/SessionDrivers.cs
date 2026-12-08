@@ -321,7 +321,8 @@ public sealed partial class SessionDriver
                 awaitingAgentPrompt = driver == SessionDrivers.Agent;
                 awaitingLabel = armedLabel;
                 pendingAt = null;
-                openingPrompt = null;
+                // Codex can start the turn before its launch prompt has arrived.
+                if (Prompt(full, prompt) != lastMessage) { openingPrompt = null; }
             }
             // A new prompt the count did not show, since a notice's uncounted turn was running when
             // it came: the arm waiting for the next prompt is for this one.

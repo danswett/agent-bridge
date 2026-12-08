@@ -628,6 +628,7 @@ internal sealed class SessionTracker
     // Which prompt the session's userMessage is, for the driver (#489): its record where the parser
     // knows it, beside its words, so the same words sent again are another prompt.
     public string? PromptKey => _state.UserMessage is { } text ? (_state.UserMessageKey ?? "") + "\n" + text : null;
+    internal string? PromptTurn => _parser.PromptTurn;
     internal List<DriverPrompt> ReadPrompts { get; } = [];
     internal bool PromptsDiscarded { get; private set; }
 
