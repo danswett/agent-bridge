@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -73,13 +73,13 @@ public sealed class CiSpeedCommandTests
         Assert.Null(row["gateFromStarted"]);
     }
 
-    [Theory, Trait("Category", "Process")]
-    [InlineData("^(product|quality-gate)( \\(|$)", 100, "pinned")]
-    [InlineData("^absent$", 1, "pinned")]
-    [InlineData("^(product|quality-gate)( \\(|$)", 100, "full")]
-    [InlineData("^product", 100, "full")]
-    [InlineData("^product", 100, "midpoint")]
-    public async Task Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, string fixture)
+    [Theory]
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, "pinned", "pinned")]
+    [InlineData("^absent$", 1, "pinned", "empty")]
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, "full", "full")]
+    [InlineData("^product", 100, "full", "product")]
+    [InlineData("^product", 100, "midpoint", "midpoint")]
+    public void Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, string fixture, string golden)
     {
         var folder = Fixture.ScratchFolder();
         try
@@ -129,32 +129,17 @@ public sealed class CiSpeedCommandTests
                         completed_at = j.Completed
                     }))) : Jobs);
             }
-            var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "ci-speed.ps1");
-            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script,
-                "-RunsFile", runs, "-JobsFile", jobs, "-GatePattern", pattern,
-                "-Runs", count.ToString(), "-Csv", Path.Combine(folder, "legacy.csv"),
-                "-DaysCsv", Path.Combine(folder, "legacy-days.csv")])
-            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-            var legacy = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            try { await process.WaitForExitAsync(timeout.Token); }
-            catch (OperationCanceledException)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
-                await process.WaitForExitAsync();
-                throw;
-            }
-            Assert.True(process.ExitCode == 0, await error);
+            var expected = JsonNode.Parse(File.ReadAllText(Path.Combine(
+                ChangedFiles.RepoRoot(AppContext.BaseDirectory), "tests", "AgentBridge.Quality.Tests",
+                "CiSpeedGolden", golden + ".json")))!;
             using var output = new StringWriter();
             Assert.Equal(0, Program.Run(["ci-speed", "--runs-file", runs, "--jobs-file", jobs,
                 "--format", "summary", "--gate-pattern", pattern, "--runs", count.ToString(),
                 "--csv", Path.Combine(folder, "native.csv"), "--days-csv", Path.Combine(folder, "native-days.csv")], output));
-            Assert.Equal(await legacy, output.ToString());
+            Assert.Equal(expected["summary"]!.GetValue<string>() + Environment.NewLine, output.ToString());
             foreach (var suffix in new[] { ".csv", "-days.csv" })
-                Assert.Equal(File.ReadAllBytes(Path.Combine(folder, "legacy" + suffix)),
+                Assert.Equal(Encoding.UTF8.GetBytes(expected[suffix == ".csv" ? "runsCsv" : "daysCsv"]!
+                        .GetValue<string>().ReplaceLineEndings(Environment.NewLine)),
                     File.ReadAllBytes(Path.Combine(folder, "native" + suffix)));
         }
         finally { Fixture.Delete(folder); }
