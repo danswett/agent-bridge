@@ -895,14 +895,16 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("copilot")]
-    [InlineData("agency")]
-    public void Migrated_Copilot_and_Agency_hooks_have_no_standalone_MCP_setup(string id)
+    [InlineData("copilot", false, true)]
+    [InlineData("copilot", true, false)]
+    [InlineData("agency", false, true)]
+    [InlineData("agency", true, false)]
+    public void Only_non_migrated_Copilot_and_Agency_hooks_offer_standalone_MCP_setup(string id, bool migrated, bool offered)
     {
         var row = new AgentReadinessRow(Agent(id, id, ReadinessState.Unknown, setup: HookSetupState.Completed)
-            with { HookMigrated = true }, canManage: true);
-        Assert.False(row.ShowMcpSetup);
-        Assert.False(row.CanSetUpMcp);
+            with { HookMigrated = migrated }, canManage: true, mcpSetupSupported: true);
+        Assert.Equal(offered, row.ShowMcpSetup);
+        Assert.Equal(offered, row.CanSetUpMcp);
         Assert.Null(row.SetUpVerb);
     }
 
