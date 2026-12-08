@@ -395,7 +395,7 @@ public sealed class DevBoxTests : IDisposable
         Assert.Equal(2, runner.Runs.Count);
         var (program, arguments) = runner.Runs[1];
         Assert.Equal(@"C:\fake\az.cmd", program);
-        Assert.Equal(["account", "get-access-token", "--subscription", "fake-sub", "--tenant", "fake-tenant",
+        Assert.Equal(["account", "get-access-token", "--subscription", "fake-sub",
             "--resource", "https://devcenter.azure.com", "--query", "accessToken", "-o", "tsv"], arguments);
         Assert.All(dc.Calls, c => Assert.Equal(token, c.Token));
         Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
@@ -409,7 +409,7 @@ public sealed class DevBoxTests : IDisposable
         var runner = new FakeRunner(new(true, false, 0, wrong))
         {
             Accounts = """[{"id":"other-sub","tenantId":"other-tenant","isDefault":true},{"id":"fake-sub","tenantId":"fake-tenant","isDefault":false}]""",
-            Answer = args => new(true, false, 0, args.Contains("fake-sub") && args.Contains("fake-tenant") ? owning : wrong),
+            Answer = args => new(true, false, 0, args.Contains("fake-sub") ? owning : wrong),
         };
         var dc = new FakeDevCenter { Answer = Serving(Actions()) };
         var identity = DevBoxIdentity.Read(AgentSettings()).Identity!;
@@ -771,6 +771,8 @@ public sealed class DevBoxTests : IDisposable
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             Runs.Add((program, arguments));
+            if (arguments.Contains("--subscription") && arguments.Contains("--tenant"))
+            { return Task.FromResult(new CommandResult(true, false, 1, "Please specify only one of subscription and tenant, not both")); }
             return Task.FromResult(arguments[1] == "list" && result.ExitCode == 0 ? new(true, false, 0, Accounts) : Answer?.Invoke(arguments) ?? result);
         }
     }

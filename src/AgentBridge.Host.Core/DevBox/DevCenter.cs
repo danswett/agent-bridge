@@ -69,9 +69,9 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
             {
                 if (!string.Equals(Text(account, "tenantId"), identity.TenantId, StringComparison.OrdinalIgnoreCase)
                     || Text(account, "id") is not { Length: > 0 } subscription) { continue; }
-                // --tenant alone still uses the default account's username. Select a cached
-                // subscription explicitly, without changing az's default, then check its owner.
-                var token = await Run(["account", "get-access-token", "--subscription", subscription, "--tenant", identity.TenantId,
+                // --tenant alone still uses the default account's username. A subscription selects
+                // both account and tenant; az refuses --subscription together with --tenant.
+                var token = await Run(["account", "get-access-token", "--subscription", subscription,
                     "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
                 if (Owns(token, identity)) { return token; }
             }

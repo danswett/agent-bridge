@@ -953,10 +953,11 @@ instead of as a task of its own:
   showing the section with the alarm.
 * **As whom.** The tenant and owning user in the agent's `devBoxDataplaneId`, not the Azure CLI's
   default account. Each pass reads `az account list --all`, tries only that tenant's cached
-  subscriptions with explicit `--subscription` and `--tenant` on `az account get-access-token
-  --resource https://devcenter.azure.com`, and checks the token's tenant/user against the identity
+  subscriptions with explicit `--subscription` on `az account get-access-token --resource
+  https://devcenter.azure.com`, and checks the token's tenant/user against the identity
   before sending it. A missing sign-in or mismatched token fails visibly; there is no default-account
-  fallback and no `az account set`, login or account change. Run with no window (`az.cmd` through
+  fallback and no `az account set`, login or account change. `--subscription` selects both account
+  and tenant; the CLI refuses combining it with `--tenant`. Run with no window (`az.cmd` through
   `cmd.exe`). Dev Center's
   developer API under `users/me` is the only scope that lets a user skip or delay their own Dev
   Box's actions; nothing on the Dev Box agent is reconfigured. The token is never logged.
