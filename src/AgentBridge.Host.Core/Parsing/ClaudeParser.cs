@@ -42,11 +42,13 @@ namespace AgentBridge.Host.Core.Parsing;
 //     A notice that reaches the main agent mid-turn is written as an attachment entry instead
 //     (type "queued_command", commandMode "task-notification", 2.1.317), after a remove with
 //     reason "absorbed_mid_turn" that is not read.
-//     So only a marked delivery, or a remove or marked attachment delivering a notice queued
-//     earlier, ends anything.
+//     A notice ends work only through a marked delivery, or a remove or marked attachment
+//     delivering a notice queued earlier.
 //     An agent notifies only once none of its own background agents is
 //     live, and notifies again each time a message (SendMessage, as its launch says) has
 //     woken it and it stops.
+//   - A successful TaskStop result with task_type "local_bash" and task_id ends that
+//     background command without a task-notification (2.1.318, #4152).
 // A nested agent's start and parent are written only beside it (ClaudeSubagents, Nested).
 // What any sub-agent says is in its own transcript, never in the session's response.
 // Sign-in and turn-ending errors (session.attention): TODO(#800), once a real redacted sample of
@@ -295,6 +297,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                     else if (Text.NonBlank(Json.Str(result, "backgroundTaskId")) is { } shell)
                     {
                         work.ShellStarted(shell, at);
+                    }
+                    // TaskStop kills a background command and Claude writes no task-notification for it, so its result is the only word
+                    // that it is gone (#1396). Only a stop that succeeded counts: a local_bash task, named, and a result that is not an error.
+                    else if (Json.Str(result, "task_type") == "local_bash" && Text.NonBlank(Json.Str(result, "task_id")) is { } stopped
+                        && !Blocks(message).Any(b => Json.Str(b, "type") == "tool_result" && Json.Bool(b, "is_error") == true))
+                    {
+                        work.ShellEnded(stopped);
                     }
                     break;
                 }
