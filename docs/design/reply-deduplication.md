@@ -172,6 +172,24 @@ Initialization or marker-write failure refuses before typing.
    the replacement. Retain the prior valid file as a recovery backup until then.
    Never compact by truncating the live journal in place. A failed completion after
    possible typing reports `unconfirmed`.
+   The snapshot opens with a frame naming the prior high-water sequence/hash and the
+   count of live claims that follow it; replay holds unless every promised claim is
+   present, so a cut or partial copy of a snapshot cannot silently drop a claim. A
+   torn final frame is repaired only on an active marker and only when the frames
+   before it still cover the marker.
+   The implementation considers compaction at 4 MiB and independently reclaims
+   superseded frames near the 8 MiB hard bound, reserving room for an expiry and
+   reacquisition pair even when dead history does not outnumber live claims.
+   Replay excludes a snapshot header from history counts only when one is present;
+   even one superseded row in a headerless journal can be reclaimed under pressure.
+   An already all-live snapshot is not rewritten just for size pressure; live
+   state is never evicted to make room. Renumbering retained rows can widen sequence
+   fields; discard a candidate no smaller than the verified journal before validation
+   or replacement, leaving duplicate lookups and appends that still fit available.
+   Compaction I/O failure holds all transactions,
+   including duplicate lookups. A backup left by an interrupted replacement is
+   removed at the next compaction only after replay validates the live journal;
+   operators must copy recovery evidence before resuming.
 
 Claims expire 24 hours from their first acquisition; duplicates do not extend expiry.
 Keep at most 4,096 live claims per target session and never evict a live entry. At
