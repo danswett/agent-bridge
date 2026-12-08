@@ -224,6 +224,7 @@ activation**. Never rewrite a running slot or equate directory appearance with a
 Slot payloads and closed hostw bundles share `SlotPayloadRules`: declared runtime
 dependencies must exist and be acyclic, and archive device-path rejection is
 culture-invariant. Every required runtime asset must be present and nonempty.
+Release manifests prohibit DTDs and external XML resolution.
 
 D must first prove atomic pointer publication on Windows (candidate: `ReplaceFileW`
 for an existing pointer; initial publication and crash durability need separate proof),

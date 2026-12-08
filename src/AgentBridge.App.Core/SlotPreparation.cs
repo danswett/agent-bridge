@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text.Json;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace AgentBridge.App.Core;
@@ -40,7 +41,8 @@ public static class SlotPreparation
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1) { throw new InvalidDataException("Slot package requires its release manifest."); }
         using var manifest = new PayloadStream(manifests[0]);
-        var metadata = XDocument.Load(manifest).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
+        using var reader = XmlReader.Create(manifest, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var metadata = XDocument.Load(reader).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
         if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
             || metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "version")?.Value is not { } actualVersion
             || !string.Equals(releaseIdentity(actualVersion), version, StringComparison.OrdinalIgnoreCase))
