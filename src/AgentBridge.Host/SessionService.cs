@@ -132,12 +132,13 @@ public sealed class SessionService
     // A lead (a launch role or a recorded lead session role) never ends itself (#2908); an unreadable record reads as a lead.
     internal bool IsLead(string session)
     {
-        try { return launcher?.LaunchRole(session) is not null || launcher?.SessionRoleOf(session, source.ProcessOf(session)) == SessionRoles.Lead; }
+        try { return launcher?.LaunchRole(session) is not null || launcher?.SessionRoleOf(session, source.ProcessOf(session)) == SessionRoles.Lead
+                || launcher?.MayBeLead(session) == true; }
         catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException) { return true; }
     }
     // session.endself's stop, after EndSelfCommand's checks: the audited stop, intent row first, as the agent.
-    internal async Task<StopResult> EndSelfAsync(StopRequest request, string principal, AgentAuditLog audit) =>
-        stops is StopService audited ? await StopAudit.StopAsync(audited, source, audit, request, "local", principal, actor: "agent")
+    internal async Task<StopResult> EndSelfAsync(StopRequest request, string principal, AgentAuditLog audit, Func<int, DateTimeOffset, bool> guard) =>
+        stops is StopService audited ? await StopAudit.StopAsync(audited, source, audit, request, "local", principal, actor: "agent", guard: guard)
             : new StopResult(StopOutcome.Refused, "this host does not end sessions; end it at the machine");
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;

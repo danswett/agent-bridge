@@ -120,12 +120,15 @@ public sealed partial class LaunchFlowTests
         Assert.Null(provenance.SessionRoleOf(Roled, first));
         provenance.Bound(one, Roled, first);
         Assert.Equal("one-shot", provenance.SessionRoleOf(Roled.ToUpperInvariant(), first));
+        Assert.False(provenance.MayBeLead(Roled));
         Assert.Null(provenance.SessionRoleOf(Roled, second));
         Assert.Null(provenance.SessionRoleOf(Roled, null));
         provenance.Preparing(two, Roled, sessionRole: "lead");
         Assert.Null(provenance.SessionRoleOf(Roled, first));   // a launch of this session still unfinished
+        Assert.Throws<InvalidOperationException>(() => provenance.MayBeLead(Roled));
         provenance.Bound(two, Roled, first);
         Assert.Null(provenance.SessionRoleOf(Roled, first));   // two records that disagree
+        Assert.True(provenance.MayBeLead(Roled));   // but either may make it a lead, so it never ends itself
         Assert.Null(provenance.SessionRoleKept(Roled));
         // A process whose start time is unknown cannot be told from a later one that reuses its id.
         var (third, unstarted) = (Guid.NewGuid(), new SessionProcess(12, null));

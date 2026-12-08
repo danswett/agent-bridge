@@ -16,10 +16,10 @@ public sealed partial class FleetStopTests
         var token = credentials.Mint(id, "self-launch", pid, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         return credentials.Check(token, new([new PeerProcess(pid, started, "agent.exe")], true)).Accepted!;
     }
-    string Delivered(AgentCredential from, string outcome = "delivered")
+    string Delivered(AgentCredential from, string outcome = "delivered", string? profile = null)
     {
         var receipt = Guid.NewGuid().ToString();
-        Assert.True(new AgentAuditLog(Folder).Append(new AgentAuditEntry("out", Guid.NewGuid().ToString(), credentials.PrincipalOf(from), [],
+        Assert.True(new AgentAuditLog(profile ?? Folder).Append(new AgentAuditEntry("out", Guid.NewGuid().ToString(), credentials.PrincipalOf(from), [],
             LiteAgentSend.Op, $"{Device}/agent_bridge_0123456789abcdef", outcome) { Relay = receipt }));
         return receipt;
     }
@@ -29,7 +29,7 @@ public sealed partial class FleetStopTests
         credentials.Accept(channel, who);
         var handle = LocalApi.Handler(service ?? sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit ?? new AgentAuditLog(Folder));
-        var json = JsonSerializer.SerializeToElement(await handle(channel, EndSelfCommand.Op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
+        var json = JsonSerializer.SerializeToElement(await handle(channel, EndSelfCommand.Op, data as JsonElement? ?? JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
         return (json.GetProperty("outcome").GetString()!, json.TryGetProperty("reason", out var r) ? r.GetString() : null);
     }
     StopRow[] StopRows() => [.. GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == Ops.SessionStop).Select(r => new StopRow(r.Gate!.Phase, r.Gate.ActorKind, r.Principal))];
@@ -93,6 +93,7 @@ public sealed partial class FleetStopTests
     [InlineData("role")]
     [InlineData("sessionRole")]
     [InlineData("unreadable")]
+    [InlineData("conflict")]
     public async Task A_lead_never_ends_itself(string how)
     {
         var self = Self();
@@ -115,9 +116,67 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, injector.Calls);
     }
 
+    [Fact]
+    public async Task A_value_that_is_not_a_valid_string_is_refused_not_thrown()
+    {
+        var self = Self();
+        var receipt = Delivered(self);
+        foreach (var field in new[] { "request", "receipt", "session", "confirm" })
+        {
+            var values = new Dictionary<string, string> { ["request"] = $"\"{Guid.NewGuid()}\"", ["receipt"] = $"\"{receipt}\"", [field] = "\"\\ud800\"" };
+            var data = JsonDocument.Parse("{" + string.Join(",", values.Select(v => $"\"{v.Key}\":{v.Value}")) + "}").RootElement;
+            Assert.Equal("refused", (await EndSelf(self, data)).Outcome);
+        }
+        Assert.Equal(0, injector.Calls);
+    }
+
+    [Fact]
+    public async Task A_credential_revoked_after_the_checks_ends_nothing()
+    {
+        var self = Self();
+        var receipt = Delivered(self);
+        var reads = 0;
+        source.Binding = _ =>
+        {
+            if (++reads > 1) { credentials.RevokeSession(id, "fixture"); }
+            return new(700, started);
+        };
+        Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt })).Outcome);
+        Assert.Equal(0, injector.Calls);
+        Assert.Equal(0, control.Terminations);
+    }
+
+    [Theory]
+    [InlineData("typing")]
+    [InlineData("graceful-wait")]
+    public async Task A_credential_revoked_while_the_stop_waits_types_or_terminates_nothing_more(string window)
+    {
+        var self = Self();
+        var receipt = Delivered(self);
+        if (window == "typing") { injector.BeforeSlot = () => { credentials.RevokeSession(id, "fixture"); return Task.CompletedTask; }; }
+        else { control.ExitOnTyping = false; control.BeforeWait = () => credentials.RevokeSession(id, "fixture"); }
+        Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt })).Outcome);
+        Assert.Equal((window == "typing" ? 0 : 1, 0), (injector.Calls, control.Terminations));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Delivery_proven_only_by_unanchored_or_adopted_history_ends_nothing(bool adopted)
+    {
+        var self = Self();
+        var profile = Path.Combine(f.Root, "legacy");
+        Directory.CreateDirectory(profile);
+        var receipt = Delivered(self, profile: profile);
+        if (adopted) { Assert.True(new AgentAuditLog(profile).Append(Row(Guid.NewGuid(), "intent", "attempted"))); }
+        Assert.Equal("refused", (await EndSelf(self, new { request = Guid.NewGuid().ToString(), receipt }, new AgentAuditLog(profile))).Outcome);
+        Assert.Equal(0, injector.Calls);
+    }
+
     sealed class Roles(string how) : ISessionLauncher
     {
         public bool Available => false;
+        public bool MayBeLead(string session) => how == "conflict";
         public string? LaunchRole(string session) => how switch { "role" => "chief", "unreadable" => throw new InvalidOperationException("fixture"), _ => null };
         public string? SessionRoleOf(string session, SessionProcess? process) => how == "sessionRole" ? SessionRoles.Lead : null;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();

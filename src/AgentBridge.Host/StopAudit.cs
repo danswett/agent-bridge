@@ -10,7 +10,8 @@ namespace AgentBridge.Host;
 internal static class StopAudit
 {
     internal static async Task<StopResult> StopAsync(StopService stops, ISessionSource source, AgentAuditLog audit,
-        StopRequest request, string path, string principal, CancellationToken ct = default, ClientIdentity? client = null, string? actor = null)
+        StopRequest request, string path, string principal, CancellationToken ct = default, ClientIdentity? client = null, string? actor = null,
+        Func<int, DateTimeOffset, bool>? guard = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key) || !Guid.TryParseExact(request.Id, "D", out var target)
             || target == Guid.Empty) { return Refused("the stop needs valid request and session UUIDs"); }
@@ -42,6 +43,7 @@ internal static class StopAudit
                     ClientKind: path == "relay" ? client?.Kind : null, ClientPlatform: path == "relay" ? client?.Platform : null));
         bool Prepare(int pid, DateTimeOffset at)
         {
+            if (guard?.Invoke(pid, at) == false) { return false; }
             attempted = true;
             // A cache miss after restart must never replay an old or uncertain side effect.
             if (prior.Length != 0) { return false; }
@@ -53,7 +55,7 @@ internal static class StopAudit
             return true;
         }
         var result = await stops.StopAuditedAsync(request, Prepare, ct,
-            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true);
+            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true, stillAllowed: guard);
         if (conflict || replayed) { return result; }
         var outcome = result.Outcome.ToString().ToLowerInvariant();
         if (intent is { Gate: { } gate })

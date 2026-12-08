@@ -147,12 +147,12 @@ public sealed class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Func<int, DateTimeOffset, bool>? stillAllowed = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, stillAllowed), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -162,7 +162,7 @@ public sealed class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Func<int, DateTimeOffset, bool>? stillAllowed)
     {
         Session session;
         int processId;
@@ -226,7 +226,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, stillAllowed); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -264,8 +264,10 @@ public sealed class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Func<int, DateTimeOffset, bool>? stillAllowed)
     {
+        // A self-end's authority, asked again before typing and before terminating: it can be revoked while the stop waits.
+        bool Revoked() => stillAllowed?.Invoke(pid, startedAt) == false;
         StopResult? CheckAgent(bool rootExited = false)
         {
             var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
@@ -338,14 +340,14 @@ public sealed class StopService : ISessionStopper
                     StopResult? fenceRefusal = null;
                     string? Proceed()
                     {
-                        fenceRefusal = CheckAgent();
+                        fenceRefusal = Revoked() ? NoLongerAllowed() : personConfirmation ? null : CheckAgent();
                         // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
                         if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
+                    var plan = personConfirmation && stillAllowed is null ? ExitKeys : ExitKeys with { Proceed = Proceed };
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
                     catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
                     { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
@@ -385,6 +387,7 @@ public sealed class StopService : ISessionStopper
             // An agent cannot confirm interrupting work that began during the graceful wait.
             if (!personConfirmation && CheckAgent(fleetRecovery && held.RootExited) is { } terminationRefusal)
             { return fleetRecovery && (typed || pendingWorker is not null) ? Failed("still-running") : terminationRefusal; }
+            if (Revoked()) { return NoLongerAllowed(); }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -533,6 +536,7 @@ public sealed class StopService : ISessionStopper
 
     static StopResult Ended(bool forced) => new(StopOutcome.Ended) { Forced = forced ? true : null };
     static StopResult AuditRefused() => Refused("the host could not record the stop; check at the machine");
+    static StopResult NoLongerAllowed() => Refused("the end is no longer authorized; nothing more was done");
     static StopResult Refused(string reason) => new(StopOutcome.Refused, reason);
     static StopResult Stale(string reason) => new(StopOutcome.Stale, reason);
     static StopResult Failed(string reason) => new(StopOutcome.Failed, reason);

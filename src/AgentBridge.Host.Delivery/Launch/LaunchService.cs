@@ -40,6 +40,7 @@ public interface ISessionLauncher
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool WasFleetLaunched(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
+    bool MayBeLead(string session) => false;
     string? LaunchRole(string session) => null;
     string? SessionRoleOf(string session, SessionProcess? process) => null;
     LaunchConfig? FleetConfig => null;
@@ -879,6 +880,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
+    public bool MayBeLead(string session) => provenance.MayBeLead(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);

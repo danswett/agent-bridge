@@ -216,6 +216,17 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // Whether any record for the session names it a lead, even when its records conflict and SessionRoleOf reads null.
+    public bool MayBeLead(string session)
+    {
+        lock (gate)
+        {
+            Check();
+            Unfinished(session);
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Word(o) == SessionRoles.Lead);
+        }
+    }
+
     // The one role every record of this session carries; none when there is no record, no role, or two roles.
     public string? RoleOf(string session)
     {

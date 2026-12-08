@@ -16,25 +16,32 @@ public static class EndSelfCommand
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
             || data.EnumerateObject().Any(p => p.Name is not ("request" or "receipt" or "session" or "confirm") || p.Value.ValueKind != JsonValueKind.String))
         { return Refused("session.endself takes only request, receipt, session and confirm"); }
-        var request = data.TryGetProperty("request", out var r) ? r.GetString() : null;
-        var receipt = data.TryGetProperty("receipt", out var c) ? c.GetString() : null;
+        string? request, receipt, session, confirm;
+        // A lone surrogate is valid JSON but not a string; GetString throws on it.
+        try { (request, receipt, session, confirm) = (Text("request"), Text("receipt"), Text("session"), Text("confirm")); }
+        catch (InvalidOperationException) { return Refused("session.endself values must be valid strings"); }
+        string? Text(string name) => data.TryGetProperty(name, out var v) ? v.GetString() : null;
         if (!AgentLiteSender.ValidRequest(request) || !AgentLiteSender.ValidRequest(receipt))
         { return Refused("session.endself needs request and receipt UUIDs"); }
-        if (data.TryGetProperty("session", out var s) && s.GetString() != held.Session)
+        if (session is not null && session != held.Session)
         { return Refused("spoofed: a session may end only itself"); }
         if (!credentials.IsLive(held)) { return Refused("the credential is no longer live"); }
         if (sessions.ProcessOf(held.Session) is not { StartedAt: { } started } process || process.Id != held.RootPid || started != held.RootStartUtc)
         { return Refused("the credential is not this session's running process"); }
         if (sessions.IsLead(held.Session)) { return Refused("a lead does not end itself; its lead or the person ends it"); }
         if (audit is null) { return Refused("the stop audit is unavailable"); }
-        var (rows, complete) = GateAuditProjection.Load(audit.Profile);
+        // Only anchored, never-adopted history proves a delivery: unanchored or adopted rows could have been written by anyone.
+        bool anchored = false, adopted = false;
+        var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (_, unproven) => (anchored, adopted) = (true, unproven));
         var principal = credentials.PrincipalOf(held);
-        if (!complete || !rows.Any(row => row.Action == LiteAgentSend.Op && row.Outcome == "delivered" && row.Principal == principal && row.Relay == receipt))
+        if (!complete || !anchored || adopted || !rows.Any(row => row.Action == LiteAgentSend.Op && row.Outcome == "delivered" && row.Principal == principal && row.Relay == receipt))
         { return Refused("no delivered report from this session matches the receipt"); }
         // A session asking to end is mid-turn, so a first press may come back confirm; the second press sends that token.
-        var stop = new StopRequest { Id = held.Session, Request = request!, Confirm = data.TryGetProperty("confirm", out var k) ? k.GetString() : null };
+        var stop = new StopRequest { Id = held.Session, Request = request!, Confirm = confirm };
         if (Stops.Check(stop) is { } invalid) { return Refused(invalid); }
-        var result = await sessions.EndSelfAsync(stop, principal, audit);
+        // The checks above are rechecked just before the side effect, so a revoke, restart or lead record in between ends nothing.
+        var result = await sessions.EndSelfAsync(stop, principal, audit, (pid, at) => pid == held.RootPid && at == held.RootStartUtc
+            && credentials.IsLive(held) && !sessions.IsLead(held.Session));
         return new EndSelfResult(result.Outcome.ToString().ToLowerInvariant(), result.Reason) { Confirm = result.Confirm, ConfirmSeconds = result.ConfirmSeconds };
     }
 
