@@ -81,7 +81,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, topic),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply, result.Exit);
         }
@@ -101,7 +101,7 @@ public static class SendCommands
     }
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
-        string Priority = "normal", string? Reason = null, bool ExpectsReply = false);
+        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? Topic = null);
 
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
@@ -109,13 +109,13 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true)
     {
-        var (machine, session, sessionId, text, priority, reason, expects) = input;
+        var (machine, session, sessionId, text, priority, reason, expects, topic) = input;
         var byId = sessionId is not null;
         var sent = false;
         var busyExhausted = false;
         try
         {
-            DeliveryPriorityRequest.Validate(priority, reason);
+            DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
