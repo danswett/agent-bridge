@@ -15,7 +15,8 @@ namespace AgentBridge.Quality;
 /// may be anything but a known hosted label (<see cref="RunnerRouting"/>, fail closed) may land on a reused ab-ci
 /// machine: before it restores or builds it sets NuGet's folders, the .NET tools' home and MSBuild node reuse off under
 /// <c>RUNNER_TEMP</c> (emptied for each job) and runs <c>git clean -ffdx</c>, it caches only from there, and its last
-/// non-upload step stops its build servers. Comments and steps with <c>if: false</c> don't count.
+/// non-upload step stops its build servers (planning may disable servers on every build instead).
+/// Comments and steps with <c>if: false</c> don't count.
 /// </summary>
 static partial class CachePolicy
 {
@@ -34,6 +35,8 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
+    [GeneratedRegex(@"\bdotnet\s+(?:build|run|test|publish|pack|restore|clean|msbuild)(?:\s|$)")]
+    private static partial Regex BuildCommand();
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
@@ -79,12 +82,26 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal))
+            if (!(name == "plan" && DisablesBuildServers(steps.Select(s => s.Step)))
+                && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
-                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan may instead disable build servers on every build");
             }
         }
         return problems;
+    }
+
+    // The plan's simple commands only: don't interpret shell syntax or mistake application arguments for SDK flags.
+    static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
+    {
+        var commands = steps.SelectMany(s => Run(s).Split('\n')).Where(line => BuildCommand().IsMatch(line)).ToList();
+        return commands.Count > 0 && commands.All(line =>
+        {
+            var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
+            return sdk.StartsWith("dotnet ", StringComparison.Ordinal) && !sdk.StartsWith("dotnet msbuild ", StringComparison.Ordinal)
+                && !sdk.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '$')
+                && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);
+        });
     }
 
     // A step, or a local composite action's steps in its place (they run in the job), each with the local action it came from.

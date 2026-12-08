@@ -131,7 +131,7 @@ jobs:
         shell: pwsh
         run: |
           $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
-          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       # Before anything from the change runs. A selector, catalog or workflow under change must not
@@ -290,7 +290,7 @@ jobs:
             "**This change touches what decides selection**, ${what}: $shown." | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
       - name: Build the selector
-        run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+        run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
       # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
@@ -342,10 +342,6 @@ jobs:
             dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
           if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
-
-      - name: Stop plan build servers
-        if: always()
-        run: dotnet build-server shutdown
 
   runner-pool:
     name: runner pool

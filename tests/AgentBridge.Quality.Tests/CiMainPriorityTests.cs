@@ -42,7 +42,6 @@ public class CiMainPriorityTests
 
     [Theory]
     [InlineData("backstop")]
-    [InlineData("evaluate")]
     public void Only_main_sourced_merge_rule_jobs_use_the_reserved_control_pool(string name)
     {
         var job = Job("merge-rule.yml", name);
@@ -54,6 +53,28 @@ public class CiMainPriorityTests
             s => s.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/checkout@", StringComparison.Ordinal));
         Assert.Equal("main", ((YamlMappingNode)checkout["with"])["ref"].ToString());
         Assert.Equal("false", ((YamlMappingNode)checkout["with"])["persist-credentials"].ToString());
+    }
+
+    [Fact]
+    public void The_merge_rule_App_key_stays_on_a_fresh_hosted_runner()
+    {
+        var job = Job("merge-rule.yml", "evaluate");
+        foreach (var eventName in new[] { "pull_request_target", "workflow_run", "status", "schedule", "workflow_dispatch" })
+            foreach (var enabled in new[] { "true", "false", "" })
+                Assert.Equal("ubuntu-latest", Route(job, eventName, "refs/heads/main", enabled));
+        Assert.Equal("merge-rule", job["environment"].ToString());
+    }
+
+    [Fact]
+    public void The_trusted_main_exception_cannot_admit_the_privileged_evaluator()
+    {
+        var workflow = Workflow("merge-rule.yml");
+        var evaluator = (YamlMappingNode)((YamlMappingNode)workflow["jobs"])["evaluate"];
+        evaluator.Children[new YamlScalarNode("runs-on")] = new YamlScalarNode(RunnerRouting.TrustedMainControl);
+        using var writer = new StringWriter();
+        new YamlStream(new YamlDocument(workflow)).Save(writer, false);
+        Assert.Contains(RunnerRouting.Violations(writer.ToString(), "merge-rule.yml"),
+            problem => problem.Contains("job evaluate", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -72,7 +93,7 @@ public class CiMainPriorityTests
     }
 
     [Fact]
-    public void Reused_plan_runners_isolate_state_before_building_and_stop_build_servers()
+    public void Reused_plan_runners_isolate_state_without_stopping_other_jobs_build_servers()
     {
         var steps = ((YamlSequenceNode)Job("ci.yml", "plan")["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var init = steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("NUGET_PACKAGES=", StringComparison.Ordinal));
@@ -81,30 +102,12 @@ public class CiMainPriorityTests
             "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "git clean -ffdx" })
             Assert.Contains(setting, steps[init]["run"].ToString(), StringComparison.Ordinal);
         Assert.True(init < steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("dotnet ", StringComparison.Ordinal)));
-        Assert.Equal("always()", steps[^1]["if"].ToString());
-        Assert.Equal("dotnet build-server shutdown", steps[^1]["run"].ToString());
-    }
-
-    [Fact]
-    public void The_evaluator_uses_runner_owned_state_without_writing_the_environment_file()
-    {
-        var job = Job("merge-rule.yml", "evaluate");
-        var env = (YamlMappingNode)job["env"];
-        Assert.Equal("0", env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"].ToString());
-        Assert.Equal("false", env["DOTNET_GENERATE_ASPNET_CERTIFICATE"].ToString());
-        foreach (var key in new[] { "MSBUILDDISABLENODEREUSE", "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE" })
-            Assert.Equal("1", env[key].ToString());
-        var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToList();
-        foreach (var step in steps.Where(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("dotnet ", StringComparison.Ordinal)))
-            foreach (var key in new[] { "NUGET_PACKAGES", "NUGET_HTTP_CACHE_PATH", "NUGET_PLUGINS_CACHE_PATH", "DOTNET_CLI_HOME" })
-                Assert.StartsWith("${{ runner.temp }}/", ((YamlMappingNode)step["env"])[key].ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain(steps, s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("GITHUB_ENV", StringComparison.Ordinal));
-        var mirror = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "mirror");
-        Assert.Contains("\"config=$cfg\" >> $env:GITHUB_OUTPUT", mirror["run"].ToString(), StringComparison.Ordinal);
-        var build = Assert.Single(steps, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Build main's evaluator");
-        Assert.Equal("${{ steps.mirror.outputs.config }}", ((YamlMappingNode)build["env"])["RestoreConfigFile"].ToString());
-        Assert.Equal("always()", steps[^1]["if"].ToString());
-        Assert.Equal("dotnet build-server shutdown", steps[^1]["run"].ToString());
+        Assert.DoesNotContain(steps, s => s.Children.TryGetValue("run", out var run)
+            && run.ToString().Contains("dotnet build-server shutdown", StringComparison.Ordinal));
+        foreach (var step in steps.Where(s => s.Children.TryGetValue("run", out var run)
+            && (run.ToString().Contains("dotnet run ", StringComparison.Ordinal)
+                || run.ToString().Contains("dotnet build ", StringComparison.Ordinal))))
+            Assert.Contains("--disable-build-servers", step["run"].ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -122,8 +125,7 @@ public class CiMainPriorityTests
     [InlineData("persist-credentials: false", "persist-credentials: true")]
     [InlineData("github.ref == 'refs/heads/main'", "github.ref != ''")]
     [InlineData("ref: main", "ref: main\n          repository: other/repo")]
-    [InlineData("run: sleep 45", "run: echo '${{ github.event.pull_request.title }}'")]
-    [InlineData("environment: merge-rule", "environment: other")]
+    [InlineData("git clean -ffdx", "echo '${{ github.event.pull_request.title }}'")]
     public void The_trusted_main_exception_never_admits_a_PR_checkout_or_a_widened_route(string before, string after)
     {
         var path = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml");

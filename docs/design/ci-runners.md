@@ -5,12 +5,17 @@ same-repository PR shards 3-4 require the disjoint `ab-ci-pr` label only while
 `AB_CI_PR_SHARDS` is `true`; PR shards 1-2, forks, manual runs, Linux, Arm64 and app jobs stay
 hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
-Main push planning and Merge rule's main-sourced backstop/evaluator also use `ab-ci-main`
+Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
 ([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
 `AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
 [Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
 This does not preempt main product jobs or move Linux/Arm workloads.
-Each reserved runner account must have GitHub CLI `gh` on PATH for planning/evaluation API calls.
+The privileged evaluator stays on fresh GitHub-hosted Ubuntu machines: pool labels are scheduling
+selectors, not access restrictions, so same-repository PR workflows can select the persistent runners.
+Main-only checkout and environment protection do not remove state left by an earlier job.
+Moving the evaluator requires enforced trusted-workflow runner access or fresh-machine isolation;
+its hosted-capacity starvation remains outside this reservation.
+Each reserved runner account must have GitHub CLI `gh` on PATH for planning/backstop API calls.
 The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
 
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
@@ -136,7 +141,7 @@ claimed here.
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
    This disables product's idle-capacity snapshot, not the pool reservation:
    main still requires `ab-ci-main`, and opted-in PR shards 3-4 require `ab-ci-pr`.
-   Main planning and Merge rule keep their reserved control route. If all-hosted
+   Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing

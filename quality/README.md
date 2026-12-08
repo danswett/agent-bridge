@@ -1334,9 +1334,14 @@ only as many shards as the no-checkout `runner-pool` job saw idle; the rest run 
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
-main push `plan` and both Merge rule jobs (`backstop`, `evaluate`) require
+main push `plan` and Merge rule's `backstop` require
 `[self-hosted, windows, x64, ab-ci, ab-ci-main]` when `AB_CI_SELF_HOSTED=true`.
 They do not wait for hosted PR capacity or the hosted inventory job. PR planning stays hosted;
+the App-key-bearing `evaluate` job also stays on a fresh GitHub-hosted `ubuntu-latest` machine.
+Runner labels do not prevent same-repository PR workflows from selecting persistent runners.
+Main-only checkout, workspace cleaning and the protected environment do not remove earlier job state.
+The evaluator needs enforced trusted-workflow runner access or fresh-machine isolation before moving;
+this reservation does not solve hosted-capacity starvation of the evaluator.
 PR product work cannot take the main label, even with inventory admission off. This reserves capacity,
 not scheduler preemption: main product jobs can share it, and Linux/Arm workloads still use hosted capacity.
 Existing same-PR cancellation and latest-pending main coalescing remain unchanged. Merge rule admission
@@ -1344,14 +1349,18 @@ coalesces duplicate head events, but never cancels an active writer or drops its
 The master switch restores hosted routing for every job; missing main labels with the switch on queue,
 not silently spill control jobs back into the saturated hosted queue. SRE owns labels and capacity;
 this workflow change does not provision runners or enable switches.
-The runner account must resolve `gh` for main planning and Merge rule API calls;
+The runner account must resolve `gh` for main planning and Merge rule backstop API calls;
 `ab-ci-smoke.yml` now fails qualification when it is absent. SRE qualifies each reserved runner before enablement.
+Planning builds disable persistent build servers instead of shutting down all build servers under
+the runner account, so a colocated job's compiler is not stopped. The cache-policy guard accepts
+that alternative only for planning's simple SDK commands with `--disable-build-servers` before any
+application arguments on every build entrypoint; other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:
   `vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)`,
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
-  reaches a self-hosted runner except the two trusted-main Merge rule control jobs (the owner also set fork-PR approval to every external contributor). The repository
+  reaches a self-hosted runner except the trusted-main Merge rule backstop (the owner also set fork-PR approval to every external contributor). The repository
   variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
   workflow change. The routing lint pins the main-first shard rule and its `AB_CI_PR_SHARDS` switch as well as the fork guard. **Capacity first
 (proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
@@ -1363,10 +1372,10 @@ start within about a minute; a queue that grows is the signal to add runners or 
   only narrowing. A swapped or chained fallback, a negated or widened guard, a label only tested, a runner group, a bare
   self-hosted label, a runner from a variable, input or event field, an unparseable file, and a self-hosted job where
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`).
-  The sole exception pins `merge-rule.yml`'s two job names, exact main-ref/master-switch route,
+  The sole exception pins `merge-rule.yml`'s `backstop` job, exact main-ref/master-switch route,
   unconditional main-only checkout without persisted credentials or a repository override, no inline expression
-  interpolation in scripts, and the evaluator's protected `merge-rule` environment (`CiMainPriorityTests`).
-  Neither job executes PR source; the existing App-token scopes and serialized writer remain unchanged. It
+  interpolation in scripts (`CiMainPriorityTests`). The privileged evaluator cannot use that exception.
+  Neither job executes PR source; the existing App-token scopes, protected environment and serialized writer remain unchanged. It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
   matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
@@ -1439,7 +1448,7 @@ adapter evidence only.
   - every package required to carry nuget.org's repository signature (its current and two earlier certificates).
 
   A missing or other mirror, a mirror that is down, or a package nuget.org didn't sign fails the leg; nothing falls
-  back to another source. A hosted leg restores from nuget.org as before. Product and reserved main planning/Merge rule jobs can run on ab-ci. `app` is readied for it: it has the same
+  back to another source. A hosted leg restores from nuget.org as before. Product and reserved main planning jobs can run on ab-ci. `app` is readied for it: it has the same
   per-job state and mirror steps (publish and pack restore through the mirror, vpk is installed with `--tool-path` under `RUNNER_TEMP`, never `-g`, and its
   last step stops its build servers), but its `runs-on` is unchanged, since its x64 self-test needs a desktop. A self-hosted leg's NuGet cache key carries
   an `ab-ci-` part, so it never shares packages with the hosted Windows leg.

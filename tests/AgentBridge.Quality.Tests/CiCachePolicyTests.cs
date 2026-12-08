@@ -167,6 +167,28 @@ public sealed class CiCachePolicyTests
         => Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - run: echo after\n", Guarded)));
 
     [Fact]
+    public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
+    {
+        var steps = PerJob + "\n      - run: dotnet run --project tools/bootstrap --disable-build-servers -- config\n"
+            + "      - run: dotnet build tools/quality --disable-build-servers\n";
+        Assert.Empty(Check(Ci("plan", steps, Guarded)));
+        foreach (var command in new[] { "run --project tools/bootstrap", "build tools/quality" })
+            Assert.Contains(Check(Ci("plan", steps.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal), Guarded)),
+                problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("dotnet build x # --disable-build-servers")]
+    [InlineData("dotnet run --project x -- --disable-build-servers")]
+    [InlineData("dotnet build x; echo --disable-build-servers")]
+    [InlineData("dotnet msbuild x --disable-build-servers")]
+    public void A_comment_application_argument_or_another_command_cannot_disable_build_servers(string command)
+    {
+        var steps = PerJob + "\n      - run: |\n          " + command + "\n";
+        Assert.Contains(Check(Ci("plan", steps, Guarded)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Only_artifact_uploads_may_follow_build_server_shutdown()
     {
         var upload = "\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n";

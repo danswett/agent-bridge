@@ -8,7 +8,7 @@ namespace AgentBridge.Quality;
 /// The routing guard for the self-hosted <c>ab-ci</c> runners (quality/README.md, "CI: speed, runners and what gates
 /// main"). agent-bridge is a public repository and those runners persist between jobs, so a job may take one only
 /// for a push or a pull request whose head is this repository: never a fork, and never in a workflow that
-/// <c>pull_request_target</c> or <c>workflow_run</c> can run, except the pinned main-only merge-rule control jobs.
+/// <c>pull_request_target</c> or <c>workflow_run</c> can run, except the pinned main-only merge-rule backstop.
 /// Each <c>runs-on</c> is read as a GitHub expression: every
 /// value it can resolve to that may name a self-hosted runner must be reached only through both whole conjuncts of
 /// <see cref="Guard"/>, compared after normalizing spacing and parentheses. A runner group, a bare self-hosted label,
@@ -102,9 +102,8 @@ static partial class RunnerRouting
 
     static bool TrustedMainJob(string file, string name, YamlMappingNode job, YamlNode route)
     {
-        if (file != "merge-rule.yml" || name is not ("backstop" or "evaluate") || HasMergeKey(job)
+        if (file != "merge-rule.yml" || name != "backstop" || HasMergeKey(job)
             || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedMainControl
-            || name == "evaluate" && (!job.Children.TryGetValue("environment", out var environment) || Text(environment) != "merge-rule")
             || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
         var commands = steps.Children.OfType<YamlMappingNode>().ToList();
         var checkouts = commands.Where(s => s.Children.TryGetValue("uses", out var uses)
