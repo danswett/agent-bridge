@@ -18,6 +18,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
+    // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
+    internal bool Off => mode() is not (MessageDeliverySettings.All or MessageDeliverySettings.Fleet);
+
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
     internal Choice Choose(DeliveryQueueItem item)

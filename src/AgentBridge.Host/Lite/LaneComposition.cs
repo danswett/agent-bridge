@@ -289,14 +289,27 @@ internal sealed class LaneComposition : IDisposable
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 
-    // #5874: whether an offer of this item would leave the typed route now: the mailbox is chosen, or the shared store refuses
-    // (the cap holds on both routes). A look only; the scheduler's Offer decides again under its lock.
-    internal bool LeavesTyped(DeliveryQueueItem item)
+    // #5874: a person reply's route now. Typed when the mailbox is unwired, lane delivery or the mailbox setting is off, or the
+    // lane would type it; Mailbox to offer when the mailbox is chosen or the shared store refuses (the lane records that, so the
+    // cap holds on both routes); Refused, never offered or typed, when a wired lane is refused, stopped or its journal is in doubt.
+    // A look only; the scheduler's Offer decides again under its lock.
+    internal MessageRoute PersonRoute(DeliveryQueueItem item)
     {
-        if (OpenMailbox is null || Resolve().Status != LaneStatus.Ready) { return false; }
+        if (OpenMailbox is null) { return MessageRoute.Typed; }
+        var status = Resolve().Status;
+        if (status == LaneStatus.Off) { return MessageRoute.Typed; }
         MailboxDelivery? mail;
         lock (sync) { mail = mailbox; }
-        return mail?.Choose(item) is { Route: MessageRoute.Mailbox } or { Route: MessageRoute.Refused, Code: not null };
+        if (status != LaneStatus.Ready || mail is null) { return MessageRoute.Refused; }
+        if (mail.Off) { return MessageRoute.Typed; }
+        // Resolve says Ready once the scheduler is built, even after the pump stops; ask again.
+        if (!Accepting || Uncertain) { return MessageRoute.Refused; }
+        return mail.Choose(item) switch
+        {
+            { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,
+            { Route: MessageRoute.Mailbox } or { Route: MessageRoute.Refused } => MessageRoute.Mailbox,
+            _ => MessageRoute.Typed,
+        };
     }
 
     // Whether this run's lane journal knows the UUID, under any sender or route.
@@ -305,6 +318,22 @@ internal sealed class LaneComposition : IDisposable
         DeliveryJournal? known;
         lock (sync) { known = journal; }
         return known is not null && (known.MailboxOwns(request) || known.Find(request) is not null);
+    }
+
+    // Whether the UUID's record in this run's lane journal carries this normalized body: a repeat with other words is not it.
+    internal bool SameBody(Guid request, string body)
+    {
+        DeliveryJournal? known;
+        lock (sync) { known = journal; }
+        return known is not null && (known.Find(request) is { } record ? known.MatchesOffer(record, body) : known.MailboxOwns(request) && known.MailboxBody(request, body));
+    }
+
+    // Whether the UUID was filed as mail, rather than queued to type.
+    internal bool Mailed(Guid request)
+    {
+        DeliveryJournal? known;
+        lock (sync) { known = journal; }
+        return known?.MailboxOwns(request) == true;
     }
 
     // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.

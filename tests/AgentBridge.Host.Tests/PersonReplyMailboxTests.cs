@@ -22,7 +22,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
     readonly LaneComposition lane;
     DeliveryJournal? journal;
     string mode = MessageDeliverySettings.All;
-    bool failAppend;
+    bool failAppend, failOpen;
 
     public PersonReplyMailboxTests()
     {
@@ -35,7 +35,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
         var blobs = new Dictionary<Guid, DeliveryQueueItem>();
         lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
             new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failAppend) { throw new IOException("disk full"); } }, _ => { }, time: time),
+            () => failOpen ? throw new IOException("locked") : journal = new DeliveryJournal(new byte[32], _ => { if (failAppend) { throw new IOException("disk full"); } }, _ => { }, time: time),
             () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
             recovery: _ => (() => true, () => false))
         {
@@ -51,8 +51,8 @@ public sealed class PersonReplyMailboxTests : IDisposable
 
     public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
-    SessionService Service() => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
-    { PersonMailbox = new PersonReplyMailbox(lane, sessions, () => "account", time) };
+    SessionService Service(Func<string?>? account = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
+    { PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), time) };
 
     static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer) =>
         service.HandleAsync(new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: () => intent);
@@ -95,6 +95,55 @@ public sealed class PersonReplyMailboxTests : IDisposable
         await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "other" });
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
         Assert.Single(replier.Typed);
+    }
+
+    [Fact]
+    public async Task A_repeat_with_other_words_is_refused_not_answered_from_the_first()
+    {
+        var service = Service();
+        var request = Guid.NewGuid().ToString("D");
+        await Reply(service, "phone", new { id = S, request, text = "please rebase" });
+
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please merge" })).Outcome);
+        Assert.Single(Mail());
+        Assert.True(journal!.MailboxBody(Guid.Parse(request), "please rebase"));
+        Assert.Empty(replier.Typed);
+    }
+
+    // Wired but undecidable (journal not opened, pump stopped, journal in doubt): the lane refuses, and nothing is typed.
+    [Theory]
+    [InlineData("open")]
+    [InlineData("stopped")]
+    [InlineData("uncertain")]
+    [InlineData("stopped late")]
+    public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
+    {
+        var service = Service();
+        if (why == "open") { failOpen = true; }
+        if (why == "stopped") { lane.ObservePump(() => false); }
+        if (why == "stopped late") { Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); doors.Close(target); lane.ObservePump(() => false); }
+        if (why == "uncertain")
+        {
+            failAppend = true;
+            await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "first" });
+            failAppend = false;
+        }
+
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" })).Outcome);
+        Assert.Empty(replier.Typed);
+        Assert.Empty(Mail());
+    }
+
+    // The reader's proof ends between the look and the offer: the lane queues the words to type, never reported as mail.
+    [Fact]
+    public async Task A_route_that_turns_typed_before_the_offer_is_not_reported_mailboxed()
+    {
+        var calls = 0;
+        var service = Service(() => { if (++calls == 2) { doors.Close(target); } return "account"; });
+        var result = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }));
+
+        Assert.Equal((AnswerOutcome.Unconfirmed, (ReplyStage?)null), (result.Outcome, result.Stage));
+        Assert.Empty(Mail());
     }
 
     [Theory]

@@ -6,9 +6,11 @@ namespace AgentBridge.Host;
 
 // #5874 (docs/design/doorbell-mailbox-delivery.md, Q1): a person's session.reply (the app, the host CLI or a pinned
 // person device) is owner mail when the lane would leave it untyped: the mailbox is chosen, or the shared store refuses,
-// so the cap holds on both routes. Otherwise null, and the reply keeps today's typed path, attachments and clear included.
+// so the cap holds on both routes. A wired lane that cannot choose (refused, stopped, journal in doubt) refuses and types
+// nothing. Otherwise null, and the reply keeps today's typed path, attachments and clear included.
 // Authority is the session's incarnation and the signed-in account, never the sending channel, which may close first.
-// If the route turns typed between the look and the offer, the lane types the words on its own typed route.
+// If the route turns typed between the look and the offer, the lane types the words on its own typed route, and the
+// answer carries no mailboxed stage.
 internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource source, Func<string?> account, TimeProvider time)
 {
     // Longer than ReplyService remembers a settled reply (15 minutes after it settles), with room for one still in flight.
@@ -35,7 +37,9 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
     {
         var sender = new DeliverySender(peer, Owner: true);
         var person = request.Intent == ReplyIntent.Steer;
-        if (person && lane.Status(id, request.Id, sender) is { State: not DeliveryOfferState.Refused } known) { return Map(known); }
+        if (person && lane.Status(id, request.Id, sender) is { State: not DeliveryOfferState.Refused } known &&
+            lane.SameBody(id, DeliveryEnvelope.NormalizeBody(request.Text ?? "")))
+        { return Map(known, lane.Mailed(id)); }
         // A UUID the lane holds, or was offered, is never typed as well, whoever repeats it.
         if (lane.Holds(id) || routes.TryGetValue(id, out var route) && route.Mailed)
         { return new(AnswerOutcome.Refused, "the request belongs to another sender, target or authorization; check the original reply before sending again"); }
@@ -46,14 +50,17 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         { return Route(id, mailed: false); }
         var body = DeliveryEnvelope.NormalizeBody(request.Text!);
         var durable = new DeliveryQueueItem(id, request.Id, request.Id, sender, body, signedIn, process, time.GetUtcNow());
-        if (!lane.LeavesTyped(durable)) { return Route(id, mailed: false); }
+        var chosen = lane.PersonRoute(durable);
+        if (chosen == MessageRoute.Typed) { return Route(id, mailed: false); }
+        if (chosen == MessageRoute.Refused) { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
         // As LiteDeliver: only a known other account or incarnation revokes; signed out or an unknown start time holds.
         bool Revoked() => account() is { Length: > 0 } now && now != signedIn ||
             source.ProcessOf(request.Id) is { Id: > 0, StartedAt: not null } live && live != process;
         bool Current() => account() == signedIn && source.ProcessOf(request.Id) == process &&
             source.GetForDelivery(request.Id) is { ProcessId: { } still } && still == pid;
         Route(id, mailed: true);
-        return Map(lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable));
+        var offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable);
+        return Map(offered, lane.Mailed(id));
     }
 
     ReplyResult? Route(Guid id, bool mailed)
@@ -64,11 +71,12 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         return null;
     }
 
-    // Filed mail answers unconfirmed until the session reads it; a read is its delivery record.
-    static ReplyResult Map(DeliveryOfferStatus status) => status.State switch
+    // Filed mail answers unconfirmed until the session reads it; a read is its delivery record. Words the lane queued to type
+    // instead (the route turned typed under its lock) carry no mailboxed stage.
+    static ReplyResult Map(DeliveryOfferStatus status, bool mailed) => status.State switch
     {
         DeliveryOfferState.Delivered => new(AnswerOutcome.Delivered, status.Reason),
-        DeliveryOfferState.Pending or DeliveryOfferState.Queued => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = ReplyStage.Mailboxed },
+        DeliveryOfferState.Pending or DeliveryOfferState.Queued => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = mailed ? ReplyStage.Mailboxed : null },
         DeliveryOfferState.Unconfirmed => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = ReplyStage.Typed },
         _ => new(AnswerOutcome.Refused, status.Reason),
     };
