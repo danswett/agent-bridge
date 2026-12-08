@@ -200,9 +200,10 @@ Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 
 `launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
 that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
 answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
-no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
-profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
-Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
+no `resumablePending` and starts no scan. Profile lookup has a separate turn from session scans
+(#4711), so even a resume waiting on a slow scan cannot delay a pre-check's cached or fresh profile
+lookup. Agency is still asked for profiles when the copy is old; this change does not bound that
+separate lookup or the resume folder checks. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
 and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
 background scan at a time, and an event during one asks for one more after it. A scan that times
@@ -224,13 +225,17 @@ by-id lookup does not wait, though it can start a background scan). Sessions see
 started here and still starting, are left out whichever list is used. While scans fail, the held
 list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
 the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
-read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
-its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
-lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
-are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
-so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
+read keeps the last good list; a valid empty list replaces it, so removed sessions leave the cache
+after a successful refresh. A launch that resumes nothing builds no resume list at all (no scan of
+its own, no transcript reads, no resume folder checks). While no scan has worked, each queued resume
+that waits for a scan runs its own, at most about 20 s of scanning for each; profile lookups and
+pre-checks do not join that queue, regardless of the cached session count.
+Each `launch.options` call logs one line of phase times
 (launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
-milliseconds): counts and milliseconds only.
+milliseconds): counts and milliseconds only. A timeout explicitly says `sessions scan timed out`
+and names the 20000 ms limit and cached session count (`unknown` before a successful scan), not
+an offline host. The cached count is not a claim about how many sessions the timed-out command
+would have returned. No launcher script, host setting or scan limit is changed by this native fix.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
