@@ -40,11 +40,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     public Task<Receipt> AcceptAsync(string account, string host, Offer offer, RelayMessageEvidence? evidence,
         CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(offer);
-        if (offer.Request == Guid.Empty || !Wire.IsDeviceId(offer.SenderHost) ||
-            !Text(offer.Principal) || !Text(offer.Session) || offer.Capsule is not { Length: > 0 and <= MaxCapsuleBytes })
-        { throw new ArgumentException("Invalid relay message offer.", nameof(offer)); }
-        offer = offer with { SenderHost = offer.SenderHost.ToLowerInvariant() };
+        offer = Valid(offer);
         if (evidence is not null)
         {
             evidence = evidence with { Device = evidence.Device?.ToLowerInvariant()! };
@@ -58,9 +54,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             var target = entries.Where(e => e.TargetHost == host.ToLowerInvariant()).ToList();
             if (target.Find(e => e.Request == offer.Request) is { } prior)
             {
-                if (prior.SenderHost != offer.SenderHost || prior.Principal != offer.Principal ||
-                    prior.Session != offer.Session || prior.Digest != digest)
-                { throw new RelayQueueException("request-conflict"); }
+                if (Conflicts(prior, offer, digest)) { throw new RelayQueueException("request-conflict"); }
                 return (ReceiptFor(prior), false);
             }
             if (target.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
@@ -71,6 +65,32 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             return (new Receipt(offer.Request, Queued), true);
         }, ct);
     }
+
+    // Looks up a named put's committed entry (the same mailbox read as LookupAsync), so a retry the roster no longer
+    // lists returns its receipt (or request-conflict, or migration-required) instead of being refused or rerouted.
+    public Task<Receipt?> BoundAsync(string account, string host, Offer offer, CancellationToken ct = default)
+    {
+        offer = Valid(offer);
+        var digest = Convert.ToHexString(SHA256.HashData(offer.Capsule));
+        return RunAsync<Receipt?>(async token =>
+        {
+            var (_, document) = await ReadMailboxAsync(account, host, token);
+            return document.Entries.Find(e => e.TargetHost == host.ToLowerInvariant() && e.Request == offer.Request) is not { } prior ? null :
+                Conflicts(prior, offer, digest) ? throw new RelayQueueException("request-conflict") : ReceiptFor(prior);
+        }, ct);
+    }
+
+    static Offer Valid(Offer offer)
+    {
+        ArgumentNullException.ThrowIfNull(offer);
+        if (offer.Request == Guid.Empty || !Wire.IsDeviceId(offer.SenderHost) ||
+            !Text(offer.Principal) || !Text(offer.Session) || offer.Capsule is not { Length: > 0 and <= MaxCapsuleBytes })
+        { throw new ArgumentException("Invalid relay message offer.", nameof(offer)); }
+        return offer with { SenderHost = offer.SenderHost.ToLowerInvariant() };
+    }
+
+    static bool Conflicts(Entry prior, Offer offer, string digest) => prior.SenderHost != offer.SenderHost ||
+        prior.Principal != offer.Principal || prior.Session != offer.Session || prior.Digest != digest;
 
     // At most the oldest unacknowledged offer of each session; a reconnect reads the same heads.
     public Task<IReadOnlyList<Delivery>> PendingAsync(string account, string host, CancellationToken ct = default) =>
