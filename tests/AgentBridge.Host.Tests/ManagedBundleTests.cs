@@ -34,6 +34,28 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Fact]
+    public void Git_configuration_scrubs_inherited_overrides_and_disables_execution_redirects_and_prompts()
+    {
+        string[] keys = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_PARAMETERS", "git_custom",
+            "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_EXEC_PATH"];
+        var inherited = keys.ToDictionary(key => key, _ => "untrusted");
+        inherited["PATH"] = "runtime-path";
+        var before = keys.Select(Environment.GetEnvironmentVariable).ToArray();
+        var info = ManagedBundleCommands.StartInfo(root, inherited, "fetch", Repo, First);
+        var disabled = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+        Assert.Equal(["GIT_ASKPASS=" + disabled, "GIT_CONFIG_GLOBAL=" + disabled, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"],
+            info.Environment.Where(p => p.Key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).Select(p => $"{p.Key}={p.Value}").Order());
+        Assert.Equal(["-c", "core.hooksPath=" + disabled, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+            "-c", "http.followRedirects=false", "fetch", Repo, First], info.ArgumentList);
+        Assert.Equal("git", info.FileName); Assert.Equal(root, info.WorkingDirectory);
+        Assert.False(info.UseShellExecute); Assert.True(info.CreateNoWindow);
+        Assert.True(info.RedirectStandardOutput); Assert.True(info.RedirectStandardError);
+        Assert.Equal("runtime-path", info.Environment["PATH"]);
+        Assert.True(before.SequenceEqual(keys.Select(Environment.GetEnvironmentVariable)));
+    }
+
+    [Fact]
     public async Task Switching_keeps_the_previous_checkout_and_repeating_a_pin_does_not_replace_it()
     {
         WriteManifest(First);
@@ -50,26 +72,29 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("io"), InlineData("output"), InlineData("error"), InlineData("publication"), InlineData("cancel")]
+    [InlineData("io"), InlineData("output"), InlineData("error"), InlineData("publication"), InlineData("cancel"), InlineData("stale-state")]
     public async Task Failed_preparation_or_publication_preserves_the_active_selection(string failure)
     {
         WriteManifest(First);
         Assert.Equal(0, await Pin());
-        var before = File.ReadAllBytes(Path.Combine(Install, "current.json"));
+        var statePath = Path.Combine(Install, "current.json");
+        var before = File.ReadAllBytes(statePath);
+        var expected = failure == "stale-state" ? before.Concat(" "u8.ToArray()).ToArray() : before;
         WriteManifest(Second);
         if (failure == "publication") { DurableFile.BeforeCommit.Value = _ => throw new IOException("fake preparation failure"); }
-        var failed = failure == "publication" ? Task.CompletedTask : Task.FromException(failure == "io"
+        var failed = failure is "publication" or "stale-state" ? Task.CompletedTask : Task.FromException(failure == "io"
             ? new IOException("fake preparation failure") : new InvalidDataException("fake preparation failure"));
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
         using var stop = new CancellationTokenSource();
-        Assert.Equal(1, await Pin(failure == "publication" ? null : async (_, _, _, ct) =>
+        Assert.Equal(1, await Pin(failure == "publication" ? null : async (_, _, path, ct) =>
         {
+            if (failure == "stale-state") { Directory.CreateDirectory(path); File.WriteAllBytes(statePath, expected); return; }
             if (failure == "cancel") { stop.Cancel(); ct.ThrowIfCancellationRequested(); }
             await ManagedBundleCommands.Drain(failure == "error" ? Task.CompletedTask : failed,
                 failure == "error" ? failed : pending, pending).WaitAsync(TimeSpan.FromSeconds(10));
         }, ct: stop.Token));
-        Assert.Equal(before, File.ReadAllBytes(Path.Combine(Install, "current.json")));
-        Assert.Contains(failure == "cancel" ? "canceled" : "fake preparation failure", error.ToString());
+        Assert.Equal(expected, File.ReadAllBytes(statePath));
+        Assert.Contains(failure switch { "cancel" => "canceled", "stale-state" => "changed while", _ => "fake preparation failure" }, error.ToString());
         if (failure == "publication") { Assert.Equal(2, Directory.GetDirectories(Path.Combine(Install, "versions")).Length); }
     }
 
@@ -105,27 +130,12 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(CallerKind.Agent, false)]
-    [InlineData(CallerKind.Other, false)]
-    [InlineData(CallerKind.App, false)]
-    [InlineData(CallerKind.HostCli, true)]
+    [InlineData(CallerKind.Agent, false), InlineData(CallerKind.Other, false), InlineData(CallerKind.App, false), InlineData(CallerKind.HostCli, true)]
     public async Task Only_a_person_can_pin_before_any_manifest_or_installation_is_opened(CallerKind kind, bool credential)
     {
         Assert.Equal(4, await Pin(caller: () => new(kind, "fake"), credential: credential));
         Assert.False(Directory.Exists(Install));
         Assert.Contains("refused", error.ToString());
-    }
-
-    [Theory]
-    [InlineData("main")]
-    [InlineData("aaa")]
-    [InlineData("../bad")]
-    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --upload-pack=bad")]
-    public async Task Only_full_commit_pins_are_accepted(string commit)
-    {
-        WriteManifest(commit);
-        Assert.Equal(2, await Pin());
-        Assert.False(Directory.Exists(Install));
     }
 
     [Fact]
@@ -141,11 +151,10 @@ public sealed class ManagedBundleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("repository", "http://example.test/repo")]
-    [InlineData("repository", "https://example.test/repo?token=redacted")]
-    [InlineData("commit", null)]
-    [InlineData("installPath", null)]
-    [InlineData("installPath", "relative")]
+    [InlineData("repository", "http://example.test/repo"), InlineData("repository", "https://example.test/repo?token=redacted")]
+    [InlineData("commit", "main"), InlineData("commit", "aaa"), InlineData("commit", "../bad")]
+    [InlineData("commit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --upload-pack=bad"), InlineData("commit", null)]
+    [InlineData("installPath", null), InlineData("installPath", "relative")]
     public async Task Invalid_manifest_fields_are_rejected_without_writing(string field, string? value)
     {
         var fields = new Dictionary<string, string?> { ["repository"] = Repo, ["commit"] = First, ["installPath"] = Install };
@@ -155,27 +164,8 @@ public sealed class ManagedBundleTests : IDisposable
         Assert.False(Directory.Exists(Install));
     }
 
-    [Fact]
-    public async Task A_selection_changed_during_preparation_is_preserved_instead_of_overwritten()
-    {
-        WriteManifest(First);
-        Assert.Equal(0, await Pin());
-        var statePath = Path.Combine(Install, "current.json");
-        var changed = File.ReadAllText(statePath) + " ";
-        WriteManifest(Second);
-        Assert.Equal(1, await Pin((_, _, path, _) =>
-        {
-            Directory.CreateDirectory(path);
-            File.WriteAllText(statePath, changed);
-            return Task.CompletedTask;
-        }));
-        Assert.Equal(changed, File.ReadAllText(statePath));
-    }
-
     [Theory]
-    [InlineData("120000")]
-    [InlineData("160000")]
-    [InlineData("wrong-commit")]
+    [InlineData("120000"), InlineData("160000"), InlineData("wrong-commit")]
     public async Task Unverified_or_linked_content_never_reaches_checkout(string problem)
     {
         var calls = new List<string[]>();

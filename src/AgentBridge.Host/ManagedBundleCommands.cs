@@ -166,10 +166,15 @@ internal static class ManagedBundleCommands
         await run(path, ct, ["checkout", "--quiet", "--detach", commit]);
     }
 
-    static async Task<string> Git(string path, CancellationToken ct, params string[] args)
+    internal static ProcessStartInfo StartInfo(string path, IReadOnlyDictionary<string, string>? inherited, params string[] args)
     {
         var info = new ProcessStartInfo("git")
         { WorkingDirectory = path, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        if (inherited is not null)
+        {
+            info.Environment.Clear();
+            foreach (var (key, value) in inherited) { info.Environment[key] = value; }
+        }
         foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
         { info.Environment.Remove(key); }
         info.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
@@ -179,7 +184,12 @@ internal static class ManagedBundleCommands
         foreach (var arg in new[] { "-c", "core.hooksPath=" + (OperatingSystem.IsWindows() ? "NUL" : "/dev/null"),
             "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false" }.Concat(args))
         { info.ArgumentList.Add(arg); }
-        using var process = ProcessLaunch.Start(info) ?? throw new IOException("Bundle git did not start.");
+        return info;
+    }
+
+    static async Task<string> Git(string path, CancellationToken ct, params string[] args)
+    {
+        using var process = ProcessLaunch.Start(StartInfo(path, null, args)) ?? throw new IOException("Bundle git did not start.");
         try
         {
             var output = Bounded(process.StandardOutput, ct);
