@@ -1037,6 +1037,23 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Empty(host.Sent(Ops.SessionAnswer));
     }
 
+    [Theory]
+    [InlineData("Write-Output \u2018ready\u2019")]
+    [InlineData("Write-Output \u201Cready\u201D \u2013NoNewline")]
+    public void PowerShell_look_alikes_are_flagged_on_the_card_not_escaped_or_approved_inline(string command)
+    {
+        var question = Make.Approval() with { Message = $"Allow shell?\n\n```\n{command}\n```" };
+        var q = Question(question, [.. connection.Capabilities, Capabilities.SessionsApprove]);
+
+        Assert.Equal(["Contains PowerShell look-alikes"], q.Notes);
+        Assert.Equal(question.Message, q.Message);
+        Assert.True(q.Answerable);
+        Assert.False(NeedsYouEntry.WholePrompt(question));
+        Assert.Empty(Question(Make.Form() with { Message = command }).Notes);
+        Assert.Equal(command, CodeCopy.Drawn(command));
+        Assert.True(NeedsYouEntry.WholePrompt(question with { Message = "Allow shell?\n\n```\nWrite-Output 'ready' -NoNewline\n```" }));
+    }
+
     // PowerShell ends a `#` comment at a bare CR, so drawn as an escape on the comment's line this reads
     // as a comment, and runs Remove-Item: the card says what its escapes stand for, above it (ui.md §6.4),
     // and still offers Approve once (#253, decision 3).

@@ -835,13 +835,17 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal(own.Id, machine.GetProperty("machine").GetString());
         Assert.Equal("own-host", machine.GetProperty("machineName").GetString());
         Assert.Equal(Started, machine.GetProperty("lastSeen").GetDateTimeOffset());
+        var counts = machine.GetProperty("sessionsByState");
+        Assert.Equal(["ending", "errored", "idle", "unknown", "waiting", "working"], counts.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(1, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
         Assert.Equal(own.Id, Assert.Single(reply.GetProperty("sessions").EnumerateArray()).GetProperty("machine").GetString());
         Assert.DoesNotContain(other.Id, reply.GetRawText());
         Assert.DoesNotContain("other-host", reply.GetRawText());
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.Equal(["machines", "sessions"], reply.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
         Assert.All(reply.GetProperty("machines").EnumerateArray(), m =>
-            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
+            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "sessionsByState", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
         Assert.All(reply.GetProperty("sessions").EnumerateArray(), s =>
             Assert.Equal(["machine", "machineName", "machineOnline", "node", "secondsInState", "since", "state"],
                 s.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
