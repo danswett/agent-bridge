@@ -7,6 +7,7 @@ namespace AgentBridge.Host;
 public static class LaunchStatusCommands
 {
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
+        args.ElementAtOrDefault(1) == "watch" ? AgentDoorCommands.RunAsync(args, root, output, error) :
         RunAsync(args, root, output, error, async (endpoint, op, data) =>
         {
             await using var channel = await LocalClient.ConnectAsync(endpoint);

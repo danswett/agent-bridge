@@ -193,6 +193,113 @@ public class FullWorkflowTests
     static string FastRun(string sha, string branch = "main", string evt = "push") =>
         string.Join('\t', sha, branch, evt, "4242", "9876", "success", "completed", ".github/workflows/ci.yml", "danswett/agent-bridge");
 
+    [Theory, Trait("Category", "Process")]
+    [InlineData("failure")]
+    [InlineData("cancelled")]
+    [InlineData("skipped")]
+    [InlineData("timed_out")]
+    public void An_unsuccessful_upstream_FAST_run_reaches_the_FULL_gate_as_no_work_without_reading_evidence(string conclusion)
+    {
+        var jobs = Jobs("full.yml");
+        var trigger = (YamlMappingNode)jobs["trigger"];
+        var context = new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "workflow_run",
+            ["github.event.workflow_run.conclusion"] = conclusion,
+            ["github.event.workflow_run.event"] = "push",
+            ["github.event.workflow_run.head_branch"] = "main",
+        };
+        bool Value(string expression) => MergeRuleTests.IfExpression.Evaluate(Expression(expression), context);
+        var commit = ((YamlSequenceNode)trigger["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "commit");
+        var validation = !commit.Children.TryGetValue("if", out var guard) || Value(guard.ToString())
+            ? RunCommitStep("workflow_run", Tip, ghFails: true) : (Code: 0, Output: "", Log: "");
+        var ok = Value(Scalar(trigger["outputs"], "ok"));
+        context["needs.trigger.outputs.ok"] = ok ? "true" : "false";
+        var work = jobs.Children.Where(j => j.Key.ToString() is not ("trigger" or "full-gate")).ToList();
+        Assert.All(work, j => Assert.False(Value(Scalar(j.Value, "if"))));
+        var gate = RunFullGate(validation.Code == 0 ? "success" : "failure", ok,
+            string.Join('\n', work.Select(j => $"{j.Key}: skipped")));
+
+        Assert.Equal(0, validation.Code);
+        Assert.Empty(validation.Log);
+        Assert.DoesNotContain("tested=", validation.Output, StringComparison.Ordinal);
+        Assert.Equal(0, gate.Code);
+        Assert.Contains("nothing to test", gate.Summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("::error::", gate.Output, StringComparison.Ordinal);
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData("success", true, "", 0)]
+    [InlineData("success", true, "pwa-ui: skipped", 1)]
+    [InlineData("success", true, "spikes: failure", 1)]
+    [InlineData("failure", false, "", 1)]
+    public void The_FULL_gate_still_requires_a_successful_trigger_and_every_selected_job(
+        string triggerResult, bool ok, string badJobs, int expectedCode)
+    {
+        var result = RunFullGate(triggerResult, ok, badJobs);
+
+        Assert.Equal(expectedCode, result.Code);
+        Assert.DoesNotContain("nothing to test", result.Summary, StringComparison.Ordinal);
+    }
+
+    static (int Code, string Output, string Summary) RunFullGate(string triggerResult, bool ok, string badJobs)
+    {
+        var step = Assert.Single(((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["full-gate"])["steps"]).Children);
+        var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"full-gate-{Guid.NewGuid():N}")).FullName;
+        try
+        {
+            var summary = Path.Combine(directory, "summary");
+            // Fake jq answers only the gate's three queries; no GitHub or external jq is needed.
+            var script = """
+                jq() {
+                  cat > /dev/null
+                  case "$*" in
+                    '-r .trigger.result') printf '%s\n' "$TRIGGER_RESULT" ;;
+                    '-r .trigger.outputs.ok') printf '%s\n' "$TRIGGER_OK" ;;
+                    '-r to_entries[] | select(.key != "trigger" and .value.result != "success") | "\(.key): \(.value.result)"')
+                      printf '%s\n' "$BAD_JOBS" ;;
+                    *) echo "unexpected jq query: $*" >&2; return 1 ;;
+                  esac
+                }
+                """ + "\n" + Scalar(step, "run");
+            var bash = OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
+            var start = new System.Diagnostics.ProcessStartInfo(bash, ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script])
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var (key, value) in new[] { ("NEEDS", "{}"), ("TRIGGER_RESULT", triggerResult), ("TRIGGER_OK", ok ? "true" : "false"),
+                         ("BAD_JOBS", badJobs), ("GITHUB_STEP_SUMMARY", summary) })
+                start.Environment[key] = value;
+            using var process = System.Diagnostics.Process.Start(start)!;
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            process.WaitForExit();
+            return (process.ExitCode, stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult(),
+                File.Exists(summary) ? File.ReadAllText(summary) : "");
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData(0)]
+    [InlineData(3)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void The_trigger_refuses_empty_FAST_columns_instead_of_collapsing_them_into_valid_evidence(int field)
+    {
+        var fields = FastRun(RunSha).Split('\t').ToList();
+        fields.Insert(field, "");
+
+        var result = RunCommitStep("workflow_run", Tip, string.Join('\t', fields));
+
+        Assert.NotEqual(0, result.Code);
+        Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("ci-run-number=", result.Output, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// CodeQL followed the by-hand sha INPUT through the trigger job into every checkout and, seeing cache restores and npm ci in the same privileged job, raised cache-poisoning
     /// alerts on #4254. A static analyser cannot see an on-main check, so no input names a commit at all: a run by hand tests the tip of the ref it was dispatched on, and a
