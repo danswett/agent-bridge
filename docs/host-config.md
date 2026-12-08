@@ -796,7 +796,8 @@ this PC's profile (most recent first), read by running the bundled host's
 `sends list --json` when Settings opens or Refresh is pressed; a failed read shows a
 fixed notice and never the host's output (#5413). The child reads the app manager's
 data root, including the scratch root in demo/self-test mode. Refresh keeps keyboard
-focus while reading, and completion notices are announced to screen readers.
+focus while reading, and completion notices are announced to screen readers,
+including the pair count for nonempty history.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
 ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.

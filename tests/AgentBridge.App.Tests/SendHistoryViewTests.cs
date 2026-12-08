@@ -47,6 +47,9 @@ public sealed class SendHistoryViewTests
     [InlineData(false, 2, "", SendHistoryModel.Unreadable)]
     [InlineData(false, 1, """{"complete":false,"pairs":[]}""", SendHistoryModel.Incomplete)]
     [InlineData(false, 0, """{"complete":true,"pairs":[]}""", "No agent sends on this PC yet.")]
+    [InlineData(false, 0, """{"complete":true,"pairs":[{"principal":"builder","target":"lead","counts":{"delivered":1},"first":"2026-12-07T09:00:00-08:00","last":"2026-12-07T09:30:00-08:00"}]}""", "1 sender-receiver pair.")]
+    [InlineData(false, 0, """{"complete":true,"pairs":[{"principal":"builder","target":"lead","counts":{"delivered":1},"first":"2026-12-07T09:00:00-08:00","last":"2026-12-07T09:30:00-08:00"},{"principal":"lead","target":"builder","counts":{"delivered":1},"first":"2026-12-07T10:00:00-08:00","last":"2026-12-07T10:30:00-08:00"}]}""", "2 sender-receiver pairs.")]
+    [InlineData(false, 1, """{"complete":false,"pairs":[{"principal":"builder","target":"lead","counts":{"delivered":1},"first":"2026-12-07T09:00:00-08:00","last":"2026-12-07T09:30:00-08:00"}]}""", SendHistoryModel.Incomplete)]
     public async Task Refresh_announces_each_async_outcome_and_repeats_it_after_another_read(bool timedOut, int exitCode, string output, string expected)
     {
         var commands = new HoldingCommands();

@@ -50,7 +50,8 @@ public sealed class SendHistoryView : UserControl
         var model = viewModel?.SendHistory;
         rows.Children.Clear();
         status.Text = model is null ? "" : working ? "Reading the send history…"
-            : model.Notice ?? (model.Read && model.Pairs.Count == 0 ? "No agent sends on this PC yet." : "");
+            : model.Notice ?? (!model.Read ? "" : model.Pairs.Count == 0 ? "No agent sends on this PC yet."
+                : $"{model.Pairs.Count} sender-receiver pair{(model.Pairs.Count == 1 ? "" : "s")}.");
         ReceiptMarkView.SetAnnouncement(status, status.Text);
         if (model is null) { return; }
         foreach (var pair in model.Pairs)
