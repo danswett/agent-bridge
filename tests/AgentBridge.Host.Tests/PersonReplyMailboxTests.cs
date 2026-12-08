@@ -1,0 +1,185 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// #5874 (docs/design/doorbell-mailbox-delivery.md, Q1): a person's session.reply is owner mail wherever the lane would
+// leave it untyped; everything else keeps today's typed path.
+public sealed class PersonReplyMailboxTests : IDisposable
+{
+    const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-person-mail-" + Guid.NewGuid().ToString("N"));
+    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 7, 20, 0, 0, TimeSpan.Zero));
+    readonly FakeDoors doors = new();
+    readonly Replier replier = new();
+    readonly Sessions sessions;
+    readonly DoorbellTarget target;
+    readonly LaneComposition lane;
+    DeliveryJournal? journal;
+    string mode = MessageDeliverySettings.All;
+    bool failAppend;
+
+    public PersonReplyMailboxTests()
+    {
+        var started = time.GetUtcNow().AddHours(-1);
+        target = new(S, 42, started.UtcTicks);
+        sessions = new(new SessionProcess(42, started));
+        var readers = new ProvenReaderGate(doors);
+        doors.Advertise(target);
+        var gate = new DeliveryGate(time);
+        var blobs = new Dictionary<Guid, DeliveryQueueItem>();
+        lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failAppend) { throw new IOException("disk full"); } }, _ => { }, time: time),
+            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }),
+            recovery: _ => (() => true, () => false))
+        {
+            OpenMailbox = j =>
+            {
+                var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+                    blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+                return new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
+                    new DoorbellRinger(store, j, new NoComposer(), time, _ => { }, gate), j, _ => 1, _ => null, _ => new HashSet<Guid>());
+            },
+        };
+    }
+
+    public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+
+    SessionService Service() => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
+    { PersonMailbox = new PersonReplyMailbox(lane, sessions, () => "account", time) };
+
+    static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer) =>
+        service.HandleAsync(new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: () => intent);
+
+    MailboxEntry[] Mail() => journal?.Mailbox(S) ?? [];
+
+    [Fact]
+    public async Task A_persons_reply_to_a_proven_reader_is_owner_mail_and_a_repeat_is_never_typed()
+    {
+        var service = Service();
+        var request = Guid.NewGuid().ToString("D");
+        var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
+
+        Assert.Equal((AnswerOutcome.Unconfirmed, (ReplyStage?)ReplyStage.Mailboxed), (first.Outcome, first.Stage));
+        Assert.Equal("owner", Assert.Single(Mail()).Class);
+        Assert.Equal("owner:phone", Mail()[0].Accepted.Header.From);
+        // The same device asks again: answered from the mailbox. Another caller, or the route since turned typed: refused, never typed.
+        Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
+        mode = MessageDeliverySettings.Off;
+        Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "app", new { id = S, request, text = "please rebase" })).Outcome);
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "x" }, ReplyIntent.Unknown)).Outcome);
+        Assert.Empty(replier.Typed);
+        Assert.Single(Mail());
+    }
+
+    // A write that may have landed leaves the UUID on the mailbox route: its retry is refused, never typed.
+    [Fact]
+    public async Task An_uncertain_mailbox_write_is_never_retried_as_typing()
+    {
+        var service = Service();
+        var request = Guid.NewGuid().ToString("D");
+        failAppend = true;
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
+        failAppend = false;
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
+        // A day later an unrelated typed reply ages out typed routes; the uncertain one is kept until restart.
+        time.Advance(TimeSpan.FromHours(25));
+        mode = MessageDeliverySettings.Off;
+        await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "other" });
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
+        Assert.Single(replier.Typed);
+    }
+
+    [Theory]
+    [InlineData("agent")]
+    [InlineData("off")]
+    [InlineData("unproven")]
+    [InlineData("attachments")]
+    [InlineData("slash")]
+    [InlineData("process")]
+    public async Task Anything_the_lane_would_type_keeps_todays_typed_path_and_files_nothing(string why)
+    {
+        var intent = why == "agent" ? ReplyIntent.Unknown : ReplyIntent.Steer;
+        if (why == "off") { mode = MessageDeliverySettings.Off; }
+        if (why == "unproven") { doors.Close(target); }
+        if (why == "process") { sessions.Process = null; }
+        var request = Guid.NewGuid().ToString("D");
+        object data = why switch
+        {
+            "attachments" => new { id = S, request, text = "hi", attachments = new[] { new { id = Guid.NewGuid().ToString("D") } } },
+            "slash" => new { id = S, request, text = "/clear" },
+            _ => new { id = S, request, text = "hi" },
+        };
+        var service = Service();
+
+        Assert.Equal(AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, intent)).Outcome);
+        Assert.Single(replier.Typed);
+        Assert.Empty(Mail());
+        // A repeat of a typed request stays typed even once the mailbox would take it, while ReplyService may still remember it.
+        (mode, sessions.Process) = (MessageDeliverySettings.All, new SessionProcess(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
+        doors.Advertise(target);
+        time.Advance(TimeSpan.FromMinutes(30));
+        await Reply(service, "phone", data, intent);
+        Assert.Equal(2, replier.Typed.Count);
+        Assert.Empty(Mail());
+    }
+
+    sealed class Replier : ISessionReplier
+    {
+        public readonly List<string> Typed = [];
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+        {
+            if (peer is null) { throw new InvalidOperationException("the lane typed a person's reply"); }
+            Typed.Add(request.Request);
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        }
+    }
+
+    sealed class Sessions(SessionProcess? process) : ISessionSource
+    {
+        public SessionProcess? Process = process;
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => [];
+        public Session? Get(string id) => id == S ? new() { Id = S, Agent = AgentKind.Copilot, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = 42, Activity = new() } : null;
+        public SessionProcess? ProcessOf(string id) => id == S ? Process : null;
+        public SessionList List(string? cursor = null) => throw new NotSupportedException();
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    sealed class FakeDoors : IInboxReaderAdverts
+    {
+        public event Action<InboxReaderAdvert>? Advertised;
+        public event Action<DoorbellTarget>? Closed;
+        public void Advertise(DoorbellTarget t) => Advertised?.Invoke(new(t, ProvenReaderGate.Capability, ["read"]));
+        public void Close(DoorbellTarget t) => Closed?.Invoke(t);
+    }
+
+    sealed class NoComposer : IDoorbellComposer
+    {
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) => throw new InvalidOperationException("rang");
+        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
+    }
+
+    sealed class Channel(string peer) : IProtocolChannel
+    {
+        public string PeerId => peer;
+        public string PeerName => peer;
+        public string PeerKind => "app";
+        public bool IsOpen => true;
+        public Task Closed => Task.CompletedTask;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(1L);
+    }
+}

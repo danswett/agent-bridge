@@ -43,6 +43,7 @@ internal sealed class LaneComposition : IDisposable
     ITimer? recoveryWake;
     bool disposed;
     DeliveryLaneScheduler? scheduler;
+    MailboxDelivery? mailbox;
     Func<bool>? pumpAccepting;
     Func<(string Reason, DateTimeOffset Since)?>? pumpStopped;
     (string Reason, DateTimeOffset Since)? laneStopped;
@@ -152,7 +153,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = OpenMailbox?.Invoke(journal) };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal) };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -164,6 +165,7 @@ internal sealed class LaneComposition : IDisposable
                 priorityJournal = null;
                 journal = null;
                 scheduler = null;
+                mailbox = null;
                 refusal = "the delivery journal or queue could not be opened, so lane delivery is refused";
                 log($"lane delivery refused for this run: the delivery journal or queue could not be opened ({e.GetType().Name}); there is no fallback");
                 return new(LaneStatus.Refused, null, refusal);
@@ -286,6 +288,24 @@ internal sealed class LaneComposition : IDisposable
     public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
+
+    // #5874: whether an offer of this item would leave the typed route now: the mailbox is chosen, or the shared store refuses
+    // (the cap holds on both routes). A look only; the scheduler's Offer decides again under its lock.
+    internal bool LeavesTyped(DeliveryQueueItem item)
+    {
+        if (OpenMailbox is null || Resolve().Status != LaneStatus.Ready) { return false; }
+        MailboxDelivery? mail;
+        lock (sync) { mail = mailbox; }
+        return mail?.Choose(item) is { Route: MessageRoute.Mailbox } or { Route: MessageRoute.Refused, Code: not null };
+    }
+
+    // Whether this run's lane journal knows the UUID, under any sender or route.
+    internal bool Holds(Guid request)
+    {
+        DeliveryJournal? known;
+        lock (sync) { known = journal; }
+        return known is not null && (known.MailboxOwns(request) || known.Find(request) is not null);
+    }
 
     // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.
     void Capture(LaneNotice notice)

@@ -1,0 +1,75 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// #5874 (docs/design/doorbell-mailbox-delivery.md, Q1): a person's session.reply (the app, the host CLI or a pinned
+// person device) is owner mail when the lane would leave it untyped: the mailbox is chosen, or the shared store refuses,
+// so the cap holds on both routes. Otherwise null, and the reply keeps today's typed path, attachments and clear included.
+// Authority is the session's incarnation and the signed-in account, never the sending channel, which may close first.
+// If the route turns typed between the look and the offer, the lane types the words on its own typed route.
+internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource source, Func<string?> account, TimeProvider time)
+{
+    // Longer than ReplyService remembers a settled reply (15 minutes after it settles), with room for one still in flight.
+    static readonly TimeSpan RouteFor = TimeSpan.FromHours(24);
+    // Each UUID's route this run, claimed before either path proceeds: a typed one is never filed, and one offered to the lane
+    // is never typed, even when an uncertain write left no record. Offered UUIDs stay until restart, when recovery owns them;
+    // only typed routes age out (#5874).
+    readonly Dictionary<Guid, (bool Mailed, DateTimeOffset At)> routes = [];
+    // Outermost, and guards routes: concurrent repeats cannot both file and type a UUID.
+    readonly object claim = new();
+
+    internal ReplyResult? Offer(ReplyRequest request, string peer)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var id)) { return null; }
+        lock (claim)
+        {
+            try { return Claim(request, id, peer); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            { return new(AnswerOutcome.Refused, "the delivery journal or mailbox store is unavailable; nothing was typed"); }
+        }
+    }
+
+    ReplyResult? Claim(ReplyRequest request, Guid id, string peer)
+    {
+        var sender = new DeliverySender(peer, Owner: true);
+        var person = request.Intent == ReplyIntent.Steer;
+        if (person && lane.Status(id, request.Id, sender) is { State: not DeliveryOfferState.Refused } known) { return Map(known); }
+        // A UUID the lane holds, or was offered, is never typed as well, whoever repeats it.
+        if (lane.Holds(id) || routes.TryGetValue(id, out var route) && route.Mailed)
+        { return new(AnswerOutcome.Refused, "the request belongs to another sender, target or authorization; check the original reply before sending again"); }
+        if (routes.ContainsKey(id) || !person || request.Attachments is { Count: > 0 } || request.Clear is not null ||
+            Replies.Check(request) is not null || source.GetForDelivery(request.Id) is not { ProcessId: { } pid } ||
+            source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || process.Id != pid ||
+            account() is not { Length: > 0 } signedIn)
+        { return Route(id, mailed: false); }
+        var body = DeliveryEnvelope.NormalizeBody(request.Text!);
+        var durable = new DeliveryQueueItem(id, request.Id, request.Id, sender, body, signedIn, process, time.GetUtcNow());
+        if (!lane.LeavesTyped(durable)) { return Route(id, mailed: false); }
+        // As LiteDeliver: only a known other account or incarnation revokes; signed out or an unknown start time holds.
+        bool Revoked() => account() is { Length: > 0 } now && now != signedIn ||
+            source.ProcessOf(request.Id) is { Id: > 0, StartedAt: not null } live && live != process;
+        bool Current() => account() == signedIn && source.ProcessOf(request.Id) == process &&
+            source.GetForDelivery(request.Id) is { ProcessId: { } still } && still == pid;
+        Route(id, mailed: true);
+        return Map(lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable));
+    }
+
+    ReplyResult? Route(Guid id, bool mailed)
+    {
+        var now = time.GetUtcNow();
+        foreach (var old in routes.Where(r => !r.Value.Mailed && now - r.Value.At > RouteFor).ToArray()) { routes.Remove(old.Key); }
+        routes[id] = (mailed, now);
+        return null;
+    }
+
+    // Filed mail answers unconfirmed until the session reads it; a read is its delivery record.
+    static ReplyResult Map(DeliveryOfferStatus status) => status.State switch
+    {
+        DeliveryOfferState.Delivered => new(AnswerOutcome.Delivered, status.Reason),
+        DeliveryOfferState.Pending or DeliveryOfferState.Queued => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = ReplyStage.Mailboxed },
+        DeliveryOfferState.Unconfirmed => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = ReplyStage.Typed },
+        _ => new(AnswerOutcome.Refused, status.Reason),
+    };
+}

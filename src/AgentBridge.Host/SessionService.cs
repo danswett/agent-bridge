@@ -231,6 +231,8 @@ public sealed class SessionService
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
+    // #5874: a person's reply as owner mail where the lane would not type it; null, every reply is typed.
+    internal PersonReplyMailbox? PersonMailbox { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -838,7 +840,8 @@ public sealed class SessionService
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        var result = PersonMailbox?.Offer(request, channel.PeerId) is { } mailed ? mailed
+            : ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
             push?.Replied(channel.PeerId, request.Id);

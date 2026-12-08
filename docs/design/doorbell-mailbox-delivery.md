@@ -37,6 +37,8 @@ type only a small pointer and let the agent read the queued messages from the ho
 the existing `from` classification, unchanged: `owner` (the owner's HA user or paired device),
 `system` (the host) and `agent` (agent token or Lite principal). Being authenticated or allowed
 to send never promotes a sender to `owner`. Typed delivery remains only as the fallback (section 5).
+A person's own `session.reply` (the app, the host CLI or a current person pin, without attachments or
+a clear) is offered as `owner`, bound to the session's incarnation and the signed-in account (#5874).
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.

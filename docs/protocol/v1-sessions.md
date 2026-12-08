@@ -1130,7 +1130,7 @@ Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `ask
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
 `mode` is `queue` or `steer` (absent or unknown reads as `steer`).
-Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, or `queued` below;
+Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, `queued` or `mailboxed` below;
 unknown reads as `typed`, never as delivery. Tolerant records may retain a stage on
 another outcome; clients ignore it there rather than override the outcome.
 
@@ -1182,6 +1182,12 @@ They never confirm delivery or authorize another typing attempt.
 | `typed` | Keys went; no matching recorded prompt or queued screen hint yet | `queued`, `recorded`, or `delivered` |
 | `recorded` | The matching prompt is recorded, but not every required attachment is confirmed | `delivered` |
 | `queued` | Copilot's queued screen hint was seen, but the matching transcript record is still missing | `recorded` or `delivered` |
+| `mailboxed` | Nothing was typed: the reply was filed as `owner` mail for the session's proven reader ([doorbell mailbox](../design/doorbell-mailbox-delivery.md), Q1) and is unread | `delivered` once the session reads it; `refused` if it is dropped |
+
+A person's reply (the app, the host CLI or a current person pin) with no attachments or clear is filed
+this way only where the lane would not type it: the mailbox is chosen, or the shared store refuses (`refused`).
+Its `delivered` is the session's committed read. A repeat from the same device answers from the mailbox; a repeat
+from anyone else is `refused`, and neither is typed. Every other reply keeps the typed path above.
 
 A stage may stay unchanged. `typed` may go directly to `delivered`, including when
 Copilot takes the prompt before a queued row is seen. `recorded` never regresses to

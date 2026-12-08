@@ -79,6 +79,7 @@ public class ReplyModeTests
     [InlineData("""{"outcome":"queued","stage":"future"}""", ReplyStage.Typed)]
     [InlineData("""{"outcome":"future","stage":"queued"}""", ReplyStage.Queued)]
     [InlineData("""{"outcome":"unconfirmed","stage":"future"}""", ReplyStage.Typed)]
+    [InlineData("""{"outcome":"unconfirmed","stage":"mailboxed"}""", ReplyStage.Mailboxed)]
     public void An_unrecognised_final_state_or_stage_never_becomes_a_delivered_reply(string json, ReplyStage stage)
     {
         var result = Received.Read<ReplyResult>(JsonSerializer.Deserialize<JsonElement>(json));
