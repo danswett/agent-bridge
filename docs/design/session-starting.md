@@ -148,7 +148,13 @@ The source's ownership and cancellation rules remain unchanged.
 Never redirect a held message from the source to the target, or from an old
 execution to its replacement, just because titles match.
 Move's source Send prohibition from step 1 wins over the general held-reply rule;
-source drafts stay paused and become Not sent with Copy/Discard when marked moved.
+source drafts stay paused. When marked moved, only unattempted or settled
+proven-no-key items become Not sent with Copy/Discard. Other attempted, accepted
+and uncertain items retain their dispositions, original request UUID/execution
+binding, sequence and fence generation; uncertainty still says
+**Delivery unknown. Do not send again.** Move completion supplies neither no-send
+nor fence-settlement proof and never releases the source target fence, retargets
+or replays an item. Only the result/settlement rules below may advance that fence.
 The target can hold an ordinary draft explicitly addressed to its exact execution,
 but cannot inject or answer before both step 5 and the fresh reply gates succeed.
 
@@ -369,6 +375,10 @@ Across two PWA tabs and two Windows windows/processes, hold two distinct ordered
 drafts for one target. Accept/queue the first without confirming delivery: the
 second cannot dispatch, including after owner loss or lease expiry. Confirming
 delivery advances once; uncertainty and stale-generation completion never advance.
+In both clients, Move after dispatch/lost acknowledgement preserves Delivery
+unknown, original attempt evidence and the occupied source fence across reload:
+no replay, retarget or sequence advance. Accepted/queued and delivered items keep
+their dispositions; only unattempted or settled proven-no-key items show Not sent.
 
 The following are proposed commissioning units, not ready labels or new grants.
 Estimates are WHOLE additions plus deletions including tests and dependent docs;
@@ -408,7 +418,7 @@ ordering is the originating device's sequence, not a global order of human input
 6. **Question precedence, 250; 3, 4, 5:** integrate supported adapter observations;
    test subagent questions, resolution, expiry and activity without safe input.
 7. **Move/Recycle binding, 250; 3, 4, 6:** feed target facts without reassigning
-   source drafts; test step-5 versus ready and Send/cancellation precedence.
+   source drafts; test step-5/readiness, Send/cancellation and disposition retention.
 8. **Roster publication, 250; 2, 3, 4, 5, 6:** host-scoped fact publication;
    test coherent revision and absence/unknown behavior.
 9. **Roster relay projection, 250; 8:** preserve scope, identity and freshness
