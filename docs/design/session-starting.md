@@ -148,10 +148,10 @@ The source's ownership and cancellation rules remain unchanged.
 Never redirect a held message from the source to the target, or from an old
 execution to its replacement, just because titles match.
 Move's source Send prohibition from step 1 wins over the general held-reply rule;
-source drafts stay paused. When marked moved, only unattempted or settled
-proven-no-key items become Not sent with Copy/Discard. Other attempted, accepted
-and uncertain items retain their dispositions, original request UUID/execution
-binding, sequence and fence generation; uncertainty still says
+source drafts stay paused. Only unattempted items or proven-no-key items with a
+released matching claim generation become Not sent with Copy/Discard when moved.
+Other attempted, accepted and uncertain items retain their dispositions, original
+request UUID/execution binding, sequence and fence generation. Uncertainty says
 **Delivery unknown. Do not send again.** Move completion supplies neither no-send
 nor fence-settlement proof and never releases the source target fence, retargets
 or replays an item. Only the result/settlement rules below may advance that fence.
@@ -377,8 +377,8 @@ second cannot dispatch, including after owner loss or lease expiry. Confirming
 delivery advances once; uncertainty and stale-generation completion never advance.
 In both clients, Move after dispatch/lost acknowledgement preserves Delivery
 unknown, original attempt evidence and the occupied source fence across reload:
-no replay, retarget or sequence advance. Accepted/queued and delivered items keep
-their dispositions; only unattempted or settled proven-no-key items show Not sent.
+no replay, retarget or sequence advance. Accepted/queued/delivered states remain;
+Not sent needs no attempt, or proven no keys plus matching-generation release.
 
 The following are proposed commissioning units, not ready labels or new grants.
 Estimates are WHOLE additions plus deletions including tests and dependent docs;
@@ -418,7 +418,7 @@ ordering is the originating device's sequence, not a global order of human input
 6. **Question precedence, 250; 3, 4, 5:** integrate supported adapter observations;
    test subagent questions, resolution, expiry and activity without safe input.
 7. **Move/Recycle binding, 250; 3, 4, 6:** feed target facts without reassigning
-   source drafts; test step-5/readiness, Send/cancellation and disposition retention.
+   source drafts; test step-5 versus ready and Send/cancellation precedence.
 8. **Roster publication, 250; 2, 3, 4, 5, 6:** host-scoped fact publication;
    test coherent revision and absence/unknown behavior.
 9. **Roster relay projection, 250; 8:** preserve scope, identity and freshness
@@ -432,18 +432,18 @@ ordering is the originating device's sequence, not a global order of human input
 14. **PWA protected storage, 300; accepted storage policy:** authenticated
     encryption and account-scoped persistence adapter; test failure and key loss.
 15. **PWA draft lifecycle, 250; 11, 14, accepted cap:** visible unsent drafts,
-    capacity, edit/cancel and reload; test no eviction or account leakage.
+    capacity/edit/cancel/reload and safe Move disposition; test no eviction/account leakage.
 16. **PWA tab claims, 250; 15:** atomic draft ownership and shared target drain fence;
     test distinct-draft two-tab races, binding, owner loss and no uncertain advance.
 17. **Windows protected storage, 250; accepted storage policy:** user-bound
     protection/account separation; test failed writes, logout and recovery.
-18. **Windows draft lifecycle, 250; 13, 17, accepted cap:** edit/cancel/capacity
+18. **Windows draft lifecycle, 250; 13, 17, accepted cap:** Move/edit/cancel/capacity
     and OS-lock/target-fence ownership; test distinct drafts across windows/processes.
 19. **PWA attempt journal, 250; D, 16:** persist UUID/content/intent before handoff;
-    test crash boundaries, same-ID generation release and uncertain recovery.
+    test crash boundaries, same-ID generation release and uncertain recovery/Move.
 20. **PWA gated drain, 300; B, D, 1, 10, 19, accepted automatic delivery:** sequential
     state/error/input-gated delivery; test late errors, trust races and target-fence barriers.
-21. **Windows attempt journal, 250; D, 18:** same intent/generation/crash vectors.
+21. **Windows attempt journal, 250; D, 18:** same intent/generation/crash/Move vectors.
 22. **Windows gated drain, 300; B, D, 1, 12, 21, accepted automatic delivery:** same
     state/error and target-fence/refusal/receipt vectors; no new receiver queue.
 23. **Optional receipt resolution, 250; 19, 21, implemented 3926/3875:** read-only
