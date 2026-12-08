@@ -118,6 +118,7 @@ public sealed class McpHostTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task An_attributed_server_that_serves_read_inbox_registers_inbox_reader_v1_and_a_refusal_still_opens()
     {
         var seen = new List<string>();
