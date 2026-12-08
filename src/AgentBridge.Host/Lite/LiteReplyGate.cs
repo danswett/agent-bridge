@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Launch;
@@ -52,7 +54,7 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -75,7 +77,7 @@ public static class LiteComposition
             {
                 ReceivingAccount = account,
                 OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts, opened => reader = opened, TimeProvider.System, log,
-                    KeyFence(copilotHome, guard), readOnly),
+                    KeyFence(copilotHome, guard, processes), readOnly),
             };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
@@ -90,7 +92,7 @@ public static class LiteComposition
     // that fails to open leaves the lane on the typed route. A ring's position is the transcript's turn count when it rang.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
-        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, int, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         try
@@ -127,13 +129,38 @@ public static class LiteComposition
     static long Consumed(Session s) => (s.Activity?.TurnCount ?? 0) + (s.Status == SessionStatus.Working && s.Activity is { Notice: null } ? 1 : 0);
 
     // #6191: the reply path's final effect fence (ReplyService.FinalEffect) for each doorbell key: the target guard passes the bound
-    // process and a fresh read of its transcript is readable with nothing asking. Without a home or a guard nothing is keyed.
-    internal static Func<string, int, bool> KeyFence(string? copilotHome, ITargetGuard? guard) => (session, pid) =>
+    // process, the OS still runs that incarnation (id and start), and a read of its transcript is readable with nothing asking. A
+    // ring's later keys (Enter, recovery) also need no prompt of the person's since its paste: a pointer recalled and sent by
+    // hand looks the same in the box. Without a home, a guard or a process list nothing is keyed.
+    internal static Func<string, SessionProcess, bool, bool> KeyFence(string? copilotHome, ITargetGuard? guard, IProcessInspector? processes)
     {
-        if (copilotHome is null || guard is null || !Guid.TryParseExact(session, "D", out _) || guard.Refuse(pid) is not null) { return false; }
-        try { return new CopilotInput(Path.Combine(copilotHome, "session-state", session, "events.jsonl")).Read() is { Readable: true, Asking: false, Resumed: false }; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
-    };
+        var keyed = new ConcurrentDictionary<string, Keyed>(StringComparer.Ordinal);
+        return (session, p, paste) =>
+        {
+            if (copilotHome is null || guard is null || processes is null || p.StartedAt is not { } at || !Guid.TryParseExact(session, "D", out _)
+                || guard.Refuse(p.Id) is not null || !processes.GetAgentProcesses(AgentKind.Copilot).Any(x => x.Id == p.Id && x.StartedAt == at)) { return false; }
+            var path = Path.Combine(copilotHome, "session-state", session, "events.jsonl");
+            var k = keyed.AddOrUpdate(session, _ => new(p, new(path)), (_, old) => old.Process == p ? old : new(p, new(path)));
+            try
+            {
+                lock (k)
+                {
+                    if (k.Input.Read() is not { Readable: true, Asking: false, Resumed: false } state) { return false; }
+                    if (paste) { k.Pasted = state.ScannedTo; return true; }
+                    return k.Pasted is { } from && CopilotPrompts.Since(path, from) is { Readable: true, Prompts.Count: 0 };
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        };
+    }
+
+    // #6191: an incarnation's transcript, read on from where the last key left it as the reply path's, and where it stood at the paste.
+    sealed class Keyed(SessionProcess process, CopilotInput input)
+    {
+        public readonly SessionProcess Process = process;
+        public readonly CopilotInput Input = input;
+        public long? Pasted;
+    }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>

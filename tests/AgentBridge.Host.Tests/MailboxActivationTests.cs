@@ -226,7 +226,7 @@ public sealed partial class MailboxActivationTests : IDisposable
             () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery)
         {
             OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, folder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
-                (_, _) => true, () => readOnly ? "read-only" : null),
+                (_, _, _) => true, () => readOnly ? "read-only" : null),
         };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status);
         if (reader) { adverts.Read(First); }
@@ -358,22 +358,43 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     sealed class Guard : ITargetGuard { public string? Refusal; public string? Refuse(int processId) => Refusal; }
+    sealed class Running : AgentBridge.Host.Core.Processes.IProcessInspector
+    {
+        public List<AgentBridge.Host.Core.Processes.AgentProcess> Listed = [new(42, Started, null)];
+        public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => agent == AgentKind.Copilot ? Listed : [];
+    }
 
-    // #6191: each key, the recovery Enter too, holds the reply path's final effect fence: the target guard passes the bound process
-    // and a fresh read of its transcript is readable with nothing asking. With no guard nothing is keyed.
+    // #6191: each key, the recovery Enter too, holds the reply path's final effect fence: the target guard passes the bound process,
+    // the OS still runs that incarnation, and a read of its transcript is readable with nothing asking and, after the paste, no prompt
+    // of the person's. With no guard or no process list nothing is keyed.
     [Theory]
     [InlineData("ok", "Submitted"), InlineData("guard", "NotTyped"), InlineData("no-guard", "NotTyped"), InlineData("no-transcript", "NotTyped")]
     [InlineData("gone-after-paste", "Interrupted"), InlineData("guard-after-paste", "Interrupted"), InlineData("recovery", "Interrupted")]
+    [InlineData("no-inspector", "NotTyped"), InlineData("replaced", "NotTyped"), InlineData("replaced-after-paste", "Interrupted")]
+    [InlineData("prompted-after-paste", "Interrupted"), InlineData("prompted", "Interrupted"), InlineData("recovered", "Interrupted")]
     public void Each_doorbell_key_holds_the_target_guard_and_a_fresh_readable_transcript(string why, string keys)
     {
         var transcript = Path.Combine(folder, "session-state", S, "events.jsonl");
         Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
-        if (why != "no-transcript") { File.WriteAllText(transcript, ""); }
+        if (why != "no-transcript") { File.WriteAllText(transcript, "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n"); }
+        void Prompt() => File.AppendAllText(transcript, "{\"type\":\"user.message\",\"data\":{\"content\":\"mine\"}}\n");
         var guard = new Guard { Refusal = why == "guard" ? "elevated" : null };
-        console.AfterPaste = () => { if (why == "gone-after-paste") { File.Delete(transcript); } if (why == "guard-after-paste") { guard.Refusal = "elevated"; } };
-        var composer = new CopilotDoorbellComposer(source.Get, source.ProcessOf, console, null, LiteComposition.KeyFence(folder, why == "no-guard" ? null : guard));
-        Assert.Equal(keys, "" + composer.Type(S, Ring, () => true, () => why != "recovery"));
+        var running = new Running();
+        if (why == "replaced") { running.Listed = [new(42, Started.AddSeconds(1), null)]; }
+        console.AfterPaste = () =>
+        {
+            if (why == "gone-after-paste") { File.Delete(transcript); }
+            if (why == "guard-after-paste") { guard.Refusal = "elevated"; }
+            if (why == "replaced-after-paste") { running.Listed = []; }
+            if (why == "prompted-after-paste") { Prompt(); }
+        };
+        var composer = new CopilotDoorbellComposer(source.Get, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, why == "no-guard" ? null : guard, why == "no-inspector" ? null : running));
+        Assert.Equal(keys, "" + composer.Type(S, Ring, () => true, () => why is not ("recovery" or "prompted" or "recovered")));
         if (why == "recovery") { File.Delete(transcript); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
-        Assert.Equal(why == "ok", console.Sent.Any(s => s.Enter));
+        // The person recalled the pointer and sent it by hand: the box looks the same, so recovery must not press Enter again.
+        if (why == "prompted") { Prompt(); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        if (why == "recovered") { Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        Assert.Equal(why is "ok" or "recovered", console.Sent.Any(s => s.Enter));
     }
 }

@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 // would type into (SubmitGuard.Ready: idle, or only background work) with the same footer evidence; Enter only follows
 // a fresh read that holds exactly the doorbell text.
 internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
-    Func<string, int, bool>? effect = null) : IDoorbellComposer
+    Func<string, SessionProcess, bool, bool>? effect = null) : IDoorbellComposer
 {
     static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };
     static readonly InjectionResult Lost = Unheld with { Detail = "composer-lost" }; // a complete read of the box without its text
@@ -24,8 +24,9 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     (Session, SessionProcess)? Bound(string session) =>
         target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
 
-    // #6191: every key also holds the bound process and `effect`, the reply path's final effect fence (target guard, fresh transcript).
-    Func<bool> Held(string session, SessionProcess p, Func<bool> fence) => () => fence() && process(session) == p && (effect?.Invoke(session, p.Id) ?? true);
+    // #6191: every key also holds the bound process and `effect`, the reply path's final effect fence (target guard, running
+    // incarnation, fresh transcript); `paste` marks the key that starts a ring, the ones after it are held to what it saw.
+    Func<bool> Held(string session, SessionProcess p, Func<bool> fence, bool paste = false) => () => fence() && process(session) == p && (effect?.Invoke(session, p, paste) ?? true);
 
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
@@ -35,7 +36,7 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
             || CopilotInputBoxReader.Fit(box)?.Invoke(text) != true)
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
-        var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, paste));
+        var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, [.. Mode(footer, state)]), Held(session, p, paste, paste: true));
         if (typed?.Status != InjectionStatus.Typed)
         { return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain }; }
         var sent = Submit(now, p.Id, text, Held(session, p, enter), recovery: false);
