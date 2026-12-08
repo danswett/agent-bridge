@@ -97,6 +97,8 @@ jobs:
           else
             fail "unsupported FULL trigger"
           fi
+          # Bash treats tabs as IFS whitespace and would silently collapse empty FAST fields.
+          [[ "$run" != $'\t'* && "$run" != *$'\t\t'* && "$run" != *$'\t' ]] || fail "the FAST run metadata has an empty field"
           IFS=$'\t' read -r sha branch event ci_id ci_number conclusion status workflow repository <<< "$run"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "the commit under test is not 40 lowercase hex characters"
           [ "$branch" = main ] && [ "$event" = push ] || fail "the FAST run is not a push to main"
