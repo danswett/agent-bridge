@@ -413,9 +413,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    a new push replaces the older pending run, never the running one. This supersedes per-commit
    main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
-   order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
-   still going that isn't product evidence, holds main on a finished run that failed or lacks
-   required work, and otherwise judges the newest product evidence (item 9).
+   order between push runs: the merge rule passes over cancelled and unfinished whole runs,
+   holds main on a completed non-cancelled run that failed or lacks required work,
+   and otherwise judges the newest completed product evidence (item 9).
    So a main run's change is everything since its base. For it the plan
    reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
    `actions: read` token), takes the newest covered one (below) that is an ancestor of this one, fetches
