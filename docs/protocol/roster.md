@@ -189,6 +189,23 @@ alone never override omission, stale/offline status, scope, or a clock discontin
 Deploy reader hosts before enabling publishers; strict older readers may refuse
 the added field. No rollout or new action authority is claimed.
 
+### Screen and composer proof
+
+Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
+optional session `screenIdle` and `mainInputReady` booleans with the required
+`screenObservedAt` (`YYYY-MM-DDTHH:mm:ss.fffZ`, when the host's screen read began).
+`screenIdle` is the lane screen reader's idle reading; `mainInputReady` means it
+accepted one complete, empty main input box outside shell or vim-normal mode.
+An absent reading is unknown; a reading without its time, a time without a reading,
+a non-boolean or another time format rejects the whole record. The host publishes
+only its lane's own reads that are at most 3 seconds old and still match the
+row's exact PID/start-time binding. A resumed or unbound process has unknown proof
+until its own screen is read. A read whose reading
+changed, or whose last wake is a second old, wakes the fixed 75 ms publication
+window, and no new screen reads are made for the roster. Readers treat proof more
+than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
+proof grants nothing: a deliverer still reads the screen itself before typing.
+
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
   `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
   one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
@@ -199,7 +216,7 @@ the added field. No rollout or new action authority is claimed.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
-  session is `id, node, name, state, since`, with optional `fieldObservedAt` as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
+  session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
@@ -298,6 +315,12 @@ the added field. No rollout or new action authority is claimed.
   resumes. The host sends it only when `ready` also advertises `rosterLaneDeliveryV1`, because older relays refuse an
   unknown health member; extra members or other values reject the record. `fleet.list` shows it as the machine's
   `attention`, `lane delivery stopped: <value> since <UTC time>`, under the same 60-second freshness rule.
+  Optional `devBoxKeepAwake` is `{value: "may-hibernate", observedAt}` after a failed/blocked
+  keep-awake pass or an uncertain stand-back, while keep-awake is enabled. It requires
+  `rosterDevBoxKeepAwakeV1` in `ready`; other values or extra fields reject the record.
+  It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
+  appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
+  Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

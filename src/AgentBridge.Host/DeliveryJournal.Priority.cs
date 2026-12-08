@@ -9,22 +9,28 @@ public sealed record PriorityCapability(Guid Id, string Principal, GrantIssuer I
     DateTimeOffset NotBefore, DateTimeOffset ExpiresAt, int Hourly = 3);
 public sealed record DeliveryPriorityRequest(
     [property: JsonPropertyName("priority")] string Priority = "normal",
-    [property: JsonPropertyName("reason")] string? Reason = null)
+    [property: JsonPropertyName("reason")] string? Reason = null,
+    [property: JsonPropertyName("topic")] string? Topic = null)
 {
     internal static DeliveryPriorityRequest Read(JsonElement data)
     {
         var priority = data.TryGetProperty("priority", out var p) ? p.ValueKind == JsonValueKind.String ? p.GetString() : null : "normal";
         var reason = data.TryGetProperty("reason", out var r) && r.ValueKind != JsonValueKind.Null
             ? r.ValueKind == JsonValueKind.String ? r.GetString() : throw new ArgumentException("bad priority reason") : null;
-        Validate(priority, reason);
-        return new(priority!, reason);
+        var topic = data.TryGetProperty("topic", out var t) && t.ValueKind != JsonValueKind.Null
+            ? t.ValueKind == JsonValueKind.String ? t.GetString() : throw new ArgumentException("bad topic") : null;
+        Validate(priority, reason, topic);
+        return new(priority!, reason, topic);
     }
 
-    internal static void Validate(string? priority, string? reason)
+    // #6158: a topic (unsigned, like priority) only lets the same sender's newer offer replace its own unsent one.
+    internal static void Validate(string? priority, string? reason, string? topic = null)
     {
         if (priority is not ("normal" or "urgent") ||
             (priority == "urgent" ? string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || reason.Any(char.IsControl) : reason is not null))
         { throw new ArgumentException("refused: badPriority: urgent needs a nonblank reason of at most 256 characters without controls"); }
+        if (topic is not null && !System.Text.RegularExpressions.Regex.IsMatch(topic, @"\A[A-Za-z0-9._:-]{1,64}\z"))
+        { throw new ArgumentException("refused: badTopic: topic is 1-64 letters, digits, '.', '_', ':' or '-'"); }
     }
 }
 internal sealed record PriorityDecision(bool Accepted, string Priority, string? Reason = null);
