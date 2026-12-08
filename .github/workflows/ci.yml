@@ -68,6 +68,7 @@ jobs:
     # A change to CI, the catalog, the selector or the build runs the whole ring, decided here
     # and not by the code it changes (#487). Packaging is narrowed only over a known range (#1910).
     # First, the catalog must be complete, or the selection could be silently wrong.
+    # Keep the canonical fork guard for routing lint; the additional push/main checks narrow it.
     runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:

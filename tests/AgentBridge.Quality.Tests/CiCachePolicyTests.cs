@@ -169,7 +169,7 @@ public sealed class CiCachePolicyTests
     [Fact]
     public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
     {
-        var steps = PerJob + "\n      - run: dotnet run --project tools/bootstrap --disable-build-servers -- config\n"
+        var steps = PerJob + "\n      - run: dotnet run --project tools/bootstrap --disable-build-servers -- config --out $cfg\n"
             + "      - run: dotnet build tools/quality --disable-build-servers\n";
         Assert.Empty(Check(Ci("plan", steps, Guarded)));
         foreach (var command in new[] { "run --project tools/bootstrap", "build tools/quality" })
@@ -182,6 +182,15 @@ public sealed class CiCachePolicyTests
     [InlineData("dotnet run --project x -- --disable-build-servers")]
     [InlineData("dotnet build x; echo --disable-build-servers")]
     [InlineData("dotnet msbuild x --disable-build-servers")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config; dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config && dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config | dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- `dotnet build y`")]
+    [InlineData("dotnet run --project x --disable-build-servers -- ${{ inputs.command }}")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $cfg.Invoke()")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config <(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config >(dotnet build y)")]
     public void A_comment_application_argument_or_another_command_cannot_disable_build_servers(string command)
     {
         var steps = PerJob + "\n      - run: |\n          " + command + "\n";

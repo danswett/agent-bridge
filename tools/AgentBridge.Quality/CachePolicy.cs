@@ -92,6 +92,7 @@ static partial class CachePolicy
     }
 
     // The plan's simple commands only: don't interpret shell syntax or mistake application arguments for SDK flags.
+    // Bare application variables such as $cfg are data; substitutions and member expressions are not.
     static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
     {
         var commands = steps.SelectMany(s => Run(s).Split('\n')).Where(line => BuildCommand().IsMatch(line)).ToList();
@@ -99,7 +100,8 @@ static partial class CachePolicy
         {
             var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
             return sdk.StartsWith("dotnet ", StringComparison.Ordinal) && !sdk.StartsWith("dotnet msbuild ", StringComparison.Ordinal)
-                && !sdk.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '$')
+                && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')')
+                && !sdk.Contains('$') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
                 && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);
         });
     }

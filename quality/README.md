@@ -1369,8 +1369,10 @@ The runner account must resolve `gh` for main planning and Merge rule backstop A
 `ab-ci-smoke.yml` now fails qualification when it is absent. SRE qualifies each reserved runner before enablement.
 Planning builds disable persistent build servers instead of shutting down all build servers under
 the runner account, so a colocated job's compiler is not stopped. The cache-policy guard accepts
-that alternative only for planning's simple SDK commands with `--disable-build-servers` before any
-application arguments on every build entrypoint; other reused jobs still require final cleanup.
+that alternative only for planning's simple, unquoted SDK command lines with `--disable-build-servers`
+before any application arguments on every build entrypoint. Shell execution syntax is rejected across
+the whole line, including after the application-argument separator; plain variable arguments such as
+`$cfg` remain allowed there. Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:
