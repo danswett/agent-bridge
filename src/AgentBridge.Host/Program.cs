@@ -10,6 +10,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Core.Watch;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
@@ -649,6 +650,9 @@ async Task<int> ServeAsync(HostHandover handover)
         push.RevalidateTrust();
     }
     push?.Start();
+    _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        (title, body) => push!.NotifyWatch(title, body), Log, stop.Token);
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the
     // launcher's resume path (or offered to resume from Launch). Started once the launcher exists,

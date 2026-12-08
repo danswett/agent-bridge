@@ -11,6 +11,7 @@ public sealed record WatchNotice(WatchRule Rule, string Session, string? Owner, 
 public sealed record WatchSettings
 {
     public bool Enabled { get; init; } = true;
+    public IReadOnlySet<WatchRule> Rules { get; init; } = new HashSet<WatchRule>(Enum.GetValues<WatchRule>());
     public TimeSpan PromptAfter { get; init; } = TimeSpan.FromMinutes(5);
     public TimeSpan IdleAfter { get; init; } = TimeSpan.FromMinutes(20);
     // R4: a delivered session idle this long is OFFERED for ending (the host ends nothing).
@@ -58,13 +59,13 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
                 SessionStatus.Idle when delivery == Delivery.Yes && inState >= settings.FinishedAfter => WatchRule.Finished,
                 _ => null,
             };
-            if (rule is not { } r) continue;
+            if (rule is not { } r || !settings.Rules.Contains(r)) continue;
             var key = (r, s.Id);
             live.Add(key);
             if (Due(key, s.StatusSince, now, out var final)) notices.Add(new WatchNotice(r, s.Id, owner, inState, final));
         }
         var ids = sessions.Select(s => s.Id).ToHashSet();
-        if (ended is not null)
+        if (settings.Rules.Contains(WatchRule.Missing) && ended is not null)
         {
             foreach (var id in owned.Where(id => !ids.Contains(id)).ToList())
             {

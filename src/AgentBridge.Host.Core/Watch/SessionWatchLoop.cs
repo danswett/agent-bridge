@@ -12,6 +12,17 @@ public sealed class SessionWatchLoop(Func<IReadOnlyList<Session>> snapshot, Func
     static readonly TimeSpan Window = TimeSpan.FromHours(1);
     readonly List<DateTimeOffset> failures = [];
 
+    public static Task Start(Func<IReadOnlyList<Session>> snapshot, Func<bool> held, WatchSettings settings,
+        Action<string, string> notify, Action<string> log, CancellationToken ct,
+        Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null) =>
+        new SessionWatchLoop(snapshot, held, new SessionWatch(settings, _ => null), notify,
+            now ?? TimeProvider.System.GetUtcNow, log).RunAsync(wait ?? (token => Task.Delay(Tick, token)), ct);
+
+    public static Task? StartIfEnabled(bool enabled, bool pushAvailable, Func<IReadOnlyList<Session>> snapshot, Func<bool> held,
+        WatchSettings settings, Action<string, string> notify, Action<string> log, CancellationToken ct,
+        Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null) =>
+        enabled && pushAvailable ? Start(snapshot, held, settings, notify, log, ct, now, wait) : null;
+
     long lastPassTicks;
 
     // Read from other threads (host health), so the ticks are written and read volatile. UTC; 0 means no pass yet.

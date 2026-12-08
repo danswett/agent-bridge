@@ -26,6 +26,84 @@ public class SessionWatchLoopTests
             (t, b) => Sent.Add((t, b)), () => Now, Logged.Add);
     }
 
+    static Task Start(Rig rig, CancellationToken ct, Func<CancellationToken, Task> wait) =>
+        SessionWatchLoop.Start(() => rig.Snapshot(), () => rig.Held,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            (t, b) => rig.Sent.Add((t, b)), rig.Logged.Add, ct, () => rig.Now, wait);
+
+    [Fact]
+    public async Task Start_sends_one_digest_for_a_session_waiting_five_minutes_and_none_again_within_thirty()
+    {
+        var rig = new Rig { Snapshot = () => [Stuck("aaaaaaaa-1111", "secret title") with { StatusSince = T }] };
+        using var cts = new CancellationTokenSource();
+        var passes = 0;
+        await Start(rig, cts.Token, _ =>
+        {
+            rig.Now = T.AddMinutes(++passes == 1 ? 5 : 34);
+            if (passes == 3) cts.Cancel();
+            return Task.CompletedTask;
+        });
+        var notice = Assert.Single(rig.Sent);
+        Assert.Equal("1 session needs you", notice.Title);
+        Assert.Contains("waiting at a prompt", notice.Body);
+        Assert.Contains("aaaaaaaa", notice.Body);
+        Assert.DoesNotContain("1111", notice.Body);
+        Assert.DoesNotContain("secret", notice.Body);
+        Assert.Empty(rig.Logged);
+    }
+
+    [Fact]
+    public async Task Start_sends_nothing_while_discovery_is_held()
+    {
+        var rig = new Rig { Snapshot = () => [Stuck("aaaaaaaa-1")], Held = true };
+        using var cts = new CancellationTokenSource();
+        await Start(rig, cts.Token, _ => { cts.Cancel(); return Task.CompletedTask; });
+        Assert.Empty(rig.Sent);
+        Assert.Empty(rig.Logged);
+    }
+
+    [Fact]
+    public async Task Start_ends_when_the_token_is_cancelled()
+    {
+        var reads = 0;
+        var rig = new Rig { Snapshot = () => { reads++; return []; } };
+        using var cts = new CancellationTokenSource();
+        await Start(rig, cts.Token, ct =>
+        {
+            Assert.Equal(cts.Token, ct);
+            cts.Cancel();
+            return Task.FromCanceled(ct);
+        });
+        Assert.Equal(1, reads);
+        Assert.Empty(rig.Logged);
+        await Start(rig, cts.Token, _ => throw new InvalidOperationException("already cancelled"));
+        Assert.Equal(1, reads);
+    }
+
+    [Fact]
+    public void StartIfEnabled_starts_nothing_when_the_setting_is_off_even_with_push() =>
+        Assert.Null(SessionWatchLoop.StartIfEnabled(false, true, () => throw new InvalidOperationException("started"),
+            () => false, new WatchSettings(), (_, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
+
+    [Fact]
+    public void StartIfEnabled_starts_nothing_when_push_is_unavailable_even_with_the_setting_on() =>
+        Assert.Null(SessionWatchLoop.StartIfEnabled(true, false, () => throw new InvalidOperationException("started"),
+            () => false, new WatchSettings(), (_, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
+
+    [Fact]
+    public async Task StartIfEnabled_runs_a_pass_only_when_both_are_true()
+    {
+        var sent = new List<string>();
+        using var cts = new CancellationTokenSource();
+        var task = SessionWatchLoop.StartIfEnabled(true, true, () => [Stuck("aaaaaaaa-1")], () => false,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            (_, body) => sent.Add(body), _ => { }, cts.Token, () => T,
+            _ => { cts.Cancel(); return Task.CompletedTask; });
+        Assert.NotNull(task);
+        await task;
+        Assert.Contains("waiting at a prompt", Assert.Single(sent));
+    }
+
     [Fact]
     public void A_pass_over_three_stuck_sessions_sends_one_digest()
     {

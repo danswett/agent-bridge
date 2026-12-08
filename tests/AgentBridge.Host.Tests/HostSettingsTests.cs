@@ -141,6 +141,31 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("""{"sessionWatch":{}}""", true)]
+    [InlineData("""{"sessionWatch":{"enabled":true}}""", true)]
+    [InlineData("""{"sessionWatch":{"enabled":false}}""", false)]
+    public void Session_watch_defaults_on_and_reads_false(string? text, bool enabled)
+    {
+        var (settings, problem) = With(text);
+        Assert.Null(problem);
+        Assert.Equal(enabled, settings.SessionWatch);
+    }
+
+    [Theory]
+    [InlineData("""{"sessionWatch":{"enabled":"false"}}""", "sessionWatch.enabled is not true or false")]
+    [InlineData("""{"sessionWatch":false}""", "sessionWatch is not an object")]
+    public void Session_watch_enabled_that_is_not_a_boolean_fails_the_load(string text, string expected)
+    {
+        var (settings, problem) = With(text);
+        Assert.Contains(expected, problem);
+        Assert.False(settings.SessionWatch);
+        Assert.False(settings.Push);
+        Assert.True(settings.ReadOnly);
+    }
+
+    [Theory]
     [InlineData(null, true, null)]
     [InlineData("{ \"sessions\": {} }", true, null)]
     [InlineData("{ \"sessions\": { \"restoreOnStart\": true } }", true, null)]
