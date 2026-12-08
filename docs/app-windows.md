@@ -95,8 +95,11 @@ being dragged); the search stops after 4,096 elements (or 64 holders) and then s
 The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
-the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
-slice; recovery UI and the existing feedback submission remain separate work.
+the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
+the detection time and stalled duration in the owned run marker, once per freeze. A failed marker write
+is logged by exception type and does not prevent the dump. This wiring collects no diagnostic text;
+the existing local logs and dumps remain local. If the run then ends uncleanly, the next start's
+recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
@@ -110,8 +113,8 @@ notes, screenshots and session turns are hidden. Send is an explicit press, neve
 Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
 The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
 the prompt explains this and offers Close only, without collecting other feedback sources.
-Raw diagnostic text and machine/session identifiers remain excluded; the run marker's
-hang wiring and production feedback recipient provisioning are separate work.
+Raw diagnostic text and machine/session identifiers remain excluded; production feedback
+recipient provisioning remains separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
