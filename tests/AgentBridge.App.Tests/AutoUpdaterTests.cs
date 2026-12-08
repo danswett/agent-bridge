@@ -1637,7 +1637,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         AdvanceTo(WindowOpens.AddHours(3));
         await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(5));
+        time.Advance(AutoUpdater.CheckEvery);
         await auto.TickAsync();
 
         Assert.Equal(1, reads);
@@ -1652,9 +1652,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task An_all_day_windows_exhausted_status_reads_resume_after_a_cooldown()
+    public async Task An_all_day_windows_exhausted_status_reads_resume_after_a_cooldown(bool failsAgain)
     {
         InstallBetweenTurns();
         updaterUi = new Recording([]);
@@ -1672,7 +1674,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(3, reads);
         Assert.StartsWith("Needs you", auto.State.Waiting);
 
-        failed = false;
+        failed = failsAgain;
         await GoIdleAsync("s1");
         time.Advance(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(1));
         await auto.TickAsync();
@@ -1680,6 +1682,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         time.Advance(TimeSpan.FromMinutes(1));
         await auto.TickAsync();
         Assert.True(reads > 3);
+        if (failsAgain)
+        {
+            Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+            failed = false;
+            time.Advance(TimeSpan.FromMinutes(1));
+            await auto.TickAsync();
+        }
         time.Advance(AutoUpdater.SettleFor);
         await auto.TickAsync();
         Assert.True(updater.Applied);
@@ -1705,6 +1714,27 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(1, reads);
         Assert.Contains("updates are held", auto.State.Waiting);
         Assert.DoesNotContain("retrying", auto.State.Waiting);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_lost_fake_host_during_a_paused_status_retry_does_not_report_before_exhaustion()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Status, _ => throw new IOException("the pipe is closed"));
+        AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+        await auto.TickAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake pipe closing");
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
         Assert.Empty(host.Sent(HostOps.Stop));
     }
 
