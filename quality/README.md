@@ -97,7 +97,7 @@ the rollback's fence also clears it by design.
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
 
-`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]` compares the eight recorded HA artifacts offline; `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). Source-checkout recording/exporter exit 2 remain PowerShell; scripts and workflow are unchanged pending cutover.
+`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR] [--export-exit CODE --export-log FILE]` compares the eight recorded HA artifacts offline. A failed exporter produces exit 2 and a summary with its last 40 log lines, without requiring recorded fixtures. `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). The workflow uses these native commands; only source-checkout recording remains in the existing exporter. The Test/Publish drift scripts are retired; committed fixtures are unchanged.
 
 ### Adding a native Quality command
 
@@ -1602,15 +1602,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
-The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
 --receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
 Failed token revocation fails the command even when posting succeeded.
-The existing PowerShell publisher and CI script tests remain until the separate
-caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
+The PowerShell publisher and its script tests are retired. CI's `post-receipt`
+suite runs `ReceiptCommandTests` and `ReceiptWorkflowTests` with fake HTTP and a
+throwaway key; it never publishes receipts or reads an authorized host's key.
 
 ### The silent-revert guard (#4465)
 
