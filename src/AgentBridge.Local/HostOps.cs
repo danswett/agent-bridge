@@ -11,6 +11,7 @@ public static class HostOps
     public const string AgentReadinessCapability = "host.agents";
     public const string AgentsRefresh = "host.agents.refresh";
     public const string AgentSetupCapability = "host.agents.setup";
+    public const string AgentMcpSetupCapability = "host.agents.setup.mcp";
     public const string AgentsSetup = "host.agents.setup";
     public const string AgentInstallCapability = "host.agents.install";
     public const string AgentsInstall = "host.agents.install";

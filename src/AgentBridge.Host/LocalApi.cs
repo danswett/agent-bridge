@@ -395,7 +395,7 @@ public static class LocalApi
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
-                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
+                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },

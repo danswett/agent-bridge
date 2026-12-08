@@ -39,11 +39,12 @@ public sealed class DemoTests
         await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
         await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        Assert.True(connection.Can(HostOps.AgentMcpSetupCapability));
         async Task<AgentReadinessRow> Copilot() =>
             new((await connection.CallAsync<AgentReadinessReport>(HostOps.AgentsRefresh)).Agents.Single(a => a.Id == "copilot"), canManage: true);
         Assert.Equal("Set up", (await Copilot()).SetUpVerb);
 
-        var result = await connection.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("copilot", "install"));
+        var result = await connection.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("copilot", "install", RegisterMcp: true));
         var row = await Copilot();
 
         Assert.True(result.Completed);

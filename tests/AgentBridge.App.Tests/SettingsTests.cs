@@ -68,6 +68,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         // A host asked to stop goes, as the real one does.
         host.StopsWhenAsked();
         host.Capabilities.Add(HostOps.AgentSetupCapability);
+        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
         host.Capabilities.Add(HostOps.AgentInstallCapability);
         host.Capabilities.Add(HostOps.AgentVerificationCapability);
         host.Capabilities.Add(LaunchProtocol.Capability);
@@ -813,6 +814,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(hooks == ReadinessState.Working ? "Ready" : "Not tested yet", row.Status);
         Assert.True(row.ShowMcpSetup);
         Assert.True(row.CanSetUpMcp);
+        Assert.DoesNotContain("MCP setup is unavailable", row.Checks, StringComparison.Ordinal);
         Assert.Equal($"SetUpMcp_{id}", row.SetUpMcpId);
         Assert.Equal($"Set up MCP for {row.Label}", row.SetUpMcpName);
         Assert.Empty(host.Sent(HostOps.AgentsSetup));
@@ -830,6 +832,52 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("copilot", ReadinessState.Working, HookSetupState.Completed)]
+    [InlineData("copilot", ReadinessState.Unknown, HookSetupState.Completed)]
+    [InlineData("copilot", ReadinessState.NeedsAction, HookSetupState.NotSetUp)]
+    [InlineData("agency", ReadinessState.Working, HookSetupState.Completed)]
+    [InlineData("agency", ReadinessState.Unknown, HookSetupState.Completed)]
+    [InlineData("agency", ReadinessState.NeedsAction, HookSetupState.NotSetUp)]
+    public async Task A_hooks_only_host_cannot_claim_success_for_MCP_setup(string id, ReadinessState hooks, HookSetupState setup)
+    {
+        host.Capabilities.Remove(HostOps.AgentMcpSetupCapability);
+        await ConnectedWith(FakeHost.StatusOf() with { Agents = new(Make.T0, [Agent(id, id, hooks, setup: setup)]) });
+        host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "Legacy hooks-only repair succeeded.", false));
+        host.On(HostOps.AgentsRefresh, _ => host.Status.Agents);
+        var row = settings.Agents.Single();
+        Assert.False(row.ShowMcpSetup);
+        Assert.False(row.CanSetUpMcp);
+        Assert.Contains("update the app and restart the bridge", row.Checks, StringComparison.Ordinal);
+
+        await settings.SetUpAgentAsync(id);
+
+        Assert.Empty(host.Sent(HostOps.AgentsSetup));
+        Assert.Contains("update the app and restart the bridge", settings.Agents.Single().Status, StringComparison.Ordinal);
+        Assert.Equal(Tone.Bad, settings.Agents.Single().StatusTone);
+        Assert.True(settings.HasError);
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Theory]
+    [InlineData("copilot")]
+    [InlineData("agency")]
+    public async Task A_hooks_only_host_can_still_remove_an_owned_connection(string id)
+    {
+        host.Capabilities.Remove(HostOps.AgentMcpSetupCapability);
+        await ConnectedWith(FakeHost.StatusOf() with { Agents = new(Make.T0, [Agent(id, id, ReadinessState.Unknown, setup: HookSetupState.Completed)]) });
+        host.On(HostOps.AgentsSetup, data =>
+        {
+            Assert.Equal(new(id, "remove"), data.Deserialize<AgentSetupRequest>(ProtocolJson.Options));
+            return new AgentSetupResult(true, "", false);
+        });
+        host.On(HostOps.AgentsRefresh, _ => host.Status.Agents);
+        await settings.SetUpAgentAsync(id, remove: true);
+        Assert.Single(host.Sent(HostOps.AgentsSetup));
+        Assert.False(settings.HasError);
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Theory]
     [InlineData("copilot", ReadinessState.Working, HookSetupState.Completed, false, true)]
     [InlineData("copilot", ReadinessState.Working, HookSetupState.Unknown, true, false)]
     [InlineData("copilot", ReadinessState.Blocked, HookSetupState.Completed, true, false)]
@@ -840,7 +888,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     [InlineData("codex", ReadinessState.Working, HookSetupState.Completed, true, false)]
     public void MCP_setup_keeps_management_ownership_and_agent_gates(string id, ReadinessState hooks, HookSetupState setup, bool canManage, bool visible)
     {
-        var row = new AgentReadinessRow(Agent(id, id, hooks, setup: setup), canManage);
+        var row = new AgentReadinessRow(Agent(id, id, hooks, setup: setup), canManage, mcpSetupSupported: true);
         Assert.Equal(visible, row.ShowMcpSetup);
         Assert.False(row.CanSetUpMcp);
         Assert.False(new AgentReadinessRow(Agent(id, id, hooks, installation: ReadinessState.Missing, setup: setup), true).ShowMcpSetup);

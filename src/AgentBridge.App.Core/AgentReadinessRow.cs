@@ -6,7 +6,7 @@ namespace AgentBridge.App.Core;
 // have their own AutomationIds, and its setup's result sits on the row, so Narrator and UI tests can
 // tell which agent a button or a result is about (#678; #670's design review).
 public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = false, bool canInstall = false, AgentSetupNote? note = null, HookSetup? setup = null, AgentSetupNote? shared = null,
-    AgentInstallProgress? install = null, bool installOffered = true, bool canSignIn = false)
+    AgentInstallProgress? install = null, bool installOffered = true, bool canSignIn = false, bool mcpSetupSupported = false)
 {
     // Agency runs on Copilot CLI's hooks: the host sets them up and removes them as Copilot's
     // (AgentSetupService), so what a setup on either row left is evidence for both (#705 review).
@@ -107,8 +107,9 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     internal bool Keeps(AgentSetupNote note) => note.Removed && Setup == HookSetup.Incomplete;
     public bool ShowSetUp => SetUpVerb is not null && !Offered;
     public bool CanSetUp => canManage && ShowSetUp;
-    public bool ShowMcpSetup => HooksOf(Id) == "copilot" && Installed && !Blocked
+    bool McpSetupEligible => HooksOf(Id) == "copilot" && Installed && !Blocked
         && !agent.HookMigrated && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool ShowMcpSetup => mcpSetupSupported && McpSetupEligible;
     public bool CanSetUpMcp => canManage && ShowMcpSetup;
     public string SetUpMcpName => $"Set up MCP for {Label}";
     public string SetUpMcpId => $"SetUpMcp_{Id}";
@@ -153,7 +154,8 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
         : AgentWords.Plain(agent.Installation.Detail);
     public string? Executable => agent.Executable;
     public string Home => $"Agent home: {agent.Home}";
-    public string Checks => $"Version: {Fact(AgentWords.Plain(agent.VersionCheck.Detail))}\nHooks: {Fact(AgentWords.Plain(agent.Hooks.Detail))}\nSign-in: {agent.Authentication.Detail}\nTrust and launch: {agent.Activation.Detail}";
+    public string Checks => $"Version: {Fact(AgentWords.Plain(agent.VersionCheck.Detail))}\nHooks: {Fact(AgentWords.Plain(agent.Hooks.Detail))}\nSign-in: {agent.Authentication.Detail}\nTrust and launch: {agent.Activation.Detail}"
+        + (!mcpSetupSupported && (McpSetupEligible || HooksOf(Id) == "copilot" && SetUpVerb is not null) ? $"\n{AgentWords.McpSetupUnsupported}" : "");
     // A check the row's status line already gives the reason for says only the fact: the reason
     // once, on the status line (Creative, 6675472997).
     string Fact(string words) => Status.Length > 0 && words.EndsWith(Status, StringComparison.Ordinal) ? "Not checked" : words;

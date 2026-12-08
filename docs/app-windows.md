@@ -1629,6 +1629,9 @@ Healthy, completed, non-migrated Copilot CLI and Agency rows offer **Set up MCP*
 (`SetUpMcp_<id>`, named "Set up MCP for <agent>"), without changing their
 Ready/Not tested yet hook status. It uses the same Cancel-default consent
 and owned setup backend; neither checking readiness nor dismissing consent writes config.
+The host must advertise `host.agents.setup.mcp`; older hooks-only hosts show an
+update/restart instruction instead of the MCP action. Copilot/Agency installation
+is also refused before sending a setup request if that capability is absent.
 Copilot setup also registers `agent-bridge-host.exe mcp` as `slipgates` in
 `mcp-config.json`. Its separate `agent-bridge-mcp.json` record contains only Bridge's
 definition and ownership, never other servers or credentials. Repair is idempotent and

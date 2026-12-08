@@ -17,6 +17,7 @@ public static partial class AgentWords
     public const string OlderHost = "Can't check · this machine's bridge is older";
     public const string CantCheck = "Can't check";
     public const string TookTooLong = "It took too long, and some hooks may have changed. Check again before trying again.";
+    public const string McpSetupUnsupported = "MCP setup is unavailable; update the app and restart the bridge.";
 
     const string OwnershipFailed = "Hook ownership could not be checked";
     const string DetectionFailed = "Detection failed:";

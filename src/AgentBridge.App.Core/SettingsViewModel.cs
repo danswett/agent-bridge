@@ -176,7 +176,8 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
-                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents))];
+                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
+                mcpSetupSupported: host.Can(HostOps.AgentMcpSetupCapability)))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -995,6 +996,11 @@ public sealed partial class SettingsViewModel : Observable
         {
             Note(agent, new(AgentWords.SetupFailed(remove, verb, Status.AgentHaBridge is not null ? "agent-ha-bridge" : "read-only"), Tone.Bad));
             throw new InvalidOperationException($"Agent setup is unavailable: {Status.ReadOnly ?? Status.AgentHaBridge}");
+        }
+        if (!remove && AgentReadinessRow.HooksOf(agent) == "copilot" && !host.Can(HostOps.AgentMcpSetupCapability))
+        {
+            Note(agent, new(AgentWords.McpSetupUnsupported, Tone.Bad));
+            throw new InvalidOperationException(AgentWords.McpSetupUnsupported);
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
