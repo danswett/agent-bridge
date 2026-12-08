@@ -65,13 +65,13 @@ public sealed class AgentLiteSender(
         }
     }
 
-    Sent? Recorded(AgentCredential caller, string request)
+    List<Sent> Recorded(AgentCredential caller, string request)
     {
         lock (recordsGate)
         {
             var now = time.GetUtcNow();
             records.RemoveAll(s => s.Until <= now);
-            return records.FirstOrDefault(s => s.Credential == caller.Id && s.Request == request);
+            return records.Where(s => s.Credential == caller.Id && s.Request == request).ToList();
         }
     }
 
@@ -107,6 +107,7 @@ public sealed class AgentLiteSender(
         LiteOutcome ReceiverRefused(string code) { Remember(caller, request, input, issuedAt); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
 
         if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
+        if (input.Request is not null && Recorded(caller, input.Request).Any(s => s.Machine != input.Machine || s.Session != input.Session)) { return Out(LiteKind.Refused, "requestReused"); } // one id, one target
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
@@ -181,8 +182,9 @@ public sealed class AgentLiteSender(
     // Only an answered receipt can say `refused`; any failure of the lookup itself is `unknown` ("lookup: ..."), so the send stays uncertain.
     public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
     {
-        if (Recorded(caller, request) is not { } sent) { return null; }
+        if (Recorded(caller, request) is not [var sent, ..] found) { return null; }
         LiteReceiptReply Unknown(string? code) => new("unknown", code, request);
+        if (found.Any(s => s.Machine != sent.Machine || s.Session != sent.Session)) { return Unknown("lookup: requestReused"); } // racing sends to two targets: fail closed
         if (!mode.On) { return Unknown("lookup: off"); }
         var script = caller.Kind == "script";
         if ((script ? !AgentCredentials.ValidScript(caller, machine)

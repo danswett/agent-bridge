@@ -1268,7 +1268,7 @@ public sealed partial class AgentLiteDeliveryTests
             Assert.Equal(LiteKind.Refused, answer.Outcome);
             Assert.DoesNotContain("dropped id=", answer.Code);
         });
-        Assert.Contains("UUID belongs", sent.Code);
+        Assert.All([replayed, sent], answer => Assert.Equal("requestReused", answer.Code)); // canonical, so a receipt lookup can carry it
         Assert.Empty(f.Typed);
     }
     sealed class LaneRig : IDisposable

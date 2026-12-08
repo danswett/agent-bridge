@@ -34,14 +34,14 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
-        { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
+        { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer.", "invalidOffer"); }
         var id = request.ToString("D");
         lock (sync)
         {
             if (journal.Find(request) is { } prior)
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
-                { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
+                { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused"); }
                 if (!journal.MailboxDamaged && !journal.MailboxOwns(request) && journal.Terminal(request, target, sender) is null &&
                     journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
@@ -52,7 +52,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 return journal.MailboxBody(request, body) && (durable is null || durable.Request == request &&
                     journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
-                    : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.");
+                    : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused");
             }
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
@@ -60,9 +60,9 @@ internal sealed partial class DeliveryLaneScheduler
             if (journal.Refuses(target, header))
             { return new(DeliveryOfferState.Refused, $"Target {target}: damaged mailbox history refuses this route.", "mailbox-damaged"); }
             var first = Invisible.First(DeliveryEnvelope.NormalizeBody(body));
-            if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
+            if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty.", "emptyReply"); }
             if (first is '/' or '!')
-            { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
+            { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine.", "commandText"); }
             var revokedProof = false;
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             DeliveryOfferStatus Refuse(string reason, string code)
@@ -161,7 +161,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (journal.MailboxAccepted(request, target, sender)) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
             }
             if (found is not { } record || !SameSender(record, target, sender))
-            { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
+            { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target.", found is null ? "unknownRequest" : "requestReused"); }
             // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
             if (journal.MailboxOwns(request))
             {
