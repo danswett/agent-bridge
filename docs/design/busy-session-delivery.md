@@ -10,7 +10,8 @@ The 120-second, 15-minute and three-batch figures remain OPEN proposals.
 **Dec 2026 (#6154):** Q5 is CLOSED below. Busy Copilot delivery of agent messages
 is wired behind `agentMessaging.copilotBusyQueue` (default off; see
 [host-config.md](../host-config.md)): normal = text, 300 ms, Ctrl+Q; urgent = Enter
-at most once per session per 60 s, else Ctrl+Q; idle = Enter. Doorbell rings must
+at most once per session per 60 s, else Ctrl+Q; idle (status and screen both idle) = Enter.
+An interrupted Ctrl+Q send stays `Unconfirmed` and is never resumed with Enter. Doorbell rings must
 use the same `QueueSubmitPolicy.Choose` and steer budget. Other agents are unchanged.
 The [current delivery contract](../message-delivery.md) remains the implementation reference;
 normative changes must accompany a separately authorized activating PR.

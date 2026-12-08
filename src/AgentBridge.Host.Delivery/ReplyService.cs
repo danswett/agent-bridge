@@ -629,11 +629,13 @@ public sealed partial class ReplyService : ISessionReplier
                 var submit = keys.Sends[1].Submit;
                 // #6154: the key is chosen from the status at send time, after every refusal: an urgent send to a working session
                 // steers once a minute and queues within it; a queued send that finds the session idle submits with Enter.
-                if (!requireIdle && source.GetForDelivery(session.Id)?.Status is { } fresh and (SessionStatus.Idle or SessionStatus.Working))
+                // Idle means the status and the screen agree: an Idle status under a turn's footer is still busy.
+                if (!requireIdle && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
                 {
+                    var ready = SubmitGuard.Ready(fresh, state, allowWorkingWait: false);
                     submit = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
-                        fresh == SessionStatus.Idle, true, urgent: !request.QueueSubmit) ?? submit;
-                    steered = !request.QueueSubmit && fresh == SessionStatus.Working && submit == SubmitKey.Enter
+                        ready, true, urgent: !request.QueueSubmit) ?? submit;
+                    steered = !request.QueueSubmit && !ready && submit == SubmitKey.Enter
                         && QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
                 }
                 sent = submit;
@@ -652,7 +654,8 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"reply delivery to {Short(session.Id)} is uncertain after an injector failure; no background recovery will type further keys", e), null, KeysWent: true);
             }
             finally { timeline.InjectEnd(); }
-            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
+            // A Ctrl+Q send is never resumed with Enter; it stays unconfirmed with no recovery keys.
+            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted && sent != SubmitKey.Queue)
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
                     with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded()) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted

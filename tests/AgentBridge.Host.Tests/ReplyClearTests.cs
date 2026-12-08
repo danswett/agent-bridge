@@ -177,6 +177,30 @@ public sealed class ReplyClearTests
     }
 
     [Fact]
+    public async Task A_queued_handoff_to_copilot_whose_screen_shows_a_turn_under_a_stale_idle_status_submits_with_ctrl_q()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        h.Footer = "Working \u00B7 ctrl+c interrupt";
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "later", QueueSubmit = true });
+        Assert.Equal([SubmitKey.Queue], h.Submits);
+    }
+
+    [Fact]
+    public async Task A_ctrl_q_handoff_interrupted_after_its_paste_offers_no_enter_recovery()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work();
+        using var setting = QueueSubmitPolicy.UseBusyQueue(true);
+        Assert.True(h.Replier.Steers.TrySpend(Id));
+        h.BeforeKeys = () => { if (h.Attempts == 2) h.Draft += " and more"; };
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "queued words" });
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Null(result.ResumeHandoff);
+        Assert.Empty(h.Submits);
+    }
+
+    [Fact]
     public async Task A_refused_urgent_handoff_spends_no_steer()
     {
         await using var h = await Harness.Create(); h.Draft = "";
