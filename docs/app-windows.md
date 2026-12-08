@@ -117,9 +117,11 @@ The ping reads it on the UI thread, the only one that may touch the XAML, and a 
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
 the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
-the detection time and stalled duration in the owned run marker, once per freeze. A failed marker write
-is logged by exception type and does not prevent the dump. This wiring collects no diagnostic text;
-the existing local logs and dumps remain local. If the run then ends uncleanly, the next start's
+the detection time, stalled duration and most recent 40 diagnostic log lines in the owned run marker,
+once per freeze. The in-memory log snapshot is redacted before bounding each line to 2048 characters;
+it needs no disk read and never waits on the disk log's write lock. Failed disk logging still leaves
+the memory snapshot available. A failed marker write is logged by exception type and does not prevent
+the dump. These diagnostic lines and dumps remain local, excluded from feedback. If the run then ends uncleanly, the next start's
 recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
@@ -192,6 +194,10 @@ After a saved approval, use **Restart** under **Host on this machine** when safe
 reload launch choices; approval does not restart the host or existing sessions for you.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -1250,7 +1256,7 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
   minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
