@@ -34,13 +34,14 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 ### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
-[--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+[--request-id <id>] [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
 an unconfirmed send or the reserved discarded result below (never automatically
 resend), 8 is `busyExhausted` (still busy after the bounded retries below), and
-1 is not sent/refused/off/undeliverable.
+1 is not sent/refused/off/undeliverable. A `refused`/`replay` reoffer says nothing
+about whether the first attempt was delivered; exit 1 is not proof of non-delivery.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
 
@@ -64,7 +65,7 @@ propagation. Reconcile this literal with the future exact
 before its separate publication; a mismatch requires a new scope decision.
 
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
-[--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
+[--request-id <id>] [--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
 The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
@@ -98,8 +99,8 @@ There is no HA path, fallback or automatic replay on any outcome. The only retry
 seconds, and writes one stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
 (above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth vouched `busy` ends as `refused` code `busyExhausted`,
 exit 8. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
-receiver also reports `busy` after keys that may have been typed (#5910), and each `agent.send` gets a fresh
-request ID the receiver cannot deduplicate, so a resend could type the text twice. Today no receiver
+receiver also reports `busy` after keys that may have been typed (#5910), and without a supplied request
+ID a new `agent.send` cannot be deduplicated, so a resend could type the text twice. Today no receiver
 `busy` carries `nothingSent` (that needs `KeyDisposition.NoKeysSent`, reply-deduplication.md cut 3), so a
 receiver `busy` reads `unconfirmed` and is not retried. Every other outcome or code, including `rate` and
 `senderRate`, is final at once; a lost or invalid retry reply is `unconfirmed`
@@ -111,7 +112,17 @@ a nonempty lowercase UUID in D format. The sender preserves it verbatim in the s
 envelope and returned outcome, including an `off` outcome when messaging is off or
 unwired and a local `senderRate` refusal; omission still generates a fresh UUID. A present
 null, wrong type or malformed UUID refuses as `badRequest` before auditing or
-sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
+sending. The CLI's optional `--request-id <id>` validates with that same rule and
+passes the supplied string unchanged as `request`, including on a vouched-busy retry.
+Omitting the flag preserves host-generated IDs. Reoffering the same ID with the
+same caller, target and message uses the existing send path: a lane-enabled receiver
+can answer from its recorded outcome, while a legacy or lane-off receiver can refuse
+`replay`, which says nothing about the first attempt. A new ID is a new send.
+This is not a read-only receipt lookup: an unseen or no-longer-retained ID can send,
+so never substitute a new ID after an uncertain outcome. Existing host outcomes and
+exit codes remain unchanged. The CLI adds no operation, state, outcome code, automatic reoffer,
+durable claim or cross-transport fallback
+([scope](https://github.com/danswett/agent-bridge/issues/6086)).
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
@@ -145,9 +156,9 @@ The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
 `DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
 `Program` supplies the shared delivery gate to `LiteComposition`, which creates
 one composition, pump and notice sink, with shutdown wiring for that host run.
-`agentMessaging.laneDelivery` is **off by default in code**; a fresh install turns it on
-([host-config.md](../host-config.md), #5883), and an upgrade keeps its stored value.
-The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
+`agentMessaging.laneDelivery` is **on when absent** ([#6160](https://github.com/danswett/agent-bridge/issues/6160)), so a
+fresh install and an upgrade behave the same ([host-config.md](../host-config.md)); a person's explicit `false` stays off.
+The lane requires messaging on (not `"off"`) and `liteKill.On`, rechecked at dispatch;
 an unreadable setting leaves it off. An enabled lane whose journal cannot open
 refuses the send, never falls back to legacy typing.
 With the flag off, legacy Copilot delivery retains ordinary idle delivery and
@@ -161,9 +172,10 @@ An ended ingress request does not revoke that authority; each dispatch rechecks 
 With a verified process start binding, the host flushes a DPAPI-protected payload and
 its enqueue journal record before returning node-bound durable `queued`. Without
 that binding it returns memory-only `pending`, never invented durability.
-The current `reply-session.ps1` maps either initial acknowledgement to
+The Fleet messenger, `slipgates-fleet/tools/reply-session.ps1`, maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
-a resend or a Home Assistant fallback. The host waits for a positively idle
+a resend or a Home Assistant fallback. This is not Bridge's historical HA-only
+`tools/agents/reply-session.ps1`, whose exit codes are different. The host waits for a positively idle
 session or the guarded background-only wait above, and an empty input box,
 then makes one fenced, journaled batch handoff.
 Batching preserves each UUID/sender and checks every member's final authority;
@@ -299,6 +311,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
    never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
    uncertain and is never resent. This is not an exactly-once guarantee.
+   This prospective receipt mapping does not change an **initial** `pending` or `queued`
+   acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
+   [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
 **Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
@@ -382,7 +397,9 @@ sender-status propagation/reconnect handling, and Fleet's wait are separate rema
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
    cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
-   machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
+   machine off (the command exits 0 when it does; it exits 1 if messaging is still on afterwards), across restarts, until a start can write the setting off.
+   If the kill epoch itself cannot be saved, the command exits 1 even with the setting off, because the running
+   host pushes only the saved epoch and no other machine would be told; fix the folder and run it again. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
    matches its device id (no pin), through the push, the epoch on a lite send, or an ack; it only ever turns the
@@ -419,7 +436,7 @@ Receiver refusals, in the order they are checked:
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. The lane supports Copilot, Claude and Codex under the same signed account, launch/grant and process-incarnation fences. With the lane off, legacy delivery still supports only Copilot and Claude; unknown adapters always refuse. Claude lane composers must be strictly empty; legacy suggestions/commands retain their existing rules. A lost grant, kill switch or account stops the final keys |
-| `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot, Claude or Codex offer instead becomes `pending`/`queued`; a refused journal or pending question still refuses |
+| `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot, Claude or Codex offer instead becomes `pending`/`queued`; a refused journal or a question pending at admission returns `refused` with code `busy`, without enqueueing or typing. A question arising after admission keeps the accepted item waiting |
 | `laneStopped` | the enabled lane's delivery pump is stopped or globally faulted, including a stop while target authorization is awaited, so this call accepted no new offer, even if the lane was never built. Final: never retried or sent over Home Assistant. An already built lane preserves authenticated prior UUID outcomes; a cold stopped lane does not open history, so its refusal says nothing about an earlier attempt |
 | `composerNotEmpty` | someone has typed in the target's input box; nothing was typed |
 | `queueHeld` | a relay message to this session is still held in Claude's own queue (proposed, with `agentMessaging.claudeBusyQueue`); nothing was typed. Final: not retried and never sent over Home Assistant, which `busy` would allow |
@@ -430,7 +447,7 @@ Receiver refusals, in the order they are checked:
 What the sender gets, and what the legacy fleet messenger does (report-only, outside this host cut).
 These historical fallback rows describe external scripts, not a host fallback or permission to
 resolve names. The ID-first refusal contract above takes precedence for identity failures.
-For current `reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
+For `slipgates-fleet/tools/reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
 never a resend or HA fallback; fleet-tool receipt lookup remains deferred independently of the host slices above.
 
 | Outcome | The messenger |

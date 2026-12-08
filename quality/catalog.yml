@@ -621,17 +621,18 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: post-receipt-script
+  - id: post-receipt
     validation_plan: native
     kind: unit
     ring: 0
     select: affected
-    # The receipts App's posting script: argument refusals and a dry run with a throwaway key.
+    # Native receipt parity: argument refusals, exact status bodies and a throwaway signing key.
     # Nothing reaches GitHub and the real key is never read.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/post-receipt.ps1, quality/test-post-receipt.ps1]
-    command: pwsh -NoProfile -File quality/test-post-receipt.ps1
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
     where: ci.yml light
     status: exists
 
@@ -873,7 +874,7 @@ suites:
     select: always
     platforms: [linux-x64]
     runner: hosted
-    command: see ha-contract-drift.yml (daily, against agent-ha-bridge main)
+    command: see ha-contract-drift.yml (daily export, native ha-contract-compare and ha-contract-publish)
     where: ha-contract-drift.yml
     status: exists
 
@@ -886,7 +887,7 @@ suites:
     # fixtures, run at the fixtures' pinned agent-ha-bridge commit, must reproduce them exactly.
     platforms: [win-x64]
     runner: hosted
-    triggers: [tools/ha-contract/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
+    triggers: [tools/ha-contract/**, tools/AgentBridge.Quality/**, tests/AgentBridge.Quality.Tests/**, tests/AgentBridge.HomeAssistant.Tests/Fixtures/**]
     command: see ha-contract-drift.yml (pull_request)
     where: ha-contract-drift.yml
     status: exists
@@ -1018,6 +1019,19 @@ suites:
     triggers: [.github/actions/playwright-system-packages/**]
     command: bash .github/actions/playwright-system-packages/test.sh
     where: ci.yml light
+    status: exists
+
+  - id: playwright-browser-cache
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/playwright-browser-cache.yml, pwa/package-lock.json, spikes/s2-noise-interop/package-lock.json, spikes/s4-relay/package-lock.json]
+    # Main-only cache priming, not a required check; FULL's misses still install normally.
+    command: see playwright-browser-cache.yml (main push only; exact-key browser bundle for FULL)
+    where: playwright-browser-cache.yml browsers
     status: exists
 
   - id: pwa-pages
