@@ -254,6 +254,7 @@ public sealed partial class SessionRow : UserControl
             {
                 note.Text = await card.RenameAsync(title);
                 if (note.Text.Length == 0) { dialog.Hide(); }
+                else { FrameworkElementAutomationPeer.CreatePeerForElement(note)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
             }
             finally { pending = false; box.IsEnabled = reset.IsEnabled = dialog.IsPrimaryButtonEnabled = true; }
         }

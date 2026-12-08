@@ -139,6 +139,24 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    [Theory]
+    [InlineData(121)]
+    [InlineData(240)]
+    public async Task Rename_to_the_agent_title_longer_than_the_display_title_limit_is_a_no_op(int length)
+    {
+        var title = new string('x', length);
+        var card = new SessionCardViewModel(Make.Session() with { Title = title }, Context());
+        try
+        {
+            Assert.Equal("", await card.RenameAsync(card.Title));
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Empty(host.Sent(DisplayTitles.Op));
+            Assert.Equal(title, card.Title);
+            Assert.False(card.HasDisplayTitle);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Rename_refused_by_the_host_keeps_the_old_title_and_surfaces_the_error()
     {

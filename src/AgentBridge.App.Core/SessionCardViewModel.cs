@@ -132,8 +132,8 @@ public sealed partial class SessionCardViewModel : Observable
     public async Task<string> RenameAsync(string? title)
     {
         var text = title?.Trim() ?? "";
-        if (text.Length > 120) { return "Use 120 characters or fewer for the session title."; }
         if (text == (session.DisplayTitle ?? "") || text == Title) { return ""; }
+        if (text.Length > 120) { return "Use 120 characters or fewer for the session title."; }
         if (!ctx.Current() || ctx.Host is not { State: LinkState.Connected } host)
         { return "The machine is not connected. Nothing was sent."; }
         try
