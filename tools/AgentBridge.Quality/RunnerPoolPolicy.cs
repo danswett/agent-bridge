@@ -51,8 +51,8 @@ static class RunnerPoolPolicy
               $counts = @{}
               $reason = 'runner inventory unavailable'
               try {
-                $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
-                if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+                $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
+                if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
                 foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
                   $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
                   $counts[$pool] = @($pages.runners | Where-Object {
