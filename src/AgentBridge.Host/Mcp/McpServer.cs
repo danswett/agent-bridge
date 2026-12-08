@@ -53,7 +53,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             """{"type":"object","properties":{"sessionId":{"type":"string"},"machine":{"type":"string"},"displayRole":{"type":"string","enum":["lead","builder","reviewer","helper"]},"state":{"type":"string"},"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"}},"additionalProperties":false}"""),
         ("resume_agent_session", "sessions.launch", false, "Call fleet.resume once with version 1, your nonzero request UUID and the full session UUID. The host retains its coordinator-role, provenance and policy checks; the default-empty role HOLD is unchanged. Outcomes/reasons are unchanged. A lost answer may have resumed: never retry with a new request.",
             """{"type":"object","required":["version","request","session"],"properties":{"version":{"type":"integer","const":1},"request":{"type":"string"},"session":{"type":"string"}},"additionalProperties":false}"""),
-        ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger.",
+        ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger. Blocks this stdio connection, including inbox reads: choose a short deadline.",
             """{"type":"object","required":["request","deadline"],"properties":{"request":{"type":"string"},"deadline":{"type":"string","format":"date-time"}},"additionalProperties":false}"""),
     ];
 
@@ -172,7 +172,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
                 "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct),
                 "list_fleet_sessions" => await McpTools.PipeAsync(conn, "fleet.list", a, ct),
                 "find_fleet_session" => await McpTools.PipeAsync(conn, "fleet.find", a, ct),
-                "resume_agent_session" => await McpTools.PipeAsync(conn, FleetResumeCommands.Op, a, ct),
+                "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };

@@ -75,7 +75,7 @@ public static class AgentDoorCommands
         { throw new ArgumentException("fleet.resume needs only version:1, request (nonzero UUID) and session (full canonical UUID)"); }
     }
 
-    static int Exit(string op, JsonObject data, JsonElement reply)
+    internal static int Exit(string op, JsonObject data, JsonElement reply)
     {
         if (reply.ValueKind != JsonValueKind.Object || reply.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
             || !reply.TryGetProperty("request", out var request) || request.ValueKind != JsonValueKind.String

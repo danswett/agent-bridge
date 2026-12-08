@@ -157,4 +157,18 @@ public sealed class NativeDoorTests
         Assert.Contains("refused: policy", result.ToJsonString());
         Assert.Single(conn.Calls);
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_lost_or_invalid_resume_answer_is_unconfirmed_with_the_original_request_and_no_retry(bool lost)
+    {
+        var conn = new Conn { Reply = new() };
+        if (lost) { conn.Failure = new McpToolException("connection closed", McpFailure.Unavailable); }
+        var result = await Call(conn, "resume_agent_session", $$"""{"version":1,"request":"{{Request}}","session":"{{Session}}"}""");
+        Assert.Null(result["isError"]);
+        Assert.Equal(Request, (string?)result["structuredContent"]?["request"]);
+        Assert.Equal("unconfirmed", (string?)result["structuredContent"]?["outcome"]);
+        Assert.Equal("unavailable", (string?)result["structuredContent"]?["reason"]);
+        Assert.Single(conn.Calls);
+    }
 }

@@ -768,6 +768,9 @@ requests session names. `list_agent_sessions` stays local and unchanged.
 `wait_for_launch` takes the exact `launch.watch` object (`request`, `deadline`) and returns
 the host record, not `read_launch_result`'s process-local ledger. It uses the deadline-derived
 pipe timeout instead of 15 seconds. Neither door retries, changes policy or lifts resume's HOLD.
+A lost or invalid resume answer is `unconfirmed`/`unavailable` with the original request,
+as on the CLI. A wait blocks the sequential MCP stdio connection (including inbox reads)
+until it returns; choose a short deadline. Longer pipe deadlines remain valid.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`
