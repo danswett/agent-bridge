@@ -139,7 +139,7 @@ public sealed class AgentLiteDeliveryTests
             OnReply?.Invoke();
             OnWait?.Invoke(request.Text!);
             if (request.StillCurrent?.Invoke() == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale, "changed") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            if (ComposerBudget is { } budget && request.LimitHandoff?.Invoke(budget) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "too large") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
+            if (ComposerBudget is { } budget && request.LimitHandoff?.Invoke(t => System.Text.Encoding.UTF8.GetByteCount(t) <= budget) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused, "too large") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
@@ -1333,7 +1333,7 @@ public sealed class AgentLiteDeliveryTests
     public async Task A_shrunk_window_refuses_an_oversize_send_at_send_time_and_a_widened_one_delivers_it()
     {
         const string shrunk = "33333333-3333-3333-3333-333333333333", wide = "44444444-4444-4444-4444-444444444444";
-        var f = new Fixture { ComposerBudget = 4000, ComposerScreen = ComposerOf(204, 23) }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { ComposerBudget = 4000, ComposerScreen = ComposerOf(204, 50) }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
         var big = new string('x', 2000);
         Assert.Equal(LiteKind.Pending, (await r.Send("hi")).Outcome);
@@ -1342,7 +1342,7 @@ public sealed class AgentLiteDeliveryTests
         var refused = await r.Send(big, shrunk);
         Assert.Equal((false, LiteKind.Refused, "tooLargeToVerify"), (refused.Typed, refused.Outcome, refused.Code));
         Assert.DoesNotContain(r.Records, record => record.Header.Id == shrunk && record.State == "enqueued");
-        (f.ComposerBudget, f.ComposerScreen) = (4000, ComposerOf(204, 23));
+        (f.ComposerBudget, f.ComposerScreen) = (4000, ComposerOf(204, 50));
         Assert.Equal(LiteKind.Pending, (await r.Send(big, wide)).Outcome);
         Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
         Assert.EndsWith("] " + big, f.Typed[^1].Text);
@@ -1369,7 +1369,7 @@ public sealed class AgentLiteDeliveryTests
         var second = Guid.NewGuid().ToString();
         await deliver.DeliverAsync(Envelope("first"), "first", default);
         await deliver.DeliverAsync(Envelope("second", second), "second", default);
-        f.OnReply = () => Assert.True(f.LastReply!.LimitHandoff!(
+        f.OnReply = () => Assert.True(f.LastReply!.LimitHandoff!(t => System.Text.Encoding.UTF8.GetByteCount(t) <=
             LiteDeliver.FramedBytes(Envelope("first").Body.Principal, Req, "first")));
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
