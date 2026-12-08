@@ -90,7 +90,7 @@ public sealed class AgentHaBridgeProbeTests
             await using var service = new KeepAwakeService(new KeepAwakeOptions
             {
                 Settings = new DevBoxSettings { KeepAwake = true },
-                FindIdentity = () => (new DevBoxIdentity(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box"), null),
+                FindIdentity = () => (new DevBoxIdentity(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box", "fake-tenant", "fake-user"), null),
                 Token = new NoCalls(),
                 Http = new NoCalls(),
                 Lock = new KeepAwakeLocks(file, new DelegateKeepAwakeLock(() => AgentHaBridgeProbe.HoldKeepAwake(null))),
@@ -116,6 +116,6 @@ public sealed class AgentHaBridgeProbeTests
         public Task<DevCenterResponse> SendAsync(HttpMethod method, Uri uri, string token, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("no Dev Center call may be made");
 
-        public Task<string> GetAsync(CancellationToken cancellationToken = default) => throw new InvalidOperationException("no token may be asked for");
+        public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default) => throw new InvalidOperationException("no token may be asked for");
     }
 }
