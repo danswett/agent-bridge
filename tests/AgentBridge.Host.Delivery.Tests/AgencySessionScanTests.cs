@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using Microsoft.Extensions.Time.Testing;
@@ -46,6 +47,86 @@ public sealed class AgencySessionScanTests
             NextScan.TrySetResult();
             return Release.Task;
         }
+    }
+
+    sealed class HeldScanRunner : ICommandRunner
+    {
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<CommandResult> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? InitialSessions;
+        public int Scans, ProfileCalls;
+        public TimeSpan ScanTimeout;
+
+        public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            if (arguments[0] == "config")
+            {
+                ProfileCalls++;
+                return Task.FromResult(new CommandResult(true, false, 0, "Profiles:\n  work\n"));
+            }
+            ScanTimeout = timeout;
+            if (++Scans == 1 && InitialSessions is { } initial) { return Task.FromResult(new CommandResult(true, false, 0, initial)); }
+            Reached.TrySetResult();
+            return Release.Task;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Profile_lookup_never_queues_behind_a_resume_scan_with_29_cached_sessions(bool cachedProfiles)
+    {
+        var sessions = Enumerable.Range(1, 29).Select(i => new
+        {
+            session_id = $"{i:D8}-4444-4444-8444-444444444444", can_resume = true,
+        });
+        var runner = new HeldScanRunner { InitialSessions = JsonSerializer.Serialize(new { sessions }) };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
+        var held = await catalog.SessionsAsync("agency");
+        Assert.Equal(29, held.Count);
+        if (cachedProfiles) { Assert.Equal(["work"], await catalog.ProfilesAsync("agency")); }
+        time.Advance(TimeSpan.FromMinutes(1));
+        var scan = catalog.SessionsAsync("agency");
+        await runner.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var profiles = catalog.ProfilesAsync("agency");
+        try
+        {
+            Assert.True(profiles.IsCompletedSuccessfully, "Profiles must not wait for the session scan.");
+            Assert.Equal(["work"], await profiles);
+            Assert.Equal(held, catalog.CachedSessions("agency").Entries);
+            Assert.False(scan.IsCompleted);
+            Assert.Equal(1, runner.ProfileCalls);
+        }
+        finally
+        {
+            runner.Release.TrySetResult(new CommandResult(true, true, -1, ""));
+            await scan.WaitAsync(TimeSpan.FromSeconds(10));
+            await profiles.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "unknown")]
+    [InlineData(true, "1")]
+    public async Task A_scan_timeout_names_the_limit_and_cached_count_without_claiming_the_host_is_offline(bool cached, string count)
+    {
+        var runner = new HeldScanRunner { InitialSessions = cached ? Valid : null };
+        var time = new FakeTimeProvider();
+        var logs = new List<string>();
+        var catalog = new AgencyCatalog(runner, time, logs.Add);
+        if (cached) { await catalog.SessionsAsync("agency"); time.Advance(TimeSpan.FromMinutes(1)); }
+        var scan = catalog.SessionsAsync("agency");
+        await runner.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        time.Advance(TimeSpan.FromSeconds(20));
+        runner.Release.SetResult(new CommandResult(true, true, -1, "private-session-data"));
+
+        var entries = await scan.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(cached ? 1 : 0, entries.Count);
+        Assert.Equal(TimeSpan.FromSeconds(20), runner.ScanTimeout);
+        Assert.Equal($"launch.options: sessions scan timed out in 20000 ms (cached {count} sessions, limit 20000 ms)", logs[^1]);
+        Assert.DoesNotContain(logs, line => line.Contains("private-session-data", StringComparison.Ordinal));
     }
 
     [Theory]

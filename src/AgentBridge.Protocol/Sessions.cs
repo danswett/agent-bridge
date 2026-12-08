@@ -166,6 +166,13 @@ public static class Limits
     }
 }
 
+public static class DisplayTitles
+{
+    public const string Op = "session.title";
+    public static bool Valid(string? value) => value is { Length: > 0 and <= 120 } && !Invisible.Blank(value)
+        && value.EnumerateRunes().All(r => r.Value == ' ' || !Invisible.Is(r));
+}
+
 // Every Session as sent - in a list page, an event or session.get - fits this budget, so a
 // page of at least one session always fits a message. Field limits alone cannot promise
 // it (question options, escaping, history), so hosts finish with Fit.
@@ -418,10 +425,15 @@ public sealed record Session
     public SessionFinishedEvidence? Finished { get; init; }
     public required AgentKind Agent { get; init; }
     public string? Title { get; init; }
+    public string? DisplayTitle { get => displayTitle; init => displayTitle = DisplayTitles.Valid(value) ? value : null; }
+    string? displayTitle;
     public string? Cwd { get; init; }
     public string? Repository { get; init; }
     public string? Branch { get; init; }
     public string? Model { get; init; }
+    // Structured measurements only; Context is a launch option, never token-use evidence.
+    [JsonIgnore]
+    public ContextWindowUse? ContextUse { get; init; }
     // The agent's own option ids for effort and context (v1-launch.md), when the host reports them: absent,
     // never empty, and absent when longer than Limits.OptionId. Older hosts send neither; older clients ignore them.
     public string? Effort { get => effort; init => effort = OptionId(value); }

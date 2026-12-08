@@ -262,6 +262,17 @@ This changes only the host-owned fleet-name setting, not `Session.title`.
 See [local-pipe.md](local-pipe.md#person-set-fleet-names-sessionrename-1777) for the exact CLI
 commands, ASCII filter, storage and remaining #1777 work. No registry name is published by this slice.
 
+### `session.title`
+
+`{ "id": "<listed session id>", "title": "<display title>" }` sets a host-held display title;
+empty/blank clears it. Result: `{ "id", "displayTitle" }` (`displayTitle: null` when cleared).
+The local app or person-invoked host CLI may call it, with fresh caller classification,
+as may a relay device with a current person pin. Agents, MCP children and script principals cannot.
+After a durable save in `session-titles.json` beside `fleet-names.json`, `updatedAt` advances and
+normal session upserts/patches reach every subscriber; `sessions.list` includes it after reconnect
+or host restart. It is never read from agent files or published to the fleet registry:
+the fleet name and the display title are separate.
+
 ### `hello`
 
 Request `data`: `{}`, or `{ "changes": true }` to be told when what hello says changes (below). Result:
@@ -2111,6 +2122,7 @@ is for disposable evaluation, not production service enrollment.
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
 | `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
+| `displayTitle` | string? | Person-set host-held display text, 1 to 120 UTF-16 code units; spaces allowed, otherwise no `Invisible.Is` characters. Invalid/non-string reads as absent. Clients show `displayTitle ?? title`; `title` is unchanged. Clearing removes the override. No transfer/resume carry or notification-text change in this slice |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |

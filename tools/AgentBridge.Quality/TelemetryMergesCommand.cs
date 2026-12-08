@@ -7,16 +7,18 @@ namespace AgentBridge.Quality;
 static class TelemetryMergesCommand
 {
     const string Usage = """
-          telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE]
+          telemetry-merges --repo OWNER/REPO [--days N] [--now ISO8601] [--snapshot FILE] [--pr-kpis]
               Read-only hourly UTC merged-PR telemetry; no Actions reads or PowerShell.
               Snapshots require repository, collection clock, window and completeness provenance.
+              --pr-kpis adds merge rates, creation latency and PR-size percentiles; incomplete is null.
         """;
     const int Limit = 1000;
-    const string Query = """
+    static string Query(bool includeKpis) => $$"""
         query($search:String!, $cursor:String) {
           search(query:$search, type:ISSUE, first:100, after:$cursor) {
             issueCount pageInfo { hasNextPage endCursor }
-            nodes { ... on PullRequest { id mergedAt repository { nameWithOwner } } }
+            nodes { ... on PullRequest { id mergedAt {{(includeKpis ? "createdAt additions deletions" : "")}}
+              repository { nameWithOwner } } }
           }
         }
         """;
@@ -28,12 +30,21 @@ static class TelemetryMergesCommand
         DateTimeOffset? observationClock = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        var includeKpis = false;
         for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == "--pr-kpis")
+            {
+                if (includeKpis) throw new ArgumentException("--pr-kpis must be unique.");
+                includeKpis = true;
+                continue;
+            }
             if (args[i] is not ("--repo" or "--days" or "--now" or "--snapshot")
                 || i + 1 == args.Count || string.IsNullOrWhiteSpace(args[i + 1])
                 || args[i + 1].StartsWith("--", StringComparison.Ordinal)
                 || !options.TryAdd(args[i], args[++i]))
                 throw new ArgumentException("Expected unique telemetry-merges options with values.");
+        }
         var repo = options.GetValueOrDefault("--repo") ?? throw new ArgumentException("--repo is required.");
         if (!Regex.IsMatch(repo, @"\A[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}\z)[A-Za-z0-9_.-]+\z",
             RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
@@ -53,7 +64,7 @@ static class TelemetryMergesCommand
             using var snapshot = options.TryGetValue("--snapshot", out var file)
                 ? JsonDocument.Parse(CiSpeedCommand.ReadSnapshot(file, "merge telemetry"),
                     new JsonDocumentOptions { AllowDuplicateProperties = false })
-                : Capture(github ?? GhCli.Instance, repo, days, now);
+                : Capture(github ?? GhCli.Instance, repo, days, now, includeKpis);
             var root = snapshot.RootElement;
             if (!string.Equals(CiSpeedCommand.Text(root, "repo", true), repo, StringComparison.OrdinalIgnoreCase))
                 throw new FormatException("Merge telemetry snapshot names another repository.");
@@ -71,42 +82,84 @@ static class TelemetryMergesCommand
             truncated |= rows.GetArrayLength() == Limit;
             var ids = new HashSet<string>(StringComparer.Ordinal);
             var times = new List<DateTimeOffset>();
+            var latencies = new List<double>();
+            var sizes = new List<double>();
+            var since = stamp.AddDays(-days);
             foreach (var row in rows.EnumerateArray())
             {
                 if (!ids.Add(CiSpeedCommand.Text(row, "id", true)!))
                     throw new FormatException("Merge telemetry snapshot contains duplicate PRs.");
-                times.Add(CiSpeedCommand.Clock(row, "mergedAt", true)!.Value.ToUniversalTime());
+                var merged = CiSpeedCommand.Clock(row, "mergedAt", true)!.Value.ToUniversalTime();
+                if (includeKpis)
+                {
+                    var created = CiSpeedCommand.Clock(row, "createdAt", true)!.Value;
+                    if (created > merged) throw new FormatException("PR creation must not follow its merge.");
+                    var size = (long)LineCount(row, "additions") + LineCount(row, "deletions");
+                    if (merged >= since && merged <= stamp)
+                    {
+                        latencies.Add((merged - created).TotalMinutes);
+                        sizes.Add(size);
+                    }
+                }
+                times.Add(merged);
             }
-            var since = stamp.AddDays(-days);
-            output.WriteLine(JsonSerializer.Serialize(new
+            var inWindow = times.Where(at => at >= since && at <= stamp).ToArray();
+            var hourly = inWindow.GroupBy(at => at.ToString("yyyy-MM-dd'T'HH", CultureInfo.InvariantCulture))
+                .OrderBy(group => group.Key, StringComparer.Ordinal)
+                .Select(group => new { hour_utc = group.Key, merges = group.Count() }).ToArray();
+            var report = new Dictionary<string, object?>
             {
-                generated_at_utc = stamp.ToString("o", CultureInfo.InvariantCulture),
-                window_days = days,
-                repo,
-                truncated,
-                merges_by_hour = times.Where(at => at >= since && at <= stamp)
-                    .GroupBy(at => at.ToString("yyyy-MM-dd'T'HH", CultureInfo.InvariantCulture))
-                    .OrderBy(group => group.Key, StringComparer.Ordinal)
-                    .Select(group => new { hour_utc = group.Key, merges = group.Count() })
-            }));
+                ["generated_at_utc"] = stamp.ToString("o", CultureInfo.InvariantCulture),
+                ["window_days"] = days,
+                ["repo"] = repo,
+                ["truncated"] = truncated,
+                ["merges_by_hour"] = hourly
+            };
+            if (includeKpis)
+                report["pr_kpis"] = truncated ? null : new
+                {
+                    merges = inWindow.Length,
+                    merges_per_hour = Math.Round(inWindow.Length / (days * 24), 2),
+                    merges_last_24h = days < 1 ? (int?)null : inWindow.Count(at => at >= stamp.AddDays(-1)),
+                    best_hour_merges = hourly.Select(hour => hour.merges).DefaultIfEmpty(0).Max(),
+                    created_to_merged_min = Percentiles(latencies),
+                    pr_size_lines = Percentiles(sizes)
+                };
+            output.WriteLine(JsonSerializer.Serialize(report));
             return 0;
         }
         catch (JsonException e) { throw new FormatException("Invalid merge telemetry snapshot JSON.", e); }
     }
 
-    static JsonDocument Capture(IGitHub github, string repo, double days, DateTimeOffset now)
+    static int LineCount(JsonElement row, string name)
+    {
+        if (!Field(row, name, JsonValueKind.Number).TryGetInt32(out var count) || count < 0)
+            throw new FormatException($"{name} must be a nonnegative integer.");
+        return count;
+    }
+
+    static object Percentiles(List<double> values)
+    {
+        values.Sort();
+        double? At(double p) => values.Count == 0 ? null
+            : Math.Round(values[(int)Math.Floor(p * (values.Count - 1))], 1);
+        return new { p50 = At(0.5), p90 = At(0.9) };
+    }
+
+    static JsonDocument Capture(IGitHub github, string repo, double days, DateTimeOffset now, bool includeKpis)
     {
         var rows = new List<JsonElement>();
         var variables = new Dictionary<string, object>
         {
             ["search"] = $"repo:{repo} is:pr is:merged merged:>={now.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}"
         };
+        var query = Query(includeKpis);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         var truncated = false;
         int? total = null;
         for (var index = 0; ; index++)
         {
-            using var response = github.GraphQL(Query, variables);
+            using var response = github.GraphQL(query, variables);
             var search = Field(Field(response.RootElement, "data", JsonValueKind.Object), "search", JsonValueKind.Object);
             var count = Field(search, "issueCount", JsonValueKind.Number);
             if (!count.TryGetInt32(out var found) || found < 0)

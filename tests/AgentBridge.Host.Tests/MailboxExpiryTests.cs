@@ -60,6 +60,24 @@ public sealed class MailboxExpiryTests : IDisposable
     }
 
     [Fact]
+    public void The_host_ttl_setting_expires_agent_messages_at_that_age_and_owner_words_never()
+    {
+        var setting = HostSettings.Parse("""{"messageDelivery":{"mailbox":"all","ttlMinutes":5}}""", "config.json").Settings.MessageDelivery;
+        using var journal = Journal();
+        var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+            blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, MailboxCaps.For(setting) with { Store = 1L << 40 });
+        store.Accept(Item(owner: true), "owner", "normal");
+        store.Accept(Item(), "agent", "urgent");
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        Assert.Equal(0, store.Sweep());
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(1, store.Sweep());
+        time.Advance(TimeSpan.FromDays(7));
+        Assert.Equal(0, store.Sweep());
+        Assert.Equal(["mailboxed/", "dropped/ttl"], States(journal));
+    }
+
+    [Fact]
     public void A_crash_inside_an_expiry_batch_applies_none_and_the_expired_outcome_survives_restart()
     {
         var items = new[] { Item(), Item(), Item("other") };
