@@ -73,10 +73,13 @@ Each rule is decided; component implementation and end-to-end acceptance are dis
    The retired host CLI mutations (`scripts add|revoke|grant-fleet|revoke-fleet`) now refuse valid requests with
    exit 4 before opening a store (`ScriptCredentialCommands.RunAsync`); they are not an issuance path.
    Rollout is one press per script per machine (script-credentials.md 7), not evidence supplied by this note.
-3. **An agent session's credential is minted by the host at launch** (`read`, or `read+reply` with depth 1 for a
-   fleet child), bound to the process, or adopted by a person at the machine (agent-principals.md 3.3 to 3.5;
-   client-protocol.md row 20). **Build status: the launch minting and the adoption ops are built**
-   (`AgentCredentials.cs`).
+3. **An agent session's credential is minted by the host at launch**, bound to the process, or adopted by a person
+   at the machine (agent-principals.md 3.3 to 3.5; client-protocol.md row 20). Launch minting supplies `read`
+   normally, `read+reply` with depth 1 for a fleet child, or `read+reply+launch` with depth 0 for a person's launch
+   with **May start agents** explicitly selected and the machine's agent-launch switch enabled.
+   **Build status: the launch minting and the adoption ops are built** (`AgentCredentials.Prepare`,
+   `PrepareFleet` and `PrepareScoped` in `AgentCredentials.cs`; `LaunchService.cs` selects the scoped path
+   only when requested and enabled).
 
 **What Part A must demonstrate for row 20:** a fresh machine gets its agent
 and script credentials with no HA token step and no pasted token, but a person must be at that machine for each
@@ -127,8 +130,8 @@ residual, and that host does not confirm the removal. This note adds no stronger
 **Part B covers script credentials only, and nothing wider.** A `script` is a named, long-lived caller
 (`script:<machine>/<name>`, script-credentials.md). A provisioning grant cannot name an agent session, a fleet child,
 a host or a connector, and cannot carry `launch`: an agent session's credential stays minted by the host at launch
-(`AgentCredentials.Prepare` and `PrepareFleet`), and nothing in Part B changes that. (An earlier draft considered
-fleet children; they are removed, since a grant adds nothing for a credential the host already mints itself.)
+(`AgentCredentials.Prepare`, `PrepareFleet` and `PrepareScoped`), including the person-selected launch scope in
+section 4.3. Nothing in Part B changes that authority or grants launch scope to a script provisioning grant.
 
 **Default: off.** A host accepts provisioning grants only if a person turned that on in that host's app. Approving this
 design changes nothing on any machine by itself; rolling it out is a separate decision. Turning it on again is not
