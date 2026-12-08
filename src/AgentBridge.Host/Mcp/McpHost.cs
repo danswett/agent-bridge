@@ -77,7 +77,9 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
                 principal = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("principal", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
                 scope = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
             }
-            return new McpHost(channel, hello, principal, scope, wait, token);
+            var host = new McpHost(channel, hello, principal, scope, wait, token);
+            if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability)) { await McpInbox.RegisterAsync(host, session, ct); }
+            return host;
         }
         catch (LocalRefusedException e)
         {

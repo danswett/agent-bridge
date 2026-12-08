@@ -8,8 +8,8 @@ namespace AgentBridge.Host;
 
 // #5883: a fresh install starts with lane delivery on. Before serve first makes the profile's device key, a profile with
 // no config.json and nothing an earlier install leaves behind gets one with agentMessaging scope "same-person" (the explicit
-// on lane delivery needs) and laneDelivery true. An existing install is never written: its stored value, or absent and off,
-// stands. Create-only, so a person's file is never replaced; any failure leaves no file and the default off.
+// on the flags beside lane delivery need) and laneDelivery true. An existing install is never written: its stored value stands,
+// and an absent key reads on (#6160). Create-only, so a person's file is never replaced; any failure leaves no file.
 internal static class FreshInstallConfig
 {
     // What a profile that has run, or that migrate adopted, can hold without a config.json.
@@ -42,7 +42,7 @@ internal static class FreshInstallConfig
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             try { File.Delete(temp); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
-            log?.Invoke($"fresh install: lane delivery left off ({e.GetType().Name})");
+            log?.Invoke($"fresh install: config not seeded ({e.GetType().Name})");
             return false;
         }
     }

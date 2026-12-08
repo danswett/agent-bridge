@@ -156,7 +156,9 @@ Native admission gates alone do not replace the harness or its negative tests.
 
 ### `tools/agents`: messaging and wake callers (3)
 
-`reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+At the pinned cut: `reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+The wake script is removed in [5567](https://github.com/danswett/agent-bridge/issues/5567);
+native Quality `wake-watch` and its parity tests remain.
 
 The first two paths and their catalog caller are retired by [5568](https://github.com/danswett/agent-bridge/issues/5568);
 the counts above remain the pinned December 5 inventory, not current installed state.
@@ -172,12 +174,14 @@ or new launch/grant authority is introduced here.
 
 ### `tools/ha-contract`: legacy parity boundary (4)
 
-`Export-HaContract.ps1`, `Export-HaPublication.ps1`,
-`Publish-HaContractDrift.ps1`, `Test-HaContractDrift.ps1`.
+`Export-HaContract.ps1`, `Export-HaPublication.ps1` remain.
+`Publish-HaContractDrift.ps1` and `Test-HaContractDrift.ps1` are retired.
 
 Owner: gated scaffolding/HA retirement, [4958][i4958]. Existing native
 `ha-contract-compare` / `ha-contract-publish` handle recorded comparison and
-publication, not upstream export. Proposed disposition: preserve approved
+publication, including exporter-failure summaries (exit 2), not upstream export.
+The workflow calls those native commands and retains the approved fixtures.
+Proposed disposition for the two remaining exporters: preserve approved
 recorded fixtures and native comparison, then retire obsolete exporter/caller
 paths only after the HA evidence gates. No legacy installation is changed.
 
