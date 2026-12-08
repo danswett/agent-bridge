@@ -7,7 +7,9 @@ namespace AgentBridge.Host.Delivery;
 
 public sealed partial class ReplyService
 {
-    async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait)
+    // `choose` (#6154), given the post-paste box, picks the submit key at this final fence; Idle adds the idle checks to its Enter.
+    async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait,
+        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null)
     {
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
         if (pasted.Status != InjectionStatus.Typed) { return pasted; }
@@ -30,14 +32,16 @@ public sealed partial class ReplyService
         { return pasted with { Status = InjectionStatus.Interrupted, Detail = WorkerInjector.ScreenChangedPartway }; }
 
         var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;
+        var (key, idle) = choose?.Invoke(box) ?? (keys.Sends[1].Submit, false);
         var submit = keys.Sends[1] with
         {
+            Submit = key,
             Expect = box.Rows,
             Checks =
             [
                 .. keys.Sends[1].Checks!.Select(c => c with
                 { Row = c.Kind == ScreenCheck.NotStartingWith ? box.Rows[1].Row : c.Row + footerShift }),
-                .. requireIdle ? SubmitGuard.IdleChecks(box, box.Rows[^1].Row + 1) : Array.Empty<ScreenRowCheck>(),
+                .. requireIdle || idle ? SubmitGuard.IdleChecks(box, box.Rows[^1].Row + 1) : Array.Empty<ScreenRowCheck>(),
                 .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
             ],
         };
