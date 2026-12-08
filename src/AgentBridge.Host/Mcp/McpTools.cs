@@ -23,6 +23,23 @@ public static class McpTools
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
 
+    public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
+        Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
+
+    public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
+    {
+        try
+        {
+            var reply = await host.CallAsync(FleetResumeCommands.Op, data, ct: ct);
+            AgentDoorCommands.Exit(FleetResumeCommands.Op, data, reply);
+            return Node(reply)!.AsObject();
+        }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
+        {
+            return new JsonObject { ["request"] = data["request"]?.DeepClone(), ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        }
+    }
+
     // What a reply is answered against: changes whenever the session's visible turn changes (not statusSince, which moves with every
     // status change without a new turn).
     public static string TurnMarker(JsonNode? session)
@@ -49,17 +66,36 @@ public static class McpTools
     public static async Task<JsonObject> ListSessionsAsync(IMcpCalls host, bool content, CancellationToken ct = default)
     {
         var sessions = new JsonArray();
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
-        var held = false;
+        JsonNode? held = null, revision = null;
         do
         {
-            var page = Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct))?.AsObject() ?? [];
-            foreach (var session in page["sessions"]?.AsArray() ?? []) { if (session is not null) { sessions.Add(Typed(session, content)); } }
-            held |= page["discoveryHeld"] is JsonValue h && h.TryGetValue<bool>(out var b) && b;
-            cursor = page["next"] is JsonValue n && n.TryGetValue<string>(out var next) && next.Length > 0 ? next : null;
-        } while (cursor is not null && sessions.Count < 500);
+            if (Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct)) is not JsonObject page
+                || page["sessions"] is not JsonArray rows) { throw new McpToolException("Session list incomplete: invalid page."); }
+            if (cursor is null) { revision = page["revision"]?.DeepClone(); }
+            else if (!JsonNode.DeepEquals(revision, page["revision"])) { throw new McpToolException("Session list incomplete: revision changed while paging; request a fresh list."); }
+            foreach (var session in rows)
+            {
+                if (session is not JsonObject) { throw new McpToolException("Session list incomplete: invalid session."); }
+                sessions.Add(Typed(session, content));
+            }
+            if (page["discoveryHeld"] is { } h)
+            {
+                if (h is not JsonObject || held is not null && !JsonNode.DeepEquals(held, h))
+                { throw new McpToolException("Session list incomplete: discovery hold changed or is invalid."); }
+                held = h.DeepClone();
+            }
+            cursor = page["next"] switch
+            {
+                null => null,
+                JsonValue n when n.TryGetValue<string>(out var next) && next.Length > 0 => next,
+                _ => throw new McpToolException("Session list incomplete: invalid cursor."),
+            };
+            if (cursor is not null && !cursors.Add(cursor)) { throw new McpToolException("Session list incomplete: repeated cursor."); }
+        } while (cursor is not null);
         var result = new JsonObject { ["sessions"] = sessions };
-        if (held) { result["discoveryHeld"] = true; }
+        if (held is not null) { result["discoveryHeld"] = held; }
         return result;
     }
 

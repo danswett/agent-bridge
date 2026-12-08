@@ -13,6 +13,27 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+**Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
+each visible Sessions row requests one queue snapshot and shows a count badge only
+when the host reports an available queue with a positive count. A row first shown
+before its remote snapshot is confirmed waits for confirmation; a visible row gets
+one fresh read after reconnecting, while hidden rows wait until shown. **Queue** appears
+beside Details and Tools in the inspector, or as a session tab in narrower windows.
+Opening it or changing its selected session reads `session.get` with `include: "queue"`
+again; no queue polling or push subscription is added. Ordinary session updates
+do not erase the separately fetched snapshot. Disconnection, a replaced connection
+or a failed read clears it; missing queue metadata means an older, unsupported host,
+not an empty queue.
+
+The read-only view lists the unverified sender display, queued time in the viewer's
+local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
+Deliver-now, promote and discard await host operations; backlog colours await
+[#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -50,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
@@ -95,8 +116,11 @@ being dragged); the search stops after 4,096 elements (or 64 holders) and then s
 The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
-the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
-slice; recovery UI and the existing feedback submission remain separate work.
+the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
+the detection time and stalled duration in the owned run marker, once per freeze. A failed marker write
+is logged by exception type and does not prevent the dump. This wiring collects no diagnostic text;
+the existing local logs and dumps remain local. If the run then ends uncleanly, the next start's
+recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
@@ -110,8 +134,8 @@ notes, screenshots and session turns are hidden. Send is an explicit press, neve
 Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
 The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
 the prompt explains this and offers Close only, without collecting other feedback sources.
-Raw diagnostic text and machine/session identifiers remain excluded; the run marker's
-hang wiring and production feedback recipient provisioning are separate work.
+Raw diagnostic text and machine/session identifiers remain excluded; production feedback
+recipient provisioning remains separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
@@ -136,6 +160,12 @@ the restore undone (#3811). They also run once, at low priority,
 after the layout event rather than in it, because setting the panel's scroll mode or the scroll offset there starts the next
 layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
 #3716's anchoring, not yet a proven fix).
+
+Flowing labels and button rows measure children only during measure, never during
+arrange. Wrapped text can desire less width than it was offered; measuring it again
+at that narrower arranged width can invalidate its parent's measure on every pass
+and produce a layout cycle (#3782). A real width change still remeasures wrapped
+children, while arrange places their already-measured sizes.
 
 Scrolling upward releases the conversation's end pin and resumes drawing undrawn cached
 turns even while the pointer remains over the conversation. Older drawing still waits for
@@ -162,6 +192,10 @@ After a saved approval, use **Restart** under **Host on this machine** when safe
 reload launch choices; approval does not restart the host or existing sessions for you.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
+Settings uses `SettingsViewModel.ApproveWorkspaceAsync`, not the standalone
+`AddFolderViewModel`. That model clears its pending confirmation without sending a
+request if the host stops offering folder approval; it adds no Settings UI wiring.
 
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
@@ -1216,7 +1250,7 @@ connector's Install button on a machine the dashboard drives.
   once `sign` has succeeded, so it never falls back to the unsigned packages.
 * **Spacing** (owner decision, Nov 23, relayed by Eng R8b; it supersedes "As often as green", Nov 23 ~13:30 PT via Chief
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
-  its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
+  its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
   minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
@@ -1324,7 +1358,8 @@ connector's Install button on a machine the dashboard drives.
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
-  host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
+  host it published with the native `host-build-identity` command and stops on reader failure
+  or if it is not the build asked for; the
   app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
@@ -1345,9 +1380,10 @@ connector's Install button on a machine the dashboard drives.
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
-  This is a build-flavor marker, not signing or publisher verification; existing
-  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
-  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
+  This is a build-flavor marker, not signing or publisher verification.
+  `pack-app.ps1` runs the native reader through the .NET 10 SDK, building the Quality
+  tool if needed; `publish-prerelease.ps1` and the retained script fixtures still use
+  `build/host-identity.ps1`. Neither reader loads or executes the host.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1478,13 +1514,16 @@ every check has passed (`publish-gate`), and with signing on. Signing is kept ou
 that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
 OIDC token and no Azure session, and with signing on each uploads its publish folder as it
 published it, before anything runs the app from it. The `sign` job downloads both folders,
-builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit, and runs its native
+builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
+metadata checks, and runs its native
 `release-notes gather` and `release-notes render` commands before Azure sign-in. This is
 source build and execution inside the signing job, which already has `id-token: write` and
 the `signing` environment; being before sign-in does not remove that job-level authority.
-The app is never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
+The app and host are never rebuilt or self-tested there: `build/pack-app.ps1 -PackOnly` reads the
 downloaded folders, checks their files, host build and architecture, and packs them,
-publishing nothing. After notes generation, `azure/login` signs in to Azure with the run's OIDC token: no secret,
+publishing nothing. Its native metadata reader uses `dotnet run`, which can rebuild the Quality
+tool but never loads or executes the host. After notes generation, `azure/login` signs in to
+Azure with the run's OIDC token: no secret,
 password or certificate is stored anywhere, and the signing key never leaves Artifact Signing's
 HSM. `build/app-signing.ps1` writes the `metadata.json` (endpoint, account and certificate
 profile, and only the Azure CLI credential allowed), and `pack-app.ps1 -AzureTrustedSignFile`

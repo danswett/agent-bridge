@@ -279,6 +279,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task Launch_status_names_an_expired_outcome_only_to_its_own_caller()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = LaunchRequestStore.Open(folder, clock);
+        var pipe = Open(store: store, auditTime: clock);
+        await Launch(pipe, Body());
+        Assert.Equal("launched", (await Status(pipe, StatusBody())).State);
+        clock.Advance(LaunchRequestStore.Retention);
+
+        Assert.Contains("requestUsed", await Refusal(pipe, AgentPipeLaunch.StatusOp, StatusBody()));
+        var other = Open("other", credentials: pipe.Credentials, store: store);
+        Assert.Contains("no launch request", await Refusal(other, AgentPipeLaunch.StatusOp, StatusBody()));
+    }
+
+    [Fact]
     public async Task Launch_status_reads_a_pending_launch_then_its_late_start_or_failure()
     {
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
