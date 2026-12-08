@@ -57,7 +57,7 @@ public sealed class RelayMessageTargetResolver(IRelayMessageTargetRoster roster,
             deadline.Token.ThrowIfCancellationRequested();
         }
         catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or TimeoutException or
-            InvalidDataException or HttpRequestException or Azure.RequestFailedException or
+            InvalidDataException or System.Text.Json.JsonException or HttpRequestException or Azure.RequestFailedException or
             Azure.Identity.AuthenticationFailedException or OperationCanceledException)
         { return Fail(RelayMessageTargetProblem.Unavailable); }
         var listed = rows.Where(row => row is not null && RelayTargetKeyStore.Account(row.Account) &&

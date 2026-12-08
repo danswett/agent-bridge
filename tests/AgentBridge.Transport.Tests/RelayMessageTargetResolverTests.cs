@@ -14,6 +14,7 @@ public class RelayMessageTargetResolverTests
         public RelayMessageTargetEntry[] Entries = entries;
         public Action? During;
         public bool Fail;
+        public Exception? Throws;
         public int Reads;
         public TaskCompletionSource<IReadOnlyList<RelayMessageTargetEntry>>? Hold;
         public CancellationToken Token;
@@ -21,6 +22,7 @@ public class RelayMessageTargetResolverTests
         {
             Reads++; During?.Invoke(); Token = ct;
             if (Hold is not null) { return Hold.Task; }
+            if (Throws is not null) { throw Throws; }
             return Fail ? throw new IOException() : Task.FromResult<IReadOnlyList<RelayMessageTargetEntry>>(Entries);
         }
     }
@@ -134,6 +136,8 @@ public class RelayMessageTargetResolverTests
         var resolved = await Resolve(roster, A, "s1");
         Assert.Equal((null, RelayMessageTargetProblem.Unavailable, "unavailable"), (resolved.Host, resolved.Problem, resolved.Code));
         roster.Fail = false; roster.Entries = null!;
+        Assert.Equal(RelayMessageTargetProblem.Unavailable, (await Resolve(roster, A, "s1")).Problem);
+        roster.Throws = new System.Text.Json.JsonException();
         Assert.Equal(RelayMessageTargetProblem.Unavailable, (await Resolve(roster, A, "s1")).Problem);
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
