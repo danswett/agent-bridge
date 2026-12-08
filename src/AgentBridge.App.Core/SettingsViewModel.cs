@@ -95,6 +95,10 @@ public sealed partial class SettingsViewModel : Observable
         clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
+        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_PROFILE_ROOT"] = manager.Layout.DataRoot,
+        }), manager.Layout);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
@@ -137,6 +141,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Settings > Script credentials (see ScriptCredentialsModel); the page reads it, the host decides.
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
+    // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
+    public SendHistoryModel SendHistory { get; }
 
     public string HostState => host.State switch
     {

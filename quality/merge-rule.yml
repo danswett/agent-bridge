@@ -38,7 +38,7 @@ hold_labels: [hold, do-not-merge]
 # its commit, so any new push drops it. Statuses from anyone else, the workflows' own token above
 # all, are ignored: a pull request's workflow can't post its own receipt.
 # agent-bridge-receipts is the receipts GitHub App (Commit statuses: write only; its key stays on
-# a Quality machine, quality/post-receipt.ps1), named as GraphQL names it, without REST's "[bot]". It has its own
+# a Quality machine; the native post-receipt command publishes), named without REST's "[bot]". It has its own
 # rate pool, so danswett's quota running out can't stop receipts. danswett stays as the fallback:
 # the App's key lives on one machine, and a receipt must still be postable when it is down.
 # danswett is also the identity reviewer readers post their own receipts as (owner decision
@@ -106,6 +106,7 @@ codex_waiver:
 main_green:
   workflow: ci.yml
   exempt_labels: [fixes-main]
+  # Legacy compatibility only: exempt_labels waives the main-green gate for any changed path.
   exempt_paths: [tests/AgentBridge.*.Tests/**, pwa/test/**]
   reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
