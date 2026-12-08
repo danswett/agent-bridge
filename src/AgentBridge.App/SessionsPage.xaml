@@ -599,6 +599,10 @@
                         <TextBlock Style="{StaticResource AbTypeSectionHeader}" Foreground="{ThemeResource AbText2}" AutomationProperties.HeadingLevel="Level2" Text="Tools" />
                         <local:ToolList Card="{x:Bind Layout.Selected, Mode=OneWay}" />
                     </StackPanel>
+                    <StackPanel Spacing="8" AutomationProperties.AutomationId="InspectorQueue">
+                        <TextBlock Style="{StaticResource AbTypeSectionHeader}" Foreground="{ThemeResource AbText2}" AutomationProperties.HeadingLevel="Level2" Text="Queue" />
+                        <local:SessionQueueView Card="{x:Bind Layout.Selected, Mode=OneWay}" />
+                    </StackPanel>
                 </StackPanel>
             </Grid>
         </ScrollViewer>

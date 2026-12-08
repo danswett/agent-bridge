@@ -13,6 +13,27 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+**Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
+each visible Sessions row requests one queue snapshot and shows a count badge only
+when the host reports an available queue with a positive count. A row first shown
+before its remote snapshot is confirmed waits for confirmation; a visible row gets
+one fresh read after reconnecting, while hidden rows wait until shown. **Queue** appears
+beside Details and Tools in the inspector, or as a session tab in narrower windows.
+Opening it or changing its selected session reads `session.get` with `include: "queue"`
+again; no queue polling or push subscription is added. Ordinary session updates
+do not erase the separately fetched snapshot. Disconnection, a replaced connection
+or a failed read clears it; missing queue metadata means an older, unsupported host,
+not an empty queue.
+
+The read-only view lists the unverified sender display, queued time in the viewer's
+local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
+Deliver-now, promote and discard await host operations; backlog colours await
+[#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -50,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
@@ -95,8 +116,11 @@ being dragged); the search stops after 4,096 elements (or 64 holders) and then s
 The ping reads it on the UI thread, the only one that may touch the XAML, and a reader that fails never stops the answer. A throwing logger never
 escapes a beat, and a dispatcher that refuses the ping (an app that is closing) stops the watchdog rather than count as a hang. Dumps are `%LOCALAPPDATA%\AgentBridge\dumps\AgentBridge-hang-yyyyMMdd-HHmmss-<pid>.dmp`,
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
-the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
-slice; recovery UI and the existing feedback submission remain separate work.
+the watchdog never touches the host. Before attempting a dump, it records the UI thread's managed id,
+the detection time and stalled duration in the owned run marker, once per freeze. A failed marker write
+is logged by exception type and does not prevent the dump. This wiring collects no diagnostic text;
+the existing local logs and dumps remain local. If the run then ends uncleanly, the next start's
+recovery report includes the hang time and duration even if no dump could be written.
 
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
@@ -110,8 +134,8 @@ notes, screenshots and session turns are hidden. Send is an explicit press, neve
 Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
 The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
 the prompt explains this and offers Close only, without collecting other feedback sources.
-Raw diagnostic text and machine/session identifiers remain excluded; the run marker's
-hang wiring and production feedback recipient provisioning are separate work.
+Raw diagnostic text and machine/session identifiers remain excluded; production feedback
+recipient provisioning remains separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
