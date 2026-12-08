@@ -786,11 +786,22 @@ Each pair (`principal` and `target`; a refusal recorded before the target was re
 has a null target) gives its own per-outcome counts (`attempted`, `delivered`,
 `queued`, `refused` and so on) and its `first` and `last` record times in Pacific,
 replacing the retired `Get-SendLog*` per-pair reports (#5413).
-Text output shows counts, then one `pair` JSON line per pair, then JSON metadata
-lines; `--json` returns one object with `complete`, `counts`, `pairs` and `records`. Missing profiles give empty results
+Each `hours` entry gives the start of a Pacific clock hour (`hour`, with its offset)
+and that hour's per-outcome counts, oldest first, replacing the retired hourly
+report; the fall-back hour that happens twice is two entries.
+Text output shows counts, then one `pair` JSON line per pair, then one `hour` JSON
+line per hour, then JSON metadata lines; `--json` returns one object with
+`complete`, `counts`, `pairs`, `hours` and `records`. Missing profiles give empty results
 without creating anything. Malformed files fail without a report; incomplete-log
 warnings mark the report incomplete and return exit 1. This is not a
 chain-integrity verdict or proof of delivery beyond the recorded outcomes.
+In the Windows app, Settings > Agent send history shows the same per-pair lines for
+this PC's profile (most recent first), read by running the bundled host's
+`sends list --json` when Settings opens or Refresh is pressed; a failed read shows a
+fixed notice and never the host's output (#5413). The child reads the app manager's
+data root, including the scratch root in demo/self-test mode. Refresh keeps keyboard
+focus while reading, and completion notices are announced to screen readers,
+including the pair count for nonempty history.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
 ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.

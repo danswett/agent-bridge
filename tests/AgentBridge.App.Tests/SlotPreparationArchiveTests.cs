@@ -41,13 +41,13 @@ public sealed partial class SlotPreparationTests
     [InlineData("entries")]
     [InlineData("file-size")]
     [InlineData("expanded-size")]
-    public void Oversized_archives_are_rejected_before_reading_payloads(string limit)
+    public void Archive_limits_are_enforced_before_creating_staging(string limit)
     {
         MakePackage();
         if (limit == "entries")
         {
             using var zip = ZipFile.Open(Package, ZipArchiveMode.Update);
-            for (var i = 0; i < 10000; i++) { zip.CreateEntry("ignored/" + i); }
+            for (var i = 0; i < 10000; i++) zip.CreateEntry("ignored/" + i);
         }
         else
         {
@@ -65,6 +65,6 @@ public sealed partial class SlotPreparationTests
         }
         var failure = Assert.Throws<InvalidDataException>(ReadPayload);
         Assert.Contains("Slot archive exceeds", failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Root));
     }
-
 }
