@@ -95,13 +95,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.DoesNotContain("cobalt", result); Assert.DoesNotContain("willow", result); Assert.Contains("normal failure", result);
     }
     [Theory]
-    [InlineData("Bearer \nopaquevalue", "opaquevalue")]
-    [InlineData("ghp_0123456789abcdefghijk\nlmnopqrstuvwxyz", "lmnopqrstuvwxyz")]
-    [InlineData("Bearer abcdefgh\nijklmnopqrstuv", "ijklmnopqrstuv")]
-    [InlineData("GITHUB_TOKEN=\nopaquevalue", "opaquevalue")]
-    [InlineData("Authorization: Basic \nYWxpY2U6b3JjaGFyZA==", "YWxpY2U6b3JjaGFyZA==")]
-    [InlineData("Bearer abcdefgh\ntoken\nfollowingvalue", "followingvalue")]
-    [InlineData("Bear\ner opaquevalue", "opaquevalue")]
+    [InlineData("Bearer \nopaquevalue", "opaquevalue"), InlineData("ghp_0123456789abcdefghijk\nlmnopqrstuvwxyz", "lmnopqrstuvwxyz"), InlineData("Bearer abcdefgh\nijklmnopqrstuv", "ijklmnopqrstuv"), InlineData("GITHUB_TOKEN=\nopaquevalue", "opaquevalue"), InlineData("Authorization: Basic \nYWxpY2U6b3JjaGFyZA==", "YWxpY2U6b3JjaGFyZA=="), InlineData("Bearer abcdefgh\ntoken\nfollowingvalue", "followingvalue"), InlineData("Bear\ner opaquevalue", "opaquevalue")]
     [InlineData("GITHUB_TO\nKEN=opaquevalue", "opaquevalue")]
     [InlineData("gh\np_0123456789abcdefghijklmnopqrstuvwxyz", "0123456789abcdefghijklmnopqrstuvwxyz")]
     [InlineData("abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz012345", 32)]
@@ -110,7 +104,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("Bearer opaquevalue rejected by server", "alue", 7)]
     [InlineData("password: hunter2 failed to login", "hunter2", 10)]
     [InlineData("password:  hunter2 failed to login", "hunter2", 11)]
-    [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA=="), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "jaGFyZA==", 16), InlineData("basic cmFpbnk6b3JjaGFyZA==", "cmFpbnk6b3JjaGFyZA=="), InlineData("Basic QTpqamph rejected by server", "QTpqamph"), InlineData("Basic Ojpqamph rejected", "Ojpqamph"), InlineData("Basic YWJjOmQ= rejected by server", "YWJjOmQ"), InlineData("Basic dTpw rejected by server", "dTpw"), InlineData("Basic YTo= rejected", "YTo="), InlineData("Basic dTpw rejected by server", "Tpw", 7), InlineData("Basic  YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA==", 7)]
+    [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA=="), InlineData("Basic YWxpY2U6b3JjaGFyZA== rejected by server", "jaGFyZA==", 16), InlineData("Basic dT\npw rejected by server", "pw", 16), InlineData("basic cmFpbnk6b3JjaGFyZA==", "cmFpbnk6b3JjaGFyZA=="), InlineData("Basic QTpqamph rejected by server", "QTpqamph"), InlineData("Basic Ojpqamph rejected", "Ojpqamph"), InlineData("Basic YWJjOmQ= rejected by server", "YWJjOmQ"), InlineData("Basic dTpw rejected by server", "dTpw"), InlineData("Basic YTo= rejected", "YTo="), InlineData("Basic dTpw rejected by server", "Tpw", 7), InlineData("Basic  YWxpY2U6b3JjaGFyZA== rejected by server", "YWxpY2U6b3JjaGFyZA==", 7)]
     [InlineData("abcdefghijklmnopqrst\nprivate-model", "private", 20, "private-model")]
     [InlineData("DB_PWD=orchard7 rejected by server", "orchard7", 10)]
     [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]
