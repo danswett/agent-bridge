@@ -32,7 +32,8 @@ internal sealed class FleetDecisionFields
         {
             "state" => value.ValueKind == JsonValueKind.String && KnownState(value.GetString()) && value.GetString() != "unknown",
             "errorSupport" => value.ValueKind == JsonValueKind.String && value.GetString() == "durable-v1",
-            "error" => value.ValueKind == JsonValueKind.Null || ValidError(value, now),
+            "error" => value.ValueKind == JsonValueKind.Null
+                ? field.Observation.GetProperty("source").GetString() == "host-observed" : ValidError(value, now),
             "finished" or "owner" or "pr" => SessionEvidence.Outcome(member, value) && value.GetProperty("state").GetString() != "unknown",
             "openAsks" or "unsentLength" => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var count) && count >= 0,
             "senderVerified" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,

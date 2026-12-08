@@ -113,12 +113,12 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
-        string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60)
+        string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
     {
         var observed = new { quality, revision = 1, source = "host-observed",
             observedAt = Started.AddSeconds(90 - age).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
             expiresAt = Started.AddSeconds(90 + expiresIn).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
-        var observations = JsonSerializer.Serialize(new { state = observed with { quality = stateQuality ?? quality }, errorSupport = observed, error = observed,
+        var observations = JsonSerializer.Serialize(new { state = observed with { quality = stateQuality ?? quality }, errorSupport = observed, error = observed with { source = errorSource },
             finished = observed, unsentLength = observed, senderVerified = observed });
         return Body($$"""
             {"node":"{{Node}}","since":"2026-11-07T12:00:00Z","stale":false,"state":{{JsonSerializer.Serialize(state)}},"errorSupport":{{(support ? "\"durable-v1\"" : "\"unknown\"")}},
@@ -130,6 +130,21 @@ public sealed partial class FleetListTests : IDisposable
     static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null) =>
         FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));
+
+    [Theory]
+    [InlineData("host-observed", "idle")]
+    [InlineData("relay-supplied", "unknown")]
+    [InlineData("person-verified", "unknown")]
+    [InlineData("provider-verified", "unknown")]
+    public void No_error_must_be_host_observed_before_a_session_counts_as_idle(string source, string expected)
+    {
+        var now = Started.AddSeconds(90);
+        var fields = FleetDecisionFields.Read(DecisionRow(errorSource: source));
+        Assert.Equal(expected, fields.State(now));
+        Assert.Equal(source == "host-observed", fields.Get("error", now).HasValue);
+        var error = """{"kind":"error","category":"quota","code":"quota","since":"2026-11-07T12:00:00Z"}""";
+        Assert.Equal("errored", FleetDecisionFields.Read(DecisionRow(error: error, errorSource: source)).State(now));
+    }
 
     [Theory]
     [InlineData(true, "idle")]
