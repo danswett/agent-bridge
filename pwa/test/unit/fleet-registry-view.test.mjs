@@ -55,7 +55,7 @@ test('a record more than sixty seconds from the clock is refused and a held one 
   assert.notEqual(stale.record, null);
 });
 
-test('an offline change keeps the last copy as stale and the relay online flag alone never makes it live', () => {
+test('an offline change keeps the last copy stale; known-only presence cannot revive it but a record can', () => {
   const { view, record, part, changed, known, only } = setup();
   view.applyChanged(changed(record()));
   view.applyChanged({ t: 'registry-changed', machine: M, online: false, record: null });
@@ -63,8 +63,8 @@ test('an offline change keeps the last copy as stale and the relay online flag a
   assert.equal(gone.live, false);
   assert.equal(gone.online, false);
   assert.notEqual(gone.record, null);
-  view.applyGet([part(record({ seq: 2 }), { online: false }), known()]);
-  assert.equal(only().live, false);
+  const replies = [[part(record({ seq: 2 }), { online: false }), false], [{ known: [{ machine: M, online: true }] }, false], [part(record({ seq: 2 })), true]];
+  for (const [frame, live] of replies) { view.applyGet([frame, known()]); assert.equal(only().live, live); }
 });
 
 test('removed purges the machine and its history so a reconnecting machine is accepted at any epoch', () => {

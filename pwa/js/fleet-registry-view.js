@@ -33,7 +33,7 @@ export class FleetRegistryView {
       e.online = flag(f, 'online');
       if (e.online && 'record' in f) { this.#accept(id, e, f.record); }
     }
-    // A machine's own frame takes precedence over its `known` metadata.
+    // A machine's own frame wins; known-only presence never validates a cached record.
     for (const k of frames.filter((x) => isObject(x) && Array.isArray(x.known)).flatMap((x) => x.known)) {
       const id = idOf(k);
       if (id === null || listed.has(id)) { continue; }
@@ -42,7 +42,7 @@ export class FleetRegistryView {
       e.listed = true;
       e.name = text(k, 'name') ?? e.name;
       e.lastSeen = timeOf(k, 'lastSeen') ?? e.lastSeen;
-      e.online = flag(k, 'online');
+      e.online = flag(k, 'online'); if (e.held) { e.held.live = false; }
     }
     for (const id of [...this.#machines.keys()]) { if (!listed.has(id)) { this.#machines.delete(id); } }
   }
@@ -54,7 +54,7 @@ export class FleetRegistryView {
     if (flag(frame, 'removed')) { this.#machines.delete(id); return; }
     const old = this.#machines.get(id);
     const e = old ?? { listed: false, online: false, name: null, lastSeen: null, held: null };
-    if (!flag(frame, 'online')) { e.online = false; return; }
+    if (!flag(frame, 'online')) { e.online = false; if (e.held) { e.held.live = false; } return; }
     if ('record' in frame && this.#accept(id, e, frame.record)) {
       e.online = true;
       if (!old) { this.#machines.set(id, e); }
@@ -62,7 +62,7 @@ export class FleetRegistryView {
   }
 
   // The socket that said so is gone (connection.js): nothing reads as live until the next get.
-  offline() { for (const e of this.#machines.values()) { e.online = false; } }
+  offline() { for (const e of this.#machines.values()) { e.online = false; if (e.held) { e.held.live = false; } } }
 
   snapshot() {
     const wall = this.now();
@@ -73,7 +73,7 @@ export class FleetRegistryView {
     }
     return [...this.#machines].map(([id, e]) => ({
       id, name: e.name, online: e.online, lastSeen: e.lastSeen, record: e.held?.record ?? null,
-      live: e.online && e.held !== null && Math.abs(e.held.at - wall) <= LIVE_WINDOW_MS,
+      live: e.online && e.held !== null && e.held.live && Math.abs(e.held.at - wall) <= LIVE_WINDOW_MS,
       verified: e.held?.verified ?? false,
     }));
   }
@@ -94,7 +94,7 @@ export class FleetRegistryView {
     const old = e.held;
     if (old && (old.epoch === rec.epoch ? rec.seq < old.seq : at <= old.at)) { return false; }
     if (this.verify && !this.verify(id, rec)) { return false; }
-    e.held = { epoch: rec.epoch, seq: rec.seq, at, record: structuredClone(rec), verified: this.verify !== null, seen: this.mono() };
+    e.held = { epoch: rec.epoch, seq: rec.seq, at, record: structuredClone(rec), live: true, verified: this.verify !== null, seen: this.mono() };
     return true;
   }
 }
