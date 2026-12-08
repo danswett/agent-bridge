@@ -191,7 +191,9 @@ All members are required unless noted.
   allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
   is allowed too, only toward a relay that advertises `rosterSessionRole`. Optional `displayRole`
   (`lead`, `builder`, `reviewer`, `helper`) is separately negotiated with `rosterDisplayRole`;
-  see [roster.md](../protocol/roster.md). These additions do not allow arbitrary fields. No `cwd`,
+  see [roster.md](../protocol/roster.md). A1 evidence (`attention`, `openAsks`, `observedAt`) is separately
+  negotiated with `rosterEvidence`, from existing host state only (see "Host-side evidence producer").
+  Accepted optional evidence shapes do not authorize the declined composer capture. These additions do not allow arbitrary fields. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -678,6 +680,7 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
 | Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
+| Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
 | Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
@@ -727,7 +730,7 @@ need their own approval; the owner decides S7 after Quality attests the evidence
 
 Stuck-prompt evidence needs no new field here. `fleet.list` already returns `attention`, `openAsks`, `unsentLength`, `unsentHash`,
 `observedAt` and `lastReplyAt` ([agent-operations.md](../protocol/agent-operations.md)); the fleet tools' relay roster projection
-(`Get-FleetRoster`) now carries them, so the stuck-prompt shadow reads them with HA off. The read scope is unchanged and an `approval`
+(`Get-FleetRoster`) carries them when a host publishes them (A1 now produces `attention`, `openAsks` and `observedAt` toward a compatible relay; see "Host-side evidence producer"), so the stuck-prompt shadow can read them with HA off. The read scope is unchanged and an `approval`
 attention is passed through unmapped, so a reader refuses it rather than guessing.
 
 Issues to resize when this note is accepted: #1400 splits into 2a and 2b (both L/M, was one L);
@@ -813,6 +816,131 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
 6. **Non-person client pairing** (Owner, tracked in S6). Needed before S8, not before slices 1 to 9.
 7. **Name-only lookup** (#2151, fleet #171/#433). Supersedes the first-machine-pin
    recommendation; a unique verified live name may be found within authenticated account scope.
+
+## Host-side evidence producer (owner decision: A1 + B1 + C0)
+
+**Status: owner decision recorded; the A1 producer is implemented.** `FleetPublisher` now produces `attention`, `openAsks` and `observedAt`
+only when the relay advertises `rosterEvidence`; see the current [wire contract](../protocol/roster.md#session-registry-each-machines-sessions).
+That is source evidence, not proof of deployment or live acceptance. The dated planning notes below retain the Nov 23 starting point and
+the declined alternative; they grant no new capture, planner, tap or runtime change.
+
+On Nov 23, 2026 (about 08:25 PT, relayed by the Engineering Lead) the owner chose, for
+the stuck-prompt evidence of slipgates-fleet [#1191](https://github.com/danswett/slipgates-fleet/pull/1191), **A1 + B1 + C0**:
+
+* **A1:** fields from state the host already holds only (Option A below: `attention`, `openAsks`, `observedAt`). No new capture.
+* **B1:** a host-derived notice: when the host sees a trust or sign-in wait, it raises the notice to the owner itself, through the notice
+  machinery it already has (a needs-you item or a push kind), under the owner's own device filters. No new agent operation and no new credential.
+* **C0:** no planner. Nothing plans or sends a tap; Claude permission prompts stay answer-at-machine.
+
+Option B below (A1b: the background composer read, the per-host HMAC key and a `lastReplyAt` source) was **not chosen**: nothing in this section
+authorizes new capture, and it stays only as the record of what was declined. Part of [#1396](https://github.com/danswett/agent-bridge/issues/1396);
+found by row 28 of the HA parity list. Further implementation follows the tests-first rule in separately scoped slices.
+
+**The gap at the Nov 23 decision.** The relay allow-list and `fleet.list` already accepted the optional evidence members (`SessionEvidence`: `stale`,
+`attention`, `openAsks`, `unsentLength`, `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, `senderVerified`, `owner`, `pr`,
+`finished`; [agent-operations.md](../protocol/agent-operations.md#fleetlist)). At that point `FleetPublisher` produced only `owner`, `pr` and
+`finished`, so the other members were absent and the stuck-prompt shadow read them as `missing-evidence`. A1 now fills only the three fields
+named above. Absent still means unknown, never defaulted. Evidence does not establish signing or trust: unsigned records remain forgeable
+by the relay, and a reader treats them as unverified (see "Signing"; `hostSign` is #1776). When records are signed and verified, the whole
+record, evidence included, is covered.
+
+### What the shadow needs (so that A can work)
+
+The shadow requires, on every row: `attention`, `openAsks` and `observedAt` no older than 60 s, and it treats `stale` as an unavailable
+session. Hence these rules, which apply to A and B:
+
+* **`observedAt` is part of A.** It is the time the host last evaluated the row's evidence (no new capture). Without it nothing passes.
+* **Heartbeat: the existing one.** `FleetPublisher` already republishes every 20 s even when nothing changed (`FleetPublisher.cs`, the
+  identical-content check). Each such republish must recompute `observedAt` (not reuse a cached value), so an unchanged, long-waiting prompt
+  stays inside the shadow's 60 s bound with no new heartbeat. `observedAt` stays out of the identical-content comparison, or every read
+  would make the content differ and defeat the 20 s suppression (a publish every 2 s).
+* **No `stale` from the host.** A host `stale` (the not-responding threshold) would make the shadow skip exactly the prompt that has waited
+  longest. The host does not publish `stale`; the reader's own derivation for an offline machine is unchanged.
+* **Attention vocabulary.** The host's pending question is a `QuestionKind` of `Form` or `Approval` (`Sessions.cs`); `permission` and `trust` are
+  not `QuestionKind` values, so each needs a stated mapping (below). The shadow accepts
+  `none`, `trust`, `permission`, `question` and `unknown` and refuses `approval` as invalid evidence. This note picks one resolution: the
+  shadow gains `approval` as an owner-tap kind (a small fleet change in its own repository); there is no lossy mapping of approval to
+  permission. Until that lands, an `approval` row is refused by the shadow, which is the safe direction.
+* **Trust and permission mappings are not inferred.** `FolderTrustAnswers` was the candidate source for trust, and an approval's nature
+  for permission. The current A1 producer maps forms and pending subagent asks to `question`, approvals and other attention waits to
+  `unknown`, and nothing pending to `none`. Any further mapping needs a reviewed source in existing host state. C0 forbids a planner or tap
+  regardless of whether a trust mapping is added.
+
+### Option A (= A1 in #1191): fields from state the host already holds (no new capture)
+
+| Field | Source | Notes |
+|---|---|---|
+| `attention {kind}` | existing pending question, subagent ask or attention state; forms and pending asks map to `question`, approvals and other waits to `unknown`, nothing pending to `none` | Trust and permission mappings need a reviewed source; never guessed. |
+| `openAsks` | a pending question's `Question.Waiting` count, at least 1; otherwise a `WaitingOn` subagent wait counts as 1, and no pending source counts as 0 | A current count, not history; no other subagent rollup. |
+| `observedAt` | the host's evaluation time for the row | Recomputed at each republish (the existing 20 s heartbeat); kept out of the identical-content check. |
+
+What Option A enables: observing pending asks without reading their text. The shadow's `owner-tap-needed` class also depends on its accepted
+attention vocabulary; an `unknown` kind does not prove a trust or approval wait. What A does not enable: composer cases (see B), a planner or
+a tap. Cost: about 100 bytes per session (about 60 without `observedAt`, which is the
+figure #1191 quotes); no new capture; no key; no screen read.
+
+**What A leaks.** To the relay, and to agents with read scope through `fleet.list`: that a session is waiting on the person, the kind of wait, the
+count of pending asks, and the time the host last looked. No question text, prompt, path or token.
+
+### Option B (= A1b in #1191): NOT CHOSEN. A plus a background composer read, a per-host HMAC key and a `lastReplyAt` source (new capture)
+
+Adds `unsentLength`, `unsentHash` and `provenance {source: host-observed, unsentHash}` (the two hashes must match); `observedAt` is
+already in A.
+
+* **New capture.** The host reads the composer text only during a send today (`ClaudeComposer`, `CodexComposer`, `CopilotInputBoxReader`). B
+  adds a background read per session, at most once per proposed 5 s and only while the session is waiting or idle, with the same read-only
+  screen read the send path uses (no focus change, no typing). The text never leaves the host: only its length and a keyed hash do.
+* **New key.** `unsentHash` is HMAC-SHA256 under a dedicated per-host key, created and kept by the host, never a plain SHA-256 and never the
+  answer-ledger key. Readers cannot compute or reverse it; equality across two observations shows "unchanged", nothing more.
+* **Key custody, rotation, theft.** Custody is an owner decision. Proposal: the key is created by the host, kept where only the host's own account
+  can read it, never sent to the relay, never logged; it rotates at each host restart, which costs one "changed" observation. A stolen key lets
+  whoever also holds the hashes (the relay, or an agent with read scope) guess short unsent text offline, so a theft means rotating the key and
+  treating recent hashes as exposed.
+* **What the read sees.** The screen read the send path uses (`ReadScreenAsync`) returns the whole screen and the composer is then found in it, so
+  a background read would see everything on screen (prompts, paths, output), in host memory. Only the composer-derived length and keyed hash may
+  leave that step: the rest is discarded at once, never stored, logged or published, and a test must show it. A suggested-prompt placeholder can
+  look like unsent text (`LiteDeliver.ComposerEmptyAsync` has to tell them apart for a send), so the background read applies the same rule or
+  it would report unsent input that the person never typed.
+* **What B leaks to the relay and to agents with read scope:** that a session has unsent text, its length, and whether it changed between
+  observations.
+* **Who may consume it.** `unsentHash` feeds the `unsent-composer` class, which the fleet's clear and replace actions (built, dormant) act on.
+  This proposal grants no consumer: those actions stay dormant until the owner enables them separately, and the only consumer named here is
+  the read-only shadow. Enabling a consumer that changes a composer is its own owner decision.
+* **Still not enough for the shadow.** The shadow also needs `lastReplyAt` for composer cases, and the host has no truthful source for it
+  yet (candidates: `Session.UpdatedAt` or the transcript's last reply, both unverified). B without a `lastReplyAt` source keeps composer
+  cases at `missing-evidence`. It needs its own small design step.
+
+### Never produced in either option (no source; absent, never inferred)
+
+`stale` (above), `senderVerified` (must not be inferred from the driver principal), `provenance.sendMarker`, and `lastReplyAt` until a source
+is agreed.
+
+### Limits that hold for both
+
+* **Size.** The Nov 23 budget was 16 KiB per record; the current producer uses the relay's negotiated record budget
+  ([roster.md](../protocol/roster.md)). A costs about 100 bytes (60 without `observedAt`) and B about 300 bytes (250 without) per session.
+  The existing truncation rule applies (drop the least recent, set `truncated`).
+* **Publishing.** The current producer suppresses identical content for less than 20 s and refreshes `observedAt` on each republish.
+  Call scheduling belongs to the connection owner; this decision introduces no new heartbeat or debounce.
+* **Read gate: unchanged.** `fleet.list` needs an agent credential with a completed `agent.hello` and `read` scope, returns only the
+  caller's own account, and is audited. The relay still refuses a record that carries prompt, question, path or token text.
+* **Older relays.** A relay without these members refuses the whole record. The implemented `rosterEvidence` capability gates A1 emission;
+  without it the host omits the three fields.
+* **Acceptance cases for the producer:** a host producer test per field (including omission toward an older relay), the heartbeat
+  (an unchanged attention row republishes within 20 s with a fresh `observedAt`, and `observedAt` alone never triggers a publish), the legacy
+  and negotiated byte budgets, and the relay round trip. B would additionally require a test that no composer text appears in the record,
+  log or metrics; it remains declined.
+
+### Decision (owner, Nov 23, 2026)
+
+1. **A1 only**: the host publishes `attention`, `openAsks` and `observedAt` from existing state, with the existing 20 s republish keeping
+   `observedAt` fresh. The trust mapping and the `approval` kind are confirmed in review when the build is planned.
+2. **B1**: the host raises the trust or sign-in notice itself. Text is built by the host and holds no session content.
+3. **C0**: no planner and no tap.
+4. **Declined:** A1b (composer read, HMAC key, `lastReplyAt`), and so the questions about its cadence, key custody and consumers do not arise.
+
+At the decision, the evidence capability flag and fleet-side acceptance of `approval` were implementation questions, not new owner choices.
+The former is now `rosterEvidence`; the current A1 producer emits no `approval` kind and never guesses a trust or permission mapping.
 
 ## What Trust should review
 

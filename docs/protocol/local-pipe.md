@@ -7,6 +7,25 @@ connection reaches. Implemented by `AgentBridge.Local` (server and client) and
 `AgentBridge.Host` (`LocalApi`, `HostControl`). Why it looks like this:
 [app-windows.md](../app-windows.md#local-api-a-named-pipe-owned-by-the-host).
 
+## Command-line doors
+
+`agent-bridge-host sessions [--cursor <next>]`, `get <id>`, `watch [--json]`,
+`usage`, `history <id> [--before <cursor>] [--limit <1..50>]` and
+`reply <id> <request-uuid> "<text>"` take `--profile <name>` (default `default`).
+They say `hello`, then use `sessions.list`, `session.get`, `sessions.subscribe`,
+`usage.get`, `session.history` and `session.reply` on that profile's pipe.
+Reads print the host's JSON (`--compact` for one line); list/history return one page.
+Watch keeps its event-per-line output and exits nonzero on disconnect or an event gap.
+Reply returns 0 only for `delivered`, 4 for refused/stale/busy, and 3 for unconfirmed;
+retain the request UUID when checking an uncertain reply, never retry with a new UUID.
+The host still enforces caller permissions; agent sessions cannot reply or read history.
+
+Only when no host is listening do sessions/get/watch/usage retain their offline readers.
+Agent-home overrides apply only there; a running host owns its roots and usage refresh.
+Explicit `--read-root` remains an isolated offline sessions/get read; other verbs refuse
+it. History, reply, and cursor continuation require the host. A refusal or a
+connection lost after connecting never falls back to local transcript reads.
+
 ## Endpoint
 
 One per host profile.
@@ -541,6 +560,24 @@ relay is detached. A live, correctly bound script sending to a pinned peer then 
 
 `request` is the sender's request id.
 
+The CLI `send` and MCP `send_to_agent_session` share a typed send operation and
+outcome/exit mapper. CLI `--priority normal|urgent` (legacy `--urgent` remains),
+`--reason`, `--expects-reply` and `--session-id` correspond to MCP `priority`,
+`reason`, `expects_reply` and `session_id`. MCP's optional `machine` is an exact
+device-id pin. UUID/short-id and reply-requested sends resolve and freshly
+recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
+Both preserve `correlation`, `nothingSent`, `attention` and the request id.
+MCP adds `exit_code`: delivered 0; refused/off/undeliverable 1;
+unconfirmed/discarded 2; pending/queued 6; busyExhausted 8.
+Legacy-selector argument errors also use 2 (the CLI usage-error convention);
+that pre-dispatch refusal does not imply a possible delivery.
+Unknown/malformed replies, missing reply markers and unvouched reply-requested
+refusals fail closed; an exception after dispatch is unconfirmed, not proof
+that nothing was sent, even when it carries an advisory refusal code.
+CLI busy retries require structured `nothingSent: true` and remain bounded
+with fresh-target fences. MCP remains single-attempt and returns vouched busy
+immediately, never leaving a background retry after a caller timeout.
+
 After caller and input validation, the host must append one audit **attempt** before calling
 the sender. An absent audit log, a false append or a thrown append raises the fixed error
 `refused: auditUnwritable: the agent audit log could not be written; nothing was sent`.
@@ -658,8 +695,13 @@ maps them to `sessions.list`, `session.get`, `session.reply`, `session.launch` a
 `launch.options`; `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). It finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
 Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT`, then
 `AGENT_BRIDGE_PROFILE`, default `default`). `AGENT_BRIDGE_TOKEN` is the credential, sent in
-`agent.hello`. It lists only the tools whose capability `hello` names, and none when no host
-answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
+`agent.hello`. The Node server lists only the tools whose capability `hello` names. The .NET
+server also derives tools from the accepted session principal and scope: `read`, `read+reply`
+and `read+reply+launch` expose `read_inbox` and `get_launch_options`; only `read+reply+launch`
+additionally exposes `launch_agent_session`, `end_agent_session` and `read_launch_result`.
+A script or malformed principal, or missing, unknown or `none` scope, adds none of these tools.
+This discovery changes neither plain `hello` nor the host's per-operation authorization.
+Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
 are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments

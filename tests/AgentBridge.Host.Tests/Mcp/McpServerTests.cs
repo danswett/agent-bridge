@@ -15,6 +15,7 @@ public sealed class McpServerTests
     sealed class Conn(string? principal, params string[] caps) : IMcpConnection
     {
         public readonly List<string> Ops = [];
+        public readonly List<JsonNode?> Data = [];
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
@@ -23,6 +24,7 @@ public sealed class McpServerTests
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Ops.Add(op);
+            Data.Add(JsonSerializer.SerializeToNode(data));
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -64,9 +66,9 @@ public sealed class McpServerTests
     [Fact]
     public async Task Tools_are_listed_by_the_capabilities_the_host_names_and_the_acting_ones_need_an_accepted_principal()
     {
-        var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "usage")), List);
+        var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
-        var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage")), List);
+        var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session", "reply_to_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
@@ -102,7 +104,10 @@ public sealed class McpServerTests
     [InlineData("launch_agent_session", """{"request":"k1\n"}""")]
     [InlineData("launch_agent_session", """{"role":"\ufeff"}""")]
     [InlineData("list_agent_sessions", "null")]
-    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"machine":null,"session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","expects_reply":"true"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent"}""")]
+    [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"normal","reason":"unused"}""")]
     [InlineData("send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":""}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
@@ -138,6 +143,21 @@ public sealed class McpServerTests
         Assert.Equal(["agent.send"], conn.Ops);
     }
 
+    // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
+    [Fact]
+    public async Task An_urgent_reason_at_the_shared_character_limit_is_sent_whatever_its_UTF8_size()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read");
+        string Send(int id, int length) => Call(id, "send_to_agent_session", $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent","reason":"{{new string('界', length)}}"}""");
+        var over = await RunAsync(With(conn), Send(1, 257));
+        Assert.True((bool?)over[0]["result"]!["isError"]);
+        Assert.Empty(conn.Ops);
+        var at = await RunAsync(With(conn), Send(2, 256));
+        Assert.Null(at[0]["result"]!["isError"]);
+        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('界', 256), (string?)conn.Data[0]!["reason"]);
+    }
+
     [Fact]
     public async Task A_send_without_an_accepted_principal_is_not_listed_and_is_refused_before_anything_is_sent()
     {
@@ -146,6 +166,72 @@ public sealed class McpServerTests
         Assert.DoesNotContain("send_to_agent_session", Names(replies[0]));
         Assert.True((bool?)replies[1]["result"]!["isError"]);
         Assert.Empty(conn.Ops);
+    }
+
+    [Theory]
+    [InlineData("delivered", null, false, "delivered", 0, true)]
+    [InlineData("delivered", null, false, "unconfirmed", 2, false)]
+    [InlineData("refused", "credential", true, "refused", 1, true)]
+    [InlineData("refused", "deliveryFailed", false, "unconfirmed", 2, true)]
+    [InlineData("queued", null, false, "queued", 6, true)]
+    [InlineData("discarded", "private-detail", false, "discarded", 2, true)]
+    public async Task Send_fields_and_outcome_evidence_match_the_CLI(string outcome, string? code, bool nothingSent, string expected, int exit, bool marked)
+    {
+        const string full = "01234567-89ab-cdef-0123-456789abcdef";
+        const string machine = "0123456789abcdef0123456789abcdef";
+        const string node = "agent_bridge_0123456789abcdef";
+        var request = Guid.NewGuid().ToString("D");
+        var correlation = nothingSent || !marked ? (Guid?)null : Guid.NewGuid();
+        var conn = new Conn("agent:m/s")
+        {
+            Answer = op => op == "fleet.find"
+                ? JsonSerializer.SerializeToNode(new { result = "found", fleetScope = "fixture-account", session = new { node, sessionId = full, machine, state = "idle", online = true, trust = "own-account" } })
+                : JsonSerializer.SerializeToNode(new { outcome, code, request, correlation, nothingSent = nothingSent ? (bool?)true : null }),
+        };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session",
+            $$"""{"machine":"{{machine}}","session_id":"{{full}}","text":"hello","priority":"urgent","reason":"release blocked","expects_reply":true}"""));
+        Assert.Contains("agent.send", conn.Ops);
+        var sent = conn.Data[conn.Ops.IndexOf("agent.send")]!;
+        Assert.Equal(node, (string?)sent["session"]);
+        Assert.Equal(full, (string?)sent["sessionId"]);
+        Assert.Equal("urgent", (string?)sent["priority"]);
+        Assert.Equal("release blocked", (string?)sent["reason"]);
+        Assert.True((bool?)sent["expectsReply"]);
+        var reply = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(expected, (string?)reply["outcome"]);
+        Assert.Equal(exit, (int?)reply["exit_code"]);
+        Assert.Equal(marked ? request : "", (string?)reply["request"]);
+        Assert.Equal(correlation?.ToString("D"), (string?)reply["correlation"]);
+        Assert.Equal(nothingSent ? true : (bool?)null, (bool?)reply["nothingSent"]);
+        Assert.Equal(!marked ? "unconfirmed" : outcome == "discarded" ? null : code, (string?)reply["code"]);
+        Assert.Equal(1, conn.Ops.Count(op => op == "agent.send"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Unpinned_short_ID_sends_apply_the_same_lookup_retry_and_fresh_refusal_fence(bool failFresh)
+    {
+        const string id = "0123456789abcdef";
+        var lookups = 0;
+        var conn = new Conn("agent:m/s")
+        {
+            Answer = op =>
+            {
+                if (op != "fleet.find") { return new JsonObject { ["outcome"] = "delivered", ["request"] = Guid.NewGuid().ToString("D") }; }
+                if (++lookups == (failFresh ? 2 : 1))
+                { throw new McpToolException($"refused: fleet.find sessionId \"{id}\" is unknown, stale or offline", McpFailure.Refused); }
+                return JsonSerializer.SerializeToNode(new { result = "found", fleetScope = "fixture-account",
+                    session = new { node = "agent_bridge_" + id, machine = "0123456789abcdef0123456789abcdef", state = "idle", online = true, trust = "own-account" } });
+            },
+        };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{"session_id":"{{id}}","text":"hello"}"""));
+        var reply = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(failFresh ? "refused" : "delivered", (string?)reply["outcome"]);
+        Assert.Equal(failFresh ? "targetChanged" : null, (string?)reply["code"]);
+        Assert.Equal(failFresh ? 1 : 0, (int?)reply["exit_code"]);
+        Assert.Equal(failFresh ? 2 : 3, lookups);
+        Assert.Equal(failFresh ? 0 : 1, conn.Ops.Count(op => op == "agent.send"));
     }
 
     [Fact]
@@ -164,6 +250,59 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), """{"jsonrpc":"2.0","id":2,"method":"ping"}""");
         Assert.Equal("the host said no", (string?)replies[0]["result"]!["content"]![0]!["text"]);
         Assert.NotNull(replies[1]["result"]);
+    }
+
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("unavailable")]
+    [InlineData("malformed")]
+    public async Task A_list_with_a_failing_page_after_five_hundred_rows_is_an_error_without_partial_content(string failure)
+    {
+        var pages = 0;
+        var conn = new Conn(null, "sessions.read")
+        {
+            Answer = _ => ++pages == 1
+                ? new JsonObject { ["sessions"] = new JsonArray(Enumerable.Range(0, 500).Select(i => (JsonNode)new JsonObject { ["id"] = $"s{i}" }).ToArray()), ["next"] = "remaining" }
+                : failure == "malformed" ? new JsonObject()
+                : throw new McpToolException("page failed", failure == "refused" ? McpFailure.Refused : McpFailure.Unavailable),
+        };
+        var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), """{"jsonrpc":"2.0","id":2,"method":"ping"}""");
+        var result = replies[0]["result"]!;
+        Assert.True((bool?)result["isError"]);
+        Assert.Null(result["structuredContent"]);
+        Assert.DoesNotContain("s499", (string?)result["content"]![0]!["text"]);
+        Assert.Equal(2, pages);
+        Assert.NotNull(replies[1]["result"]);
+    }
+
+    [Fact]
+    public async Task A_fake_pipe_returns_all_five_hundred_and_one_sessions_and_the_hosts_discovery_hold()
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-list-").FullName;
+        try
+        {
+            var endpoint = LocalEndpoint.For(root);
+            var cursors = new List<string?>();
+            await using var server = LocalServer.Start(endpoint, (_, op, data) =>
+            {
+                if (op == "hello") { return Task.FromResult<object?>(new { protocol = 1, machine = new { id = "00000000000000000000000000000001", name = "test", os = "windows", hostVersion = "0" }, capabilities = new[] { "sessions.read" } }); }
+                Assert.Equal("sessions.list", op);
+                var cursor = data.TryGetProperty("cursor", out var c) ? c.GetString() : null;
+                cursors.Add(cursor);
+                return Task.FromResult<object?>(cursor is null
+                    ? new { sessions = Enumerable.Range(0, 500).Select(i => new { id = $"s{i}" }), revision = 1, next = "500", discoveryHeld = new { reason = "capacity", agents = new[] { "copilot" } } }
+                    : (object)new { sessions = new[] { new { id = "s500" } }, revision = 1 });
+            });
+            await using var host = await McpHost.OpenAsync(endpoint, null);
+            var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(host), Call(1, "list_agent_sessions"));
+            var result = replies.Single()["result"]!["structuredContent"]!;
+            Assert.Equal(501, result["sessions"]!.AsArray().Count);
+            Assert.Equal("s500", (string?)result["sessions"]![500]!["id"]);
+            Assert.Equal("capacity", (string?)result["discoveryHeld"]?["reason"]);
+            Assert.Equal("copilot", (string?)result["discoveryHeld"]?["agents"]?[0]);
+            Assert.Equal([null, "500"], cursors);
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]
@@ -212,7 +351,7 @@ public sealed class McpServerTests
     [Fact]
     public async Task Whatever_it_is_asked_the_server_sends_the_host_only_the_agent_ops_of_its_tools()
     {
-        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage");
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage");
         await RunAsync(With(conn), Call(1, "list_agent_sessions"), Call(2, "read_agent_session", """{"session_id":"s"}"""), Call(3, "reply_to_agent_session", """{"session_id":"s","text":"x"}"""),
             Call(4, "launch_agent_session", "{}"), Call(5, "get_launch_options"), Call(6, "read_agent_usage"), Call(7, "host.stop"), Call(8, "session.stop"), Call(9, "read_agent_session", """{"session_id":"host.stop"}""")            , Call(10, "end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111"}"""),
                         Call(11, "send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x"}"""));

@@ -19,9 +19,7 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
     public async Task<object> HandleAsync(string account, string device, bool hostSocket,
         JsonElement message, CancellationToken ct)
     {
-        Guid.TryParse(Text(message, "request"), out var request);
-        var target = Text(message, "host");
-        var host = target is not null && Wire.IsDeviceId(target) ? target.ToLowerInvariant() : null;
+        var (request, host) = Correlation(message);
         RelayMessageQueue.Receipt? receipt = null;
         string? error = null;
         try
@@ -40,7 +38,8 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
                 !capsule.AsSpan(0, 4).SequenceEqual("ABMC"u8) || capsule[4] != 1 || capsule[5] != 4)
             { throw new RelayQueueException("bad-request"); }
             if (!await roster.HostsApprovedAsync(account, device, host, ct)) { throw new RelayQueueException("not-approved"); }
-            receipt = await queue.AcceptAsync(account, host, new(request, device, principal, session, capsule), ct);
+            receipt = await queue.AcceptAsync(account, host, new(request, device, principal, session, capsule),
+                new RelayMessageEvidence(account, device, RelayMessageEvidence.HostSocketRoster), ct);
         }
         catch (RelayQueueException e) { error = e.Code; }
         catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
@@ -49,6 +48,28 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
         { error = "unavailable"; }
         // One record per answered put. A cancelled or unexpected failure propagates with no reply
         // and no record: its outcome is unknown, and the sender's retry with the same request records it.
+        return Answer(account, device, host, request, receipt, error);
+    }
+
+    // A socket that refuses a parsed put before admission (messaging disabled, approval check failed)
+    // answers through here, so that put still leaves its one record with the same correlation.
+    public object Refuse(string account, string device, JsonElement message, string error)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(error);
+        var (request, host) = Correlation(message);
+        return Answer(account, device, host, request, null, error);
+    }
+
+    static (Guid Request, string? Host) Correlation(JsonElement message)
+    {
+        Guid.TryParse(Text(message, "request"), out var request);
+        var target = Text(message, "host");
+        return (request, target is not null && Wire.IsDeviceId(target) ? target.ToLowerInvariant() : null);
+    }
+
+    Dictionary<string, object?> Answer(string account, string device, string? host, Guid request,
+        RelayMessageQueue.Receipt? receipt, string? error)
+    {
         admissions.Record(new(account, device, host, request, RelayMessageAdmission.Classify(receipt, error)));
         var result = new Dictionary<string, object?>
         {
