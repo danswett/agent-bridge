@@ -258,6 +258,58 @@ public sealed class TypedDeliveryContractTests
         finally { Directory.Delete(profile, true); }
     }
 
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_recorded_typed_delivery_reports_its_original_terminal_time_on_lite_replay(AgentKind agent)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, agent);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(agent, transcript, ComposerFault.None);
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = agent != AgentKind.Copilot,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25),
+            SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock,
+        });
+        var screens = LaneScreens.Create(source, console, fixture.Time);
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: fixture.Time);
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time)
+        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true, Adapter = _ => agent };
+        var launches = new LiteLaunchLog(source.ProcessOf);
+        launches.Launched(id, new LaunchedWith { Agent = agent.ToString().ToLowerInvariant(), Permissions = LaunchProtocol.AllowAll });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })],
+            source, replier, console, _ => { }, fixture.Time, _ => () => true, () => "acct") { Lane = scheduler };
+        var request = Guid.NewGuid().ToString("D");
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(Body)), 0, 0), []);
+        var pending = await deliver.DeliverAsync(envelope, Body, default);
+        Assert.Equal(LiteKind.Pending, pending.Outcome);
+        Assert.Null(pending.At);
+        fixture.Time.Advance(TimeSpan.FromSeconds(7));
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+        var at = fixture.Time.GetUtcNow();
+        Assert.Equal(at, journal.Terminal(Guid.Parse(request), id, new("SENDER/sess-9"))!.At);
+        fixture.Time.Advance(TimeSpan.FromMinutes(1));
+        var replay = await ((ILiteReplayQuery)deliver).QueryAsync(envelope, Body, default);
+        Assert.True(replay.Typed);
+        Assert.Equal(LiteKind.Delivered, replay.Outcome);
+        Assert.Equal(at, replay.At);
+        var reoffer = await deliver.DeliverAsync(envelope, Body, default);
+        Assert.Equal(replay, reoffer);
+        Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
+    }
+
     // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
     // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
