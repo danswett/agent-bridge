@@ -301,9 +301,11 @@ public class DeviceRosterTests
         var retry = Sized(w.Remove("retry", "G", "+H", "+H"), parent, Entry.MaxBytes);
         var persist = Sized(w.Remove("persist", "G", "+H", "+H"),
             Entry.Parse(System.Text.Encoding.UTF8.GetBytes(entries[3])), Entry.MaxBytes);
-        var results = (await roster.AppendAsync(w.AccountId, [.. entries, retry.Canonical(), persist.Canonical(), retry.Canonical()]))!;
+        var results = (await roster.AppendAsync(w.AccountId,
+            [.. entries, retry.Canonical(), retry.Canonical(), persist.Canonical(), retry.Canonical()]))!;
         Assert.Equal("accepted", results[^1].Verdict);
         Assert.Equal(results[^1], results[5]);
+        Assert.Equal(results[^1], results[6]);
         Assert.Equal(1, (await Make(w, store).GetAsync(w.AccountId))!.Entries.Count(e => e == retry.Canonical()));
     }
 
@@ -336,13 +338,13 @@ public class DeviceRosterTests
         if (removalChild) { w.Remove("child", "G", "G", "retry"); }
         else { w.Rename("child", "G", "G", "retry", "new name"); }
         var results = (await roster.AppendAsync(w.AccountId,
-            [.. entries, Wire(w, "retry"), Wire(w, "persist"), Wire(w, "retry"), Wire(w, "child")]))!;
+            [.. entries, entries[4], Wire(w, "retry"), Wire(w, "persist"), Wire(w, "retry"), Wire(w, "child")]))!;
         Assert.Contains(results[^1].Verdict, new[] { "accepted", "quarantined" });
         Assert.Equal(before.Concat(entries.Take(4)).Append(Wire(w, "persist")).Append(entries[4])
             .Concat(new[] { "retry", "child" }.Select(l => Wire(w, l))),
             (await Make(w, store).GetAsync(w.AccountId))!.Entries);
-        Assert.Equal(results[7], results[5]);
-        Assert.All(results.Take(5), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
+        Assert.Equal(results[8], results[6]);
+        Assert.All(results.Take(6), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
     }
 
     [Fact]
