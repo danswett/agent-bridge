@@ -6,20 +6,20 @@ namespace AgentBridge.Host.Core.Watch;
 // SessionWatch what to notice, and sends ONE digest. A pass that throws is survived once per hour; a second failure inside the hour sends
 // ONE "stopped" notice and ends the loop until the host restarts. LastPass is the heartbeat: it moves on every pass, quiet or held.
 public sealed class SessionWatchLoop(Func<IReadOnlyList<Session>> snapshot, Func<bool> held, SessionWatch watch,
-    Action<string, string> notify, Func<DateTimeOffset> now, Action<string> log)
+    Action<string, string, IReadOnlyList<WatchNotice>?> notify, Func<DateTimeOffset> now, Action<string> log)
 {
     public static readonly TimeSpan Tick = TimeSpan.FromSeconds(60);
     static readonly TimeSpan Window = TimeSpan.FromHours(1);
     readonly List<DateTimeOffset> failures = [];
 
     public static Task Start(Func<IReadOnlyList<Session>> snapshot, Func<bool> held, WatchSettings settings,
-        Action<string, string> notify, Action<string> log, CancellationToken ct,
+        Action<string, string, IReadOnlyList<WatchNotice>?> notify, Action<string> log, CancellationToken ct,
         Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null) =>
         new SessionWatchLoop(snapshot, held, new SessionWatch(settings, _ => null), notify,
             now ?? TimeProvider.System.GetUtcNow, log).RunAsync(wait ?? (token => Task.Delay(Tick, token)), ct);
 
     public static Task? StartIfEnabled(bool enabled, bool pushAvailable, Func<IReadOnlyList<Session>> snapshot, Func<bool> held,
-        WatchSettings settings, Action<string, string> notify, Action<string> log, CancellationToken ct,
+        WatchSettings settings, Action<string, string, IReadOnlyList<WatchNotice>?> notify, Action<string> log, CancellationToken ct,
         Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null) =>
         enabled && pushAvailable ? Start(snapshot, held, settings, notify, log, ct, now, wait) : null;
 
@@ -31,12 +31,9 @@ public sealed class SessionWatchLoop(Func<IReadOnlyList<Session>> snapshot, Func
     public void Pass()
     {
         var notices = watch.Evaluate(snapshot(), now(), held());
-        if (WatchDigest.Compose(notices, Label) is { } digest) { notify(digest.Title, digest.Body); }
+        if (WatchDigest.Compose(notices, WatchDigest.SessionLabel) is { } digest) { notify(digest.Title, digest.Body, notices); }
         Volatile.Write(ref lastPassTicks, now().UtcTicks);
     }
-
-    // A short session id only: never a title, which can come from what someone typed.
-    static string Label(string id) => id.Length <= 8 ? id : id[..8];
 
     public async Task RunAsync(Func<CancellationToken, Task> wait, CancellationToken ct)
     {
@@ -52,7 +49,7 @@ public sealed class SessionWatchLoop(Func<IReadOnlyList<Session>> snapshot, Func
                 log($"session watch: a pass failed ({e.GetType().Name})");
                 if (failures.Count >= 2)
                 {
-                    try { notify("Session watch stopped", "The host stopped watching for stuck sessions. Restart the host to start it again."); }
+                    try { notify("Session watch stopped", "The host stopped watching for stuck sessions. Restart the host to start it again.", null); }
                     catch (Exception n) when (n is not OperationCanceledException) { log($"session watch: the stopped notice failed ({n.GetType().Name})"); }
                     return;
                 }

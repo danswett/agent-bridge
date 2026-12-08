@@ -652,7 +652,7 @@ async Task<int> ServeAsync(HostHandover handover)
     push?.Start();
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
-        (title, body) => push!.NotifyWatch(title, body), Log, stop.Token);
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the
     // launcher's resume path (or offered to resume from Launch). Started once the launcher exists,

@@ -10,6 +10,9 @@ public static class WatchDigest
 {
     public const int Listed = 10, LabelChars = 24;
 
+    // Never a title, which can come from what someone typed.
+    public static string SessionLabel(string id) => id.Length <= 8 ? id : id[..8];
+
     public static (string Title, string Body)? Compose(IReadOnlyList<WatchNotice> notices, Func<string, string> label)
     {
         if (notices.Count == 0) { return null; }

@@ -93,6 +93,9 @@ no agent's grant.
 existing `NoticeKind` in the `NeedsYou` notification class with watch text instead of a new wire enum (`Protocol/Push.cs`, a sensitive path);
 S2 names the exact kind and class pair, and old clients need no change. The existing question notice (2 s) and 15 min reminder stay;
 R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are on by default.
+The R1 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
+it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes. An empty digest or held discovery is
+dropped, even if subsequent watch passes were quiet. The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
 (`notReplyTarget`). So there is **no new "host principal" kind** (that would change the signed envelope, a protocol and owner

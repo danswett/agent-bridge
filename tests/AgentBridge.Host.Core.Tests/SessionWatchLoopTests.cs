@@ -23,13 +23,13 @@ public class SessionWatchLoopTests
         public bool Held;
         SessionWatchLoop? loop;
         public SessionWatchLoop Loop => loop ??= new(() => Snapshot(), () => Held, new SessionWatch(new WatchSettings(), _ => null),
-            (t, b) => Sent.Add((t, b)), () => Now, Logged.Add);
+            (t, b, _) => Sent.Add((t, b)), () => Now, Logged.Add);
     }
 
     static Task Start(Rig rig, CancellationToken ct, Func<CancellationToken, Task> wait) =>
         SessionWatchLoop.Start(() => rig.Snapshot(), () => rig.Held,
             new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
-            (t, b) => rig.Sent.Add((t, b)), rig.Logged.Add, ct, () => rig.Now, wait);
+            (t, b, _) => rig.Sent.Add((t, b)), rig.Logged.Add, ct, () => rig.Now, wait);
 
     [Fact]
     public async Task Start_sends_one_digest_for_a_session_waiting_five_minutes_and_none_again_within_thirty()
@@ -83,12 +83,12 @@ public class SessionWatchLoopTests
     [Fact]
     public void StartIfEnabled_starts_nothing_when_the_setting_is_off_even_with_push() =>
         Assert.Null(SessionWatchLoop.StartIfEnabled(false, true, () => throw new InvalidOperationException("started"),
-            () => false, new WatchSettings(), (_, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
+            () => false, new WatchSettings(), (_, _, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
 
     [Fact]
     public void StartIfEnabled_starts_nothing_when_push_is_unavailable_even_with_the_setting_on() =>
         Assert.Null(SessionWatchLoop.StartIfEnabled(true, false, () => throw new InvalidOperationException("started"),
-            () => false, new WatchSettings(), (_, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
+            () => false, new WatchSettings(), (_, _, _) => throw new InvalidOperationException("sent"), _ => { }, CancellationToken.None));
 
     [Fact]
     public async Task StartIfEnabled_runs_a_pass_only_when_both_are_true()
@@ -97,7 +97,7 @@ public class SessionWatchLoopTests
         using var cts = new CancellationTokenSource();
         var task = SessionWatchLoop.StartIfEnabled(true, true, () => [Stuck("aaaaaaaa-1")], () => false,
             new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
-            (_, body) => sent.Add(body), _ => { }, cts.Token, () => T,
+            (_, body, _) => sent.Add(body), _ => { }, cts.Token, () => T,
             _ => { cts.Cancel(); return Task.CompletedTask; });
         Assert.NotNull(task);
         await task;
@@ -211,7 +211,7 @@ public class SessionWatchLoopTests
     {
         var logged = new List<string>();
         var loop = new SessionWatchLoop(() => throw new InvalidOperationException("boom"), () => false,
-            new SessionWatch(new WatchSettings(), _ => null), (_, _) => throw new IOException("push"), () => T, logged.Add);
+            new SessionWatch(new WatchSettings(), _ => null), (_, _, _) => throw new IOException("push"), () => T, logged.Add);
         await Run(loop, 10);
         Assert.Contains(logged, l => l.Contains("stopped notice") && l.Contains("IOException"));
     }
