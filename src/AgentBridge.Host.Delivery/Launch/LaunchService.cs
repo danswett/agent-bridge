@@ -1817,7 +1817,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             && ((p.Question != StartupQuestion.None && starter.Running(p.Started))
                 || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true))) { return false; }
         // Launch proof is latched, but discovery must still account for an unregistered process.
-        if (source.Get(p.SessionId) is not null) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
+        if (Seen(p, p.SessionId)) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
         p.LiveId = p.SessionId;
         var process = source.ProcessOf(p.SessionId);
         // The transcript proves this assigned id ran. Keep the known launch identity even if
@@ -1837,9 +1837,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is never bound to another.
     string? Registered(Pending p)
     {
-        if (p.SessionId.Length > 0) { return source.Get(p.SessionId) is not null ? p.SessionId : null; }
+        if (p.SessionId.Length > 0) { return Seen(p, p.SessionId) ? p.SessionId : null; }
         if (p.Bound is { } bound) { return bound; }
-        List<Pending> others;
+        List<Pending> others; var at = source.Revision;
         lock (pendingGate) { others = [.. pending.Where(x => x != p && x.SessionId.Length == 0 && x.Bound is null)]; }
         foreach (var s in source.Snapshot())
         {
@@ -1850,12 +1850,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (launchedOn.ContainsKey(s.Id)) { continue; }
                 launchedOn[s.Id] = p.Started;
-                p.Bound = s.Id;
+                p.Bound = s.Id; Interlocked.CompareExchange(ref p.FleetSeen, at, -1);
             }
             return s.Id;
         }
         return null;
     }
+    // Whether the session is present, keeping the revision read just before its first sighting; one look at a time, so a later one cannot record first.
+    bool Seen(Pending p, string id) { lock (p) { var at = source.Revision; if (source.Get(id) is null) { return false; } Interlocked.CompareExchange(ref p.FleetSeen, at, -1); return true; } }
 
     // The Codex launches still waiting for their session, as discovery binds a hook registration that
     // names no process to one (SessionSource.PendingCodexLaunches, #3644): Codex 0.172's hooks do not say
@@ -2041,8 +2043,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        // Retried on each pass until the session is seen present; the revision is read first, so a removal after it ends the note.
-        if (p.FleetTarget && p.FleetNoted != id && FleetTargetStarted is { } fleet && source.Revision is var seen && source.Get(id) is not null)
+        // Retried until the session is seen present, at the revision read before it was first seen, so a later removal ends the note.
+        if (p.FleetTarget && p.FleetNoted != id && FleetTargetStarted is { } fleet && Seen(p, id) && Interlocked.Read(ref p.FleetSeen) is var seen)
         {
             p.FleetNoted = id;
             try { fleet(id, new(p.Started, p.Generation, seen)); }
@@ -2427,7 +2429,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public bool FleetTarget { get; init; }
         public long Generation { get; init; }
-        public string? FleetNoted;
+        public string? FleetNoted; public long FleetSeen = -1;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
         // The question in the last window that could be read, and when: said when following ends (#4742).

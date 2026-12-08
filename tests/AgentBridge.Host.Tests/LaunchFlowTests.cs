@@ -640,8 +640,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     [Fact]
     public async Task Only_a_home_assistant_launch_notes_a_fleet_target_with_the_process_it_started()
     {
-        const string Restored = "79797979-7979-4979-8979-797979797979";
-        Resumable(Restored, app, "Restored");
+        const string Restored = "79797979-7979-4979-8979-797979797979"; Resumable(Restored, app, "Restored");
         var launcher = Launcher(Config());
         var (fleet, started) = (new List<(string, FleetLaunch)>(), new List<Started>());
         starter.AfterStart = s => { lock (started) { started.Add(s); } };
@@ -655,6 +654,27 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         lock (fleet) { Assert.Equal([(ha.Session!, started[0])], fleet.Select(n => (n.Item1, n.Item2.Process))); }
     }
 
+    // A removal and re-add just after the launch first saw its session: the note keeps the revision it was seen at.
+    [Fact]
+    public async Task A_fleet_note_carries_the_revision_its_session_was_first_seen_at()
+    {
+        var (moved, notes) = (new Moved(source), new List<FleetLaunch>()); var launcher = Launcher(Config(), discovery: moved);
+        launcher.FleetTargetStarted += (_, n) => { lock (notes) { notes.Add(n); } };
+        var ha = await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "API" }, "home-assistant");
+        Assert.Equal(LaunchOutcome.Started, ha.Outcome); lock (notes) { Assert.Equal(moved.First, Assert.Single(notes).Seen); }
+    }
+    sealed class Moved(ISessionSource inner) : ISessionSource
+    {
+        long bumps; public long? First; public long Revision => inner.Revision + Interlocked.Read(ref bumps);
+        public Session? Get(string id) { var s = inner.Get(id); if (s is not null && First is null) { First = Revision; Interlocked.Increment(ref bumps); } return s; }
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot(); public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id); public SessionFiles? Files(string id) => inner.Files(id);
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id); public DiscoveryHeld? Held => inner.Held;
+        public SessionSubscription Subscribe() => inner.Subscribe(); public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+    }
     [Fact]
     public async Task A_restore_resumes_idle_with_no_prompt_and_never_gives_a_session_started_by_hand_allow_all()
     {
