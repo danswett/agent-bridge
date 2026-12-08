@@ -352,6 +352,7 @@ public sealed class LiteDeliver(
             DeliveryOfferState.Delivered => LiteKind.Delivered,
             _ => LiteKind.Refused,
         },
+        At = status.State == DeliveryOfferState.Delivered ? status.At?.ToUniversalTime() : null,
     };
 
     // Any gate allowing is enough (forced-ask OR allowlisted OR fleet target); one that throws allows nothing. FleetOnly: only the fleet gate allowed.

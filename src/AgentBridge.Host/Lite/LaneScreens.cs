@@ -13,17 +13,22 @@ namespace AgentBridge.Host.Lite;
 // step cannot make an old snapshot fresh. Unknown never admits a delivery.
 internal sealed class LaneScreens
 {
-    public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan MaxAge = RosterScreenProof.MaxAge;
+    // Unchanged readings wake the fleet row at most this often; the pump re-reads at most 2 s apart while mail waits.
+    static readonly TimeSpan ObservedEvery = TimeSpan.FromSeconds(1);
 
     readonly Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read;
     readonly TimeProvider time;
     readonly TimeSpan maxAge;
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
-    sealed record Snapshot(bool? Idle, bool? Empty, long At);
+    sealed record Snapshot(bool? Idle, bool? Empty, long At, long Signaled, DateTimeOffset Seen, SessionProcess? Process);
     internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
+    internal Func<string, SessionProcess?> Process { get; init; } = _ => null;
 
     public Func<string, string?> TargetFailure { get; init; } = _ => null;
+    // Raised after a read whose reading changed, or whose last wake is a second old, so the fleet row keeps fresh proof.
+    public event Action? Observed;
 
     public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
     {
@@ -55,7 +60,7 @@ internal sealed class LaneScreens
                 await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, TargetFailure = Failure };
+        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, Process = source.ProcessOf, TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
@@ -63,10 +68,15 @@ internal sealed class LaneScreens
     public async Task RefreshAsync(string session, CancellationToken cancellationToken = default)
     {
         var at = time.GetTimestamp();
+        var seen = time.GetUtcNow();
+        var process = Process(session);
         (bool? Idle, bool? Empty) value;
         try { value = await read(session, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { value = (null, null); }
-        snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at), (_, old) => old.At > at ? old : new Snapshot(value.Idle, value.Empty, at));
+        if (Process(session) != process) { value = (null, null); }
+        var stored = snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at, at, seen, process), (_, old) => old.At > at ? old
+            : new Snapshot(value.Idle, value.Empty, at, old.Process == process && (old.Idle, old.Empty) == value && time.GetElapsedTime(old.Signaled, at) < ObservedEvery ? old.Signaled : at, seen, process));
+        if (stored.At == at && stored.Signaled == at) { Observed?.Invoke(); }
     }
 
     public (bool? Idle, bool? Empty) Get(string session)
@@ -74,6 +84,15 @@ internal sealed class LaneScreens
         if (!snapshots.TryGetValue(session, out var snapshot)) { return (null, null); }
         var age = time.GetElapsedTime(snapshot.At);
         return age >= TimeSpan.Zero && age <= maxAge ? (snapshot.Idle, snapshot.Empty) : (null, null);
+    }
+
+    // What Get answers, dated by the wall time its read began (kept, never redated by a later clock step); null when Get would answer unknown.
+    public RosterScreenProof? Proof(string session, SessionProcess? process)
+    {
+        if (process is not { Id: > 0, StartedAt: not null } || !snapshots.TryGetValue(session, out var snapshot)
+            || snapshot.Process != process || Process(session) != process || snapshot is { Idle: null, Empty: null }) { return null; }
+        var age = time.GetElapsedTime(snapshot.At);
+        return age >= TimeSpan.Zero && age <= maxAge ? new(snapshot.Idle, snapshot.Empty, snapshot.Seen) : null;
     }
 
     static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)

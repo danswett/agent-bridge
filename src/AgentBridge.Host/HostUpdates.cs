@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Protocol;
 using Velopack;
 using Velopack.Locators;
@@ -19,7 +20,7 @@ namespace AgentBridge.Host;
 // starts the app again in the background for this host's profile, which starts this host. So
 // handing the release over is followed by this host stopping, as serve does on Ctrl+C.
 sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, Action<string> log, IVelopackLocator? locator = null, ReleaseDiscovery? discovery = null,
-    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null) : IHostUpdates
+    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null) : IHostUpdates
 {
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
@@ -86,7 +87,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
             var key = $"{feed}|{prereleases}";
             if (manager is not null && source == key) { return manager; }
             IUpdateSource from = feed.Length == 0
-                ? new DiscoveredGithubSource(Repository, prereleases, discovery, installed: () => Installed)
+                ? new DiscoveredGithubSource(Repository, prereleases, discovery, downloader, installed: () => Installed)
                 : Uri.TryCreate(feed, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"
                     ? new SimpleWebSource(feed)
                     : new SimpleFileSource(new DirectoryInfo(feed));
@@ -219,26 +220,15 @@ static class HostUpdateGate
 
     // Another profile's host running from this installation, or one that cannot be looked at
     // (not knowing is not permission), as the app's PackageProcesses sees them.
-    public static string? OtherHosts()
+    public static string? OtherHosts() => OtherHosts(AppContext.BaseDirectory, Environment.ProcessId, NativeHostProcesses.Running());
+
+    internal static string? OtherHosts(string appFolder, int ownPid, IEnumerable<NativeHostProcesses.Observed> running)
     {
-        var root = Path.GetFullPath(AppContext.BaseDirectory);
-        foreach (var p in System.Diagnostics.Process.GetProcessesByName("agent-bridge-host"))
+        foreach (var p in NativeHostProcesses.Serving(appFolder, running))
         {
-            using (p)
-            {
-                if (p.Id == Environment.ProcessId) { continue; }
-                string? path;
-                try { path = p.MainModule?.FileName; }
-                catch (InvalidOperationException) { continue; }
-                catch (Exception e) when (e is System.ComponentModel.Win32Exception or NotSupportedException)
-                {
-                    return $"agent-bridge-host (pid {p.Id}) runs and cannot be looked at";
-                }
-                if (path is not null && path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                {
-                    return $"another profile's host (pid {p.Id}) runs from this installation";
-                }
-            }
+            if (p.Pid == ownPid) { continue; }
+            return p.Image is null ? $"agent-bridge-host (pid {p.Pid}) runs and cannot be looked at"
+                : $"another profile's host (pid {p.Pid}) runs from this installation";
         }
         return null;
     }
