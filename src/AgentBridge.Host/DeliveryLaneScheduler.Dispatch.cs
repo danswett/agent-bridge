@@ -376,6 +376,7 @@ internal sealed partial class DeliveryLaneScheduler
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
+                Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, HandoffText = Handoff,
                 LimitHandoff = fits => { lock (sync) { batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     var fit = fits?.Invoke(Typed(authority.Principal, item, [item])) ?? false;
