@@ -2052,7 +2052,9 @@ export class SessionCard {
     for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
     jump.style.marginBottom = `${base - bottom}px`;
     // A tall question can fill every safe position; its answers take precedence.
-    jump.style.visibility = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0) ? 'hidden' : '';
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    jump.style.visibility = hidden ? 'hidden' : '';
   }
 
   // The pill takes the question's place over the reply box while it shows: one pill, not two.

@@ -1,6 +1,5 @@
 import { test, expect } from '@playwright/test';
 import { open } from './nav.mjs';
-
 const ID = 'jump-latest';
 const N = 12;
 const later = (ms = 1000) => new Date(Date.now() + ms).toISOString();
@@ -50,7 +49,6 @@ const pill = (v) => v.locator('.jump-latest');
 const top = (v) => pane(v).evaluate((el) => el.scrollTop);
 const gap = (v) => pane(v).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
 const client = (v) => pane(v).evaluate((el) => el.clientHeight);
-
 const settle = (v) => pane(v).evaluate((sc) => new Promise((resolve) => {
   let at = sc.scrollTop;
   let still = 0;
@@ -62,14 +60,12 @@ const recordScrolls = (v) => pane(v).evaluate((el) => {
   window.__scrolls = [];
   el.scrollTo = (o) => { window.__scrolls.push(o); return scrollTo(o); };
 });
-
 async function wheel(page, v, dy) {
   const box = await pane(v).boundingBox();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.wheel(0, dy);
   await settle(v);
 }
-
 const emitWheel = (target, options) => target.evaluate((el, options) => el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...options })), options);
 const swipes = (target, sequences) => target.evaluate((el, sequences) => sequences.map((events) => {
   const sc = el.closest('.conversation').querySelector('.stream-scroll');
@@ -94,7 +90,6 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       if (!name.startsWith('installed')) { return; }
       await page.addInitScript(() => Object.defineProperties(navigator, { standalone: { value: true }, userAgentData: { value: null }, userAgent: { value: 'iPhone' } }));
     });
-
     for (const action of ['Enter', 'Send']) test(`${action} returns to latest without submitting a keyboard jump's draft or losing focus`, async ({ page }) => {
       const v = await session(page);
       const reply = v.locator('form.reply'), input = reply.getByRole('textbox', { name: 'Reply' });
@@ -170,19 +165,24 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         expect((await top(v)) - before).toBe(dy);
       }
     });
-
     test('a tall question keeps its visible answer buttons clear of the pill', async ({ page }) => {
       const v = await session(page);
       const fields = [{ ...choices.fields[0], options: Array.from({ length: 60 }, (_, i) => ({ value: `${i}`, label: `Answer ${i}` })) }];
       await ask(page, { ...choices, fields });
       await wheel(page, v, 100000);
-      const answer = v.locator('.question-slot .choice').nth(10);
+      await pane(v).evaluate((el) => { el.scrollTop = 0; });
+      await settle(v);
+      await expect(pill(v)).toBeVisible();
+      await pill(v).focus();
+      const answer = v.locator('.question-slot .choice').nth(30);
       await answer.evaluate((el) => {
-        const c = el.closest('.conversation'), sc = c.querySelector('.stream-scroll');
+        const sc = el.closest('.stream-scroll');
         const r = el.getBoundingClientRect();
-        sc.scrollTop += r.top + r.height / 2 - (c.querySelector('.reply-slot').getBoundingClientRect().top - 30);
+        sc.scrollTop += r.top + r.height / 2 - (sc.getBoundingClientRect().top + sc.clientHeight / 2);
       });
       await settle(v);
+      await expect(pill(v)).toBeHidden();
+      await expect(pane(v)).toBeFocused();
       await expect.poll(() => answer.evaluate((el) => {
         const r = el.getBoundingClientRect();
         return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
