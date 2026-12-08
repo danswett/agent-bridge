@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using AgentBridge.HomeAssistant;
+using AgentBridge.Host.Core.Launch;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -61,6 +62,112 @@ public sealed partial class LaunchTests
             second.TrySetResult(HolderStarted);
             await c.DeliveredAsync();
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Expired_launches_keep_their_unsettled_outcomes_across_a_pause_with_a_new_holder(bool durable)
+    {
+        var first = HeldResult();
+        var second = HeldResult();
+        var third = HeldResult();
+        var store = durable ? Store() : null;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        answer = _ => { entered.TrySetResult(); return first.Task; };
+        await using var c = await Ready(store);
+        try
+        {
+            await PressHolder(c, "req-holder-0060");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var firstDelivery = c.DeliveredAsync();
+            await Pass(c, 600);
+            var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            answer = _ => { secondEntered.TrySetResult(); return second.Task; };
+            await PressHolder(c, "req-holder-0061");
+            await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var secondDelivery = c.DeliveredAsync();
+            await Pass(c, 600);
+            answer = _ => third.Task;
+            await PressHolder(c, "req-holder-0062");
+            daemon = "agent-ha-bridge is running";
+            await Pass(c);
+            daemon = null;
+            await Pass(c);
+            await Pass(c, 2);
+            await Pass(c, 6);
+            Assert.Equal(3, Recent().Count);
+            Assert.All(Recent(), o => Assert.Equal("starting", o!["outcome"]!.GetValue<string>()));
+            if (store is not null) { Assert.All(store.All(), r => Assert.Equal(LaunchRequestState.Launching, r.State)); }
+            var startingNote = Note;
+
+            first.SetResult(HolderStarted with { Session = "session-holder-0060" });
+            await firstDelivery;
+            second.SetResult(HolderStarted with { Session = "session-holder-0061" });
+            await secondDelivery;
+            await Pass(c);
+            Assert.Equal(startingNote, Note);
+            foreach (var id in new[] { "req-holder-0060", "req-holder-0061" })
+            {
+                var outcome = Assert.Single(Recent(), o => o!["request"]!.GetValue<string>() == id)!;
+                Assert.Equal("started", outcome["outcome"]!.GetValue<string>());
+                Assert.Equal(id.Replace("req-", "session-", StringComparison.Ordinal), outcome["session"]!.GetValue<string>());
+            }
+            if (durable)
+            {
+                await PressHolder(c, "req-holder-0060");
+                Assert.Equal("started", Outcome()["outcome"]!.GetValue<string>());
+                Assert.Equal("session-holder-0060", Outcome()["session"]!.GetValue<string>());
+            }
+            await PressHolder(c, "req-holder-0063");
+            Assert.Equal("busy", Outcome()["outcome"]!.GetValue<string>());
+            third.SetResult(HolderStarted with { Session = "session-holder-0062" });
+            await c.DeliveredAsync();
+            await Pass(c);
+            Assert.Equal(3, launchedCount);
+            if (store is not null)
+            {
+                var reopened = Store();
+                foreach (var id in new[] { "req-holder-0060", "req-holder-0061", "req-holder-0062" })
+                {
+                    Assert.Equal(LaunchRequestState.Launched, reopened.Get(id)!.State);
+                    Assert.Equal(id.Replace("req-", "session-", StringComparison.Ordinal), reopened.Get(id)!.Session);
+                }
+            }
+        }
+        finally
+        {
+            first.TrySetResult(HolderStarted);
+            second.TrySetResult(HolderStarted);
+            third.TrySetResult(HolderStarted);
+            await c.DeliveredAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_finished_launch_waiting_for_its_note_keeps_its_durable_outcome_across_expiry_and_pause()
+    {
+        var store = Store();
+        await using var c = await Ready(store);
+        ha.PublishFailsFor = (topic, payload) => topic == HaContract.LaunchResultTopic(Slug) && payload.Length == 0;
+        await PressHolder(c, "req-holder-0070");
+        await c.DeliveredAsync();
+        await Pass(c);
+        await Pass(c, 600);
+        Assert.Single(log, l => l.Contains("launch holder expired request=req-holder-0070", StringComparison.Ordinal));
+        daemon = "agent-ha-bridge is running";
+        await Pass(c);
+        daemon = null;
+        await Pass(c);
+        await Pass(c, 2);
+        await Pass(c, 6);
+        Assert.Equal(LaunchRequestState.Launching, store.Get("req-holder-0070")!.State);
+        Assert.Equal("starting", Outcome()["outcome"]!.GetValue<string>());
+        ha.PublishFailsFor = null;
+        await Pass(c);
+        Assert.Equal(LaunchRequestState.Launched, Store().Get("req-holder-0070")!.State);
+        Assert.Equal("started", Outcome()["outcome"]!.GetValue<string>());
+        Assert.Equal(1, launchedCount);
     }
 
     [Theory]

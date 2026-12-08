@@ -99,6 +99,9 @@ On its first launch pass at or after that age it releases a stuck turn exactly o
 A normal completion gets one pass of publication grace; failed control refresh or
 outcome-note publication cannot hold the gate forever. A late completion retains its own outcome but cannot
 release a newer holder or overwrite that holder's Starting note.
+Unsettled dispatched requests stay tracked independently of busy ownership, including
+completions awaiting note publication. Pausing and resuming the same connector preserves
+their pending outcomes; a fresh connector still marks abandoned requests unconfirmed.
 Each busy refusal and each expiry writes one `host.log` line naming the holding request
 id, agent, configured folder label and monotonic age in seconds; no prompt, credentials,
 full working directory or session text is added.

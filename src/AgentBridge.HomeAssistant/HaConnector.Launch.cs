@@ -50,8 +50,8 @@ public sealed partial class HaConnector
     LaunchHolder? launchHolder;
     bool launchBusy => launchHolder is not null;
     bool launchOutcomesRestored;
-    // The request whose launch is under way, if an agent's.
-    string? launchInFlight => launchHolder?.RequestId;
+    // Busy ownership may expire before a dispatched request's outcome is settled.
+    readonly HashSet<string> launchesUnsettled = new(StringComparer.Ordinal);
     // The press whose launch request could not be read, said once.
     string? launchPayloadUnreadable;
     int launchTouched;
@@ -846,7 +846,11 @@ public sealed partial class HaConnector
         var holder = new LaunchHolder(requestId ?? request.Request, request.Agent ?? launchOptions?.Defaults.Agent ?? "default",
             LaunchProtocol.Flatten(folder), time.GetTimestamp());
         launchHolder = holder;
-        if (requestId is not null) { PublishLaunchStatus(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed)); }
+        if (requestId is not null)
+        {
+            launchesUnsettled.Add(requestId);
+            PublishLaunchStatus(requestId, request, new LaunchResult(LaunchOutcome.Unconfirmed));
+        }
         var cancel = replyStop.Token;
         log($"Home Assistant connector: launch {request.Request[..8]} handed to the host ({request.Agent ?? "default agent"}{(request.Resume is null ? $" in {request.Workspace ?? "the default workspace"}" : ", resuming")})");
         Track(Task.Run(async () =>
@@ -938,6 +942,7 @@ public sealed partial class HaConnector
                 if (done.Driver == "agent" && result.Session is { Length: > 0 } session) { ArmLaunchedDriver(session, now, done.Request, done.Principal); }
             }
             launchesDone.TryDequeue(out _);
+            if (done.RequestId is { } settled) { launchesUnsettled.Remove(settled); }
             if (ReferenceEquals(launchHolder, done.Holder)) { launchHolder = null; }
             log($"Home Assistant connector: launch {done.Request.Request[..8]} {outcome}{(result.Session is { } sid ? $" as {sid[..Math.Min(8, sid.Length)]}" : "")}{(note.Length > 0 ? $": {note}" : "")}");
         }
@@ -1047,7 +1052,7 @@ public sealed partial class HaConnector
     // agent-ha-bridge had it meanwhile), taken back before any press is: the requests they name
     // were served, so a payload that could not be cleared is not served again, and the history
     // agents read goes on rather than starting over or being overwritten with an older one. One
-    // left at starting, other than this connector's own launch still under way, was cut off;
+    // left at starting, other than this connector's own unsettled launches, was cut off;
     // whether it started is not known, so it is said to be unconfirmed rather than launched
     // again. False while the record cannot be read.
     async Task<bool> RestoreOutcomesAsync(CancellationToken ct)
@@ -1069,7 +1074,7 @@ public sealed partial class HaConnector
         {
             if (JsonNode.Parse(item.GetRawText()) is not JsonObject o || o["request"] is not JsonValue v0 || !v0.TryGetValue<string>(out var id)) { continue; }
             if (store?.Get(id) is not null) { shown.TryAdd(id, o); continue; }
-            if (o["outcome"] is JsonValue v && v.TryGetValue<string>(out var outcome) && outcome == "starting" && id != launchInFlight)
+            if (o["outcome"] is JsonValue v && v.TryGetValue<string>(out var outcome) && outcome == "starting" && !launchesUnsettled.Contains(id))
             {
                 o["outcome"] = "unconfirmed";
                 o["note"] = RestartedNote;
@@ -1080,9 +1085,9 @@ public sealed partial class HaConnector
         }
         foreach (var held in store?.All() ?? [])
         {
-            // Queued or launching, and not this connector's launch under way: cut off, so said to
+            // Queued or launching, and not this connector's unsettled launch: cut off, so said to
             // be unconfirmed rather than started (again).
-            if (!held.Finished && held.Id != launchInFlight) { Record(held.Id, "unconfirmed", ""); }
+            if (!held.Finished && !launchesUnsettled.Contains(held.Id)) { Record(held.Id, "unconfirmed", ""); }
             launchOutcomes.Add(Told(store!.Get(held.Id) ?? held, shown.GetValueOrDefault(held.Id)));
         }
         if (store is not null)
