@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -42,7 +42,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--profile" or "--priority" or "--request-id") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -56,7 +56,8 @@ public static class SendCommands
             var requestId = values.GetValueOrDefault("--request-id");
             if (urgent && values.ContainsKey("--priority")) { throw new ArgumentException(); }
             var priority = values.GetValueOrDefault("--priority", urgent ? "urgent" : "normal");
-            DeliveryPriorityRequest.Validate(priority, reason);
+            var topic = values.GetValueOrDefault("--topic");
+            DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (requestId is not null && !AgentLiteSender.ValidRequest(requestId)) { throw new ArgumentException(); }
             if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
@@ -82,7 +83,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply, result.Exit);
         }
@@ -102,7 +103,7 @@ public static class SendCommands
     }
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
-        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null);
+        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null);
 
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
@@ -110,13 +111,13 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true)
     {
-        var (machine, session, sessionId, text, priority, reason, expects, requestId) = input;
+        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic) = input;
         var byId = sessionId is not null;
         var sent = false;
         var busyExhausted = false;
         try
         {
-            DeliveryPriorityRequest.Validate(priority, reason);
+            DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
@@ -243,7 +244,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, sentAt, request = requestId, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, sentAt, request = requestId };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId };
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&
