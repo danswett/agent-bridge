@@ -10,11 +10,13 @@ Main push planning and Merge rule's main-sourced backstop/evaluator also use `ab
 `AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
 [Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
 This does not preempt main product jobs or move Linux/Arm workloads.
+Each reserved runner account must have GitHub CLI `gh` on PATH for planning/evaluation API calls.
+The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
 
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
 product also checks idle capacity before admission. Never put both pool labels on one runner.
 Before enabling self-hosted routing, the owner/SRE must label the
-reserved runners `ab-ci-main` and the rest `ab-ci-pr`, and create repository secret
+reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
 `AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
 must grant administration read). This change does not alter runners, secrets or variables.
 
@@ -132,10 +134,9 @@ claimed here.
 
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
-   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
-   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
-   crowded main, the owner explicitly decides whether to disable
-   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   This disables product's idle-capacity snapshot, not the pool reservation:
+   main still requires `ab-ci-main`, and opted-in PR shards 3-4 require `ab-ci-pr`.
+   Main planning and Merge rule keep their reserved control route. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing

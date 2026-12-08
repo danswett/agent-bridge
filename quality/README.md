@@ -1308,7 +1308,7 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 
 **Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/4)`) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
-SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
+SRE-owned machines (tools: git, GitHub CLI `gh`, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
 Windows SDK). **Main has a disjoint reservation:** with `AB_CI_SELF_HOSTED=true`, main push
 product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 3-4 of a
 same-repository PR require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
@@ -1331,6 +1331,8 @@ coalesces duplicate head events, but never cancels an active writer or drops its
 The master switch restores hosted routing for every job; missing main labels with the switch on queue,
 not silently spill control jobs back into the saturated hosted queue. SRE owns labels and capacity;
 this workflow change does not provision runners or enable switches.
+The runner account must resolve `gh` for main planning and Merge rule API calls;
+`ab-ci-smoke.yml` now fails qualification when it is absent. SRE qualifies each reserved runner before enablement.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:

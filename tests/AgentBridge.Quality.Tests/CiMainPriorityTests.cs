@@ -107,6 +107,16 @@ public class CiMainPriorityTests
         Assert.Equal("dotnet build-server shutdown", steps[^1]["run"].ToString());
     }
 
+    [Fact]
+    public void Main_control_pool_qualification_requires_the_GitHub_CLI()
+    {
+        var steps = ((YamlSequenceNode)Job("ab-ci-smoke.yml", "smoke")["steps"]).Children.Cast<YamlMappingNode>();
+        var script = Assert.Single(steps, s => s.Children.TryGetValue("name", out var name)
+            && name.ToString() == "Who runs this, and where the tools resolve")["run"].ToString();
+        var required = Assert.Single(script.Split('\n'), line => line.Contains("$missing = @(", StringComparison.Ordinal));
+        Assert.Contains("'gh'", required, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("ref: main", "ref: ${{ github.event.pull_request.head.sha }}")]
     [InlineData("persist-credentials: false", "persist-credentials: true")]
