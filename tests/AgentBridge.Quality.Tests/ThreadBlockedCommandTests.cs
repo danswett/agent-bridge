@@ -275,6 +275,31 @@ public sealed class ThreadBlockedCommandTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ineligible_unseen_heads_do_not_create_windows_or_change_existing_state(bool existing)
+    {
+        var path = Path.Combine(root, "state.json");
+        if (existing) Assert.Equal(0, Run(chief: Chief).Exit);
+        var before = existing ? File.ReadAllText(path) : null;
+        var unseen = Snapshot();
+        var head = new string('b', 40);
+        unseen["Head"] = head;
+        unseen["EvidenceHead"] = head;
+        unseen["ReceiptHeads"] = new JsonArray(head);
+        unseen["Held"] = true;
+        Assert.Contains("not-thread-only", Run(unseen, chief: Chief).Output);
+        if (existing) Assert.Equal(before, File.ReadAllText(path));
+        else Assert.False(File.Exists(path));
+        Assert.Equal(existing ? 1 : 0, sends.Count);
+
+        clock.Now = clock.Now.AddHours(2);
+        unseen["Held"] = false;
+        Assert.Equal(0, Run(unseen, chief: Chief).Exit);
+        Assert.Equal(Quality, sends[^1][2]);
+    }
+
+    [Theory]
     [InlineData("Open", "false")]
     [InlineData("Draft", "true")]
     [InlineData("Held", "true")]

@@ -17,12 +17,12 @@ public sealed class MergeStallNotifyTests
     {
         public AlarmWindow? Window;
         public bool Fail;
-        public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow State, T Result)> change)
+        public T Update<T>(string key, Func<AlarmWindow?, (AlarmWindow? State, T Result)> change)
         {
             Assert.Equal("example/repo/merge-stall", key);
             if (Fail) throw new IOException("unavailable");
             var next = change(Window);
-            Window = next.State;
+            if (next.State is not null) Window = next.State;
             return next.Result;
         }
     }

@@ -26,7 +26,8 @@ the durable first eligible observation, not the last Quality attempt, so a misse
 30-minute run cannot postpone escalation. Each run rereads both holder arguments; they
 must be distinct nonempty session UUIDs. No holder is stored in the alarm state.
 A new head gets its own fresh observation clock; other PRs/heads retain their windows.
-In escalation mode, an observed loss of eligibility durably marks the window inactive;
+In escalation mode, an ineligible head without a window leaves the stored document unchanged
+or absent. An observed loss of eligibility durably marks an existing window inactive;
 the next eligible observation restarts its blocked-age clock while preserving the last
 attempt timestamp, so a quick eligibility flap cannot release a recent attempt's dedupe.
 Existing state without the optional `Inactive` field remains readable as active.

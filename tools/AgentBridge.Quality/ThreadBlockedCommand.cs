@@ -81,7 +81,7 @@ static class ThreadBlockedCommand
                 snapshot.UnresolvedThreads == 0 || snapshot.OtherBlockers.Length != 0)
             {
                 if (chief is not null)
-                    store.Update(key, old => ((old ?? new AlarmWindow(now)) with { Inactive = true }, false));
+                    store.Update(key, old => (old is null ? null : old with { Inactive = true }, false));
                 output.WriteLine(JsonSerializer.Serialize(new { Result = "not-thread-only", snapshot.Head }));
                 return 0;
             }
