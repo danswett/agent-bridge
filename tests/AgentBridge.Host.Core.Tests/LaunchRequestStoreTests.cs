@@ -1,4 +1,6 @@
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -457,6 +459,197 @@ public sealed class LaunchRequestStoreTests : IDisposable
 
         Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
         Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    static readonly Guid Grant = Guid.Parse("6f1d2c3b-0000-4000-8000-000000000001");
+
+    LaunchRequestStore QueueWithIntent(string id = "req-1", bool metadata = true)
+    {
+        var store = Open();
+        var fields = new AgentBridge.Protocol.LaunchRequest { Request = id, Claim = "agent-bridge#5677|builder", EndWhenIdle = true, DisplayRole = "builder",
+            QueueDeadline = _time.GetUtcNow().AddMinutes(10) };
+        var added = store.Enqueue(id, "binding with the secret prompt", metadata ? fields : null,
+            new LaunchIntent("agent:host-a/session-1") { Prompt = "the secret prompt", Grant = Grant, Generation = 3 });
+        Assert.Equal(EnqueueStatus.Added, added.Status);
+        return store;
+    }
+
+    [Fact]
+    public void A_pending_intent_survives_a_restart_with_its_prompt_binding_and_authority()
+    {
+        if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(_folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute); }
+        File.WriteAllText(FilePath + ".tmp", "a prompt left by an interrupted save");
+        QueueWithIntent();
+        Assert.True(PrivateFolder.IsPrivate(_folder));
+        if (!OperatingSystem.IsWindows()) { Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath)); }
+
+        var intent = Open().Intent("req-1")!;
+
+        Assert.Equal("agent:host-a/session-1", intent.Principal);
+        Assert.Equal("the secret prompt", intent.Prompt);
+        Assert.Equal("binding with the secret prompt", intent.Binding);
+        Assert.Equal((Grant, 3L), (intent.Grant!.Value, intent.Generation!.Value));
+        Assert.Equal(("agent-bridge#5677|builder", true, "builder"), (intent.Claim, intent.EndWhenIdle!.Value, intent.DisplayRole));
+        Assert.Equal(_time.GetUtcNow().AddMinutes(10), intent.QueueDeadline);
+    }
+
+    [Fact]
+    public void Starting_deletes_the_prompt_but_keeps_authority_past_restart_and_receipt_expiry_until_released()
+    {
+        var store = QueueWithIntent();
+        Assert.True(store.Begin("req-1"));
+        Assert.DoesNotContain("secret prompt", File.ReadAllText(FilePath));
+        Assert.True(store.Launched("req-1", "session-a"));
+        _time.Advance(LaunchRequestStore.Retention);
+
+        store = Open();
+        Assert.Null(store.Get("req-1"));
+        var kept = store.Intent("req-1")!;
+        Assert.Equal((null, null), (kept.Prompt, kept.Binding));
+        Assert.Equal(("agent:host-a/session-1", 3L, "agent-bridge#5677|builder"), (kept.Principal, kept.Generation!.Value, kept.Claim));
+
+        // A possibly live process keeps its id used past the usual age bound, until its intent is released.
+        _time.Advance(LaunchRequestStore.UsedKept);
+        Assert.Equal(EnqueueStatus.Used, Open().Enqueue("req-1", "binding with the secret prompt").Status);
+        Assert.True(store.Release("req-1"));
+        Assert.Null(Open().Intent("req-1"));
+        Assert.Equal(EnqueueStatus.Added, Open().Enqueue("req-1", "binding with the secret prompt").Status);
+    }
+
+    [Fact]
+    public void A_launch_settled_before_starting_drops_its_whole_intent()
+    {
+        var store = QueueWithIntent();
+
+        Assert.True(store.Refuse("req-1", "kill-switch"));
+
+        Assert.Null(store.Intent("req-1"));
+        Assert.DoesNotContain("session-1", File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void An_intent_is_released_only_once_its_launch_has_an_outcome()
+    {
+        var store = QueueWithIntent();
+        Assert.False(store.Release("req-1"));
+        store.Begin("req-1");
+        Assert.False(store.Release("req-1"));
+        Assert.False(store.Release("unknown"));
+
+        store.Fail("req-1", "agent-exited");
+
+        Assert.True(store.Release("req-1"));
+        Assert.Null(store.Intent("req-1"));
+        Assert.Equal(LaunchRequestState.Failed, store.Get("req-1")!.State);
+    }
+
+    [Fact]
+    public void An_expired_receipt_reads_as_expired_and_is_never_launched_again()
+    {
+        var store = QueueWithIntent();
+        store.Begin("req-1");
+        store.Launched("req-1", "session-a");
+        Assert.False(store.Expired("req-1"));
+        Assert.False(store.Expired("unknown"));
+
+        _time.Advance(LaunchRequestStore.Retention);
+
+        var reopened = Open();
+        Assert.True(reopened.Expired("req-1"));
+        Assert.Null(reopened.Get("req-1"));
+        Assert.Equal(EnqueueStatus.Used, reopened.Enqueue("req-1", "binding with the secret prompt").Status);
+        Assert.False(reopened.Begin("req-1"));
+    }
+
+    [Theory]
+    [InlineData("""{"id":"other","principal":"agent:h/s"}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"changed binding","prompt":"p"}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt"}""")]
+    [InlineData("""{"id":"req-1","principal":"","binding":"binding with the secret prompt","prompt":"p"}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","generation":1}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","grant":"00000000-0000-0000-0000-000000000000","generation":1}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":42}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","endWhenIdle":true}""")]
+    [InlineData("null")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/\uD800","binding":"binding with the secret prompt","prompt":"p"}""")]
+    [InlineData("""{"id":"req-1","principal":"agent:h/s","binding":"binding with the secret prompt","prompt":"p","claim":"\uDC00"}""")]
+    public void A_damaged_intent_refuses_the_store_and_is_left_in_place(string intent)
+    {
+        QueueWithIntent(metadata: false);
+        Assert.Null(Open().Intent("req-1")!.Claim);
+        var text = File.ReadAllText(FilePath);
+        var at = text.IndexOf("\"intents\"", StringComparison.Ordinal);
+        Assert.True(at > 0);
+        File.WriteAllText(FilePath, text[..at] + "\"intents\":[" + intent + "]}");
+        var before = File.ReadAllBytes(FilePath);
+
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(store);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    [Fact]
+    public void An_intent_that_could_not_be_written_exactly_is_refused()
+    {
+        var store = Open();
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding \uD800", intent: new LaunchIntent("agent:h/s") { Prompt = "p" }));
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", intent: new LaunchIntent("agent:h/s") { Prompt = "p", Grant = Grant, Generation = 0 }));
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800" },
+            new LaunchIntent("agent:h/s") { Prompt = "p" }));
+        Assert.Null(store.Get("req-1"));
+    }
+
+    [Fact]
+    public void Only_a_store_holding_intents_is_written_in_the_version_an_older_host_refuses()
+    {
+        var store = QueueWithIntent();
+        Assert.Contains("\"version\": 2", File.ReadAllText(FilePath));
+
+        store.Refuse("req-1", "kill-switch");
+
+        Assert.Contains("\"version\": 1", File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void A_legacy_version_file_holding_intents_is_damage()
+    {
+        QueueWithIntent();
+        File.WriteAllText(FilePath, File.ReadAllText(FilePath).Replace("\"version\": 2", "\"version\": 1", StringComparison.Ordinal));
+
+        Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_version_two_file_without_intents_is_damage_and_kept_exactly(bool empty)
+    {
+        QueueWithIntent();
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!.AsObject();
+        json.Remove("intents");
+        if (empty) { json["intents"] = new JsonArray(); }
+        var damaged = json.ToJsonString();
+        File.WriteAllText(FilePath, damaged);
+
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(store);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(damaged, File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void A_prompt_kept_on_a_started_record_is_damage()
+    {
+        var store = QueueWithIntent();
+        store.Begin("req-1");
+        var text = File.ReadAllText(FilePath);
+        File.WriteAllText(FilePath, text.Replace("\"principal\"", "\"binding\":\"binding with the secret prompt\",\"prompt\":\"p\",\"principal\"", StringComparison.Ordinal));
+
+        Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
     }
 
     static string Hash(string text) =>
