@@ -276,6 +276,13 @@ GUID aliases), a cycle without a written
 receipt or turning the policy off forgets the prior health states, so no state age
 survives an evidence gap.
 
+`reaper.supervisorActions` defaults to false and accepts only a boolean. It gates
+the supervisor's audited action adapter, not `reaper.live` or stale planning.
+Disabled actions are refused and host-logged, without shared audit writes.
+Even when enabled, no action is possible
+without a separately implemented native authorization/lifecycle boundary; none is
+wired here. Intent-audit failure refuses dispatch, outcome-audit failure stays
+unknown, and requested is never treated as verified. This adds no live activation.
 
 ```jsonc
 {
