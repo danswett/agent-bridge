@@ -58,8 +58,11 @@ Each rule is decided; component implementation and end-to-end acceptance are dis
    person's device types it, shows a second code, and the person types that on the new device; the approver signs
    the roster `add` with a presence proof (device-approval.md 4.1 to 4.2). A machine with an app and a host
    enrols both with two signed entries (4.7). **Build status: partly built.** Host-side enrolment exists in
-   `HostEnrollment.cs`, wired to local control and remote enrolment steps in `Program.cs`. The pin reader, pin writer
-   and v2 transition exist (`HostRosterPin.cs`, `HostRosterPinWriter.cs`, `HostRosterTransition.cs`).
+   `HostEnrollment.cs`, wired to local control and remote enrolment steps in `Program.cs`. The pin reader
+   and pin writer are built (`HostRosterPin.cs`, `HostRosterPinWriter.cs`). The v2 transition has
+   replay/clock persistence foundations in `HostRosterTransition.cs`, not a working positive transition:
+   `CheckAcceptHostSign` returns `unsupported-verifier` even after valid checks, and loading persisted
+   `AcceptHostSign = true` is refused. Enabling v2 still needs implementation, not just acceptance or rollout.
    The enforcement gate (#1359) exists in `HostRosterGate.cs`, wired to `ChannelHub.RosterGate` in `Program.cs`
    for `security.roster: enforce`. These components do not establish complete person-approval/presence flows,
    an enabled rollout or passing row 11 acceptance; those require their own end-to-end evidence.
@@ -95,8 +98,11 @@ person from an already-trusted device, that the machine's host consumes to mint 
 **What it does not change:** everything in section 3. In particular the host still mints and keeps the secret
 itself, no token is carried anywhere, and an agent, a script and the relay still cannot authorize anything.
 
-**The grant** is modelled on the person-issued fleet grants (fleet-grants.md, a design whose remote grant, G9, is not built): authorized by the receiver, from a
-signed envelope the receiver checks. Its fields (proposed):
+**The grant** borrows the receiver-side authority pattern from fleet-grants.md. G9's remote launch path is
+already implemented by `FleetRemoteLaunch` and `FleetRemoteLaunchSender`, both wired in `Program.cs`:
+a source host signs a `FleetActionEnvelope` requesting use of a grant already held by the receiving host.
+That host-signed action is neither remote person issuance nor a person-signed provisioning grant.
+Part B proposes the latter for script credentials only. Its fields (proposed):
 
 | Field | Meaning |
 |---|---|
@@ -107,11 +113,16 @@ signed envelope the receiver checks. Its fields (proposed):
 | issuedAt | When the person signed it, in the signed bytes. The host refuses a grant with no `issuedAt`, one dated beyond a small clock skew in the future, or one whose expiry is more than the longest lifetime (24 hours) after `issuedAt` |
 | expiry | Short (proposed: at most 24 hours after `issuedAt`) |
 | signer | A presence-proven person device, resolved from the verified roster |
-| account, roster generation | The account id and the pinned roster generation the signer was verified in, so a grant cannot cross accounts or outlive its signer |
+| account, roster generation | The account id and pinned roster generation, binding the grant to its account and the signer's authority in the receiving host's applied roster; not proof that no removal was withheld |
 
 The signature covers every field above. The host verifies it against the signer's entry in the **verified roster**,
-and checks again **at consumption** that the signer is still an active, non-probationary person device (a signer
-removed after signing makes the grant refused).
+and checks again **at consumption** that the signer is still an active, non-probationary, non-held person device
+in the receiving host's applied roster. A signer removal **applied by that host** after signing makes the grant
+refused. Preserve device-approval.md 6.3's freshness checks, including restart/clock-discontinuity handling,
+and removal acknowledgements: a machine confirms removal only when its attestation lists the exact revoked add
+in its applied state. A verified roster alone does not prove that the relay delivered every removal. A
+relay-maintained partition can keep a removed signer apparently active there; freshness does not bound that
+residual, and that host does not confirm the removal. This note adds no stronger global-removal guarantee.
 
 **Part B covers script credentials only, and nothing wider.** A `script` is a named, long-lived caller
 (`script:<machine>/<name>`, script-credentials.md). A provisioning grant cannot name an agent session, a fleet child,
@@ -136,8 +147,8 @@ holder without that local access, not a compromised local user.
 | Change the name, scope, expiry or machine | The signature covers them; the host verifies it against the roster |
 | Use it twice | With intact replay state, the id is recorded as consumed before minting; whole-state rollback is unresolved below |
 | Use it later | With trustworthy host time, expires within 24 hours; clock-rollback recovery remains gated below |
-| Present it from outside the account | The host must verify the authenticated sender belongs to its own account, as for `push.*`; relay routing is not authorization (fleet grants propose the same restriction, G9) |
-| Use it after the person was removed | The signer is re-checked in the verified roster at consumption |
+| Present it from outside the account | The host must verify the authenticated sender belongs to its own account, as for `push.*`; relay routing is not authorization (G9's implemented action envelope also binds the account) |
+| Use it after this host applied the person's removal | The signer is re-checked in the applied roster at consumption; a withheld removal remains subject to the partition residual above |
 | Read the minted credential remotely | The grant contains no token and the host returns none; owner-only, user-bound storage does not protect it from code running as the same local user |
 
 With intact replay state and no access as the local user, the worst case left is that a remote holder gets there first and the host mints, once, the very credential the person
@@ -219,30 +230,39 @@ Rolling it out is a separate decision from approving it.
 
 ## 6. Refusals
 
-Both parts refuse, with a stated reason, and never fall back to HA, a bearer token or the relay's kind:
+Refusals are **action-specific**, not blanket requirements for both parts. Neither part falls back to HA,
+a bearer token or the relay's kind. The local Part A script press uses the exact installed app, fresh
+caller/ancestry checks excluding agents, a non-credentialed connection, and the host's single-use confirmation
+bound to the connection, account/profile, script, action and credential generation (script-credentials.md 5;
+`ScriptCredentialCommands.Handle`). It needs **no roster signature or enabled roster enforcement**.
+The host consumes that confirmation and requires a successful audit attempt before changing the credential.
 
-| Condition | Refusal |
-|---|---|
-| No person signature, or the signer is not an active, non-probationary, non-held person in the verified roster | not authorized |
-| The signer has no recorded presence proof for this action | not authorized |
-| The roster cannot be verified (verifier off, enforcement not on, generation not pinned) | cannot verify: refused, never assumed |
-| A host's `hostSign`, an agent credential, a script credential or a relay-listed kind offered as the person | refused (a non-person never authorizes) |
-| Grant expired | expired |
-| Grant id already consumed (a replay), or revoked before use | already used or revoked |
-| Replay evidence lost or detectably restored, even if a replacement store is readable | refused; provisioning off, recovery required |
-| Recovery/anti-rollback design not established, including whole-state restore | Part B build blocked; local cutoffs are not proof of recovery |
-| Grant with no `issuedAt`, one beyond the permitted future skew, or an expiry more than 24 hours after it | refused |
-| Signer no longer an active person device at consumption, or any signed field altered | not authorized |
-| Grant delivered from outside the host's own account | refused |
-| The consumed-id store is missing, unreadable or incomplete | refused, fails closed |
-| A grant naming any principal other than a `script` (an agent session, a fleet child, a host, a connector) | refused |
-| Provisioning grants not enabled on this host (the default) | refused |
-| Grant names another machine | wrong machine |
-| Scope above `read+reply`, or a launch scope requested in a grant | refused (launch is a separate person-set flag) |
-| Principal kind or name not allowed, or a name already holding 2 live credentials | refused (existing rotation limit) |
-| The credential store is at its limit or unreadable | refused, fails closed (existing behaviour) |
-| A credential presented on a machine other than the one that minted it | refused |
-| An agent or script asks to mint, revoke or rotate | refused (never an agent, never a script) |
+| Action | Condition | Refusal |
+|---|---|---|
+| Part A local script press | Caller is an agent, script, unknown caller, credentialed connection or host CLI | refused; only the person's installed app may mutate |
+| Part A local script press | Host confirmation absent, wrong, expired, used or bound to other action/state/connection | refused; no credential change |
+| Part A local script press | Credential service unavailable or audit attempt cannot be written | refused; no credential change |
+| Part A v2 transition; Part B provisioning | Missing person signature, ineligible signer in the applied verified roster, or no recorded presence proof for this action | not authorized |
+| Part A v2 transition; Part B provisioning | A host's `hostSign`, agent/script credential or relay-listed kind offered as person authority | refused (a non-person never authorizes) |
+| Part A v2 transition | Missing pin, unverified/stale roster or missing transition support/replay evidence | refused under roster-v2-transition.md; ordinary enforcement being off is not itself a refusal |
+| Part B provisioning | Roster unverified, unpinned or stale, or required provisioning verification/enforcement inactive | cannot verify: refused, never assumed |
+| Part B provisioning | Grant expired | expired |
+| Part B provisioning | Grant id already consumed (a replay), or durably revoked before consumption | already used or revoked |
+| Part B provisioning | Replay evidence lost or detectably restored, even if a replacement store is readable | refused; provisioning off, recovery required |
+| Part B provisioning | Recovery/anti-rollback design not established, including whole-state restore | Part B build blocked; local cutoffs are not proof of recovery |
+| Part B provisioning | Grant with no `issuedAt`, one beyond the permitted future skew, or an expiry more than 24 hours after it | refused |
+| Part B provisioning | Signer ineligible in this host's applied roster at consumption, or any signed field altered | not authorized; withheld removals retain the section 5 residual |
+| Part B provisioning | Grant delivered from outside the host's own account | refused |
+| Part B provisioning | Consumed-id store missing, unreadable or incomplete | refused, fails closed |
+| Part B provisioning | Grant names a non-script principal (agent session, fleet child, host or connector) | refused |
+| Part B provisioning | Provisioning grants not enabled on this host (the default) | refused |
+| Part B provisioning | Grant names another machine | wrong machine |
+| Part B provisioning | Scope above `read+reply`, or a launch scope requested | refused (launch is a separate person-set flag) |
+| Script mint/rotation in either part | Principal kind/name not allowed, or name already holding 2 live credentials | refused (existing rotation limit) |
+| Script mint/rotation in either part | Credential store at its limit | refused, fails closed (existing behaviour) |
+| Script credential mutation in either part | Credential store unreadable | refused, fails closed (existing behaviour) |
+| Script credential use | Credential presented on a machine other than the one that minted it | refused |
+| Credential mutation in either part | Agent or script asks to mint, revoke or rotate | refused (never an agent, never a script) |
 
 ## 7. Acceptance for rows 20 and 11
 
@@ -251,7 +271,9 @@ Evidence is recorded in the epic (#1396) per row, every client the parity rule r
 * **Part A (required end-to-end evidence, not implied by the built app press or host components).** A fresh machine, with no HA present and no token pasted: its host is enrolled by a person's approval
   with the matching code; one app press per script mints its credential; the script then calls `fleet.list` and
   `agent.send` with it; a credential from another machine is refused; a revoked one is refused; the refusals in
-  section 6 that apply to Part A each return their reason.
+  section 6 that apply to Part A each return their reason. The local script press succeeds with its app-caller
+  and bound-confirmation guards even with ordinary roster enforcement off and no roster signature.
+  The future positive v2 transition must pass its own signed-command checks even while ordinary enforcement is off.
 * **Part B (approved for script credentials only; checked only once Part A exists).** All of Part A, and: a provisioning grant consumed once mints the credential with no
   person at the machine and no HA present; replaying it, an expired one and one for another machine are each
   refused; a grant whose revoke was durably recorded before consumption (including before grant arrival) is refused.
@@ -261,6 +283,8 @@ Evidence is recorded in the epic (#1396) per row, every client the parity rule r
   again alone must not recover authority. Every applicable section 6 refusal has a test returning its stated reason.
   Tests must show durable consumption before any mint, no mint after failed/uncertain persistence, no second mint
   after a crash/lost response, and serialized revoke/consumption behavior.
+  A signer removal applied by the receiving host refuses a later consumption. Withholding that removal must not
+  be presented as confirmed revocation: retain section 5's freshness, applied-state acknowledgement and partition cases.
 * **Part B recovery prerequisite (not met by this note).** Before its build starts, the reviewed recovery mechanism
   must demonstrate that a whole-state restore (including the enabled flag, audit, credentials, replay/clock state
   and local generations) cannot revive a consumed or revoked, still-valid grant. Also exercise a lost-store reset
@@ -292,8 +316,9 @@ script credentials only, to be built only after Part A (the in-app press and dev
 ## 9. What the build waits on
 
 Two stages, in order. **Part A** completes the end-to-end device-approval and credential path and records the row 11/20
-acceptance in the #736 harness. Its existing app press, host enrolment, pin/transition and #1359 enforcement
-implementations are inputs to that work, not missing code or proof of a completed rollout.
+acceptance in the #736 harness. Its built app press, host enrolment, pin reader/writer and #1359 enforcement
+components are inputs, not proof of a completed rollout. The v2 transition remains foundation-only (section 4):
+the positive transition, durable authorization and enabling the verifier still need implementation.
 **Part B**, approved for script credentials only, starts only after Part A exists with that evidence,
 and then as its own designed and reviewed slices (the grant, the revoke, the consumed-id
 store). **Before any Part B implementation slice starts, the unresolved anti-rollback/recovery and clock/retention
