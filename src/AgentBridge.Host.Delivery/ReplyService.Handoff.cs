@@ -118,7 +118,7 @@ public sealed partial class ReplyService
     // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
     // before the one Enter so a late record never gets a second submit. `recorded` (#6110): true, false once it never will, null not yet.
     Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write,
-        Func<bool, string?> authority, Func<bool?> recorded, Func<bool>? unrecorded = null)
+        Func<bool, string?> authority, Func<bool?> recorded, Func<bool>? unrecorded = null, bool clearOnly = false)
     {
         string? owned = unrecorded is not null
             ? write.Status == InjectionStatus.Typed && write.TextWritten == words.Length && words.Length > 0
@@ -163,7 +163,8 @@ public sealed partial class ReplyService
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
                     var footer = box.Rows[^1].Row + 1;
-                    if (box.Working || !Current(true))
+                    // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
+                    if (clearOnly || owned.Length < words.Length || box.Working || !Current(true))
                     {
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
