@@ -194,6 +194,11 @@ public static partial class ShownText
 
     public const string HiddenNote = "Contains hidden characters";
     public const string RightToLeftNote = "Contains right-to-left text";
+    public const string PowerShellLookAlikesNote = "Contains PowerShell look-alikes";
+
+    // Visible syntax look-alikes are flagged on approval cards, never escaped (#552).
+    public static bool HasPowerShellLookAlikes(string text) =>
+        text.Any(c => c is (>= '\u2018' and <= '\u201E') or (>= '\u2013' and <= '\u2015'));
 
     // What an approval's card says its message held, in words above it (ui.md §6.4), its escapes
     // counted as the characters they stand for: Approve once is offered for it, and an escape can be
@@ -202,9 +207,10 @@ public static partial class ShownText
     public static IReadOnlyList<string> Notes(string text)
     {
         var t = Unreveal(text);
-        var notes = new List<string>(2);
+        var notes = new List<string>(3);
         if (HasHidden(t)) { notes.Add(HiddenNote); }
         if (HasRightToLeft(t)) { notes.Add(RightToLeftNote); }
+        if (HasPowerShellLookAlikes(t)) { notes.Add(PowerShellLookAlikesNote); }
         return notes;
     }
 

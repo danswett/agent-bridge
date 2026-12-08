@@ -42,6 +42,7 @@ public sealed class UiHangWatchdog : IDisposable
     TimeSpan PauseAfter => pingEvery * 3 > TimeSpan.FromSeconds(1) ? pingEvery * 3 : TimeSpan.FromSeconds(1);
     readonly Func<bool> debuggerAttached;
     readonly Func<string>? uiState;
+    readonly Action<TimeSpan>? recordHang;
     readonly ManualResetEventSlim stop = new(false);
     Thread? thread;
 
@@ -59,9 +60,10 @@ public sealed class UiHangWatchdog : IDisposable
     volatile bool resumed;
 
     public UiHangWatchdog(IUiDispatcher ui, IHangDumpWriter dump, TimeProvider time, Action<string> log, TimeSpan? pingEvery = null,
-        TimeSpan? hangAfter = null, Func<bool>? debuggerAttached = null, Func<string>? uiState = null)
+        TimeSpan? hangAfter = null, Func<bool>? debuggerAttached = null, Func<string>? uiState = null, Action<TimeSpan>? recordHang = null)
     {
         this.uiState = uiState;
+        this.recordHang = recordHang;
         (this.ui, this.dump, this.time, this.log) = (ui, dump, time, log);
         this.pingEvery = pingEvery ?? PingEvery;
         this.hangAfter = hangAfter ?? HangAfter;
@@ -129,6 +131,9 @@ public sealed class UiHangWatchdog : IDisposable
         if (waited <= hangAfter || debuggerAttached()) { return; }
         if (hung) { return; }  // the same freeze: its dump is taken
         hung = true;
+        // Keep recovery evidence even if dump capture blocks, fails or is deliberately skipped.
+        try { recordHang?.Invoke(waited); }
+        catch (Exception e) { Say($"UI hang: hang marker not written: {e.GetType().Name}"); }
         SayLastState(now);
         try
         {
