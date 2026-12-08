@@ -952,6 +952,22 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             (source.Get(id)!.Status, source.Get(id)!.Attention?.Code, source.Get(id)!.Attention?.Reason));
         Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
     }
+    // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_gives_the_lane_its_read_composer_fit_before_reserving(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        Func<string, bool>? fit = null; var reserved = 0;
+        await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next", RequireIdle = true,
+            RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { Assert.NotNull(fit); reserved++; return "next"; },
+            LimitHandoff = fits => { fit = fits; return false; } }, Peer);
+        Assert.Equal(1, reserved); Assert.NotNull(fit);
+        Assert.True(fit("next")); Assert.False(fit(new string('x', 200)));
+    }
     // MSGREL-4B (owner Q2, Dec 6): the Copilot own-Enter rule for Claude and Codex lane handoffs.
     [Theory]
     [InlineData(ClaudeId, "own")]

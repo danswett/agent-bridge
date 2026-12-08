@@ -46,7 +46,36 @@ partial count. KPI snapshots require offset-bearing `createdAt` no later than
 `mergedAt` and nonnegative integer additions/deletions on every row; missing or
 invalid metadata fails before output even for truncated or out-of-window rows.
 
-This slice does not migrate Fleet callers or delete the script, change installed
+## Opt-in PR lifecycle KPIs
+
+`--lifecycle-kpis` ports the PR lifecycle latency projections from Fleet
+`telemetry/github_extra.ps1`, independently of `--pr-kpis`. The same bounded
+search additionally requests creation time, the LAST ready-for-review event and
+the final commit's committed date. No per-PR requests or Actions reads are added.
+Default output and existing snapshots remain unchanged.
+
+The `lifecycle_kpis` object contains `created_to_ready_min`,
+`ready_to_merged_min` and `final_head_to_merged_min`, each with the same `p50` /
+`p90` convention above. No ready event in a complete connection means the PR
+was created ready. Repeated draft/ready transitions use the latest ready event,
+not the first five events used by the legacy collector. Final-head latency is
+measured from the commit timestamp, not its push time.
+
+Replay rows additionally require offset-bearing `createdAt`, `ready` and
+`commits` connections, each with a `nodes` array of at most one element and
+`pageInfo.hasNextPage`. Ready nodes contain `createdAt`; commit nodes contain
+`commit.committedDate`. Creation <= readiness <= merge is required. Malformed or
+missing metadata fails before output, including on out-of-window rows.
+`hasNextPage` asserts that no newer records were omitted: live `last:1` reads
+normally return false, and replay snapshots with a partial tail return UNKNOWN.
+Older records (`hasPreviousPage`) do not affect these latest-record metrics.
+Truncated collection, a partial latest-record connection, a missing final commit,
+or a committer-controlled date after merge for any in-window PR makes
+`lifecycle_kpis` null (UNKNOWN),
+not a percentile over a biased subset. Complete empty windows have null
+percentiles. All three metrics use the same inclusive merge-time window.
+
+These slices do not migrate Fleet callers or delete scripts, change installed
 tasks/OneDrive state, acquire host load/usage, enforce budgets or authorize launches.
 Open-PR/author KPIs, zero-hour counts and Actions/CI health remain unported.
 Those migration, retirement and product-only validation gates remain open.

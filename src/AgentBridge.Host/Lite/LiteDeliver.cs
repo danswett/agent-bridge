@@ -103,7 +103,7 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
-        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason, envelope.Topic);
         var receiver = Receiver;
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
             Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
@@ -297,7 +297,7 @@ public sealed class LiteDeliver(
             Text = framed,
             HandoffText = handoff is null ? null : () =>
             {
-                framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored);
+                framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored, request.HandoffSummary?.Invoke());
                 return framed;
             },
             KeysGoing = () =>
@@ -503,12 +503,14 @@ public sealed class LiteDeliver(
 
     internal static string Framed(AgentPrincipal from, string request, string escaped) => Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true);
 
-    // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
-    internal static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
+    // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent;
+    // a backlog summary (#6158) says what else from whom waits, expired or was replaced.
+    internal static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false, string? summary = null)
     {
         var stale = staleSent is { } at
             ? $" · STALE: sent {TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(at), Pacific):HH:mm} PT, a newer message from this sender was delivered first" : "";
         if (sendTimeIgnored) { stale += " · send time not given"; }
+        if (Clean(summary).Trim() is { Length: > 0 } backlog) { stale += " · " + backlog; }
         return from.Kind == "script"
             ? $"[{Brand} · from script {Clean(from.SenderId)} · request {Clean(request)}{stale} · not typed by your user] {escaped}"
             : $"[{Brand} · from an agent on {Clean(from.Machine)} · session {Clean(from.Session)} · request {Clean(request)}{stale} · not typed by your user] {escaped}";

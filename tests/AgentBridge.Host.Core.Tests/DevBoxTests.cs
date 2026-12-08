@@ -16,7 +16,7 @@ using Xunit;
 public sealed class DevBoxTests : IDisposable
 {
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-09-30T22:00:00Z");
-    static readonly DevBoxIdentity Box = new(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box");
+    static readonly DevBoxIdentity Box = new(new Uri("https://tenant-fake-dc.westus3.devcenter.azure.com"), "FakeProject", "fake-box", "fake-tenant", "fake-user");
     const string Token = "fake-token-never-logged";
 
     readonly string root = Path.Combine(Path.GetTempPath(), "abdevbox-" + Guid.NewGuid().ToString("N")[..8]);
@@ -49,7 +49,7 @@ public sealed class DevBoxTests : IDisposable
     sealed class FakeToken(string? token = Token) : IDevCenterToken
     {
         public int Asked;
-        public Task<string> GetAsync(CancellationToken cancellationToken = default)
+        public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default)
         {
             Asked++;
             return token is null ? throw new DevBoxException("No Dev Center token. Run 'az login' as this user.") : Task.FromResult(token);
@@ -107,6 +107,17 @@ public sealed class DevBoxTests : IDisposable
         Assert.Equal(newer, DevBoxIdentity.FindSettings(Path.Combine(root, "agent")));
         Assert.Null(DevBoxIdentity.FindSettings(Path.Combine(root, "no-agent-here")));
         Assert.Equal("new-box", DevBoxIdentity.Find(Path.Combine(root, "agent")).Identity!.DevBox);
+    }
+
+    [Theory]
+    [InlineData("fake-box")]
+    [InlineData(":dc:p:user:box")]
+    [InlineData("tenant:dc:p::box")]
+    public void Identity_without_the_owning_tenant_and_user_fails_visibly(string id)
+    {
+        var (identity, problem) = DevBoxIdentity.Read(AgentSettings(id));
+        Assert.Null(identity);
+        Assert.Contains("tenant and owning user", problem);
     }
 
     // Only a machine without the Dev Box agent is not a Dev Box. One whose agent is installed but
@@ -375,16 +386,79 @@ public sealed class DevBoxTests : IDisposable
     public async Task The_token_is_asked_of_the_Azure_CLI_for_Dev_Center_and_never_written_to_the_log()
     {
         var dc = new FakeDevCenter { Answer = Serving(Actions(Stop("2026-09-30T23:00:00Z"))) };
-        var runner = new FakeRunner(new CommandResult(true, false, 0, Token + "\r\n"));
+        var token = AccountToken("fake-tenant", "fake-user");
+        var runner = new FakeRunner(new CommandResult(true, false, 0, token + "\r\n"));
 
         var result = await Service(dc, token: new AzCliToken(runner, () => @"C:\fake\az.cmd")).PassAsync();
 
         Assert.Equal(KeepAwakeResult.Skipped, result.Outcome);
-        var (program, arguments) = Assert.Single(runner.Runs);
+        Assert.Equal(2, runner.Runs.Count);
+        var (program, arguments) = runner.Runs[1];
         Assert.Equal(@"C:\fake\az.cmd", program);
-        Assert.Equal(["account", "get-access-token", "--resource", "https://devcenter.azure.com", "--query", "accessToken", "-o", "tsv"], arguments);
-        Assert.All(dc.Calls, c => Assert.Equal(Token, c.Token));
-        Assert.DoesNotContain(log, l => l.Contains(Token, StringComparison.Ordinal));
+        Assert.Equal(["account", "get-access-token", "--subscription", "fake-sub",
+            "--resource", "https://devcenter.azure.com", "--query", "accessToken", "-o", "tsv"], arguments);
+        Assert.All(dc.Calls, c => Assert.Equal(token, c.Token));
+        Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Another_default_tenant_cannot_redirect_the_Dev_Boxs_token()
+    {
+        var owning = AccountToken("fake-tenant", "fake-user");
+        var wrong = AccountToken("other-tenant", "other-user");
+        var runner = new FakeRunner(new(true, false, 0, wrong))
+        {
+            Accounts = """[{"id":"other-sub","tenantId":"other-tenant","isDefault":true},{"id":"fake-sub","tenantId":"fake-tenant","isDefault":false}]""",
+            Answer = args => new(true, false, 0, args.Contains("fake-sub") ? owning : wrong),
+        };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        var identity = DevBoxIdentity.Read(AgentSettings()).Identity!;
+        Assert.Equal(KeepAwakeResult.NoAction, (await Pass(dc, identity, token: new AzCliToken(runner, () => "fake-az"))).Outcome);
+        Assert.Equal(owning, Assert.Single(dc.Calls).Token);
+        Assert.DoesNotContain(runner.Runs, r => r.Arguments.Contains("set") || r.Arguments.Contains("other-sub"));
+    }
+
+    [Theory]
+    [InlineData("fake-tenant", "someone-else")]
+    [InlineData("other-tenant", "fake-user")]
+    [InlineData("", "")]
+    public async Task A_token_not_for_the_boxs_owning_identity_is_never_sent(string tenant, string user)
+    {
+        var token = tenant.Length == 0 ? "not-a-token" : AccountToken(tenant, user);
+        var dc = new FakeDevCenter();
+        var result = await Service(dc, token: new AzCliToken(new FakeRunner(new(true, false, 0, token)), () => "fake-az")).PassAsync();
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Empty(dc.Calls);
+        Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
+    }
+
+    static string AccountToken(string tenant, string user) =>
+        "fake." + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { tid = tenant, oid = user })).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".fake";
+
+    [Fact]
+    public async Task Accounts_in_the_same_tenant_are_matched_to_the_boxs_owning_user()
+    {
+        var runner = new FakeRunner(new(true, false, 0, "unused"))
+        {
+            Accounts = """[{"id":"wrong-user-sub","tenantId":"fake-tenant"},{"id":"fake-sub","tenantId":"fake-tenant"}]""",
+            Answer = args => new(true, false, 0, AccountToken("fake-tenant", args.Contains("fake-sub") ? "fake-user" : "another-user")),
+        };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        Assert.Equal(KeepAwakeResult.NoAction, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
+        Assert.Equal(AccountToken("fake-tenant", "fake-user"), Assert.Single(dc.Calls).Token);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("not-json")]
+    [InlineData("""[{"id":"other-sub","tenantId":"other-tenant"}]""")]
+    public async Task An_absent_or_unreadable_owning_account_never_falls_back_to_the_default(string accounts)
+    {
+        var runner = new FakeRunner(new(true, false, 0, "unused")) { Accounts = accounts };
+        var dc = new FakeDevCenter();
+        Assert.Equal(KeepAwakeResult.Failed, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
+        Assert.Empty(dc.Calls);
+        Assert.Single(runner.Runs);
     }
 
     [Fact]
@@ -692,10 +766,14 @@ public sealed class DevBoxTests : IDisposable
     sealed class FakeRunner(CommandResult result) : ICommandRunner
     {
         public readonly List<(string Program, IReadOnlyList<string> Arguments)> Runs = [];
+        public string Accounts = """[{"id":"fake-sub","tenantId":"fake-tenant"}]""";
+        public Func<IReadOnlyList<string>, CommandResult>? Answer;
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             Runs.Add((program, arguments));
-            return Task.FromResult(result);
+            if (arguments.Contains("--subscription") && arguments.Contains("--tenant"))
+            { return Task.FromResult(new CommandResult(true, false, 1, "Please specify only one of subscription and tenant, not both")); }
+            return Task.FromResult(arguments[1] == "list" && result.ExitCode == 0 ? new(true, false, 0, Accounts) : Answer?.Invoke(arguments) ?? result);
         }
     }
 }
