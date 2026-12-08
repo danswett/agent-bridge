@@ -39,6 +39,13 @@ Completeness is scoped to the requested machine/page/index key, never every mach
 An absent, gated, unsupported, stale, conflicting or partial value is unknown,
 not zero, false, finished, permission or proof of absence.
 
+The native reader's `FleetDecisionFields` applies this rule to its bounded field
+allow-list, preserving explicit known false/zero separately from unavailable values.
+Machine `sessionsByState` uses the closed-state/error fences below; legacy display
+rows are unchanged and cannot supply missing decision observations. This reader
+does not add producers, relay admission for the future observation/error schema,
+durable error storage, activation binding, or any effect eligibility.
+
 | Consumer / decision | Additional exact roster inputs; refusal behavior |
 |---|---|
 | Reaper: detect unhealthy/stuck/recycle-needed sessions, escalate rather than end on a health threshold | `state`, `since`, `secondsInState`, `lastActivityAt`, `lastReplyAt`, `compactions`, `transcriptBytes`, `transcriptBytesUnavailable`, `contextUse`, `errorSupport`, `error`, `lastTool`, `turn`, `lastProgressAt`, `wait`; notify the exact `launch.leadSessionId` / `launch.leadActivationId` pair, or resolve `launch.leadRoleId` through its current verified seat/session `roleBinding` and the routing fences below. Missing execution binding is unknown; errored/unknown state never allows ending by default. |
@@ -309,7 +316,7 @@ and launch-request records are bounded/paged roster projections, not full journa
 | `M.complete`, `M.discoveryHeld` | `bool`; `{held:bool,reason:id?}` | H page manifest/discovery, R verifies coverage / E / A | Y/L/G: complete from single-record truncated flag; no page coverage or held reason [FL][FP][reaper-host]. |
 | `M.load` | `{cpuPercent:pct,cpuPeakPercent:pct,cores:n32>0,runQueue:n32,runQueueAvg:finite>=0,runQueueMax:n32,availableMemoryMiB:n64,totalMemoryMiB:n64,diskFreeMiB:n64,diskPressure:pct}` | H sampler / L / A | L/G: FleetLoadRecord has CPU/queue/free memory/session count; not roster; disk/total memory need projection [load]. |
 | `M.capacity` | `{cpuLimit:pct,minFreeMemoryMiB:n64,minFreeDiskMiB:n64,maxSessions:n32,sessionCostMiB:n64,pendingCpuPenalty:pct,policyRef:id}` | H approved placement policy / V / A | G: consumer currently reads config/capacity snapshots [placement][dispatcher]. Capacity is policy, never a wire session-count cap. |
-| `M.sessionsByState` | closed map working/waiting/idle/ending/errored/unknown to `n32` | H full discovery, R verifies normalized aggregate revision / E / A | G: list exposes rows, not complete native counts [FL]. Unsupported/unrecognised states count as unknown, never idle. Idle is visible but consumes no publication/admission slot cap; errored/unknown never proves spare capacity, and running background work still counts as load. |
+| `M.sessionsByState` | closed map working/waiting/idle/ending/errored/unknown to `n32` | H full discovery, R verifies normalized aggregate revision / E / A | Y/G: list exposes bounded native counts for fresh, online, complete machine snapshots [FL]; producer decision observations and relay aggregate-revision verification remain gaps. Unsupported/unrecognised states count as unknown, never idle. Idle is visible but consumes no publication/admission slot cap; errored/unknown never proves spare capacity, and running background work still counts as load. |
 | `M.pendingLaunches`, `M.recentLaunchFailures` | `n32`; `{count:n32,attemptWindow:n32,since:time}` | H/service launch reducer / E / A | G: pending/live launch journals supply them today [dispatcher][placement]. Pending requests must be visible before session registration. |
 | `M.runner` | `{online:bool,busy:bool,running:n32,capacity:n32}` | H runner adapter / E / A | G [FL]; no runner names, jobs, logs or credentials. |
 | `M.eligibility` | `{settingsEligible:bool,workspaceEligible:bool,held:bool,reason:id,policyRef:id}` | H approved settings / V / A | G: native placement accepts separate eligibility input, not roster [native-placement]. |
