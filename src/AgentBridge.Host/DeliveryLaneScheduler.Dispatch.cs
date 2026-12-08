@@ -57,10 +57,15 @@ internal sealed partial class DeliveryLaneScheduler
             // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
             // A colliding offer is refused unrecorded, as a journaled collision is, before any exit that records a refusal
             // (authority, admission, size, priority, mailbox, save): a Refused record bound to the collision would answer the
-            // original's own reoffer as another offer, so it could never recover.
-            if (durable is not null && QueueStore is { } payloads && payloads.Exists(request) &&
-                payloads.TryLoad(request) is { } saved && saved with { At = durable.At } != durable)
-            { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
+            // original's own reoffer as another offer, so it could never recover. An offer with no durable binding, or a payload
+            // unreadable for now, cannot be matched, so that offer is refused unrecorded too and the original can still recover.
+            if (QueueStore is { } payloads && payloads.Exists(request))
+            {
+                if (durable is null || payloads.TryLoad(request) is not { } saved)
+                { return new(DeliveryOfferState.Refused, $"Target {target}: a saved offer with this UUID cannot be matched yet."); }
+                if (saved with { At = durable.At } != durable)
+                { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
+            }
             // #5979 F5 and #5895: damage quarantine (a held UUID, or an agent or system offer to an unrepaired session) refuses here by
             // name, before any typed admission or refusal record: its own Refused record would be refused too. Owner words pass.
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);

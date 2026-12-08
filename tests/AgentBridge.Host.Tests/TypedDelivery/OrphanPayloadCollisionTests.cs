@@ -19,31 +19,80 @@ public sealed class OrphanPayloadCollisionTests : IDisposable
     [InlineData("tooLargeToVerify")]
     public async Task A_colliding_offer_refused_before_an_orphan_payload_recovers_records_nothing_and_the_original_types_once(string exit)
     {
-        var time = new FakeTimeProvider();
-        var queue = new DeliveryQueueStore(root);
-        var original = new DeliveryQueueItem(Guid.NewGuid(), "s1", "s1", new("agent:sender"), "the original body", "account",
-            new(42, DateTimeOffset.UnixEpoch), time.GetUtcNow());
-        Assert.True(queue.Save(original));
-        var lines = new List<byte[]>();
-        using var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { });
-        var typed = new List<string>();
-        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, time)
-        {
-            Dispatch = (r, _) => { typed.Add(r.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
-            QueueStore = queue,
-        };
-
-        var conflict = original with { Body = "a changed body" };
-        var refused = lane.Offer(conflict.Request, "s1", conflict.Sender, conflict.Body, () => true, durable: conflict,
+        using var host = new Orphan(root);
+        var conflict = host.Original with { Body = "a changed body" };
+        var refused = host.Lane.Offer(conflict.Request, "s1", conflict.Sender, conflict.Body, () => true, durable: conflict,
             admitting: () => exit != LiteCodes.LaneStopped, composerFit: _ => exit != "tooLargeToVerify");
         Assert.Equal(DeliveryOfferState.Refused, refused.State);
-        Assert.Empty(lines);
-
-        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(original.Request, "s1", original.Sender, original.Body, () => true, durable: original).State);
-        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s1"));
-        Assert.Contains(original.Body, Assert.Single(typed), StringComparison.Ordinal);
+        Assert.Empty(host.Lines);
+        await host.OriginalTypesOnce();
     }
 
+    // LiteDeliver offers no durable binding when the target's process incarnation is unreadable. Such an offer cannot be
+    // matched against the saved payload, so it is refused unrecorded whatever it carries: queued or refused, its record
+    // would answer the original's durable reoffer as another offer.
+    [WindowsTheory]
+    [InlineData("a changed body", true)]
+    [InlineData("a changed body", false)]
+    [InlineData("the original body", true)]
+    public async Task An_offer_with_no_durable_binding_for_an_orphan_payload_is_refused_unrecorded_and_the_original_types_once(string body, bool admitting)
+    {
+        using var host = new Orphan(root);
+        var refused = host.Lane.Offer(host.Original.Request, "s1", host.Original.Sender, body, () => true, admitting: () => admitting);
+        Assert.Equal(DeliveryOfferState.Refused, refused.State);
+        Assert.Empty(host.Lines);
+        await host.OriginalTypesOnce();
+    }
+
+    [WindowsTheory]
+    [InlineData("a changed body")]
+    [InlineData("the original body")]
+    public async Task An_offer_for_an_orphan_payload_that_cannot_be_read_yet_is_refused_unrecorded_and_the_original_types_once(string body)
+    {
+        using var host = new Orphan(root);
+        var offer = host.Original with { Body = body };
+        var file = Path.Combine(root, "delivery-queue", offer.Request.ToString("N") + ".bin");
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var refused = host.Lane.Offer(offer.Request, "s1", offer.Sender, offer.Body, () => true, durable: offer, admitting: () => false);
+            Assert.Equal(DeliveryOfferState.Refused, refused.State);
+        }
+        Assert.Empty(host.Lines);
+        await host.OriginalTypesOnce();
+    }
+
+    sealed class Orphan : IDisposable
+    {
+        readonly List<string> typed = [];
+        readonly DeliveryJournal journal;
+        public readonly List<byte[]> Lines = [];
+        public readonly DeliveryQueueItem Original;
+        public readonly DeliveryLaneScheduler Lane;
+
+        public Orphan(string root)
+        {
+            var time = new FakeTimeProvider();
+            var queue = new DeliveryQueueStore(root);
+            Original = new(Guid.NewGuid(), "s1", "s1", new("agent:sender"), "the original body", "account",
+                new(42, DateTimeOffset.UnixEpoch), time.GetUtcNow());
+            Assert.True(queue.Save(Original));
+            journal = new DeliveryJournal(new byte[32], Lines.Add, _ => { });
+            Lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, time)
+            {
+                Dispatch = (r, _) => { typed.Add(r.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
+                QueueStore = queue,
+            };
+        }
+
+        public async Task OriginalTypesOnce()
+        {
+            Assert.Equal(DeliveryOfferState.Queued, Lane.Offer(Original.Request, "s1", Original.Sender, Original.Body, () => true, durable: Original).State);
+            Assert.Equal(LaneResult.HandedOff, await Lane.DeliverNextAsync("s1"));
+            Assert.Contains(Original.Body, Assert.Single(typed), StringComparison.Ordinal);
+        }
+
+        public void Dispose() => journal.Dispose();
+    }
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         // The payload store protects each message with DPAPI.
