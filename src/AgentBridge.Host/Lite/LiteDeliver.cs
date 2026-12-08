@@ -157,9 +157,12 @@ public sealed class LiteDeliver(
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
         // Cut 3 (#5724): the legacy path claims the id and its text before any gate. A live claim answers from the ledger and never types again.
+        // The row keeps no sender and this runs before AllowedAsync and the replier's owner check, so the verified sender is bound
+        // into the text digest: another sender reusing the id with the same words is refused requestReused, never told this outcome.
         if (lane is null && !query && claim is not null && Claims is { } claims)
         {
-            var held = claims.Acquire(id, body.Request, Hash(text), Hash(""));
+            var principal = Principal(body.Principal);
+            var held = claims.Acquire(id, body.Request, Hash($"{principal.Length}:{principal}\n{text}"), Hash(""));
             switch (held.State)
             {
                 case ReplyClaimState.Acquired: claim.Hold(claims, id, body.Request, held.Generation); break;

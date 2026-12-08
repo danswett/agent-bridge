@@ -2054,6 +2054,22 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(new LiteDelivery(false, LiteCodes.ClaimUnavailable), await Send(off));
         Assert.Single(f.Typed); Assert.Empty(other.Typed); Assert.Empty(off.Typed);
     }
+    // #5839 on the claim path: the ledger answered before any gate or the replier's owner check, so another verified sender reusing
+    // the id with the same words was told the first sender's delivered or unconfirmed outcome. The claim is bound to its sender.
+    [Theory]
+    [InlineData(AnswerOutcome.Delivered, "OTHER", "sess-9")]
+    [InlineData(AnswerOutcome.Unconfirmed, "OTHER", "sess-9")]
+    [InlineData(AnswerOutcome.Delivered, "SENDER", "sess-8")]
+    public async Task Another_verified_sender_reusing_a_claimed_request_id_is_never_told_the_first_senders_outcome(AnswerOutcome outcome, string machine, string session)
+    {
+        using var claims = new Claimed();
+        var f = new Fixture { Outcome = outcome, Claims = claims.Open() }; f.Launch(LaunchProtocol.Ask);
+        Assert.NotEqual(LiteCodes.RequestReused, (await Send(f)).Code);
+        f.Outcome = AnswerOutcome.Delivered;
+        var reuse = await f.Build().DeliverAsync(Envelope("hi", sender: machine, session: session), "hi", default);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.RequestReused), reuse);
+        Assert.Single(f.Typed);
+    }
     [Fact]
     public async Task A_delivered_reply_the_ledger_cannot_record_is_unconfirmed_and_never_typed_again()
     {

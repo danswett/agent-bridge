@@ -337,7 +337,9 @@ A direct (non-lane) Lite delivery claims its request id, keyed by the canonical 
 delivery gate, so the claim outlives the 150 s replay memory and a restart. A claimed id types at most once. A resend of
 an id that was `delivered` answers `delivered` and types nothing; one still in flight or ended uncertain answers
 `unconfirmed` (code `deliveryUnconfirmed`) and types nothing. The same id with other text is refused `requestReused`; an
-unready ledger refuses `claimUnavailable`, both before any gate. A refusal that sent no keys (`NoKeysSent`) releases the
+unready ledger refuses `claimUnavailable`, both before any gate. The claim is bound to the verified sender (its principal
+is part of the claimed text digest), so another sender reusing the id, even with the same text, is refused
+`requestReused` and is never told the first sender's outcome. A refusal that sent no keys (`NoKeysSent`) releases the
 claim so a corrected resend can deliver; a refusal that may have sent keys settles the claim `unconfirmed` and is
 acknowledged `unconfirmed`, never `refused`. A delivered reply the ledger cannot record is acknowledged `unconfirmed`. A
 delivery that throws after keys may have gone also settles the claim `unconfirmed`, but keeps the receiver's existing
