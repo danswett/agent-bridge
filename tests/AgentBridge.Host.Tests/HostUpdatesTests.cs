@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using Microsoft.Extensions.Time.Testing;
 using Velopack;
 using Velopack.Locators;
@@ -16,6 +17,22 @@ public sealed class HostUpdatesTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(root)) { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task The_host_update_gate_exempts_only_readable_canonical_mcp_clients()
+    {
+        NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
+        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]),
+            (_, _) => Task.FromResult(true), CancellationToken.None));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1,
+            [mcp with { Image = Path.Combine(root + "-other", "host.exe"), CommandLine = "host.exe serve --profile work" }]));
     }
 
     [Fact]
@@ -407,7 +424,7 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task A_check_pressed_from_Home_Assistant_bypasses_a_fresh_CDN_list_with_the_CDN_switch_on()
+    public async Task A_check_pressed_from_Home_Assistant_re_reads_the_CDN_fresh_and_asks_GitHub_nothing_with_the_CDN_switch_on()
     {
         GitHubAnsweredAt(AMinuteAgo());
         var web = new FakeWeb
@@ -420,13 +437,13 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
         var packages = Path.Combine(root, "packages");
         var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
-        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
+        web.Cdn = () => Relayed($"[{Listed("0.1.602")}]");
+        var feeds = new FakeDownloads(new() { [Downloaded("0.1.602", "releases.win.json")] = ChannelFeed("0.1.602") });
+        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery, downloader: feeds);
 
-        Assert.Null(await updates.CheckAsync(CancellationToken.None, pressed: true));
-        Assert.Equal((1, 1), (web.CdnRequests, web.GitHubRequests));
-        Assert.Equal(ReleaseDiscovery.Sources.GitHub, discovery.Source);
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
-        Assert.Equal((1, 1), (web.CdnRequests, web.GitHubRequests));
+        Assert.Equal("0.1.602", (await updates.CheckAsync(CancellationToken.None, pressed: true))?.Version);
+        Assert.Equal((2, 0), (web.CdnRequests, web.GitHubRequests));
+        Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
     }
 
     [Fact]

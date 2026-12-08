@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Watch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
@@ -243,6 +244,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // unset), and when its latest attempt was handed to the relay.
         public DateTimeOffset? Queued;
         public DateTimeOffset? SentAt;
+        public IReadOnlyList<WatchNotice>? Watch;
     }
 
     // Whether a device has the app on screen now, subscribed to this host (SessionService.Watching).
@@ -358,7 +360,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // replaces an older one that has not gone yet.
     public const string WatchKey = "~watch";
 
-    public void NotifyWatch(string title, string body)
+    public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null)
     {
         lock (gate)
         {
@@ -366,24 +368,14 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             foreach (var sub in store.All)
             {
                 if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, WatchKey)) { continue; }
-                var message = PushNotice.Fit(new PushMessage
-                {
-                    Notification = new PushNotification
-                    {
-                        Title = title,
-                        Body = body,
-                        Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
-                        Tag = PushNotice.Tag(machine.Id, WatchKey),
-                        Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = now },
-                    },
-                });
                 outbox.RemoveAll(o => o.Device == sub.Device && o.Session == WatchKey);
                 outbox.Add(new Outgoing
                 {
                     Device = sub.Device,
                     Session = WatchKey,
                     Kind = NoticeKind.Question,
-                    Plain = PushNotice.Serialize(message),
+                    Plain = WatchMessage(sub, title, body, now),
+                    Watch = notices?.ToArray(),
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
                     Topic = PushNotice.Topic(machine.Id, WatchKey),
@@ -394,6 +386,29 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             }
         }
         Signal();
+    }
+
+    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
+    {
+        Notification = new PushNotification
+        {
+            Title = title,
+            Body = body,
+            Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
+            Tag = PushNotice.Tag(machine.Id, WatchKey),
+            Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
+        },
+    }));
+
+    bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
+    {
+        if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no prompt episode.
+        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { Status: SessionStatus.Waiting } s
+            && s.StatusSince == n.Since && s.Question?.Id == n.Question).ToArray() : [];
+        if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
+        outgoing.Watch = current;
+        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created);
+        return true;
     }
 
     public Task NotifyMachine(string exceptDevice, string title, string body)
@@ -767,6 +782,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     && sessions.GetValueOrDefault(ready.Session) is not { Removed: false, Last: { Status: SessionStatus.Idle, Question: null } }) { Dropped(ready, "collapse-moved-on", now); continue; }
                 if (InUse(ready, now) is { } inUse) { Dropped(ready, inUse, now); continue; }
                 if (!MayNotify(found) || ready.Grant != found.Grant) { Dropped(ready, "not-allowed", now); ready.Settled?.TrySetResult(); continue; }
+                // A disconnected relay, rate limit or retry can outlive a prompt, even on a quiet watch pass.
+                if (!RefreshWatch(ready, found)) { Dropped(ready, "watch-moved-on", now); continue; }
                 (next, sub, via) = (ready, found, s);
             }
             PushResult result;
