@@ -711,7 +711,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         var store = Open();
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding \uD800", intent: new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", intent: new LaunchIntent("agent:h/s") { Prompt = "p", Grant = Grant, Generation = 0 }));
-        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800" },
+        Assert.Throws<ArgumentException>("intent", () => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800", DisplayRole = "builder" },
             new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Null(store.Get("req-1"));
     }
