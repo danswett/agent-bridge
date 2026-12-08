@@ -786,8 +786,12 @@ Each pair (`principal` and `target`; a refusal recorded before the target was re
 has a null target) gives its own per-outcome counts (`attempted`, `delivered`,
 `queued`, `refused` and so on) and its `first` and `last` record times in Pacific,
 replacing the retired `Get-SendLog*` per-pair reports (#5413).
-Text output shows counts, then one `pair` JSON line per pair, then JSON metadata
-lines; `--json` returns one object with `complete`, `counts`, `pairs` and `records`. Missing profiles give empty results
+Each `hours` entry gives the start of a Pacific clock hour (`hour`, with its offset)
+and that hour's per-outcome counts, oldest first, replacing the retired hourly
+report; the fall-back hour that happens twice is two entries.
+Text output shows counts, then one `pair` JSON line per pair, then one `hour` JSON
+line per hour, then JSON metadata lines; `--json` returns one object with
+`complete`, `counts`, `pairs`, `hours` and `records`. Missing profiles give empty results
 without creating anything. Malformed files fail without a report; incomplete-log
 warnings mark the report incomplete and return exit 1. This is not a
 chain-integrity verdict or proof of delivery beyond the recorded outcomes.

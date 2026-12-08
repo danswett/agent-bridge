@@ -30,6 +30,7 @@ const isSpace = (c) => SPACE.has(c) || (c >= 0x2000 && c <= 0x200a);
 const untrimmed = (s) => isSpace(s.charCodeAt(0)) || isSpace(s.charCodeAt(s.length - 1));
 const HEX32 = /^[0-9a-f]{32}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isGroupId = (value) => typeof value === 'string' && UUID.test(value);
 const FRACTION = /^[0-9a-z]{1,32}$/;
 const bytesOf = (text) => new TextEncoder().encode(text).length;
 
@@ -86,14 +87,14 @@ export function parseOrder(text) {
   const usedHost = new Set();
   const each = (map, length, check, rowKeyed) => {
     for (const [key, reg] of Object.entries(map)) {
-      if (rowKeyed) { usedHost.add(rowHost(key, v.h.length)); } else if (!UUID.test(key)) { refuse('bad-key'); }
+      if (rowKeyed) { usedHost.add(rowHost(key, v.h.length)); } else if (!isGroupId(key)) { refuse('bad-key'); }
       register(reg, length, devices);
       usedDevice.add(reg[1]);
       check(reg);
     }
   };
   each(v.r, 4, (r) => { if (typeof r[2] !== 'string' || !FRACTION.test(r[2]) || (r[3] !== 0 && r[3] !== 1)) { refuse('range'); } }, true);
-  each(v.m, 3, (r) => { if (r[2] !== null && !(typeof r[2] === 'string' && UUID.test(r[2]))) { refuse('range'); } }, true);
+  each(v.m, 3, (r) => { if (r[2] !== null && !isGroupId(r[2])) { refuse('range'); } }, true);
   each(v.g, 3, (r) => { if (typeof r[2] !== 'string' || ![...r[2]].length || [...r[2]].length > 40 || untrimmed(r[2]) || badText(r[2])) { refuse('range'); } }, false);
   const day = (r) => { if (!int(r[2]) || r[2] > LIMITS.maxDay) { refuse('range'); } };
   each(v.x.r, 3, day, true);
