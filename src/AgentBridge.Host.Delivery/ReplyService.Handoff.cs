@@ -79,14 +79,18 @@ public sealed partial class ReplyService
         && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
         && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
 
+    // #6199 review: fewer rows than the smallest line cap the window can have (#6110 Fit), so nothing scrolled out of sight
+    // above. The footer's row bounds the window from below, so a capped box never reads as whole.
+    static bool UnderCap(CopilotInputBoxState box) =>
+        box.Rows[^1].Row + 2 is var height && box.Lines < Math.Min(Math.Max(3, (height - 4) / 2), height - 3);
+
     // #6199 review: the whole words a full paste left, soft-wrapped over rows, each row read back exactly in order. A break
-    // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. Fewer rows
-    // than the smallest line cap the window can have (#6110 Fit), so nothing scrolled out of sight above. A person's hard
-    // newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
+    // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. A person's
+    // hard newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
     static bool SoftWrapped(CopilotInputBoxState box, string words)
     {
-        var (rows, columns, height) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4, box.Rows[^1].Row + 2);
-        if (rows.Length < 2 || rows.Length != box.Lines || rows.Length >= Math.Min(Math.Max(3, (height - 4) / 2), height - 3) || columns <= 0
+        var (rows, columns) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4);
+        if (rows.Length < 2 || rows.Length != box.Lines || columns <= 0
             || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0)
         { return false; }
         static int Cells(ReadOnlySpan<char> text) { var cells = 0; foreach (var c in text) { cells += c < 0x80 ? 1 : 2; } return cells; }
@@ -159,9 +163,11 @@ public sealed partial class ReplyService
                     {
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
-                        // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync).
+                        // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
+                        // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly || !Exact(box, owned) && !SoftWrapped(box, owned)
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly
+                            || !UnderCap(box) || !Exact(box, owned) && !SoftWrapped(box, owned)
                             || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
                         { return Refuse("busy", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }

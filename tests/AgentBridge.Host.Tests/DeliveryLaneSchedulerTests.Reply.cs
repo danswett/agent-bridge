@@ -113,6 +113,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter, WordWrap, InterruptClear;
         public string Text = "";
         public int Width = 100;
+        // A window this many rows tall: like Copilot, the box keeps only its last line-cap rows and the rest scrolls out above.
+        public int? Height;
         public bool Current = true;
         public int Submits;
         public string? Footer, Cleared;
@@ -126,11 +128,13 @@ public sealed partial class DeliveryLaneSchedulerTests
             var columns = Width - 4;
             var lines = shown.Split('\n').SelectMany(part => WordWrap ? Wrap(part, columns) : part.Length == 0 ? new[] { "" } : Enumerable.Range(0, (part.Length + columns - 1) / columns)
                 .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
-            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
+            if (Height is int tall && Math.Min(Math.Max(3, (tall - 4) / 2), tall - 3) is var cap && lines.Length > cap) { lines = lines[^cap..]; }
+            var height = Height ?? 30;
+            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" || Height is not null ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
                 Footer ?? (working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
                     ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
-            return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
+            return rows.Length <= height ? [.. rows, .. Enumerable.Repeat("", height - rows.Length)] : rows[^height..];
         }
         // Copilot's soft wrap: after the last space that fits with a cell kept for the cursor; the space itself is not drawn.
         // A word longer than the row is cut at the edge.

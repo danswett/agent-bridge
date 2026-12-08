@@ -14,9 +14,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     // under the background footer. A clear fenced by authority, a question or an uncertain worker sends nothing and keeps
     // ours; a clear that may have sent part ("sent") gives ours up, so no later look types again. "spaced": a person turned a
     // wrap into a hard newline and a space, which Content's trimmed rows hide, so no key. Only Ctrl+End reaches a wrapped end.
+    // "capped": a person's words before ours fill a row, and the window shrinks to four rows, where Copilot shows one input row
+    // and scrolls theirs out above. The visible row reads exactly ours, but Ctrl+U would delete theirs too, so no key.
     [Theory]
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
     [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
+    [InlineData("capped")]
     public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
@@ -43,6 +46,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         console.Footer = mode is "busy" or "idle" ? null : mode == "turn" ? " Working \u00B7 esc interrupt" : background;
         if (mode == "typed") { console.Text += " and my own words"; }
         if (mode == "narrow") { console.Width = 60; }
+        if (mode == "capped") { console.Text = partial = new string('p', console.Width - 4) + partial; console.Height = 4; }
         await source.RefreshAsync(); await screens.RefreshAsync(id);
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // Each fence turns between the look's own checks and the clear's keys.
@@ -66,13 +70,14 @@ public sealed partial class DeliveryLaneSchedulerTests
             console.Footer = background; await screens.RefreshAsync(id);
         }
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-        var removed = mode is not ("turn" or "typed" or "idle" or "narrow" or "sent" or "spaced");
+        var removed = mode is not ("turn" or "typed" or "idle" or "narrow" or "sent" or "spaced" or "capped");
         Assert.Equal(removed ? "\u001b[1;5F\u0015" : null, console.Cleared);
         Assert.Equal((removed ? "" : mode == "typed" ? partial + " and my own words" : mode == "idle" ? console.Text : partial, mode == "idle" ? 1 : 0),
             (console.Text, console.Submits));
         Assert.Equal(removed, logs.Any(l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal)));
         Assert.Equal(mode == "idle", logs.Any(l => l.Contains("lane recovered", StringComparison.Ordinal)));
         Assert.Equal(mode == "sent", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
+        if (mode == "capped") { Assert.Contains(logs, l => l.EndsWith(" refused=busy", StringComparison.Ordinal)); }
         Assert.Equal(mode == "typed" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         if (!removed) { return; }
         // The next pass finds the box empty and frees the lane; the words are never typed again.
