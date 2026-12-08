@@ -5,7 +5,10 @@ namespace AgentBridge.App.Core;
 
 public sealed record HangRecord(DateTimeOffset At, int ThreadId, double SecondsStalled, IReadOnlyList<string> LastLogLines);
 public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeOffset? StartedAt = null,
-    string? Crash = null, HangRecord? Hang = null);
+    string? Crash = null, HangRecord? Hang = null)
+{
+    public int? CrashHResult { get; init; }
+}
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.
 public sealed class RunMarker : IDisposable
@@ -113,7 +116,7 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
-            current = current with { Crash = DescribeCrash(error) };
+            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult };
             Save();
         }
     }

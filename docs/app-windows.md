@@ -127,6 +127,9 @@ recovery report includes the hang time and duration even if no dump could be wri
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+New crash markers retain the outer exception's typed HResult for the structured preview
+and encrypted report. Legacy markers without that field report null; diagnostic text
+is never parsed to recover an HResult.
 After an unclean previous run, the real app offers the existing feedback dialog once
 the window is ready and brought to the foreground (a background start stays hidden).
 It waits while the configured sender's relay is not ready or another popup is open;
@@ -560,26 +563,6 @@ from memory-only busy-Claude receipts, watches and slots. Forgetting the latter
 does not prove loss of a prompt already held by Claude; no replay is authorized.
 These fake-only pins are not installed-host/update qualification.
 
-**Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
-`UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
-respawn. Its adapter must track the actual apply operation, including delegated workers,
-and freshly read the active installation's normalized version. A launcher exit, target
-files appearing, or a cached locator version does not establish worker completion.
-Each run supplies a new operation generation; evidence with another (or no) generation
-is `Unknown`. Adapters must bind it to that operation's actual process, never re-tag a
-cached snapshot, and sample the active manifest after completion. Release identity
-uses the shared `UpdateVersions` normalizer (whitespace, one optional `v`, metadata
-ignored; case-insensitive comparison; `0.0.0` unknown).
-Only authoritative worker completion, a known zero apply exit code, and the matching
-active version produce `Completed`. A known nonzero worker exit produces `Failed`.
-Missing evidence, unreadable state, a timeout or a version mismatch stays `Unknown`;
-none authorizes a retry or claims app/host convergence. Any result arriving at or after
-the observation window is `Unknown`, even success. Cancellation stops observation,
-not the updater. The asynchronous probe must return promptly and cancel only its wait.
-Results retain the operation step, target/observed versions, actual exit/native error
-code when available, offset-bearing observation time and monotonic elapsed time,
-without copying exception messages or inventing holder PID/path evidence.
-
 The Velopack package holds the app, the host, its launcher, the injector and the agents'
 hook (`agent-bridge-host-hook`, docs/host-hooks.md), published
 into one folder with one version. An app update is a host update, so they skew mostly when an
@@ -703,6 +686,33 @@ controls consume that same contract; this extraction does not disable or remove 
   held until GitHub's time as before. Which answered is kept with the list (`Source`, `cdn` or
   `github`) and said in the app's and the host's logs at each ask, with the relay copy's age or
   the plain reason it wasn't used, never an exception's text.
+
+  **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
+  wires the Home Assistant press and Settings' **Check for updates**.
+  Settings passes `pressed: true` through `ObservedUpdater` to `VelopackUpdater`, which marks
+  that async release check as pressed. Parameterless checks remain background checks, including
+  after a failed press; `SettingsUpdatePressTests.cs` covers both successful and failed presses.
+  Both ask the relay before GitHub and bypass the kept list on that path:
+  `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
+  the fallback after a GitHub refusal, where
+  a background check accepts an hour. Its age and kept timestamp include body-read time.
+  The list is judged exactly as a background relay list is (above), and a refusal, a stale copy
+  or no answer goes on to GitHub as before. A press still asks
+  GitHub first once its 6-hour revalidation is due, and the 24-hour relay grace and every other rule
+  above are unchanged; a press while GitHub is held re-asks the relay rather than serving a kept copy.
+  Eligibility is checked again after the relay answers, so a response cannot bypass due revalidation
+  or expired grace. If the GitHub hold expires during that read, the fallback asks GitHub; if the
+  hold remains and the fresh read fails, the press reports the hold without asking the relay twice.
+  A second relay attempt follows only an intervening GitHub refusal.
+  The existing transient-GitHub-failure exception remains: if GitHub can be asked
+  but gives no readable answer other than a rate limit, a still-valid kept list may answer
+  without extending its freshness or starting a backoff.
+  "GitHub is limiting" is said only when no source answered. **Trade-off, accepted by the owner:** a
+  compromised or stale relay can withhold an update from a press for as long as GitHub's revalidation
+  allows (up to six hours); package authenticity is unaffected, since feeds and packages still come
+  from GitHub and are checked against their checksums. Background checks still ask GitHub first when
+  its revalidation is due; making them relay-first, with GitHub's revalidation never blocking one, is
+  the next slice.
 
   **An old relay copy may offer a newer release but never says "up to date"** (`ReleaseDiscovery.CdnFreshFor`, 10 minutes, the check
   interval). A copy up to an hour old (`CdnOldest`) is still used, but once it is older than `CdnFreshFor` it counts only if it names a
@@ -1202,6 +1212,27 @@ controls consume that same contract; this extraction does not disable or remove 
   and that key once nothing else is in it. The host's profile (device key,
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
   data, so a reinstall picks up where it was.
+
+**Completion evidence** ([updater follow-up](https://github.com/danswett/agent-bridge/issues/2869)):
+`UpdateApplyCompletion` is a platform-neutral observer seam, not yet wired to apply or
+respawn. Its adapter must track the actual apply operation, including delegated workers,
+and freshly read the active installation's normalized version. A launcher exit, target
+files appearing, or a cached locator version does not establish worker completion.
+Each run supplies a new operation generation; evidence with another (or no) generation
+is `Unknown`. Adapters must bind it to that operation's actual process, never re-tag a
+cached snapshot, and sample the active manifest after completion. Release identity
+uses the shared `UpdateVersions` normalizer (whitespace, one optional `v`, metadata
+ignored; case-insensitive comparison, as Velopack's own `SemanticVersion`; `0.0.0` unknown).
+Only authoritative worker completion, a known zero apply exit code, and the matching
+active version produce `Completed`. A known nonzero worker exit produces `Failed`.
+Missing evidence, unreadable state, a timeout or a version mismatch stays `Unknown`;
+an unknown target is `target-unknown`, never the host's decision code `version-skew`;
+none authorizes a retry or claims app/host convergence. Any result arriving at or after
+the observation window is `Unknown`, even success. Cancellation stops observation,
+not the updater. The asynchronous probe must return promptly and cancel only its wait.
+Results retain the operation step, target/observed versions, actual exit/native error
+code when available, offset-bearing observation time and monotonic elapsed time,
+without copying exception messages or inventing holder PID/path evidence.
 
 ### Releases and updates: every merge to main is a pre-release
 

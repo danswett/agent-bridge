@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -319,6 +320,144 @@ public class TelemetryMergesTests
         additions = size,
         deletions = 0
     };
+
+    [Fact]
+    public void Lifecycle_KPIs_use_latest_ready_and_final_commit_with_the_same_window_and_percentiles()
+    {
+        var pulls = JsonSerializer.Serialize(new[]
+        {
+            LifecyclePull("old", "2026-12-05T16:29:59Z", 900, 999, 999),
+            LifecyclePull("start", "2026-12-05T16:30:00Z", 10, 20, 40),
+            LifecyclePull("offset", "2026-12-07T08:01:00-08:00", 30, 60, 120),
+            LifecyclePull("end", Now, 20, 40, 80),
+            LifecyclePull("future", "2026-12-07T16:30:01Z", 900, 999, 999)
+        });
+        using var result = JsonDocument.Parse(Invoke(Snapshot(pulls), Repo, "--lifecycle-kpis", "--pr-kpis"));
+        var kpis = result.RootElement.GetProperty("lifecycle_kpis");
+        Assert.Equal(20, kpis.GetProperty("created_to_ready_min").GetProperty("p50").GetDouble());
+        Assert.Equal(40, kpis.GetProperty("ready_to_merged_min").GetProperty("p90").GetDouble());
+        Assert.Equal(80, kpis.GetProperty("final_head_to_merged_min").GetProperty("p50").GetDouble());
+        Assert.Equal(3, result.RootElement.GetProperty("pr_kpis").GetProperty("merges").GetInt32());
+        using var legacy = JsonDocument.Parse(Invoke(Snapshot(pulls)));
+        Assert.False(legacy.RootElement.TryGetProperty("lifecycle_kpis", out _));
+        Assert.Equal(legacy.RootElement.GetProperty("merges_by_hour").GetRawText(),
+            result.RootElement.GetProperty("merges_by_hour").GetRawText());
+    }
+
+    [Fact]
+    public void Directly_ready_PRs_use_creation_but_missing_final_commits_and_partial_connections_stay_unknown()
+    {
+        var pull = JsonSerializer.Serialize(LifecyclePull("one", Now, 0, 60, 90, direct: true));
+        using var direct = JsonDocument.Parse(Invoke(Snapshot("[" + pull + "]"), Repo, "--lifecycle-kpis"));
+        var kpis = direct.RootElement.GetProperty("lifecycle_kpis");
+        Assert.Equal(0, kpis.GetProperty("created_to_ready_min").GetProperty("p50").GetDouble());
+        Assert.Equal(60, kpis.GetProperty("ready_to_merged_min").GetProperty("p50").GetDouble());
+        foreach (var unknown in new[]
+        {
+            pull.Replace("\"hasNextPage\":false", "\"hasNextPage\":true", StringComparison.Ordinal),
+            JsonSerializer.Serialize(LifecyclePull("one", Now, 0, 60, 90, missingHead: true))
+        })
+        {
+            var known = pull.Replace("\"id\":\"one\"", "\"id\":\"two\"", StringComparison.Ordinal);
+            using var result = JsonDocument.Parse(Invoke(Snapshot("[" + unknown + "," + known + "]"),
+                Repo, "--lifecycle-kpis"));
+            Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("lifecycle_kpis").ValueKind);
+        }
+        using var truncated = JsonDocument.Parse(Invoke(Snapshot("[" + pull + "]", true), Repo, "--lifecycle-kpis"));
+        Assert.Equal(JsonValueKind.Null, truncated.RootElement.GetProperty("lifecycle_kpis").ValueKind);
+        using var empty = JsonDocument.Parse(Invoke(Snapshot("[]"), Repo, "--lifecycle-kpis"));
+        Assert.Equal(JsonValueKind.Null, empty.RootElement.GetProperty("lifecycle_kpis")
+            .GetProperty("final_head_to_merged_min").GetProperty("p90").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("\"createdAt\":\"2026-12-07T16:00:00+00:00\"", "\"createdAt\":null")]
+    [InlineData("\"createdAt\":\"2026-12-07T16:20:00+00:00\"", "\"createdAt\":\"2026-12-07T15:59:59Z\"")]
+    [InlineData("\"createdAt\":\"2026-12-07T16:20:00+00:00\"", "\"createdAt\":\"2026-12-07T16:30:01Z\"")]
+    [InlineData("\"committedDate\":\"2026-12-07T16:00:00+00:00\"", "\"committedDate\":\"2026-12-07T16:00:00\"")]
+    [InlineData("\"hasNextPage\":false", "\"hasNextPage\":null")]
+    [InlineData("\"ready\":", "\"unavailable\":")]
+    [InlineData("\"commits\":", "\"unavailable\":")]
+    public void Invalid_lifecycle_evidence_never_produces_a_report_even_if_the_sample_is_incomplete(
+        string before, string after)
+    {
+        var pull = JsonSerializer.Serialize(LifecyclePull("one", Now, 20, 10, 30));
+        Assert.Contains(before, pull, StringComparison.Ordinal);
+        var snapshot = Snapshot("[" + pull.Replace(before, after, StringComparison.Ordinal) + "]", true);
+        Assert.Throws<FormatException>(() => Invoke(snapshot, Repo, "--lifecycle-kpis"));
+    }
+
+    [Fact]
+    public void Skewed_committer_clocks_are_unknown_without_losing_hourly_counts_or_poisoning_other_windows()
+    {
+        var known = LifecyclePull("known", Now, 20, 10, 30);
+        var skewed = LifecyclePull("skewed", Now, 20, 10, -1);
+        using var result = JsonDocument.Parse(Invoke(Snapshot(JsonSerializer.Serialize(new[] { known, skewed })),
+            Repo, "--lifecycle-kpis"));
+        Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("lifecycle_kpis").ValueKind);
+        Assert.Equal(2, result.RootElement.GetProperty("merges_by_hour")[0].GetProperty("merges").GetInt32());
+        var old = LifecyclePull("old", "2026-12-05T16:29:59Z", 20, 10, -1);
+        using var clipped = JsonDocument.Parse(Invoke(Snapshot(JsonSerializer.Serialize(new[] { known, old })),
+            Repo, "--lifecycle-kpis"));
+        Assert.Equal(20, clipped.RootElement.GetProperty("lifecycle_kpis")
+            .GetProperty("created_to_ready_min").GetProperty("p50").GetDouble());
+    }
+
+    [Theory]
+    [InlineData("ready")]
+    [InlineData("commits")]
+    public void Lifecycle_connections_cannot_choose_arbitrarily_between_multiple_latest_records(string name)
+    {
+        var pull = JsonNode.Parse(JsonSerializer.Serialize(LifecyclePull("one", Now, 20, 10, 30)))!;
+        var nodes = pull[name]!["nodes"]!.AsArray();
+        nodes.Add(nodes[0]!.DeepClone());
+        Assert.Throws<FormatException>(() => Invoke(Snapshot("[" + pull.ToJsonString() + "]"),
+            Repo, "--lifecycle-kpis"));
+    }
+
+    [Fact]
+    public void Lifecycle_collection_adds_only_latest_event_and_commit_to_the_existing_bounded_search()
+    {
+        var pull = JsonSerializer.Serialize(LifecyclePull("one", "2026-12-07T16:00:00Z", 20, 10, 30));
+        var node = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(pull)!;
+        node["repository"] = JsonSerializer.SerializeToElement(new { nameWithOwner = Repo });
+        var page = JsonSerializer.Serialize(new { data = new { search = new
+        {
+            issueCount = 1, pageInfo = new { hasNextPage = false, endCursor = (string?)null },
+            nodes = new[] { node }
+        } } });
+        var github = new GhCli((args, _) =>
+        {
+            Assert.Single(args, arg => arg.StartsWith("query=", StringComparison.Ordinal)
+                && arg.Contains("timelineItems(last:1", StringComparison.Ordinal)
+                && arg.Contains("commits(last:1)", StringComparison.Ordinal));
+            Assert.DoesNotContain(args, arg => arg.Contains("additions", StringComparison.Ordinal));
+            return (0, page, "");
+        });
+        using var output = new StringWriter();
+        Assert.Equal(0, TelemetryMergesCommand.Run(["--repo", Repo, "--lifecycle-kpis"],
+            output, github, DateTimeOffset.Parse(Now)));
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.False(result.RootElement.TryGetProperty("pr_kpis", out _));
+        Assert.Equal(20, result.RootElement.GetProperty("lifecycle_kpis")
+            .GetProperty("created_to_ready_min").GetProperty("p50").GetDouble());
+        Assert.Throws<ArgumentException>(() => Invoke(Snapshot("[]"), Repo, "--lifecycle-kpis", "--lifecycle-kpis"));
+    }
+
+    static object LifecyclePull(string id, string mergedAt, int toReady, int toMerge, int headToMerge,
+        bool direct = false, bool missingHead = false)
+    {
+        var merged = DateTimeOffset.Parse(mergedAt).ToUniversalTime();
+        var readyAt = merged.AddMinutes(-toMerge);
+        return new
+        {
+            id, mergedAt, createdAt = readyAt.AddMinutes(-toReady), additions = 1, deletions = 0,
+            ready = new { pageInfo = new { hasNextPage = false },
+                nodes = direct ? [] : new[] { new { createdAt = readyAt } } },
+            commits = new { pageInfo = new { hasNextPage = false },
+                nodes = missingHead ? [] : new[] { new { commit = new { committedDate = merged.AddMinutes(-headToMerge) } } } }
+        };
+    }
 
     static string Page(int first, int count, int total, bool more = false, string? cursor = null, string repo = Repo) =>
         JsonSerializer.Serialize(new

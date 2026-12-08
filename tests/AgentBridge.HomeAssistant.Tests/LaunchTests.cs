@@ -922,6 +922,32 @@ public sealed partial class LaunchTests : IDisposable
         Assert.Equal(2, JsonNode.Parse(ha.Retained[HaContract.LaunchOutcomeTopic(Slug)])!["recent"]!.AsArray().Count);
     }
 
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("""{"outcome":7}""", false)]
+    [InlineData("{}", true)]
+    [InlineData("""{"outcome":7}""", true)]
+    public async Task A_malformed_retained_outcome_does_not_prevent_a_new_explicit_launch(string fields, bool withStore)
+    {
+        var old = JsonNode.Parse(fields)!.AsObject();
+        old["request"] = "req-0210-abcd";
+        old["session"] = "";
+        old["note"] = "";
+        old["pressed"] = "";
+        old["at"] = time.GetUtcNow().ToString("o");
+        old["launched"] = null;
+        ha.Seed(HaContract.LaunchOutcomeTopic(Slug), HaContract.Serialize(new JsonObject
+        {
+            ["recent"] = new JsonArray(old),
+        }));
+        await using var c = await Ready(withStore ? Store() : null);
+
+        await Request(c, "req-0211-abcd", "a fresh explicit launch");
+
+        Assert.Equal("a fresh explicit launch", Assert.Single(launched).Prompt);
+        Assert.Equal(("req-0211-abcd", "started"), (Outcome()["request"]!.GetValue<string>(), Outcome()["outcome"]!.GetValue<string>()));
+    }
+
     [Fact]
     public async Task Taking_the_machine_back_from_agent_ha_bridge_takes_its_newer_outcomes_with_it()
     {
