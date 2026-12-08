@@ -23,6 +23,9 @@ public static class McpTools
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
 
+    public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
+        Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
+
     // What a reply is answered against: changes whenever the session's visible turn changes (not statusSince, which moves with every
     // status change without a new turn).
     public static string TurnMarker(JsonNode? session)

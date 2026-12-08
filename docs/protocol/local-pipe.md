@@ -480,6 +480,13 @@ default timeout from the absolute deadline plus five seconds, not 15 seconds;
 an explicit timeout still wins. Expiry never cancels or repeats the launch.
 Remote continuation and new queue states are not implemented by this slice.
 
+The credentialed CLI door is `agent-bridge-host launches watch --request <UUID> --deadline <timestamp>`
+with optional `--profile <name>` and `--json` (output is always the wire JSON).
+It calls `launch.watch` once, not `launches.status`, and never polls. Exit 0 means `launched`,
+5 means `refused`/`failed`, 7 means still `queued`/`launching`, 2 invalid arguments,
+4 credential/caller refusal, and 6 unavailable. Its own `AGENT_BRIDGE_TOKEN` is required;
+it never claims app/person authority. A deadline expiring does not cancel the launch.
+
 ### `fleet.resume` (#4318)
 
 **On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
@@ -505,6 +512,14 @@ fleet worker in place with its recorded launch settings; a running session is re
 A repeat of a request id returns the remembered first answer (the host keeps the last 256) and writes no new audit row. A `busy`
 or `bad-argument` answer is not remembered. If the first reply was `audit-unavailable` because the audit row could not be written,
 the repeat returns the outcome the resume really had. A refusal is returned even if its audit row cannot be written.
+
+`agent-bridge-host fleet resume --request <nonzero UUID> --session <full canonical UUID>`
+is an agent-side CLI wrapper, with optional `--profile <name>` and `--json`.
+It authenticates with its own `AGENT_BRIDGE_TOKEN`, sends `version:1` and those two IDs once,
+and prints the unchanged wire receipt. Exit 0 means `resumed`, 5 `refused`, 7 `unconfirmed`,
+2 bad arguments, 4 credential/caller refusal, and 6 unavailable before submission.
+A lost or invalid answer after submission is `unconfirmed`/`unavailable` (exit 7), never
+retried automatically. This adds no person-CLI authority and does not lift the HOLD above.
 
 ### `fleet.list` and `fleet.find`
 
@@ -726,8 +741,9 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 `AGENT_BRIDGE_PROFILE`, default `default`). `AGENT_BRIDGE_TOKEN` is the credential, sent in
 `agent.hello`. The Node server lists only the tools whose capability `hello` names. The .NET
 server also derives tools from the accepted session principal and scope: `read`, `read+reply`
-and `read+reply+launch` expose `read_inbox` and `get_launch_options`; only `read+reply+launch`
-additionally exposes `launch_agent_session`, `end_agent_session` and `read_launch_result`.
+and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
+and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
+`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
 A script or malformed principal, or missing, unknown or `none` scope, adds none of these tools.
 This discovery changes neither plain `hello` nor the host's per-operation authorization.
 Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
@@ -743,6 +759,15 @@ pipe call. It returns the host's `outcome`, `code` and `request` unchanged, incl
 `refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
 ("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is
 `unconfirmed`, never resent.
+
+The .NET fleet-read tools are explicit `fleet.list`/`fleet.find` pipe pass-throughs:
+the same argument names, pages, completeness, trust, outcomes and errors, with no local
+fallback or name-based routing. Names remain untrusted display text; only `include:"content"`
+requests session names. `list_agent_sessions` stays local and unchanged.
+`resume_agent_session` takes the exact `fleet.resume` object (`version`, `request`, `session`);
+`wait_for_launch` takes the exact `launch.watch` object (`request`, `deadline`) and returns
+the host record, not `read_launch_result`'s process-local ledger. It uses the deadline-derived
+pipe timeout instead of 15 seconds. Neither door retries, changes policy or lifts resume's HOLD.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`
