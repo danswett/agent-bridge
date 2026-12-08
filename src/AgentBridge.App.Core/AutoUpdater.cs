@@ -181,6 +181,7 @@ public sealed class AutoUpdater
     DateTimeOffset? statusReadExhaustedAt;
     string? statusReadFailure;
     bool? observedWindowOpen;
+    DateOnly? observedWindowDate;
     string? windowDecision;
     string? StatusRetryWaiting => statusReadRetryAt is not null
         ? $"{statusReadFailure}; {(Window.Held ? "updates are held on this machine"
@@ -899,9 +900,22 @@ public sealed class AutoUpdater
     {
         var wasOpen = observedWindowOpen;
         var window = Window;
-        var open = (window with { Held = false }).IsOpen(time.GetUtcNow());
+        var observedAt = time.GetUtcNow();
+        var open = (window with { Held = false }).IsOpen(observedAt);
+        DateOnly? windowDate = null;
+        if (open && window.Start != window.End && window.Zone is { } zone)
+        {
+            // Sleep can skip the closed hours. An overnight window belongs to the date it opened,
+            // not the next date after midnight; Any time has no daily opening.
+            var local = TimeZoneInfo.ConvertTime(observedAt, zone).DateTime;
+            windowDate = DateOnly.FromDateTime(local);
+            if (window.Start > window.End && TimeOnly.FromDateTime(local) < window.End) { windowDate = windowDate.Value.AddDays(-1); }
+        }
+        var opened = open && (wasOpen != true || windowDate != observedWindowDate);
         observedWindowOpen = open;
-        if ((open && wasOpen != true) || !BetweenTurns || Pending is null) { ResetStatusReadRetry(); }
+        observedWindowDate = windowDate;
+        if (opened || !BetweenTurns || Pending is null) { ResetStatusReadRetry(); }
+        var openingLogged = false;
         string? tickFailure = null;
         try
         {
@@ -1075,8 +1089,8 @@ public sealed class AutoUpdater
                 // did replace it the install is not begun, as before (Stale), then the newer one is offered.
                 using var applying = await updater.ApplyingAsync();
                 if (Stale()) { return; }
-                if (goNow is not null) { await DepartAsync(because); }
-                else { await InstallAsync(because, (go, false)); }
+                if (goNow is not null) { await DepartAsync(because, LogInstalling); }
+                else { await InstallAsync(because, (go, false), beforeHandoff: LogInstalling); }
             }
             finally { Volatile.Write(ref claimed, 0); }
         }
@@ -1101,12 +1115,20 @@ public sealed class AutoUpdater
                     ?? (!BetweenTurns ? WaitsForRestart : PolicyUnchecked ? PolicyHold
                         : FailedRetryAt(time.GetUtcNow()) is not null ? "a failed install is backing off" : Busyness());
                 var decision = installing ? $"installing {staged}" : $"not installing {staged}: {reason}";
-                if (open != wasOpen && (open || wasOpen == true))
+                if (!openingLogged && (opened || (!open && wasOpen == true)))
                 {
                     log($"auto-update: update window {(open ? "opened" : "closed")} ({window.Label}): {(open ? decision : windowDecision ?? decision)}");
                 }
                 if (open) { windowDecision = decision; }
             }
+        }
+
+        void LogInstalling()
+        {
+            if (!opened || openingLogged) { return; }
+            windowDecision = $"installing {Pending}";
+            log($"auto-update: update window opened ({window.Label}): {windowDecision}");
+            openingLogged = true;
         }
     }
 
@@ -1571,7 +1593,7 @@ public sealed class AutoUpdater
     // the release still offered. A host that can't be asked, or doesn't answer, ends it refused
     // unavailable and nothing is installed: one that committed unseen is restarted by its own
     // watchdog (departure-stuck).
-    async Task DepartAsync(string because)
+    async Task DepartAsync(string because, Action beforeHandoff)
     {
         UpdateNowAsk? terms;
         string? request, by;
@@ -1622,7 +1644,7 @@ public sealed class AutoUpdater
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
                 // another have replaced it while the host was asked.
-                await InstallAsync(because, (request, true), fileBudget: fileBudget);
+                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff);
                 return;
             case UpdateDepartOutcome.Waiting:
                 var code = UpdateProtocol.IsCode(left.Code) ? left.Code : UpdateWaitingCode.Unknown;
@@ -1679,7 +1701,7 @@ public sealed class AutoUpdater
     // not, still on this version with the host back. answers: the press this install answers, as
     // the tick decided it, and whether the host departed for it (an Update now), which it then
     // answers whatever press has come since; else the one being carried out now.
-    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null)
+    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null)
     {
         var to = Pending!;
         var source = updater.Source;
@@ -1735,6 +1757,8 @@ public sealed class AutoUpdater
                 // package while the host stopped, and Velopack applies whatever is ready. Only the
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
+                // A successful real handoff ends this process, without the tick's finally.
+                beforeHandoff?.Invoke();
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
             return null;

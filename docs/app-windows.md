@@ -771,12 +771,14 @@ controls consume that same contract; this extraction does not disable or remove 
   Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
   With an update staged, the updater logs one decision on observing each window opening and closing:
   installing, or the specific deferral reason (the closing line retains the last in-window decision).
+  An installing opening decision is logged before the handoff that exits the app.
   An automatic install's unreadable host status gets three consecutive attempts, with one- then
   two-minute backoffs driven by the existing ticks; each attempt and failure is logged. During these
   retries the update stays staged without a status-failure "Needs you" reminder, including while
   paused outside the window or by Hold; its waiting line names that pause rather than claiming to retry.
-  Automatic pre-install status probes run only inside the window; the next opening grants a fresh
-  bound. Exhaustion permits the normal overdue reminder and defers further attempts until that opening,
+  Automatic pre-install status probes run only inside the window; the next scheduled occurrence grants a fresh
+  bound even if sleep skipped the closed hours. An overnight window keeps the same bound across midnight.
+  Exhaustion permits the normal overdue reminder and defers further attempts until that opening,
   or for 30 minutes (`CheckEvery`) with **Any time**, whose window never closes.
   A person's Hold does not suppress the edge logs.
   A successful read preserves the existing install checks; manual and device presses are unchanged.

@@ -1553,10 +1553,14 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         await auto.TickAsync();
 
+        var loggedBeforeApply = false;
+        updater.OnApply = () => loggedBeforeApply = log.Any(l => l.Contains("update window opened", StringComparison.Ordinal)
+            && l.EndsWith("): installing 0.2.0", StringComparison.Ordinal));
         AdvanceTo(WindowOpens);
         await auto.TickAsync();
 
         Assert.True(updater.Applied);
+        Assert.True(loggedBeforeApply);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Contains("installing 0.2.0", Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal)));
     }
@@ -1650,6 +1654,69 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.True(updater.Applied);
         Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Exhausted_status_reads_resume_in_the_next_window_even_when_sleep_skips_the_closed_period(bool overnight)
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        updaterUi = new Recording([]);
+        if (overnight) { prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" }; }
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        var failed = true;
+        host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
+        var opens = overnight ? WindowOpens.AddHours(21) : WindowOpens;
+        AdvanceTo(opens.AddHours(2));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(2));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+
+        failed = false;
+        AdvanceTo(opens.AddDays(1));
+        await auto.TickAsync();
+        Assert.True(reads > 3);
+        Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+        await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_overnight_windows_status_read_bound_does_not_reset_at_midnight()
+    {
+        InstallBetweenTurns();
+        prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" };
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        var opens = WindowOpens.AddHours(21);
+        AdvanceTo(opens.AddMinutes(56));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(2));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+
+        AdvanceTo(opens.AddHours(1).AddMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+        Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal));
+        Assert.Empty(host.Sent(HostOps.Stop));
     }
 
     [Theory]
