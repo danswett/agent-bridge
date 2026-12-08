@@ -87,16 +87,11 @@ public sealed partial class HostRosterReader
         if (account != pin.Account || relay.Generation != pin.Generation) { return Failure("pin-mismatch"); }
 
         // Validate independently before offering anything to the retained, probation-bearing reader.
-        var (check, candidate) = HostRoster.Read(relay, account, clock, new RosterVerifier(account, pin.Generation, clock));
-        if (candidate is null || candidate.Graph.Count == 0 || !candidate.Graph[0].Hash.AsSpan().SequenceEqual(pin.Genesis))
-        {
-            return Failure("pin-mismatch");
-        }
-        if (pin.Heads.Concat(Verified?.Heads ?? []).Any(h => !Descends(candidate, h))) { return Failure("head-regress"); }
-        if (CommitFrontier(candidate) is { } issue) { return Failure(issue); }
-        if (Verified is not null) { return HostRoster.Read(relay, account, clock, Verified).Check; }
-        Verified = candidate;
-        return check;
+        if (CommitFrontier(relay, out var result) is { } issue) { return Failure(issue); }
+        if (Verified is not null) { return HostRoster.Read(relay, account, clock, Verified,
+            result.Verifier!.Graph.Nodes.Select(n => Codec.Base64Url(n.Hash)).ToArray()).Check; }
+        Verified = result.Verifier;
+        return result.Check;
     }
 
     static bool Descends(RosterVerifier verifier, byte[] head, IReadOnlyList<byte[]>? frontier = null) =>

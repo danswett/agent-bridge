@@ -664,7 +664,7 @@ oversize or public pin reports the fixed `pin-unreadable` code. A failed sync re
 `no-roster` without discarding the retained reader.
 
 This reader enables no mode by itself and refuses no operation. The OFF verifier never feeds it
-and explicitly reports `unpinned`; observe and enforce feed it. Accepted heads persist separately
+and explicitly reports `unpinned`; observe and enforce feed it. Accepted heads and acceptance order persist separately
 in owner-only `roster-frontier.json` ([format and recovery limits](../design/roster-v2-transition.md#accepted-observe-frontier)).
 The reader verifies the chain against the pin and every stored head, then flushes and atomically
 replaces that frontier under an exclusive writer lease before publishing membership.

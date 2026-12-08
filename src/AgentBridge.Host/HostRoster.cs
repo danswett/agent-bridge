@@ -40,7 +40,7 @@ public static class HostRoster
     }
 
     internal static (RosterCheck Check, RosterVerifier? Verifier) Read(
-        RelayRoster relay, string account, Func<TimeSpan> clock, RosterVerifier? verifier = null)
+        RelayRoster relay, string account, Func<TimeSpan> clock, RosterVerifier? verifier = null, IReadOnlyList<string>? acceptanceOrder = null)
     {
         var entries = new List<Entry>();
         var unreadable = 0;
@@ -53,6 +53,11 @@ public static class HostRoster
         var genesis = entries.FirstOrDefault(e => e.Body.Op == EntryOp.Genesis && e.Body.Account == account);
         if (genesis is null) { return (Empty(relay, unreadable, "the relay holds no genesis for this account"), null); }
 
+        if (acceptanceOrder is not null)
+        {
+            var positions = acceptanceOrder.Select((hash, index) => (hash, index)).ToDictionary(p => p.hash, p => p.index, StringComparer.Ordinal);
+            entries = [.. entries.OrderBy(e => positions.GetValueOrDefault(Codec.Base64Url(e.Hash), int.MaxValue))];
+        }
         verifier ??= new RosterVerifier(account, genesis.Body.Generation, clock);
         var offered = verifier.Offer(entries);
         int Count(Verdict v) => offered.Count(o => o.Verdict == v);

@@ -25,8 +25,7 @@ The C# and PWA person-command parsers register `accept-host-sign`; their shared
 vectors prove the command contract, not authorization to enable v2.
 `RosterVerifier.AcceptHostSign` is init-only and defaults to false in production;
 the PWA verifier also defaults to false. `HostRosterReader` reads an existing
-four-field pin and retains a verifier in memory. Its accepted frontier is persisted
-separately as described below; it never writes the pin.
+four-field pin and retains a verifier in memory; its separate persisted frontier never changes the pin.
 `DeviceRoster.Apply` reconstructs the relay verifier without v2 enabled.
 `SecuritySettings` reads `off` and `observe`; observe feeds the pinned reader
 (#3450) but reports no would-refuse reasons yet. The pin-reader foundation (#1830), the pin
@@ -93,25 +92,15 @@ or activating roster-based fleet membership. Existing pins are never replaced, r
 
 ## Accepted observe frontier
 
-[Issue 3460](https://github.com/danswett/agent-bridge/issues/3460) persists verified
-heads in owner-only `roster-frontier.json` beside the unchanged four-field,
-4,096-byte pin. This separate snapshot has exactly `v` (1), `account`, `generation`,
-`genesis` and `heads` (all sorted, full base64url hashes, never truncated). Its bounds
-include the verifier's non-removal and evidence caps plus every possible signer's
-removal budget: 103,424 heads and 4,761,600 bytes. Removals can exceed four heads.
-It is created only after reading a valid pin and verifying a chain rooted in it.
-Every candidate must cover every pinned, retained and stored head. Missing ancestry
-or regression refuses; damaged, public or mismatched stores are never repaired.
-
-An exclusive writer lease serializes the read/check/replace against other readers.
-A private new temporary file is flushed to disk and atomically renamed before
-publishing or advancing membership; a failed write reports `frontier-store` and
-keeps prior membership and the prior snapshot. Temporary-file cleanup is best-effort
-and cannot mask that result. Unchanged heads need no replacement.
-Neither this store nor observe authorizes v2, changes the pin, or creates or writes
-the person-command transition snapshot. Deletion after loading refuses in-process.
-Local whole-store rollback or deletion across a restart remains a residual risk:
-this protects against relay rollback, not a local attacker or restored backup.
+[Issue 3460](https://github.com/danswett/agent-bridge/issues/3460): owner-only `roster-frontier.json`
+has exactly `v` (1), `account`, `generation`, `genesis`, sorted `heads` and acceptance `order`.
+Hashes are full base64url; bounds are 103,424 heads, 105,472 ordered entries and 9,613,312 bytes.
+Replay verifies signatures in stored order before new entries, preserving quarantine and applied removals.
+Every candidate must retain that order prefix and cover every pinned, retained and stored head.
+Missing history, regression, damaged/public/unknown-schema or mismatched stores refuse without repair.
+An exclusive writer lease covers verification and flush/atomic private-file replacement before membership publication.
+`frontier-store` preserves prior membership/snapshot; best-effort cleanup cannot mask it. Unchanged heads and order need no write.
+It changes no pin, v2 authorization or transition state. In-process deletion refuses; local whole-store rollback/deletion across restart remains a risk.
 
 ## Proposed command and capability precondition
 

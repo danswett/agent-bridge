@@ -67,6 +67,27 @@ public sealed class HostRosterFrontierTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Reordered_equal_or_covering_heads_preserve_applied_revocations(bool covering)
+    {
+        var last = "G";
+        for (var i = 0; i <= RosterVerifier.Window; i++) { w.Add($"D{i}", "G", $"D{i}", last); last = $"D{i}"; }
+        w.Remove("R", "G", "B", "B");
+        var reader = Reader();
+        Assert.Equal("verified", Update(reader, [.. w.Labels]));
+        Assert.True(reader.Verified!.State.IsRevoked(reader.Verified.Graph.Find(w.Entry("B").Hash)!.Value));
+        if (covering) { w.Merge("M", "G", [last, "R"]); }
+        var reordered = new[] { "G" }.Concat(w.Labels.Where(l => l.StartsWith('D'))).Concat(["B", "R"])
+            .Concat(covering ? ["M"] : Array.Empty<string>()).ToArray();
+        reader = Reader();
+        Assert.Equal("verified", Update(reader, reordered));
+        var verified = reader.Verified!;
+        Assert.True(verified.State.IsRevoked(verified.Graph.Find(w.Entry("B").Hash)!.Value));
+        Assert.False(verified.Serving.ContainsKey(w.Id("B")));
+    }
+
+    [Theory]
     [InlineData("account", "pin-mismatch")]
     [InlineData("generation", "pin-mismatch")]
     [InlineData("genesis", "pin-mismatch")]
@@ -75,6 +96,8 @@ public sealed class HostRosterFrontierTests : IDisposable
     [InlineData("too-many-heads", "pin-unreadable")]
     [InlineData("null-head", "pin-unreadable")]
     [InlineData("duplicate-head", "pin-unreadable")]
+    [InlineData("missing-order", "pin-unreadable")]
+    [InlineData("duplicate-order", "pin-unreadable")]
     [InlineData("extra", "pin-unreadable")]
     [InlineData("duplicate", "pin-unreadable")]
     [InlineData("oversize", "pin-unreadable")]
@@ -98,6 +121,8 @@ public sealed class HostRosterFrontierTests : IDisposable
         }
         if (defect == "null-head") { snapshot["heads"] = new JsonArray((JsonNode?)null); }
         if (defect == "duplicate-head") { snapshot["heads"]!.AsArray().Add(snapshot["heads"]![0]!.DeepClone()); }
+        if (defect == "missing-order") { snapshot.Remove("order"); }
+        if (defect == "duplicate-order") { snapshot["order"]!.AsArray().Add(snapshot["order"]![0]!.DeepClone()); }
         if (defect == "extra") { snapshot["secret-marker"] = true; }
         var text = snapshot.ToJsonString();
         if (defect == "duplicate") { text = text.Replace("\"v\":1", "\"v\":1,\"v\":1"); }
