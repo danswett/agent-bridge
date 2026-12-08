@@ -422,6 +422,9 @@ public sealed record Session
     public string? Repository { get; init; }
     public string? Branch { get; init; }
     public string? Model { get; init; }
+    // Structured measurements only; Context is a launch option, never token-use evidence.
+    [JsonIgnore]
+    public ContextWindowUse? ContextUse { get; init; }
     // The agent's own option ids for effort and context (v1-launch.md), when the host reports them: absent,
     // never empty, and absent when longer than Limits.OptionId. Older hosts send neither; older clients ignore them.
     public string? Effort { get => effort; init => effort = OptionId(value); }

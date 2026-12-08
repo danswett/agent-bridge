@@ -161,7 +161,14 @@ Work is never ended over: the host reads git in the session's folder, once per r
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
 or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
-makes no GitHub call, so a caller that must not end such a session checks it first (follow-up for program C).
+makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
+--folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
+requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
+An open one, or git or GitHub that cannot answer, exits 1, and the caller does not send `fleet.end`.
+`OWNER/REPO` must be the pull request's base repository, not a contributor's fork, and `PATH` must be
+the target session's associated checkout. This helper checks only its current and upstream branch names,
+not other local branches or all work owned by a session. Callers must establish that association and
+account for any other owned branches before treating this preflight as the issue's complete open-PR safeguard.
 
 What the check does not count, by design: files git is told to hide are the repository's own decision about what
 is work, so `.git/info/exclude`, `core.excludesFile` and `.gitignore` matches, and files marked `assume-unchanged` or
