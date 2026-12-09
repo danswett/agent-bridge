@@ -2978,6 +2978,26 @@ public partial class MergeRuleTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("42")]
+    [InlineData("{}")]
+    public void Main_plan_fallback_keeps_the_missing_plan_error_for_missing_or_malformed_conclusions(string? conclusion)
+    {
+        var runs = System.Text.Json.Nodes.JsonNode.Parse(MainRunsRaw(MainNow, 9, "completed", null, 10, 8, "completed", "success"))!;
+        var tip = runs["workflow_runs"]![0]!.AsObject();
+        if (conclusion is null) { tip.Remove("conclusion"); }
+        else { tip["conclusion"] = System.Text.Json.Nodes.JsonNode.Parse(conclusion); }
+
+        var (posted, output) = JudgeMain(runs.ToJsonString(), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [9] = """{"total_count":0,"jobs":[]}""" },
+            mainCommits: CommitHistory(9, 8));
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("using CI plan from commit", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(null, "success")]
     [InlineData("null", "success")]
     [InlineData("\"mystery\"", "success")]

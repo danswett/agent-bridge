@@ -1352,7 +1352,8 @@ static partial class MergeRuleCommand
                 // not runs: commits without a CI run must consume the lookback too.
                 if (!yielded && jobs.Count == 0
                     && run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed"
-                    && run.GetProperty("conclusion").GetString() is "startup_failure" or "success")
+                    && run.TryGetProperty("conclusion", out var conclusion) && conclusion.ValueKind == JsonValueKind.String
+                    && conclusion.GetString() is "startup_failure" or "success")
                 {
                     if (!run.TryGetProperty("created_at", out var created) || created.ValueKind != JsonValueKind.String
                         || !DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
