@@ -159,10 +159,13 @@ public sealed partial class ReplyService
                     if (owned is null) { return Refuse("not-owned"); }
                     // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The
                     // same start on two looks is not drawing (#6307): that prefix alone is ours and is taken back out below.
+                    // It only names what this look's clear may take; `owned` stays the whole proof until a clear happens, so the
+                    // whole words drawn again later are still ours. An unrecorded handoff owns only its whole words and never clears.
+                    var text = owned;
                     if (Left(box.Content, owned) is var left && left > 0)
                     {
-                        if (left != drawing) { drawing = left; return Refuse("incomplete", keep: true); }
-                        owned = owned[..^left].TrimEnd(' ');
+                        if (left != drawing || unrecorded is not null) { drawing = left; return Refuse("incomplete", keep: true); }
+                        text = owned[..^left].TrimEnd(' ');
                     }
                     if (left < 0) { reason = "foreign-draft"; return Refuse("not-holds"); }
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
@@ -170,7 +173,7 @@ public sealed partial class ReplyService
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
                     var footer = box.Rows[^1].Row + 1;
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
-                    if (clearOnly || owned.Length < words.Length || box.Working || !Current(true))
+                    if (clearOnly || text.Length < words.Length || box.Working || !Current(true))
                     {
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
@@ -178,7 +181,7 @@ public sealed partial class ReplyService
                         // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
                         if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly
-                            || !UnderCap(box) || !Exact(box, owned) && !SoftWrapped(box, owned)
+                            || !UnderCap(box) || !Exact(box, text) && !SoftWrapped(box, text)
                             || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
                         { return Refuse("busy", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
@@ -197,8 +200,7 @@ public sealed partial class ReplyService
                         // failure may have sent part of the keys, and ownership is gone.
                         if (cleared.Status == InjectionStatus.NothingTyped) { owned = held; return Refuse("fence", keep: true); }
                         if (cleared.Status != InjectionStatus.Typed) { return Refuse("fence"); }
-                        var length = held.Length;
-                        log($"lane resume {request.Request} removed {length} owned characters");
+                        log($"lane resume {request.Request} removed {text.Length} owned characters");
                         return reason;
                     }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).

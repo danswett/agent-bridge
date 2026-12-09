@@ -48,4 +48,79 @@ public sealed partial class DeliveryLaneSchedulerTests
         await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
         Assert.Equal((0, "", DeliveryOfferState.Unconfirmed), (console.Submits, console.Text, scheduler.Query(original, id, sender).State));
     }
+
+    // #6436 review r4854293571: the same start on two looks only names what a clear may take; it never replaces the proof. When
+    // that clear is refused busy or its fence stops it before any key, and the renderer then shows the whole words again, they are
+    // still ours: one recovery Enter, never a foreign draft.
+    [Theory]
+    [InlineData("busy"), InlineData("fence")]
+    public async Task A_cut_start_whose_clear_did_not_happen_keeps_the_whole_words_owned(string mode)
+    {
+        using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999997";
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", ""); var typed = "";
+        console.AfterPaste = () => { typed = console.Text; console.Text = typed[..13].TrimEnd(' '); console.AfterPaste = null; };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        await screens.RefreshAsync(id);
+        var gate = new DeliveryGate(); var logs = new List<string>();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        var sender = new DeliverySender("agent"); var original = Guid.NewGuid(); var current = true;
+        scheduler.Offer(original, id, sender, "body text the composer cut short", () => current);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        var partial = console.Text; Assert.Equal(0, console.Submits);
+        await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        // The second look sees the same start, but the clear does not happen.
+        if (mode == "busy") console.Footer = " Working \u00B7 esc interrupt";
+        else console.BeforeInject = () => { current = false; console.BeforeInject = null; };
+        await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Equal((partial, null, 0), (console.Text, console.Cleared, console.Submits));
+        Assert.Contains(logs, l => l.EndsWith(mode == "busy" ? " refused=busy" : " refused=fence", StringComparison.Ordinal));
+        // The renderer draws the whole words again.
+        console.Footer = null; current = true; console.Text = typed;
+        await source.RefreshAsync(); await screens.RefreshAsync(id);
+        Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, string.Join("\n", logs));
+        Assert.Equal((1, null, DeliveryOfferState.Delivered), (console.Submits, console.Cleared, scheduler.Query(original, id, sender).State));
+        Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, l => l.EndsWith(" refused=not-holds", StringComparison.Ordinal));
+    }
+
+    // #6436 review r4854293571: an unrecorded whole handoff owns only its whole words, so a start held over two looks is never
+    // cut down to; when the whole words show again, its one recovery Enter still goes.
+    [Fact]
+    public async Task An_unrecorded_whole_handoff_shown_cut_then_whole_gets_its_one_recovery_Enter()
+    {
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888887";
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { SwallowEnter = true, Width = 200 };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        await screens.RefreshAsync(id);
+        var gate = new DeliveryGate(); var logs = new List<string>();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero,
+                LateWatch = TimeSpan.Zero }, log: m => { lock (logs) logs.Add(m); });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        source.QueueDeferral = scheduler.ReadDeferral;
+        var sender = new DeliverySender("agent"); var original = Guid.NewGuid();
+        scheduler.Offer(original, id, sender, "body", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, console.Submits);
+        var typed = console.Text; console.Text = typed[..(typed.Length / 2)].TrimEnd(' ');
+        for (var look = 0; look < 2; look++)
+        {
+            await source.RefreshAsync(); await screens.RefreshAsync(id);
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, console.Submits);
+        }
+        console.Text = typed;
+        await source.RefreshAsync(); await screens.RefreshAsync(id);
+        Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, string.Join("\n", logs));
+        Assert.Equal((2, DeliveryOfferState.Delivered), (console.Submits, scheduler.Query(original, id, sender).State));
+        Assert.Single(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == typed);
+    }
 }
