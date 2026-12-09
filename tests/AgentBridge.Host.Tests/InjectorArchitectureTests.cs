@@ -226,8 +226,8 @@ public sealed class InjectorArchitectureTests
         foreach (var call in calls)
         {
             if (allowKnown && KnownOffenders.Any(entry => entry.Sites > 0 && LegacyOwner(call, entry.Caller))) { continue; }
-            if (call.Owner.Assembly == typeof(HostSettings).Assembly &&
-                call.Owner.FullName == "AgentBridge.Host.CopilotDoorbellComposer") { continue; }
+            if (call.Owner.Assembly == typeof(IConsoleInjector).Assembly &&
+                call.Owner.FullName == "AgentBridge.Host.Delivery.CopilotDoorbellComposer") { continue; }
             if (call.Target == PlanInjection &&
                 (call.Owner == typeof(GateTrackedInjector) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
                  call.Owner == typeof(StopService) && call.Method == "EndProcessAsync")) { continue; }
