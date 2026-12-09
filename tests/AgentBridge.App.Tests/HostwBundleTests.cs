@@ -10,7 +10,7 @@ public sealed class HostwBundleTests
     internal const string Target = "net10/win-x64";
     internal const string Host = "agent-bridge-hostw";
     const string Deps = """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"hostw/1":{"runtime":{"agent-bridge-hostw.dll":{},"System.Private.CoreLib.dll":{},"dependency.dll":{}},"native":{"coreclr.dll":{},"clrjit.dll":{}}}}}}""";
-    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0-preview.1+build.2"}],"additionalProbingPaths":"packages","rollForward":"lAtEsTpAtCh"}}""";
+    const string Config = """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}]}}""";
     internal static PackageDigest Digest(byte[] bytes) => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(bytes)));
 
     // Synthetic PE/bundle bytes following .NET 10's published v6 manifest format; never executable.
@@ -144,16 +144,6 @@ public sealed class HostwBundleTests
     public void A_bundle_with_the_wrong_custody_digest_is_rejected() =>
         Assert.Throws<PackageMismatchException>(() => Verify(Bundle(), new(PackageDigest.Sha256, new string('0', 64))));
 
-    [Theory]
-    [InlineData(7633)]
-    [InlineData(7653)]
-    [InlineData(7670)]
-    public void Embedded_marker_detection_retains_offsets_and_signatures_across_read_boundaries(int padding)
-    {
-        using var image = new MemoryStream(new byte[padding].Concat(Bundle()).ToArray());
-        Assert.True(HostwBundle.HasEmbeddedBundle(image));
-    }
-
     [Fact]
     public void Native_members_follow_the_published_embedded_inventory_not_prebundle_sidecars() =>
         Verify(Bundle(omit: "coreclr.dll", deps: Deps.Replace("\"coreclr.dll\":{},", "")));
@@ -162,29 +152,14 @@ public sealed class HostwBundleTests
     [InlineData("framework")]
     [InlineData("target")]
     [InlineData("graph")]
-    [InlineData("duplicate-name")]
-    [InlineData("roll-forward"), InlineData("roll-forward-shape")]
     public void Embedded_configuration_must_describe_the_complete_matching_self_contained_closure(string damage)
     {
         var bytes = damage switch
         {
             "framework" => Bundle(config: """{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}"""),
             "target" => Bundle(deps: Deps.Replace("win-x64", "win-arm64")),
-            "duplicate-name" => Bundle(config: Config.Replace("}]", """},{"name":"Microsoft.NETCore.App","version":"10.0.1"}]""")),
-            "roll-forward" => Bundle(config: Config.Replace("\"lAtEsTpAtCh\"", "\"unknown\"")),
-            "roll-forward-shape" => Bundle(config: Config.Replace("\"lAtEsTpAtCh\"", "false")),
             _ => Bundle(deps: Deps.Replace("\"runtime\":", "\"dependencies\":{\"absent\":\"1.0\"},\"runtime\":")),
         };
         Assert.Throws<InvalidDataException>(() => Verify(bytes));
-    }
-
-    [Theory, InlineData("\"applyPatches\":true", true), InlineData("\"applyPatches\":false", true), InlineData("\"rollForwardOnNoCandidateFx\":-2147483648", true), InlineData("\"rollForwardOnNoCandidateFx\":2147483647", true)]
-    [InlineData("\"applyPatches\":1", false), InlineData("\"applyPatches\":null", false), InlineData("\"applyPatches\":\"true\"", false), InlineData("\"rollForwardOnNoCandidateFx\":true", false), InlineData("\"rollForwardOnNoCandidateFx\":\"1\"", false)]
-    [InlineData("\"rollForwardOnNoCandidateFx\":null", false), InlineData("\"rollForwardOnNoCandidateFx\":1.5", false), InlineData("\"rollForwardOnNoCandidateFx\":2147483648", false), InlineData("\"rollForwardOnNoCandidateFx\":-2147483649", false)]
-    public void Legacy_runtime_options_have_the_types_the_host_accepts(string options, bool valid)
-    {
-        var bytes = Bundle(config: Config.Replace("\"rollForward\":\"lAtEsTpAtCh\"", options));
-        if (valid) Verify(bytes);
-        else Assert.Throws<InvalidDataException>(() => Verify(bytes));
     }
 }

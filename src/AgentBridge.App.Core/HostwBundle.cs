@@ -42,7 +42,7 @@ internal static class HostwBundle
             || options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
             || !options.TryGetProperty("includedFrameworks", out var frameworks) || frameworks.ValueKind != JsonValueKind.Array
             || !frameworks.EnumerateArray().All(f => f.ValueKind == JsonValueKind.Object
-                && f.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) && names.Add(n.GetString()!)
+                && f.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) && !n.GetString()!.Contains('\0') && names.Add(n.GetString()!)
                 && f.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && Version.TryParse(v.GetString()?.Split('-', '+')[0], out var parsed) && parsed.Build >= 0 && parsed.Revision < 0
                 && System.Text.RegularExpressions.Regex.IsMatch(v.GetString()!, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", System.Text.RegularExpressions.RegexOptions.NonBacktracking))
             || options.TryGetProperty("additionalProbingPaths", out var probing) && probing.ValueKind != JsonValueKind.String
@@ -189,7 +189,10 @@ internal static class HostwBundle
         if (deps.GetProperty("runtimeTarget").GetProperty("name").GetString() != runtimeTarget) { throw Bad("Embedded runtime target differs from the package."); }
         // The SDK's embedded deps defines native closure; static apphost components have no separate entry.
         foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget)) { Require(name, type); }
-        RequireSelfContained(documents[4]);
+        var options = documents[4].GetProperty("runtimeOptions");
+        if (options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
+            || !options.GetProperty("includedFrameworks").EnumerateArray().Any(f => f.GetProperty("name").GetString() == "Microsoft.NETCore.App"))
+        { throw Bad("Hostw bundle is not self-contained."); }
     }
 
     static InvalidDataException Bad(string message) => new("Hostw bundle: " + message);

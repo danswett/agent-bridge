@@ -92,7 +92,7 @@ public static class SlotPreparation
     [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
     static extern int Mkdir([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
-    static void BoundArchive(Stream archive)
+    internal static void BoundArchive(Stream archive)
     {
         var tail = new byte[(int)Math.Min(archive.Length, 65557)];
         archive.Position = archive.Length - tail.Length;
