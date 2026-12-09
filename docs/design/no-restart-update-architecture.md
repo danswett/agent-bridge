@@ -103,14 +103,33 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 **Switch sequence** (the host holds pipe, relay, delivery and roster; its code changes every release):
 
 1. **Gates.** All of these must pass before the switch starts; none waits on sessions or questions:
-   - the slot is validated;
-   - the halt policy allows the release;
-   - one of these is true: the person pressed, Update all reached this machine, or the window
-     allows it. An owner press bypasses the window (epic item 1).
-   No drain: remove usage settle (`SettleFor` 90 s, SettledRestart.cs:16) and the 15 s delivery
-   hold (app-windows.md:842-846), not input-integrity exclusion. IDs survive the outage (§5a).
-   **Bounded effect handoff before publication:** fence old-generation effect admission, including
-   admitted tasks not yet spawning/typing; snapshot durable worker custody, never wait for completion.
+   - the slot is validated and the halt policy allows the release;
+   - owner press/Update all/window triggers it; an owner press bypasses the window (epic item 1).
+   No usage drain: remove `SettleFor` 90 s (SettledRestart.cs:16) and the 15 s hold (app-windows.md:842-846); retain input integrity/IDs (§5a).
+   Start/find the root alias in observe-only mode, including on legacy machines; complete startup
+   reconciliation before taking the commit lock. It starts no host yet. Persist a restore snapshot.
+   Before ANY new committer-helper admission or helper lock request (legacy AND slot layouts), verify
+   a ready native watchdog from the immutable root launcher image, outside observer/slot jobs. It retains
+   the observer handle and relaunches within 2 s of death; no readiness acknowledgment, no helper. Replacement
+   takes the per-user observer singleton and reconciles with original absolute deadlines. Watchdog starts no host; observer abort/recovery never waits on readiness.
+   U2/U3 bootstrap both layouts without a new package/service. The logon task's `PT1M` retry is NOT this recovery.
+   App/host coordinators use an isolated one-transaction native committer in the immutable root image;
+   the UI/slot host never holds the lock while a transaction is pending.
+   Before ANY helper lock request, the singleton observer retains its handle and, outside the package lock,
+   durably registers PID/start, transaction/expected generation, `startedAt`, `updateDeadline = startedAt + 60 s`
+   and a nonrenewable 5 s writer deadline in `writer-intent.json`: registration through FINAL unlock.
+   Restart verifies identity; no lock before admission. Retain intent until proven helper exit; only one admitted helper.
+   Under that lock, refuse a pending transaction (terminal-failure admission: step 7);
+   persist `baseline-handoff` with the SAME identity/deadlines and old pointer/pair identities BEFORE
+   fencing effects or quiescing writes; the ready observer acknowledges durable custody before either.
+   A prior stager must finish first. The observer monitors owner liveness and both absolute deadlines;
+   dead owner or expiry triggers Abort handoff. Neither deadline renews. A live, unexpired handoff stays
+   with its owner; it never aborts it merely because the pointer is not yet published.
+   **Bounded effect handoff before publication:** requests bind transaction/generation; the old host serializes
+   their APPLICATION with abort restoration, rechecking durable identity/phase/deadlines, not just at dispatch.
+   Only a matching live `baseline-handoff` may fence. Before abort acknowledgment, retain a durable abort/
+   supersession tombstone across cleanup/restart, so delayed requests cannot refence. Fence old-generation
+   effect admission, including admitted tasks not yet spawning/typing; snapshot custody, never wait for completion.
    Reserve before spawn; bind worker PID/start before its first key, target PID/start/activation,
    session, message/attempt IDs and slot lease. Candidate/rollback/successor hosts adopt these
    content-free records before effects: preserve per-target AND machine-wide typing exclusion
@@ -121,24 +140,6 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    across legacy/leased slots proves every possible old worker ended; denied/partial inspection stays HOLD, never time-based.
    Records/leases outlive transaction cleanup. Worker-end proof does not clear an ambiguous attempt's
    non-replay latch; composer equality never authorizes Enter or draft deletion.
-   Start/find the root alias in observe-only mode, including on legacy machines; complete startup
-   reconciliation before taking the commit lock. It starts no host yet. Persist a restore snapshot.
-   Before ANY new committer-helper admission or helper lock request (legacy AND slot layouts), verify
-   a ready native watchdog from the immutable root launcher image, outside observer/slot jobs. It retains
-   the observer handle and relaunches within 2 s of death; no readiness acknowledgment, no helper. Replacement
-   takes the per-user observer singleton and reconciles with original absolute deadlines. Watchdog starts no host; observer abort/recovery never waits on readiness.
-   U2/U3 bootstrap both layouts without a new package/service. The logon task's `PT1M` retry is NOT this recovery.
-   App/host coordinators delegate transaction writes to an isolated one-transaction native committer mode in the
-   immutable root launcher image; the UI/slot host never holds the lock while a transaction is pending.
-   Before ANY helper lock request, the singleton observer retains its handle and, outside the package lock,
-   durably registers PID/start, transaction/expected generation and ONE nonrenewable 5 s wall-clock deadline
-   in `writer-intent.json`: registration through FINAL unlock, including the baseline/commit gap.
-   Restart verifies identity; no lock before admission. Retain intent until proven helper exit; only one admitted helper.
-   Under that lock, refuse a pending transaction (terminal-failure admission: step 7);
-   persist `baseline-handoff` with that SAME identity/deadline before quiescing writes; never renew it.
-   A prior stager must finish first. The running observer monitors owner liveness and that deadline;
-   dead owner or expiry triggers Abort handoff. Reconciliation leaves a live, unexpired handoff
-   with its owner; it never aborts it merely because the pointer is not yet published.
    **Baseline.** Quiesce registry writes; persist an immutable transaction baseline: each live
    session/instance id and console pid/start time, bound to its durable queue, then release the lock.
    Baseline mutations revalidate transaction identity/phase/deadline under it. Later registrations/
@@ -158,7 +159,7 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      during pending handoff/health/abort/recovery: no replacing its baseline or promoting an
      unhealthy candidate to rollback target;
    - complete that **switch transaction record** `update-txn.json` (generation, new slot, previous
-     target (slot or absent-pointer legacy `current`), release, old pair identities and exit deadline).
+     target (slot or absent-pointer legacy `current`), release, old pair identities and inherited deadlines).
      Write JSON to a same-directory temporary file, flush/close, then atomically rename for first
      publication or `File.Replace` an existing destination (D1); never replace an absent destination;
    - the root alias must acknowledge independent transaction observation **before** publication.
@@ -218,8 +219,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    acknowledgment. Expiry before OR after pointer publication terminates only that helper via its
    retained handle; prove exit, then acquire the abandoned mutex, never steal a live owner's lock.
    Requesters cannot publish/revive helpers; baseline mutations also use the helper. Re-read
-   transaction/phase/generation AND pointer: unpublished means Abort handoff (no transaction means
-   no handoff to undo), published means switch/recovery; newer generations win. Reserve takeover/reap
+   transaction/phase/generation AND pointer: unpublished means Abort handoff; only an absent baseline
+   AND transaction proves no handoff began. Published means switch/recovery. Reserve takeover/reap
    inside the original 60 s; the watchdog also detects a hung lock-owning observer and proves exit
    before relaunch. Preserve both deadlines; unprovable exit is HOLD/budget breach, never unsafe success.
    Re-read generation under the lock before any host stop, rollback or transaction cleanup.
@@ -278,15 +279,15 @@ publish success or bypass failure accounting, even before rollback publication.
 Rollback/successor health uses the same liveness/deadline guards in its matching phase.
 Clear only that transaction after phase-matching health or completed healthy recovery, never HOLD.
 
-**Time budget:** old exit to healthy candidate/rollback must be under 60 s, one absolute deadline.
-Candidate deadlines subtract S1's rollback reserve: hung-writer takeover/reap, stop/start/re-adopt,
-including the watchdog's full 2 s observer-relaunch bound. U5 measures the real path, not a manual
-observer restart. If neither host passes, terminalize by 60 s; report the breach, never healthy recovery.
+**Time budget:** under 60 s from writer-intent registration to healthy candidate/rollback. Baseline,
+transaction, abort and recovery inherit the pre-fence absolute deadline; no reset at exit or observer restart.
+Exit/health cutoffs reserve rollback, checkpoint/shutdown, hung-writer reap and the watchdog's full 2 s relaunch.
+U5 measures the real path. If neither host passes, terminalize by that deadline; report failure, never success.
 S1 ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) measures these targets:
 
 | Step | Target | Source of the bound |
 |---|---|---|
-| Exit, re-resolve, start new host | ≤ 5 s | process start; no file copy |
+| Handoff, checkpoint, exit, re-resolve, start new host | ≤ 5 s | within the original deadline; no file copy |
 | Restore, relay connect, first heartbeat | ≤ 15 s | S1 to measure |
 | Health gate | ≤ 30 s | caps the outage |
 
@@ -317,8 +318,8 @@ mid-flight on the target host. Required behavior, with no new vendor hooks (toda
   (:141); a new id or reused expired id is never recovery (:146-149).
 - **Outcome.** The sender sees a truthful `pending: host updating`, never a refusal or a loss.
   The roster shows `restarting` (host-gone.md:353) for the same window.
-- **Maximum window.** Target: 60 s from old-host exit to a healthy host, including rollback (§5).
-  Candidate timeout starts rollback early enough for that bound. If rollback also fails, report
+- **Maximum window.** Under 60 s from pre-fence writer-intent registration, including shutdown and rollback (§5).
+  Exit/health cutoffs reserve rollback inside that same deadline. If rollback also fails, report
   `host recovery failed`/HOLD from the observer by 60 s; retain IDs, never promise delivery while unhealthy.
 - **Test (tests slice).** A red-first fake-host restart test drops the host mid-send and
   mid-launch and brings it back: one delivery and one launch, with the same ids, including drops
@@ -416,8 +417,8 @@ Slices U1-U11 follow. Each slice starts with its tests and stays under the size 
 | U1 | This doc; table check, fake-host restart test, receiver journal, sender outbox and launch queue in the tests slice | — | — | The check passes on main and fails on a `src/` folder with no row (test). The §5a fake-host restart test passes: one delivery, one launch, same ids. |
 | U2 | D1 pointer; D2 root observer/watchdog/isolated committer, *switch* code and re-resolve | U1 | update-coordinator.md D1/D2, `HostwBundle` | Tests: launcher image supplies all three native modes, helper cannot lock before durable admission. Two prepared slots: a switch exit code makes the root alias start the other slot's hostw exactly once. An invalid pointer fails closed. A pointer replace mid-read leaves readers on one generation. |
 | U3 | D3a-c migration and stable entries; bootstrap all three launcher modes on legacy | U2 | `SlotMigration` design, `SlotPreparation` | Legacy `current` is intact; observer/watchdog/isolated committer work in both layouts. The first commit routes the logon task and Run entry through the root aliases (tests). The first switch on a legacy machine uses the stop marker, not 75: a test starts from a running legacy launcher and checks that both the launcher and the host exit before the root alias starts, and that the legacy launcher never restarts the old host. |
-| U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On a fleet VM with the setting on: these hold across three switches, from host logs: the same session ids and instance ids before and after; the app not restarted; the host serving within 20 s of exit. |
-| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign health and missing/stale alias acknowledgment; reconcile on alias startup. Committer death before or after acknowledgment, up to `update-txn.json` publication but before `active-slot.json` publication, follows Abort handoff: old pair untouched, failure count unchanged. Committer death after pointer publication: the observer completes the switch or recovers, counting a failed switch generation exactly once. Keep the committer alive but hung after mutex acquisition before baseline persistence, before acknowledgment, immediately before pointer publication AND between publication and unlock. In legacy AND slot layouts, refuse new committer-helper admission and helper lock requests without watchdog readiness; observer abort/recovery still proceeds if watchdog readiness is lost. Crash the observer before baseline persistence: the actual watchdog relaunches it within 2 s, and durable pre-lock intent enforces the same 5 s deadline; bounded handle-fenced termination, proven exit before abandoned-mutex acquisition, no concurrent writer, correct abort versus recovery, unchanged deadlines and once-only failure accounting; stale requester/helper actions and PID reuse cannot affect a newer generation. Hang the lock-owning observer too and exercise watchdog takeover. The running observer aborts on owner death/deadline, preserves a live unexpired owner, and refuses that owner's late commit after abort. Failed acknowledgment and pre-publication death replay post-baseline registrations on the old host; generation/transaction-checked acknowledgment restores registry writes AND safe effect admission before discard. Prove fresh safe send and launch progress after legacy AND slot aborts with pre-handoff spawners fenced and a complete census proving every old worker ended; separately prove unknown workers and ambiguous attempts stay held. Crash during abort replay loses or duplicates none. Crash/hang after commit recovers without 75; first-switch failure restores legacy and clears the marker. Recovery generations never repeat. Pending transactions refuse commit AND staging; race staging lock acquisition with commit/recovery and prove extraction never delays rollback. Race recovery/cleanup with a newer generation and preserve its pair, pointer and transaction. Rollback completes inside the same 60 s. Failed start rolls back, serves within 60 s and shows the reason. Two failed activations of one release durably block further activation of that release, never last-healthy recovery. Strict health: a missing live baseline session, a changed session or instance id, or an unreplayed queued registration fails health; absence passes only with verified termination. Fail the candidate before/during replay AND after replay with a new registration while another health gate remains pending: rollback replays every registration exactly once and resumes writes before cleanup; crash/restart the rollback host during replay too. Crash the observer at each recovery boundary, including after stopping the candidate and before/after rollback pointer publication: the actual watchdog relaunches within 2 s and recovery resumes from intent, publishes once and counts once, inside the original 60 s. A late successful candidate health result after recovery intent, before and after observer relaunch, cannot clear recovery or failure accounting. Kill the candidate after health-file publication but before health commit; delay success consumption to/past its deadline: neither commits success or deletes evidence. Fail candidate AND rollback health with the relay unavailable: terminal failure and lock release by 60 s, one failure count, unchanged last-healthy/app pin, retained baseline/queue/IDs and a truthful failure. Establish two failed activations of one candidate release (first rollback healthy, second rollback fails health with relay down), locking out that release. Fail two same-slot last-healthy recovery successors while the relay stays down, then restore connectivity after 05:00 PT without owner action, Update all or a newer release: bounded backoff admits last-healthy recovery/adoption despite activation lockout, passes strict health and restores writes under all retained safety fences; recovery failures remain recorded separately once without locking out that target. Also exercise logon/manual start, or publish a newer corrective release only after terminal failure (never pre-staged): it stages inertly under the released lock, then only a fenced successor starts/adopts a host and resumes writes, preserving custody and failed-update activation lockout. Crash at archive/replacement boundaries; count each failed activation successor once in its release's set and each last-healthy recovery successor once in the separate journal; replay once and reject superseded observers' late stop/start/health actions. App launches resolve the last-healthy slot until health commits. |
+| U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On a fleet VM with the setting on: these hold across three switches, from host logs: the same session ids and instance ids before and after; the app not restarted; the host serving within 20 s of pre-fence writer-intent registration, never resetting the deadline at exit. |
+| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign health and missing/stale alias acknowledgment; reconcile on alias startup. In legacy AND slot layouts, crash the coordinator immediately before/after effect fencing but before `update-txn.json` publication: durable `baseline-handoff` already exists, observer abort restores safe admission, unknown-worker fences and ambiguous-attempt latches survive. Deliver a terminated helper's queued fence to the old host AFTER abort acknowledgment and cleanup, also across host restart: its durable tombstone rejects it and safe admission stays open. Committer death before or after acknowledgment, up to `update-txn.json` publication but before `active-slot.json` publication, follows Abort handoff: old pair untouched, failure count unchanged. Committer death after pointer publication: the observer completes the switch or recovers, counting a failed switch generation exactly once. Keep the committer alive but hung after mutex acquisition before baseline persistence, before acknowledgment, immediately before pointer publication AND between publication and unlock. In legacy AND slot layouts, refuse new committer-helper admission and helper lock requests without watchdog readiness; observer abort/recovery still proceeds if watchdog readiness is lost. Crash the observer before baseline persistence: the actual watchdog relaunches it within 2 s, and durable pre-lock intent enforces the same 5 s deadline; bounded handle-fenced termination, proven exit before abandoned-mutex acquisition, no concurrent writer, correct abort versus recovery, unchanged deadlines and once-only failure accounting; stale requester/helper actions and PID reuse cannot affect a newer generation. Hang the lock-owning observer too and exercise watchdog takeover. The running observer aborts on owner death/deadline, preserves a live unexpired owner, and refuses that owner's late commit after abort. Failed acknowledgment and pre-publication death replay post-baseline registrations on the old host; generation/transaction-checked acknowledgment restores registry writes AND safe effect admission before discard. Prove fresh safe send and launch progress after legacy AND slot aborts with pre-handoff spawners fenced and a complete census proving every old worker ended; separately prove unknown workers and ambiguous attempts stay held. Crash during abort replay loses or duplicates none. Crash/hang after commit recovers without 75; first-switch failure restores legacy and clears the marker. Recovery generations never repeat. Pending transactions refuse commit AND staging; race staging lock acquisition with commit/recovery and prove extraction never delays rollback. Race recovery/cleanup with a newer generation and preserve its pair, pointer and transaction. Delay handoff/checkpoint/shutdown and fail candidate health: exit/health cutoffs still reserve rollback before the original pre-fence writer-intent deadline, never 60 s after exit. All switch/recovery cases measure from that same start, including failure reporting and lock release by 60 s; failed start rolls back within it and shows the reason. Two failed activations of one release durably block further activation of that release, never last-healthy recovery. Strict health: a missing live baseline session, a changed session or instance id, or an unreplayed queued registration fails health; absence passes only with verified termination. Fail the candidate before/during replay AND after replay with a new registration while another health gate remains pending: rollback replays every registration exactly once and resumes writes before cleanup; crash/restart the rollback host during replay too. Crash the observer at each recovery boundary, including after stopping the candidate and before/after rollback pointer publication: the actual watchdog relaunches within 2 s and recovery resumes from intent, publishes once and counts once, inside the original 60 s. A late successful candidate health result after recovery intent, before and after observer relaunch, cannot clear recovery or failure accounting. Kill the candidate after health-file publication but before health commit; delay success consumption to/past its deadline: neither commits success or deletes evidence. Fail candidate AND rollback health with the relay unavailable: terminal failure and lock release by 60 s, one failure count, unchanged last-healthy/app pin, retained baseline/queue/IDs and a truthful failure. Establish two failed activations of one candidate release (first rollback healthy, second rollback fails health with relay down), locking out that release. Fail two same-slot last-healthy recovery successors while the relay stays down, then restore connectivity after 05:00 PT without owner action, Update all or a newer release: bounded backoff admits last-healthy recovery/adoption despite activation lockout, passes strict health and restores writes under all retained safety fences; recovery failures remain recorded separately once without locking out that target. Also exercise logon/manual start, or publish a newer corrective release only after terminal failure (never pre-staged): it stages inertly under the released lock, then only a fenced successor starts/adopts a host and resumes writes, preserving custody and failed-update activation lockout. Crash at archive/replacement boundaries; count each failed activation successor once in its release's set and each last-healthy recovery successor once in the separate journal; replay once and reject superseded observers' late stop/start/health actions. App launches resolve the last-healthy slot until health commits. |
 | U6 | Roster freshness across the switch (S4) | U4, #6308 | `restarting` witness, heartbeat | Machine `lastSeen` advances within one heartbeat of the new host connecting. The PWA shows no gap beyond the `restarting` window (test plus a VM log check). |
 | U7 | Headless staging and commit by the host (S5) | U4 | `ReleaseDiscovery`, slot types moved to a shared library, #3810/#3938/#3948 where they fit | With the app closed on a fleet VM, an owner press takes the machine from release N to N+1 through U4's switch. The app opened later relaunches into N+1. |
 | U8 | App swap on next use and N-1 pipe compatibility | U4 | capability negotiation in the pipe hello | An app on N works against a host on N+1 (test). A hidden app with no prompts or unsent work relaunches into N+1; a shown window never does. Compose text and attachments, hide the app, and update the host: no app exit, loss or submission. Include in-flight attachment preparation and a draft arriving between eligibility check and exit; cancel relaunch without delaying host activation. With an app on N kept shown across two successive updates, activation of N+2 is deferred while N+2 would drop pipe support that app needs (test). With the app closed on N, reject N+2 if either host cannot serve N; when compatible, open the app during pending health and verify its N pin works with both candidate and rollback hosts. With a fake file system, interleave app starts at every boundary of transaction write, pointer publication, rollback publication and health-commit cleanup: only a validated selection starts, which is the last-healthy slot until health commits and never the candidate; every tentative lease from a retried read is released. |
@@ -450,8 +451,7 @@ U10 needs every census failure class mapped to a fix slice; it does not defer S0
 
 ## 9. Open questions
 
-1. **Product.** Is the app's self-relaunch when hidden and idle (§4) acceptable, given that the
-   tray icon re-registers? The alternative is to swap only at the next open or sign-in.
+1. **Product.** Allow hidden/idle app self-relaunch (§4), or swap only at next open/sign-in?
 2. **Engineering.** Track H1 in #6382's gate inventory for Phase 2; no Phase 1 signed-Resume gate.
 3. **Engineering.** Where do the shared slot types go for U7: a new library, or Host.Core? The
    table check gives a new library a row automatically.
