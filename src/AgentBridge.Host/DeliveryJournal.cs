@@ -34,12 +34,16 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> replayed = [];
     readonly HashSet<(string, string)> unverified = [];
     internal bool Uncertain { get; private set; }
+    internal bool ScratchHistoryAvailable { get; private set; }
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time) =>
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time)
+    {
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
         CutTornTail(JournalFile(diagnosticsFile), tail, log);
+        ScratchHistoryAvailable = File.Exists(JournalFile(diagnosticsFile));
+    }
 
     // HostKey has already required Windows and made this folder private.
     static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
@@ -58,6 +62,7 @@ public sealed partial class DeliveryJournal : IDisposable
         this.append = append;
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        ScratchHistoryAvailable = reservations is not null;
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
         var unavailableBodies = 0;

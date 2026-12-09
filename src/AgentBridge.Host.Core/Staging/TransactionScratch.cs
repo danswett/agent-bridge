@@ -1,0 +1,92 @@
+namespace AgentBridge.Host.Delivery.Staging;
+
+internal static class TransactionScratch
+{
+    static readonly Lock Gate = new();
+    const string Suffix = ".stage.tmp";
+
+    internal static long Debt(string folder, string? target = null)
+    {
+        lock (Gate)
+        {
+            long total = 0;
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.tmp"))
+            {
+                if (target is not null && Target(file.Name) != target) { continue; }
+                // Enumeration caches the length; a concurrent completed rename is not cleanup debt.
+                try { total = checked(total + file.Length + 4096); }
+                catch (FileNotFoundException) { }
+            }
+            return total;
+        }
+    }
+
+    internal static void Write(string path, byte[] bytes, int budget, bool overwrite = true, bool sharedFolder = false)
+    {
+        lock (Gate)
+        {
+            var folder = PrivateFolder.Ensure(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            using var ownership = Own(folder);
+            if (bytes.LongLength + 4096 > budget - Debt(folder, sharedFolder ? Path.GetFileName(path) : null))
+            { throw new IOException("Transaction scratch budget is full; cleanup debt is retained."); }
+            var temp = path + Suffix;
+            var created = false;
+            try
+            {
+                using (var stream = PrivateFolder.CreateNew(temp))
+                {
+                    created = true;
+                    stream.Write(bytes);
+                    stream.Flush(true);
+                }
+                File.Move(temp, path, overwrite);
+            }
+            finally { if (created) { File.Delete(temp); } }
+        }
+    }
+
+    // The caller supplies authority for the destination, never merely a missing file or a glob.
+    internal static void Collect(string folder, Func<string, bool> unreferenced, Action<string> log)
+    {
+        lock (Gate)
+        {
+            try
+            {
+                if (new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint) || !PrivateFolder.IsPrivate(folder))
+                { throw new IOException("Scratch folder is not owned."); }
+                using var ownership = Own(folder);
+                foreach (var file in Directory.EnumerateFiles(folder, "*.tmp"))
+                {
+                    var target = Target(Path.GetFileName(file));
+                    if (target is null || !unreferenced(target)) { continue; }
+                    try
+                    {
+                        if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) { continue; }
+                        // An open transaction cannot be collected, even by another store instance.
+                        using var owned = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None, 1, FileOptions.DeleteOnClose);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    { log("transaction scratch cleanup deferred; debt stays charged"); }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log("transaction scratch collection unavailable; debt stays charged"); }
+        }
+    }
+
+    static FileStream Own(string folder)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+        return new FileStream(Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, ".transactions")), "lock"), options);
+    }
+
+    static string? Target(string name)
+    {
+        if (name.EndsWith(Suffix, StringComparison.Ordinal)) { return name[..^Suffix.Length]; }
+        // Legacy writers used exactly <destination>.<lowercase UUID N>.tmp.
+        if (name.Length < 38 || !name.EndsWith(".tmp", StringComparison.Ordinal) || name[^37] != '.') { return null; }
+        var id = name[^36..^4];
+        return id.All(char.IsAsciiHexDigitLower) && Guid.TryParseExact(id, "N", out _) ? name[..^37] : null;
+    }
+}

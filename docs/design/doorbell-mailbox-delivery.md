@@ -215,6 +215,23 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
 
+**Transaction scratch (#6434).** Queue, index, reply-marker and launch-provenance writes use
+deterministic private `*.stage.tmp` slots, flushed before rename, with exclusive per-folder
+transaction ownership. Existing scratch in the dedicated queue/index/marker folders
+(including unrecognized files) is cleanup debt:
+logical bytes plus 4 KiB per artifact, counted before any new staging. Queue staging has a
+136 KiB budget, index staging 1 MiB, marker/provenance staging their existing 4 MiB limit
+plus 4 KiB. In the shared profile root, provenance charges only its own recognized slots.
+Queue and index debt also counts against mailbox admission. An oversized index
+is not staged; its logged failure leaves the journal authoritative.
+Startup collects only recognized legacy UUID-suffixed or new owned scratch, never final
+payloads, unrelated files, links or active transactions. Queue collection additionally needs
+present, replayed, certain journal history proving the UUID is unreferenced; damage keeps it.
+Missing or uncertain history also preserves pending payloads. Metadata caches are disposable;
+marker/provenance collection follows a successful canonical-state read (including absent
+uncommitted metadata on a first write). Failed cleanup remains
+charged and can refuse another transaction, rather than silently growing disk usage.
+
 **Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
 UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
 `agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a

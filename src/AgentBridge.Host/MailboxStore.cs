@@ -35,25 +35,30 @@ internal sealed partial class MailboxStore
     readonly TimeProvider time;
     readonly MailboxCaps caps;
     readonly string indexFolder;
+    readonly Func<long> scratchDebt;
     readonly object store = new();
     readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
     readonly HashSet<Guid> trimmed = [];
 
     internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps) { }
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt)
+    { queue.CollectScratch(journal, log); }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
-        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
+        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null, Func<long>? scratchDebt = null)
     {
         (this.journal, this.save, this.remove, this.freeDisk, this.log) = (journal, save, remove, freeDisk, log);
         this.time = time ?? TimeProvider.System;
         this.caps = caps ?? new();
+        this.scratchDebt = scratchDebt ?? (() => 0);
         indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
+        TransactionScratch.Collect(indexFolder, target => target.EndsWith(".json", StringComparison.Ordinal) &&
+            SessionId.IsMatch(target[..^5]), log);
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
-        foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
+        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
         { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
         var entries = journal.Mailbox();
         trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
@@ -149,7 +154,8 @@ internal sealed partial class MailboxStore
         }
     }
 
-    long Total() => journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size);
+    long Total() => checked(journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size) +
+        scratchDebt() + TransactionScratch.Debt(indexFolder));
 
     void WriteIndex(string session, bool onlyIfStale = false)
     {
@@ -159,16 +165,13 @@ internal sealed partial class MailboxStore
             seq = "m" + e.M, id = e.Accepted.Header.Id, sender = e.Class, senderId = e.Accepted.Mailbox!.SenderId,
             priority = e.Accepted.Header.Priority, accepted = e.Accepted.RecordedAt, size = e.Size, state = e.State,
         }), ProtocolJson.Options);
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             if (onlyIfStale && File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) { return; }
-            using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(bytes); stream.Flush(true); }
-            File.Move(temp, path, overwrite: true);
+            TransactionScratch.Write(path, bytes, 1024 * 1024);
         }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException)
         { log($"mailbox index write failed ({x.GetType().Name}); the journal stays authoritative"); }
-        finally { Forget(temp); }
     }
 
     // Cleanup is never fatal: a stale marker or temp file is reconciled or ignored on the next start.

@@ -27,6 +27,14 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
+    internal long ScratchDebt => TransactionScratch.Debt(folder);
+    internal void CollectScratch(DeliveryJournal journal, Action<string> log)
+    {
+        if (!journal.ScratchHistoryAvailable || journal.Uncertain) { return; }
+        TransactionScratch.Collect(folder, target => target.EndsWith(".bin", StringComparison.Ordinal) &&
+            Guid.TryParseExact(target[..^4], "N", out var id) && !journal.Routed(id), log);
+    }
+
     internal bool Save(DeliveryQueueItem item)
     {
         Validate(item);
@@ -41,18 +49,8 @@ internal sealed class DeliveryQueueStore
         {
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
             var bytes = Protect(plain, unprotect: false);
-            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                using (var stream = PrivateFolder.CreateNew(temp))
-                {
-                    stream.Write(bytes);
-                    stream.Flush(true);
-                }
-                File.Move(temp, path);
-                return true;
-            }
-            finally { if (File.Exists(temp)) { File.Delete(temp); } }
+            TransactionScratch.Write(path, bytes, MaxItemBytes + 8192, overwrite: false);
+            return true;
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
