@@ -75,8 +75,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         JsonElement request;
         try
         {
-            request = JsonSerializer.SerializeToElement(new { envelope = FleetActionEnvelope.Seal(body, sign.Sign), launch = input,
-                signPoint = Codec.Base64Url(sign.Point) }, ProtocolJson.Options);
+            var envelope = FleetActionEnvelope.Seal(body, sign.Sign);
+            var point = Codec.Base64Url(sign.Point);
+            // Phase 1 (#6381, #6384): no grant names the subject, so it travels beside the envelope that signs its digest.
+            request = FleetGrantLaunch.Ungranted(input)
+                ? JsonSerializer.SerializeToElement(new { envelope, launch = input, signPoint = point, subject = FleetGrantLaunch.StatedSubject.Of(subject) },
+                    ProtocolJson.Options)
+                : JsonSerializer.SerializeToElement(new { envelope, launch = input, signPoint = point }, ProtocolJson.Options);
         }
         catch (ArgumentException) { return Refuse("policy"); }
 

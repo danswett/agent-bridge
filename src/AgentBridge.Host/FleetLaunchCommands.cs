@@ -231,8 +231,11 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
-        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null || receipt.Generation <= 0
-            || receipt.Caps is null || receipt.Usage is null || input.Permissions is not null && input.Permissions != receipt.Permissions))
+        // Phase 1 (#6381): an ungranted launch has no grant generation, caps or usage to report.
+        var granted = input.Grant != Guid.Empty;
+        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
+            || granted && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
+            || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch
         { LaunchOutcome.Refused or LaunchOutcome.Busy => "refused", LaunchOutcome.Failed => "failed", _ => "unconfirmed" };

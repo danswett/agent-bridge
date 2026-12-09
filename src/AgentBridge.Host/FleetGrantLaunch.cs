@@ -37,6 +37,26 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     { PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
 
+    // Phase 1 (#6381): the all-zero grant id asks for an ungranted launch; any other id is a Phase 2 grant the store must hold.
+    internal static bool Ungranted(FleetLaunchInput input) => input.Grant == Guid.Empty;
+    internal string Device => device;
+    // The wire keeps times to the millisecond, but the subject digest signs ticks, so a stated subject carries its start as ticks.
+    internal sealed record StatedSubject(string Account, string SourceHost, string Session, string Credential, int Pid, long StartedTicks)
+    {
+        internal static StatedSubject Of(GrantSubject s) =>
+            new(s.Account, s.SourceHost, s.Session, s.Credential, s.ProcessInstance.Pid, s.ProcessInstance.StartedAt.UtcTicks);
+    }
+    internal static GrantSubject? Stated(JsonElement data)
+    {
+        try
+        {
+            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("subject", out var j) && j.ValueKind == JsonValueKind.Object
+                && j.Deserialize<StatedSubject>(Json) is { StartedTicks: > 0 } s && s.StartedTicks <= DateTimeOffset.MaxValue.UtcTicks
+                ? new(s.Account, s.SourceHost, s.Session, s.Credential, new(s.Pid, new DateTimeOffset(s.StartedTicks, TimeSpan.Zero))) : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     // A request that does not parse is left to the local path, which refuses and audits it.
     internal static FleetLaunchInput? TryParse(JsonElement data)
     {
@@ -49,7 +69,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest
             || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
         var input = data.Deserialize<FleetLaunchInput>(Json);
-        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.Grant == Guid.Empty
+        if (input is null || input.Version != 1 || input.Request == Guid.Empty
             || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
@@ -189,7 +209,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" ? result.Reason
+    internal static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate" : "policy";
@@ -197,7 +217,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",
         GrantCounterProblem.Clock => "grant-expired", _ => StoreReason(result.StoreProblem) };
-    GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
+    internal GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
         ? s : throw new FleetLaunchDenied("policy");

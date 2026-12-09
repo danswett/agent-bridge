@@ -57,6 +57,15 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
             || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options))
             || !replays.TryAdd(action, now)) { return Refuse("policy", input, channel.PeerId); }
 
+        // Phase 1 (#6381, #6384): no grant names the subject, so the sender states it beside the envelope. It is believed only when it
+        // hashes to the subject digest the sender's own device key signed, for this account and the authenticated peer device.
+        if (FleetGrantLaunch.Ungranted(input))
+        {
+            return FleetGrantLaunch.Stated(data) is { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
+                && a == action.Account && h == action.SourceDevice && h == channel.PeerId
+                && FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) == action.Subject
+                ? await launch.LaunchGrantedRemoteAsync(stated, input) : Refuse("scope", input, channel.PeerId);
+        }
         var found = grants.TryGetUsable(input.Grant);
         if (!found.Usable) { return Refuse(FleetGrantLaunch.StoreReason(found.Problem), input, channel.PeerId); }
         // The envelope's generation is diagnostic only. As for a local launch (G5), the generation is the one this host's own

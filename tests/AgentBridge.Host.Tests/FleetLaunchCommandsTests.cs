@@ -73,6 +73,20 @@ public sealed class FleetLaunchCommandsTests
         if (code is not null) { Assert.Equal(code, result.Json.GetProperty("reason").GetString()); }
     }
 
+    // Phase 1 (#6381): the all-zero grant asks for an ungranted launch; its started receipt has no generation, caps or usage.
+    [Fact]
+    public async Task Phase1_an_ungranted_started_receipt_is_confirmed_without_grant_counters()
+    {
+        string[] flags = [.. Flags];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", true, null, null);
+        var result = await Run(flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
+        Assert.True(result.Json.GetProperty("registered").GetBoolean());
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
