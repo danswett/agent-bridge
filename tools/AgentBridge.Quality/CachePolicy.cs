@@ -35,7 +35,7 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
-    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?(?:\s+|[\\`])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DotnetCommand();
     [GeneratedRegex(@"\Adotnet tools/AgentBridge\.Quality/bin/Release/net10\.0/agent-bridge-quality\.dll (?:check|silent-revert|plan)(?:\s+(?:[A-Za-z0-9_./:@^$=,-]+|""[A-Za-z0-9_./:@^$=,-]+""))*\z")]
     private static partial Regex PrebuiltQualityCommand();
@@ -105,7 +105,7 @@ static partial class CachePolicy
             var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
             return Regex.IsMatch(sdk, @"\Adotnet (?:build|run|test|publish|pack|restore|clean)\s")
                 && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')')
-                && !sdk.Contains('$') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
+                && !sdk.Any(c => c is '$' or '@') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
                 && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);
         });
     }
