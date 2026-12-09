@@ -48,6 +48,10 @@ internal static class ConsoleStartup
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
+
+    internal static Plan? PreparedCommand(StartSpec spec, string pipe, bool hidden, out string? problem,
+        SessionJobCaps? caps, SessionConsoleImage.Prepared? image) =>
+        Command(spec, pipe, hidden, out problem, caps, image is null ? null : () => image.Executable);
 }
 
 // A started process, by id and start time (which tells it from a later one given the same id),
@@ -117,7 +121,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     {
         using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
+        var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
+            ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
