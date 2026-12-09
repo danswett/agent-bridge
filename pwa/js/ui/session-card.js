@@ -25,6 +25,7 @@
 //
 // Status is a glyph and the words of ui.md §2.2 (js/status.js): no coloured edge or glow (#178).
 import { h } from './dom.js';
+import { displayName } from '../protocol.js';
 import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
@@ -886,7 +887,7 @@ export class SessionCard {
       // An agent launched it, or answered or replied to it, and nobody has taken it back since.
       el.dataset.driver = state.driven ? 'agent' : 'person';
     }
-    const title = s.title || 'Untitled session';
+    const title = displayName(s);
     const where = s.repository ?? lastSegment(s.cwd);
     const whereView = () => (s.repository ? h('span', { class: 'repo' }, s.repository) : where ? h('span', { class: 'repo mono' }, where) : null);
     // Its machine away (#269, ui.md §2.2): none of the rules apply, since what the row last said
@@ -912,7 +913,7 @@ export class SessionCard {
 
     // The row.
     e.rowTitle.textContent = title;
-    setGlyph(e.rowGlyph, rw.glyph, { size: 16, driven: rw.driven, label: statusLabel(rw, { title: s.title, machine: this.machineName }) });
+    setGlyph(e.rowGlyph, rw.glyph, { size: 16, driven: rw.driven, label: statusLabel(rw, { title, machine: this.machineName }) });
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
@@ -1545,7 +1546,7 @@ export class SessionCard {
       { label: this.#pinned ? 'Unpin' : 'Pin', run: () => this.onPin(this, !this.#pinned) },
       { label: 'Details', run: () => { this.setTab('details'); this.focusDetails(); } },
       ...(end ? [{ label: 'End session', run: () => { this.setTab('details'); end.element.querySelector('.end-button').click(); } }] : []),
-    ], { back: this.els.more, label: `${this.#s.title || 'Session'}: more` });
+    ], { back: this.els.more, label: `${displayName(this.#s)}: more` });
   }
 
   // The session is going: it ended, or its machine is no longer shown.
@@ -1837,6 +1838,7 @@ export class SessionCard {
     const held = staleNote(ctx?.stale, this.machineName, 'answered');
     // An approval the host escaped anything in (#803): how Approve is given for it from here.
     const escapedMode = q && answerable ? escapedApprove(q, ctx.capabilities) : null;
+    if (this.#panel?.escaped) { this.#panel.escaped.title = displayName(s); }
     // A quiet hold starting or turning drawn changes the controls only: the panel stays, with what it says,
     // so a sheet open on it keeps the panel whose hold its signing checks (#950).
     if (!this.#changed('question', [q, answerable, answerable ? ctx.hostId : null, able?.why, ctx?.readOnly ?? null, asker, held?.updating ? '' : holdKey(held), escapedMode])) { this.#panel?.setHeld(held); return; }
@@ -1895,7 +1897,7 @@ export class SessionCard {
         asker,
         onSend: (typed) => this.#sent(typed),
         listed: () => this.#s?.question?.id === q.id,
-        escaped: escapedMode ? { mode: escapedMode === 'confirm' && !ctx.confirm ? 'device' : escapedMode, sign: ctx.confirm ?? null, title: s.title ?? null } : null,
+        escaped: escapedMode ? { mode: escapedMode === 'confirm' && !ctx.confirm ? 'device' : escapedMode, sign: ctx.confirm ?? null, title: displayName(s) } : null,
       });
       this.#askingTurns.set(q, (sameQuestion ? this.#askingTurns.get(old.q) : null) ?? { turn: s.activity.turn ?? null, closedPage: null });
       this.#panel.setHeld(held);

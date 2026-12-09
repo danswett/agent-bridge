@@ -36,11 +36,14 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
 [--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
-It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below). Its JSON preserves the host's outcome:
-exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
-an unconfirmed send or the reserved discarded result below (never automatically
-resend), 8 is `busyExhausted` (still busy after the bounded retries below), and
-1 is not sent/refused/off/undeliverable. A `refused`/`replay` reoffer says nothing
+It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below).
+Its JSON uses the [four CLI outcomes](../host-replies.md#native-send-outcomes):
+`acknowledged` (exit 0) for host `delivered`; `queued` (6) for host `pending`/`queued`;
+`refused` (1) for host `refused`/`off`/`undeliverable` or a pre-send failure;
+`unconfirmed` (2) for uncertain delivery or the reserved discarded result below.
+Never resend `queued` or `unconfirmed`. Argument errors and `busyExhausted` also
+exit 1, not the former 2 and 8. The wire and MCP keep their existing vocabulary.
+A `refused`/`replay` reoffer says nothing
 about whether the first attempt was delivered; exit 1 is not proof of non-delivery.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
@@ -48,15 +51,13 @@ Use `--text=<text>` or `--reason=<reason>` for literal values (including leading
 **Reserved consumer behavior; no current producer established by this scope.**
 The CLI recognizes the literal authenticated local-host reply outcome `discarded`
 with a valid, nonempty request UUID as terminal non-delivery of an already accepted
-message. It emits normal reply JSON with `outcome: "discarded"` and the original
+message. It emits CLI JSON with `outcome: "unconfirmed"` and the original
 validated `request`, clearing `code` to null before serialization so no private
-or future reason-like code is disclosed. It intentionally retains legacy exit 2,
-not exit 1 (not sent), 0 (delivered) or 6 (pending/queued).
-Exit-2 callers must inspect stdout's outcome first: known `discarded` is terminal
-non-delivery; absent, unknown or uncertain results remain conservative uncertainty
-(invalid arguments also use exit 2). Neither case permits automatic resend,
-reoffer or transport fallback. Unknown outcomes and discarded replies with
-malformed, missing or empty request UUIDs never produce a `discarded` result; they
+or future reason-like code is disclosed. Exit 2 remains conservative uncertainty,
+not exit 1 (refused), 0 (acknowledged) or 6 (queued); the CLI no longer exposes
+`discarded` as a separate outcome. Neither this result nor absent/unknown answers
+permit automatic resend, reoffer or transport fallback. Unknown outcomes and
+discarded replies with malformed, missing or empty request UUIDs
 fail as the generic `unconfirmed` line below.
 This consumer preparation emits
 or enables no new wire outcome and proves no current producer or receipt-to-send
@@ -87,9 +88,9 @@ the race but does not close it: a change after the fresh read and before the
 delivering host acts is not detected here. Unknown,
 ambiguous, incomplete, unverified or malformed matches never send.
 Every invocation writes exactly one JSON line, including failures, using the
-closed host outcomes above with `code` and `request` fields. Failures before send
+four CLI outcomes above with `code` and `request` fields. Failures before send
 are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
-in the session-ID form exit 1; the older explicit-machine form retains exit 2.
+in either selector form exit 1.
 Exit 3 is reserved for the fleet script's sender-side outbox, which this command
 does not implement; receiver `queued`/`pending` always exits 6, never 3.
 There is no HA path, fallback or automatic replay on any outcome. The only retry
@@ -98,7 +99,7 @@ There is no HA path, fallback or automatic replay on any outcome. The only retry
 30, 90 and 180 seconds apart, each carrying `sentAt` = the first attempt's Unix
 seconds, and writes one stderr line per wait. A `--session-id` retry first repeats the fresh target re-check
 (above) and ends with its refusal, such as `targetChanged`, sending nothing. A fourth vouched `busy` ends as `refused` code `busyExhausted`,
-exit 8. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
+exit 1. Any other `busy` is `unconfirmed` (exit 2) under its own request ID and is never resent (#6036): the
 receiver also reports `busy` after keys that may have been typed (#5910), and without a supplied request
 ID a new `agent.send` cannot be deduplicated, so a resend could type the text twice. Today no receiver
 `busy` carries `nothingSent` (that needs `KeyDisposition.NoKeysSent`, reply-deduplication.md cut 3), so a
@@ -119,8 +120,9 @@ same caller, target and message uses the existing send path: a lane-enabled rece
 can answer from its recorded outcome, while a legacy or lane-off receiver can refuse
 `replay`, which says nothing about the first attempt. A new ID is a new send.
 This is not a read-only receipt lookup: an unseen or no-longer-retained ID can send,
-so never substitute a new ID after an uncertain outcome. Existing host outcomes and
-exit codes remain unchanged. The CLI adds no operation, state, outcome code, automatic reoffer,
+so never substitute a new ID after an uncertain outcome. Request IDs leave host/wire
+outcomes unchanged; CLI outcomes and exits follow the four-outcome contract above.
+The CLI adds no operation, state, outcome code, automatic reoffer,
 durable claim or cross-transport fallback
 ([scope](https://github.com/danswett/agent-bridge/issues/6086)).
 
