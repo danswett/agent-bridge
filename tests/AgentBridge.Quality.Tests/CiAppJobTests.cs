@@ -47,7 +47,8 @@ public sealed class CiAppJobTests
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         using var pin = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")));
         var sdk = pin.RootElement.GetProperty("sdk");
-        Assert.Equal("10.0.404", sdk.GetProperty("version").GetString());
+        var pinnedVersion = sdk.GetProperty("version").GetString();
+        Assert.Equal("10.0.404", pinnedVersion);
         Assert.Equal("latestMajor", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
         var stream = new YamlStream();
@@ -57,13 +58,13 @@ public sealed class CiAppJobTests
             .SelectMany(job => ((YamlSequenceNode)job.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>())
             .Where(step => Field(step, "uses")?.StartsWith("actions/setup-dotnet@", StringComparison.Ordinal) == true)
             .Select(step => (YamlMappingNode)step.Children[new YamlScalarNode("with")]).ToList();
-        Assert.NotEmpty(setups);
+        Assert.Contains(setups, setup => Field(setup, "dotnet-version") == pinnedVersion);
         foreach (var setup in setups)
         {
             if (Field(setup, "dotnet-version") == "8.0.x")
                 continue;
-            Assert.Equal("global.json", Field(setup, "global-json-file"));
-            Assert.Null(Field(setup, "dotnet-version"));
+            Assert.Equal(pinnedVersion, Field(setup, "dotnet-version"));
+            Assert.Null(Field(setup, "global-json-file"));
         }
         Assert.Single(setups, setup => Field(setup, "dotnet-version") == "8.0.x");
     }

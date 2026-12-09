@@ -33,9 +33,10 @@ Install the stable .NET SDK 10.0.404 or newer. [global.json](global.json) keeps
 10.0.404 as the minimum and uses `rollForward: latestMajor`, so local builds
 select the newest installed stable SDK, including 11.0.x. Prerelease SDKs are
 not selected. Run `dotnet --version` from the worktree to check the selected SDK.
-CI's `setup-dotnet` steps in `ci.yml` still install the exact 10.0.404 version
-through `global-json-file: global.json`; the installation version does not float.
-The projects continue to target .NET 10.
+CI's `setup-dotnet` steps in `ci.yml` install exactly 10.0.404 through explicit
+`dotnet-version: '10.0.404'` inputs, independent of `global.json`'s roll-forward
+policy. SDK resolution can still select a newer installed stable SDK; the
+installer request does not float. The projects continue to target .NET 10.
 
 ### Validation
 
