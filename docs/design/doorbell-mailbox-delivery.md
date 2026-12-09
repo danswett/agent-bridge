@@ -385,8 +385,10 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 
 ## 5. Fallback and migration
 
-**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off` (default), `fleet` or `all`.
-Fleet enables it by config. It covers every sender class at once; there is no per-class switch.
+**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off`, `fleet` or `all` (default
+since #6344, so a release update alone turns the doorbell on; a person sets `off` at the machine
+to keep typed delivery, and a section the host cannot read is `off`).
+It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
 leaf qualifies Claude's reader and adds it.
 

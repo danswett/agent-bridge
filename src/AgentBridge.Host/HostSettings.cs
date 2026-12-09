@@ -112,7 +112,7 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
-    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; off unless set here.
+    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; all unless set here (#6344).
     public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
 
     public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
@@ -183,7 +183,7 @@ public sealed record HostSettings(bool RemoteApproval)
         RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
-        AgentMessaging = AgentMessagingSettings.Closed,
+        AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
     public static (HostSettings Settings, string? Problem) Load(string folder)
