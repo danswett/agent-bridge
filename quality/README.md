@@ -530,11 +530,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
-   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs (all but the
-   delivery jobs: `publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`, each pinned to
-   the jobs it follows), and its `if:` is
-   `always()`; `publish-gate` needs `quality-gate` and requires its success as a top-level
-   condition, `sign` needs `publish-gate` with exactly the condition
+   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app` and
+   `app-installer`, which `app-gate` checks with the same fail-closed steps and Arm64 waiver.
+   The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) are each
+   pinned to the jobs they follow. Both gates run `if: always()`; `publish-gate` needs both and requires both successes and
+   `app-gate.outputs.app == 'success'` as top-level conditions. A run that skipped packaging cannot publish.
+   The existing `merge-rule` still requires every PR check, including `app-gate`, not only `quality-gate`;
+   packaging is off main's required quality path, not removed from PR or release validation.
+   `sign` needs `publish-gate` with exactly the condition
    `!cancelled() && needs.publish-gate.result == 'success'`, and `publish` needs `publish-gate`
    and `sign` with exactly `!cancelled() && needs.publish-gate.result == 'success' &&
    needs.sign.result == 'success'`, its concurrency exactly
@@ -1198,6 +1201,17 @@ request and a main push **green in about 5 to 6 minutes**. The numbers below are
 (10 main pushes, 10 pull-request runs, read once); a projection is marked *estimate*.
 
 **What sets the time today.**
+
+The table below is historical (Nov 22). The Dec 8 main-path split
+([tracking issue](https://github.com/danswett/agent-bridge/issues/6325)) makes
+`quality-gate` wait on `plan`, `runner-pool`, `product`, `product-complete`, `ha-integration`
+and `light`, not `app` or `app-installer`. In parallel, `app-gate` still checks the selected
+app and installer jobs on PRs and main; publish/sign/attest still require both gates, both
+package architectures and the Arm64 SBOM. Required check names and the merge rule are unchanged.
+`main_green`'s existing app-test checks remain unchanged too; this is not an app-test waiver.
+The Dec 8 evidence measured 43.5 min median merge-to-CI-green; approximately 26 min for the
+shorter quality path is a projection, not a result. Ten post-change main SHAs must measure it;
+the complete workflow can still take longer while packaging and release delivery finish.
 
 | | Pull request | Main push |
 |---|---|---|
