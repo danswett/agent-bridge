@@ -61,6 +61,18 @@ public class DeviceRosterTests
 
     static string Wire(World w, string label) => w.Entry(label).Canonical();
 
+    sealed record LegacyStored(int V, string Generation, List<string> Entries, string? Mode);
+    static byte[] LegacyRewrite(StoredRoster stored, string account)
+    {
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var legacy = JsonSerializer.Deserialize<LegacyStored>(stored.Body, json)!;
+        var entries = legacy.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
+        var verifier = new RosterVerifier(account, legacy.Generation, () => TimeSpan.Zero);
+        verifier.Offer(entries);
+        if (entries.Any(e => !verifier.Holds(e.Hash))) { throw new InvalidOperationException("stored device roster does not reconstruct"); }
+        return JsonSerializer.SerializeToUtf8Bytes(legacy, json);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -278,7 +290,14 @@ public class DeviceRosterTests
         }
         Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
         Assert.Equal(DeviceRoster.Admission.Approved, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("F")));
-        if (kind == "valid") { Assert.Equal(DeviceRoster.Admission.Pending, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("N"))); }
+        if (kind == "valid")
+        {
+            var name = store.Names.Single();
+            var persisted = (await store.ReadAsync(name, default))!;
+            Assert.Throws<InvalidOperationException>(() => LegacyRewrite(persisted, w.AccountId));
+            Assert.Equal(persisted.Body, (await store.ReadAsync(name, default))!.Body);
+            Assert.Equal(DeviceRoster.Admission.Pending, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("N")));
+        }
     }
 
     [Theory]
@@ -585,6 +604,9 @@ public class DeviceRosterTests
         var store = new MemoryRosterStore();
         var roster = Make(w, store);
         await roster.AppendAsync(RosterFixture.Account, [Wire(w, "G"), Wire(w, "addB")]);
+        var name = store.Names.Single();
+        var stored = (await store.ReadAsync(name, default))!;
+        await store.WriteAsync(name, LegacyRewrite(stored, w.AccountId), stored.ETag, default);
         var again = Make(w, store);
         Assert.Equal(2, (await again.GetAsync(RosterFixture.Account))!.Entries.Count);
     }
