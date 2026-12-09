@@ -804,13 +804,18 @@ line per hour, then JSON metadata lines; `--json` returns one object with
 without creating anything. Malformed files fail without a report; incomplete-log
 warnings mark the report incomplete and return exit 1. This is not a
 chain-integrity verdict or proof of delivery beyond the recorded outcomes.
-In the Windows app, Settings > Agent send history shows the same per-pair lines for
-this PC's profile (most recent first), read by running the bundled host's
-`sends list --json` when Settings opens or Refresh is pressed; a failed read shows a
+Settings > Agent send history starts collapsed with 24h pair/send-attempt/refusal totals.
+Expand for 25 pairs/page, newest first, at most 360px high; sender/receiver/refused-only filters stay local.
+Roster names cover sessions, unambiguous routing aliases and script machines; absent entries are labelled unknown.
+Retained local sessions keep their machine identity while disconnected; known offline PCs keep their names even after their session cards expire.
+Blank titles use the session cards' fallback. Each filter draw shares one indexed roster snapshot with its row labels.
+Raw identities stay in tooltips; refusals are bold. For this PC's profile the bundled host runs
+`sends list --json --since <24h ago>` on Settings open/Refresh; a failed read shows a
 fixed notice and never the host's output (#5413). The child reads the app manager's
 data root, including the scratch root in demo/self-test mode. Refresh keeps keyboard
 focus while reading, and completion notices are announced to screen readers,
-including the pair count for nonempty history.
+including the pair count for nonempty history, through the stable header even when collapsed.
+Settings lists keep their page and viewport on background refresh; navigation, filters and expansion reset the viewport.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
 ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.

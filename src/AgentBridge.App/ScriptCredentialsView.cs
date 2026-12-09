@@ -11,12 +11,12 @@ namespace AgentBridge.App;
 // each behind a confirmation dialog, then the host's own confirmation (ScriptCredentialsModel). It never shows or copies a secret.
 public sealed class ScriptCredentialsView : UserControl
 {
-    readonly StackPanel rows = new() { Spacing = 8 };
+    readonly SettingsListView list = new() { Title = "Script credentials" };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
     readonly TextBox name = new() { PlaceholderText = "Script name, for example pump-wake", MaxLength = 64 };
     readonly Button add = new() { Content = "Add script credential" };
     readonly List<Button> actionButtons = [];
-    readonly List<TextBlock> rowTexts = [];
+    readonly List<(ScriptCredentialRow Row, TextBlock Text)> rowTexts = [];
     SettingsViewModel? viewModel;
     string? drawnKey;
     bool working;
@@ -25,11 +25,11 @@ public sealed class ScriptCredentialsView : UserControl
     {
         AutomationProperties.SetName(name, "New script credential name");
         AutomationProperties.SetName(add, "Add script credential");
-        var panel = new StackPanel { Spacing = 8 };
-        var heading = new TextBlock { Text = "Script credentials", Style = (Style)Application.Current.Resources["AbTypeRow"] };
-        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
-        foreach (var element in new UIElement[] { heading, name, add, status, rows }) { panel.Children.Add(element); }
-        Content = panel;
+        AutomationProperties.SetHeadingLevel(list, AutomationHeadingLevel.Level2);
+        foreach (var element in new UIElement[] { name, add, status }) { list.BeforeList.Children.Add(element); }
+        list.RowFactory = value => Row((ScriptCredentialRow)value);
+        list.BeforeDraw = () => { actionButtons.Clear(); rowTexts.Clear(); };
+        Content = list;
         // A keystroke only decides whether Add is enabled; redrawing the rows here would drop keyboard focus from a row button.
         name.TextChanged += (_, _) => add.IsEnabled = Idle && ScriptCredentialsModel.ValidName(name.Text.Trim());
         add.Click += async (_, _) => await PressAsync(HostOps.ScriptAdd, name.Text.Trim(), then: () => name.Text = "");
@@ -62,26 +62,24 @@ public sealed class ScriptCredentialsView : UserControl
         // enabled state and time-dependent warnings are refreshed in place.
         if (model.RowsKey == drawnKey)
         {
-            for (var i = 0; i < rowTexts.Count; i++) { rowTexts[i].Text = RowText(model.Rows[i], now); }
+            foreach (var (row, text) in rowTexts) { text.Text = RowText(row, now); }
             foreach (var button in actionButtons) { button.IsEnabled = idle; }
             return;
         }
         drawnKey = model.RowsKey;
-        rows.Children.Clear();
-        actionButtons.Clear();
-        rowTexts.Clear();
-        foreach (var row in model.Rows)
-        {
-            var text = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
-                Text = RowText(row, now) };
-            rowTexts.Add(text);
-            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            buttons.Children.Add(Button($"Rotate {row.Name}", "Rotate", idle, () => PressAsync(HostOps.ScriptAdd, row.Name)));
-            buttons.Children.Add(Button($"Revoke {row.Name}", "Revoke", idle, () => PressAsync(HostOps.ScriptRevoke, row.Name)));
-            buttons.Children.Add(Button($"{(row.FleetLaunch ? "Stop" : "Allow")} launching for {row.Name}", row.FleetLaunch ? "Stop launching" : "Allow launching", idle,
-                () => PressAsync(row.FleetLaunch ? HostOps.ScriptRevokeFleet : HostOps.ScriptGrantFleet, row.Name)));
-            rows.Children.Add(new StackPanel { Spacing = 4, Children = { text, buttons } });
-        }
+        list.ItemsSource = model.Rows;
+    }
+
+    UIElement Row(ScriptCredentialRow row)
+    {
+        var text = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Text = RowText(row, DateTimeOffset.Now) };
+        rowTexts.Add((row, text));
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(Button($"Rotate {row.Name}", "Rotate", Idle, () => PressAsync(HostOps.ScriptAdd, row.Name)));
+        buttons.Children.Add(Button($"Revoke {row.Name}", "Revoke", Idle, () => PressAsync(HostOps.ScriptRevoke, row.Name)));
+        buttons.Children.Add(Button($"{(row.FleetLaunch ? "Stop" : "Allow")} launching for {row.Name}", row.FleetLaunch ? "Stop launching" : "Allow launching", Idle,
+            () => PressAsync(row.FleetLaunch ? HostOps.ScriptRevokeFleet : HostOps.ScriptGrantFleet, row.Name)));
+        return new StackPanel { Spacing = 4, Children = { text, buttons } };
     }
 
     static string RowText(ScriptCredentialRow row, DateTimeOffset now) =>
