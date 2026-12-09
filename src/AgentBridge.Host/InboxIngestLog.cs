@@ -62,12 +62,13 @@ internal sealed class InboxIngestLog : IDisposable
     {
         var cut = page.LastIndexOf("\n\n", StringComparison.Ordinal);
         if (cut < 0) { return (page, []); }
-        string? cls = null;
+        var (cls, held) = ((string?)null, "");
         var (now, changed) = (time.GetUtcNow().ToUnixTimeMilliseconds(), false);
         var (shown, records) = (new List<(string Class, string Key, string Frame)>(), new StringBuilder());
         foreach (var line in page[..cut].Split('\n'))
         {
             if (line.StartsWith("[ab:section=", StringComparison.Ordinal) && line.EndsWith(']')) { cls = line[12..^1]; continue; }
+            if (line.StartsWith("[ab:held=", StringComparison.Ordinal)) { held = line + "\n\n"; continue; }
             if (!line.StartsWith("[ab:from=", StringComparison.Ordinal)) { continue; }
             // Never expected; this page is then emitted as served rather than blocking every later read.
             if (!Classes.Contains(cls) || Key(line) is not { } key) { return (page, []); }
@@ -83,7 +84,8 @@ internal sealed class InboxIngestLog : IDisposable
             text.Append(MailboxReader.Heading(c));
             foreach (var s in shown.Where(s => s.Class == c)) { text.Append(s.Frame).Append("\n\n"); }
         }
-        return ((shown.Count == 0 ? Empty : text.ToString()) + page[(cut + 2)..], shown.Select(s => s.Key).ToArray());
+        // The held line stays where MailboxReader put it; a page of only held ones starts with it, never "No unread messages."
+        return ((shown.Count == 0 && held.Length == 0 ? Empty : text.Append(held).ToString()) + page[(cut + 2)..], shown.Select(s => s.Key).ToArray());
     }
 
     // Called once the emitted text was flushed, before the commit.

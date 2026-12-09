@@ -88,8 +88,10 @@ public sealed class McpInboxTests
     public async Task A_result_that_cannot_be_written_is_never_committed_so_its_messages_stay_unread()
     {
         var conn = new Conn("agent:m/s1", "inbox.read");
-        await Assert.ThrowsAnyAsync<IOException>(() => new McpServer(() => Task.FromResult<IMcpConnection?>(conn)).RunAsync(Lines(Call(2)), new Broken()));
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        await Assert.ThrowsAnyAsync<IOException>(() => new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), new Broken()));
         Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
+        new InboxIngestLog(folder, "s1").Dispose(); // the session's log is released too, so a later reader in this process can read it again
     }
 
     [Fact]

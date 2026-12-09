@@ -45,9 +45,9 @@ public sealed class InboxReadCommandTests
             using var first = new StringWriter(); using var second = new StringWriter();
             Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, lost, first));
             Assert.Equal(Page + Environment.NewLine, first.ToString());
-            Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, host, second));
+            Assert.Equal(InboxReadCommand.Exit.Held, await Ingest(folder, Host(Served(Page.Replace("end page=", "[ab:held=1|authority=1] Unread messages the host could not verify: not shown, still unread.\n\nend page="))), second));
             Assert.DoesNotContain("SECRET-BODY", second.ToString());
-            Assert.StartsWith("No unread messages.", second.ToString());
+            Assert.StartsWith("[ab:held=1|authority=1] Unread", second.ToString());
             Assert.Equal(Json(new { session = Session, page = Token }).GetRawText(), sent[^1].GetRawText());
         }
         finally { Directory.Delete(folder, recursive: true); }

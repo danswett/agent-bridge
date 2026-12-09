@@ -94,17 +94,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (string.IsNullOrWhiteSpace(line)) { continue; }
             commit = null;
             var reply = await HandleAsync(line, ct);
+            using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
             if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
             if (commit is { } c)
             {
                 commit = null;
                 // A crash before the mark shows these frames once more on the next read; it never drops one. A page whose showing
                 // could not be recorded is not committed, so the host serves it again.
-                using (c.Log)
-                {
-                    try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-                    await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
-                }
+                try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
             }
         }
     }
