@@ -28,20 +28,20 @@ public sealed partial class FleetListTests
     public async Task Cursor_pages_downgrade_app_facts_without_growing_initially_unknown_facts_or_duplicating_live_health()
     {
         var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
-        var trusted = true;
+        var trusted = true; var reads = 0;
         var facts = new RosterAppUpdate("0.1.123", null, "idle", Started);
         roster.Machines = [new FleetMachine(Device, true,
             [new("node-1", null, "idle", Started), new("node-2", null, "idle", Started)],
             HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started))
-            { HealthReader = () => trusted ? new(new("0.1.123", Started), null, AppUpdate: facts) : null }];
+            { HealthReader = () => { reads++; return trusted ? new(new("0.1.123", Started), null, AppUpdate: facts) : null; } }];
         var op = PagingOp(clock); var chan = Hello(AgentProtocol.ScopeRead);
         var first = await List(op, chan, """{"page":{"size":1}}""");
         var machine = first.GetProperty("machines")[0];
-        Assert.Equal("idle", machine.GetProperty("appUpdate").GetProperty("state").GetString());
+        Assert.Equal("idle", machine.GetProperty("appUpdate").GetProperty("state").GetString()); Assert.Equal(2, reads);
         Assert.False(machine.GetProperty("health").TryGetProperty("appUpdate", out _));
         trusted = false;
         var second = await List(op, chan, Next(first.GetProperty("page").GetProperty("next").GetString()!));
-        Assert.Equal("unknown", second.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
+        Assert.Equal("unknown", second.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString()); Assert.Equal(3, reads);
         trusted = true;
         facts = facts with { At = clock.GetUtcNow().AddSeconds(61) };
         first = await List(op, chan, """{"page":{"size":1}}""");

@@ -549,12 +549,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         ProjectMachines(machines, now));
 
     static List<FleetListMachine> ProjectMachines(IReadOnlyList<FleetMachine> machines, DateTimeOffset now, DateTimeOffset? decisionAt = null) =>
-        machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
+        (from m in machines.OrderBy(m => m.Id, StringComparer.Ordinal)
+         let health = m.Health
+         let liveHealth = health is null ? null : (health with { AppUpdate = null }).Fresh(now)
+         select new FleetListMachine(
             m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
             m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
-                ? LiveHealth(m, now) : null, DecisionCounts(m, now, decisionAt))
-        { AppUpdate = m.Health?.AppUpdate?.Known(now) ?? RosterAppUpdate.Unknown }).ToList();
-
-    static MachineHealth? LiveHealth(FleetMachine machine, DateTimeOffset now) =>
-        machine.Health is { } health ? (health with { AppUpdate = null }).Fresh(now) : null;
+                ? liveHealth : null, DecisionCounts(m, now, decisionAt))
+         { AppUpdate = health?.AppUpdate?.Known(now) ?? RosterAppUpdate.Unknown }).ToList();
 }
