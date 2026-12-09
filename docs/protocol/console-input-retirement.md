@@ -27,7 +27,7 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 |---|---|---|---|
 | `AgentBridge.Host.Delivery/Copilot/CopilotPlanner.cs:53,102,206-252` | Builds Copilot keystroke plans | Copilot adapter `Send`/`Steer` | r-c |
 | `AgentBridge.Host.Delivery/Copilot/CopilotReply.cs:14` | Copilot reply plan | Copilot adapter | r-c |
-| `AgentBridge.Host.Delivery/Copilot/CopilotPermissionAnswer.cs:45,223,284-290` | Arrow and Enter on permission prompts | App question via the SDK permission callback | r-c |
+| `AgentBridge.Host.Delivery/Copilot/CopilotPermissionAnswer.cs:45,223,284-290` | Arrow and Enter on permission prompts | App question via the SDK permission callback (slice g) | r-q |
 | `AgentBridge.Host.Delivery/Claude/ClaudePlanner.cs:101-124` | Claude composer keys | Claude adapter | r-k |
 | `AgentBridge.Host.Delivery/Codex/CodexApproval.cs:22-23` | Codex approval keys | Codex server approval response | r-x |
 
