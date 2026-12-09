@@ -85,7 +85,7 @@ public sealed class PrResultCiTests
     [InlineData("off", false)]
     [InlineData("enforce", false)]
     [InlineData("kill-switch", false)]
-    public void The_main_adapter_authenticates_the_record_but_can_only_shadow(string fault, bool eligible)
+    public void The_main_adapter_authenticates_after_run_PR_associations_disappear_but_can_only_shadow(string fault, bool eligible)
     {
         var facts = Facts();
         var main = new string('c', 40);
@@ -101,6 +101,7 @@ public sealed class PrResultCiTests
         var clock = DateTimeOffset.UtcNow.AddMinutes(fault == "expired" ? -1500 : -5).ToString("O");
         facts["actions/runs/123"]["updated_at"] = clock;
         var signed = Collect(facts);
+        facts["actions/runs/123"]["pull_requests"] = new JsonArray();
         if (fault == "changed-record") signed = signed with { AttestationVerified = true };
         var settings = new Dictionary<string, string>
         {

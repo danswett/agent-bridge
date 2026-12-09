@@ -40,7 +40,7 @@ internal static class PrResultCi
         Require(policy.Length > 0);
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', policy))));
     }
-    internal static PrResultReuseCommand.ResultRecord Collect(long runId, Func<string, string[], string> execute)
+    internal static PrResultReuseCommand.ResultRecord Collect(long runId, Func<string, string[], string> execute, long? pullRequest = null)
     {
         Require(runId > 0);
         var run = Api(execute, $"actions/runs/{runId}");
@@ -49,9 +49,9 @@ internal static class PrResultCi
             && Text(run, "path") == ".github/workflows/ci.yml" && run.GetProperty("run_attempt").GetInt32() == 1
             && Text(run, "status") == "completed" && Text(run, "conclusion") == "success"
             && Text(run.GetProperty("head_repository"), "full_name") == Repo);
-        var number = run.GetProperty("pull_requests").EnumerateArray().Single().GetProperty("number").GetInt64();
+        var number = pullRequest ?? run.GetProperty("pull_requests").EnumerateArray().Single().GetProperty("number").GetInt64();
         var pr = Api(execute, $"pulls/{number}");
-        Require(!pr.GetProperty("draft").GetBoolean() && Text(pr.GetProperty("head"), "sha") == head
+        Require(number > 0 && pr.GetProperty("number").GetInt64() == number && !pr.GetProperty("draft").GetBoolean() && Text(pr.GetProperty("head"), "sha") == head
             && Text(pr.GetProperty("head").GetProperty("repo"), "full_name") == Repo
             && Text(pr.GetProperty("base").GetProperty("repo"), "full_name") == Repo && Text(pr.GetProperty("base"), "ref") == "main");
         var branch = Uri.EscapeDataString(Text(pr.GetProperty("head"), "ref"));
@@ -75,7 +75,6 @@ internal static class PrResultCi
         return new(1, false, Repo, Repo, number, head, head, tree, digest, runId, 1, 1,
             "pull_request", "completed", "success", completed.ToString("O"), completed.AddHours(24).ToString("O"), checks);
     }
-
     internal static int Run(IReadOnlyList<string> args, TextWriter output,
         Func<string, string[], string>? execute = null, Func<string, string?>? env = null)
     {
@@ -116,7 +115,7 @@ internal static class PrResultCi
             var run = Complete(Api(execute, $"actions/workflows/ci.yml/runs?event=pull_request&head_sha={headSha}&per_page=100"), "workflow_runs")
                 .OrderByDescending(candidate => candidate.GetProperty("id").GetInt64()).First();
             var id = run.GetProperty("id").GetInt64();
-            var observed = Collect(id, execute);
+            var observed = Collect(id, execute, merged.GetProperty("number").GetInt64());
             Require(observed.PullRequest == merged.GetProperty("number").GetInt64() && observed.Head == headSha);
             var artifact = Complete(Api(execute, $"actions/artifacts?name=pr-result-{id}&per_page=100"), "artifacts").Single();
             Require(!artifact.GetProperty("expired").GetBoolean());
