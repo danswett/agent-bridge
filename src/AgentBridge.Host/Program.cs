@@ -1420,7 +1420,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
     IConsoleInjector injector = OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens();
     // Lives as long as the launcher; the 15 s is the HTTP client's last-resort timeout for the account check.
     var launchHttp = new UsageHttp(TimeSpan.FromSeconds(15));
-    var launcher = new LaunchService(deliveryGate, source, probe, injector, starter, agentLocator, new AgencyCatalog(new BatchFileRunner(new CommandRunner()), log: Log), new LaunchServiceOptions
+    var launcher = new LaunchService(deliveryGate, source, probe, injector, starter, agentLocator, new AgencyCatalog(new SessionScanCommandRunner(new BatchFileRunner(new CommandRunner()), log: Log), log: Log), new LaunchServiceOptions
     {
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,

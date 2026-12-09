@@ -1,0 +1,74 @@
+using System.Text.Json;
+using AgentBridge.Host.Core.Usage;
+
+namespace AgentBridge.Host.Delivery.Launch;
+
+public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider? time = null, Action<string>? log = null) : ICommandRunner
+{
+    readonly TimeProvider time = time ?? TimeProvider.System;
+    readonly Action<string> log = log ?? (_ => { });
+    readonly object gate = new();
+    readonly Dictionary<(string Program, string Directory), DateTimeOffset> retryAfter = [];
+    static readonly TimeSpan Budget = TimeSpan.FromSeconds(4), Backoff = TimeSpan.FromMinutes(5);
+    static readonly CommandResult Skipped = new(false, false, -1, "");
+    Task<CommandResult>? active, command;
+    (string Program, string Directory) activeKey;
+
+    public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        RunAsync(program, arguments, "", timeout, cancellationToken);
+
+    public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!arguments.SequenceEqual(["hub", "list-local-sessions", "--json"]))
+        {
+            return workingDirectory.Length == 0 ? inner.RunAsync(program, arguments, timeout, cancellationToken)
+                : inner.RunAsync(program, arguments, workingDirectory, timeout, cancellationToken);
+        }
+        var key = (program, workingDirectory);
+        lock (gate)
+        {
+            if (active is { IsCompleted: false })
+            { return activeKey == key ? active.WaitAsync(cancellationToken) : Task.FromResult(Skipped); }
+            // A runner that ignores cancellation must not accumulate abandoned processes.
+            if (command is { IsCompleted: false } || retryAfter.TryGetValue(key, out var after) && time.GetUtcNow() < after)
+            { return Task.FromResult(Skipped); }
+            activeKey = key;
+            var budget = timeout >= TimeSpan.Zero && timeout < Budget ? timeout : Budget;
+            active = Task.Run(() => ScanAsync(key, arguments.ToArray(), budget));
+            return active.WaitAsync(cancellationToken);
+        }
+    }
+
+    async Task<CommandResult> ScanAsync((string Program, string Directory) key, string[] arguments, TimeSpan budget)
+    {
+        using var stop = new CancellationTokenSource(budget, time);
+        var work = Task.Run(() => key.Directory.Length == 0
+            ? inner.RunAsync(key.Program, arguments, budget, stop.Token)
+            : inner.RunAsync(key.Program, arguments, key.Directory, budget, stop.Token));
+        lock (gate) { command = work; }
+        _ = work.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        CommandResult result;
+        try { result = await work.WaitAsync(stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new(true, true, -1, ""); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            log($"launch.options: sessions scan command failed: {e.GetType().Name}");
+            result = Skipped;
+        }
+        var valid = result.Ran && !result.TimedOut && result.ExitCode == 0;
+        if (valid)
+        {
+            try { AgencyCatalog.ParseSessions(result.Output); }
+            catch (JsonException) { valid = false; }
+        }
+        if (!valid)
+        {
+            lock (gate) { retryAfter[key] = time.GetUtcNow() + Backoff; }
+            log($"launch.options: sessions scan failure backoff for 300 s (command limit {budget.TotalMilliseconds:0} ms); retaining the last good catalog");
+        }
+        else { lock (gate) { retryAfter.Remove(key); } }
+        return result;
+    }
+}
