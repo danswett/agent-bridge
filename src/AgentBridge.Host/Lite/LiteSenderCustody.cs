@@ -33,6 +33,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
     public const int MaxItems = 1024;
     public static readonly TimeSpan Expiry = TimeSpan.FromHours(24);
     public const string Reused = "requestReused", Full = "custodyFull", Unwritable = "custodyUnavailable";
+    public static bool IsRefusal(string? code) => code is Reused or Full or Unwritable;
     const int MaxItemBytes = 64 * 1024;
     static readonly byte[] Entropy = "agent-bridge lite sender custody v1"u8.ToArray();
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -140,6 +141,10 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
 // The same-host fast path and receipt probes (no text) pass straight through: neither crosses the relay.
 public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custody, TimeProvider? time = null) : ILiteLink
 {
+    // Refusals the receiver makes before any delivery attempt, codes the lane never reports, so this attempt typed nothing.
+    // Any other refusal (busy, notReplyTarget, deliveryFailed, a refused reoffer) may follow typed keys and keeps custody.
+    static readonly HashSet<string> BeforeDelivery = [LiteReceiver.Off, LiteReceiver.Malformed, LiteReceiver.Sender, LiteReceiver.AddMismatch, LiteReceiver.Target, LiteReceiver.Rate];
+
     readonly TimeProvider time = time ?? TimeProvider.System;
     // Requests this link put into custody whose only attempt so far is the one in flight; any other attempt removes the mark.
     readonly HashSet<Guid> sole = [];
@@ -152,23 +157,26 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     {
         if (peerId == inner.Self || Item(peerId, account, request) is not { } item) { return await inner.SendAsync(peerId, account, request, ct); }
         lock (sole) { if (custody.Hold(item)) { sole.Add(item.Request); } else { sole.Remove(item.Request); } }
-        LiteAck ack;
-        // Both are raised before the channel carried anything, so the item is released, unless an earlier or concurrent
-        // attempt with this request id may have left.
-        try { ack = await inner.SendAsync(peerId, account, request, ct); }
-        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException)
-        {
-            // Under the lock, so no new attempt can join between the check and the release.
-            lock (sole) { if (sole.Remove(item.Request)) { custody.Release(item.Request); } }
-            throw;
-        }
-        finally { lock (sole) { sole.Remove(item.Request); } }
-        // Delivered and refused are the receiver's terminal answers (an off receiver refuses with no request id); pending,
-        // queued, unconfirmed, an answer for another request and a lost answer keep the item.
         var id = item.Request.ToString("D");
-        if ((ack.Request == id && ack.Status is "delivered" or "refused") || ack is { Request: "", Status: "refused", Code: LiteReceiver.Off })
-        { custody.Release(item.Request); }
-        return ack;
+        LiteAck? ack = null;
+        var left = true;
+        try { return ack = await inner.SendAsync(peerId, account, request, ct); }
+        // Both are raised before the channel carried anything.
+        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException) { left = false; throw; }
+        finally
+        {
+            // Delivered settles the request id whichever attempt it answers. A send that never left, or a refusal made before delivery
+            // (an off receiver refuses with no request id), releases only when no earlier or concurrent attempt with this id may have left.
+            // Pending, queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
+            // Under the lock, so no new attempt can join between the check and the release.
+            lock (sole)
+            {
+                var alone = sole.Remove(item.Request);
+                if ((ack is { Status: "delivered" } && ack.Request == id) || (alone && (!left || ack is { Status: "refused" } &&
+                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off }))))
+                { custody.Release(item.Request); }
+            }
+        }
     }
 
     LiteCustodyItem? Item(string peerId, string account, object request)

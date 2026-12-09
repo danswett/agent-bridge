@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using Microsoft.Extensions.Time.Testing;
@@ -42,7 +43,9 @@ public partial class AgentLiteSenderTests
 
     [Theory]
     [InlineData("delivered", false)]
-    [InlineData("refused", false)]
+    [InlineData("refused", true)]
+    [InlineData("refused-rate", false)]
+    [InlineData("off", false)]
     [InlineData("queued", true)]
     [InlineData("pending", true)]
     [InlineData("unconfirmed", true)]
@@ -59,14 +62,71 @@ public partial class AgentLiteSenderTests
             {
                 "offline" => throw new LitePeerOfflineException("gone"),
                 "other-request" => Task.FromResult(new LiteAck("delivered", null, Guid.NewGuid().ToString("D"), 0)),
-                _ => Task.FromResult(new LiteAck(answer, answer == "refused" ? "busy" : null, id, 0)),
+                // A busy refusal may follow typed keys (MayHaveBeenSent); a rate refusal and an off receiver come before any delivery.
+                "refused" => Task.FromResult(new LiteAck("refused", "busy", id, 0)),
+                "refused-rate" => Task.FromResult(new LiteAck("refused", LiteReceiver.Rate, id, 0)),
+                "off" => Task.FromResult(new LiteAck("refused", LiteReceiver.Off, "", 0)),
+                _ => Task.FromResult(new LiteAck(answer, null, id, 0)),
             };
         };
 
         var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
 
         Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-        Assert.Equal(answer == "offline" ? LiteKind.Undeliverable : answer == "other-request" ? LiteKind.Unconfirmed : Enum.Parse<LiteKind>(answer, true), outcome.Kind);
+        Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" => LiteKind.Unconfirmed, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
+    }
+
+    sealed class Faulting : ILiteDeliver
+    {
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new IOException("injector lost mid-typing");
+    }
+
+    // The real receiver records a thrown delivery as unconfirmed but answers refused/deliveryFailed: keys may have gone.
+    [Fact]
+    public async Task A_delivery_fault_the_receiver_reports_as_refused_keeps_custody()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var receiver = new LiteReceiver(new Mode(), new Faulting());
+        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+        rig.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct);
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+
+        Assert.Equal((LiteKind.Refused, LiteReceiver.DeliveryFailed), (outcome.Kind, outcome.Code));
+        Assert.True(custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
+    }
+
+    sealed class Blocking : ILiteDeliver, ILiteReplayQuery
+    {
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Entered.TrySetResult(); await Finish.Task; return new(true, null); }
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(false, LiteCodes.Busy));
+    }
+
+    // A refused reoffer says nothing about the first attempt, which the real receiver may still be typing.
+    [Fact]
+    public async Task A_refused_concurrent_reoffer_keeps_custody_until_the_first_attempt_is_delivered()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var deliver = new Blocking();
+        var receiver = new LiteReceiver(new Mode(), deliver);
+        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+        rig.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct);
+        var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, custody), _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(20));
+        var request = Guid.NewGuid().ToString("D");
+
+        var first = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        await deliver.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var reoffer = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+
+        Assert.Equal((LiteKind.Refused, LiteCodes.Busy), (reoffer.Kind, reoffer.Code));
+        Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
+        deliver.Finish.SetResult();
+        Assert.Equal(LiteKind.Delivered, (await first.WaitAsync(TimeSpan.FromSeconds(10))).Kind);
+        Assert.Empty(custody.Held);
     }
 
     [Fact]

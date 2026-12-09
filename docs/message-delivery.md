@@ -346,17 +346,20 @@ leaves the host. `CustodialLiteLink` (wired in `AgentLiteSender.ForHost` on
 Windows) writes the request id with its immutable text, target, sender and
 options to `<profile>/lite-outbox`, one DPAPI-protected file per request, before
 the relay link sends. A request id is bound to its first text: holding it again
-with different content refuses as `requestReused`. Custody is released only by a
-terminal answer for that request (`delivered` or `refused`, including the
-receiver's kill switch) or by a send that never left (`peerOffline`, untrusted
-peer) when no earlier or concurrent attempt with that request id may have left.
-A lost or ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a
-reply for another request) leaves the item held, so the text survives a restart.
+with different content refuses as `requestReused`. Custody is released by a
+`delivered` answer for that request, or, only when no earlier or concurrent attempt
+with that request id may have left, by a send that never left (`peerOffline`,
+untrusted peer) or a refusal the receiver makes before any delivery attempt (`off`,
+including its kill switch, `rate`, `malformed`, `lite-sender`, `lite-add`,
+`lite-target`). Any other refusal (`busy`, `notReplyTarget`, `deliveryFailed`, a
+refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
+ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
+request), so the text survives a restart.
 Items are retained for 24 hours at most: until a later slice resends them, that
 window is the bound that keeps a full outbox from refusing every send.
 If custody cannot be written (`custodyUnavailable`) or the outbox is full
 (`custodyFull`, 1024 items after pruning entries older than 24 hours), the send
-refuses with `nothingSent: true`. Same-host sends keep their local fast path
+refuses with `nothingSent: true`, whether or not it expects a reply. Same-host sends keep their local fast path
 without custody. A send that fails after leaving now echoes a valid
 caller-supplied request id instead of an empty one.
 
