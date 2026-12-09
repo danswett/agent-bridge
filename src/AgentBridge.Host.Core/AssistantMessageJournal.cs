@@ -32,7 +32,7 @@ internal sealed class AssistantMessageJournal : IDisposable
     }
 
     readonly Dictionary<string, Ledger> _sessions = new(StringComparer.Ordinal);
-    readonly HashSet<string> _retired = new(StringComparer.Ordinal), _replaying = new(StringComparer.Ordinal), _deferred = new(StringComparer.Ordinal);
+    readonly HashSet<string> _replaying = new(StringComparer.Ordinal), _deferred = new(StringComparer.Ordinal);
     readonly Action<string> _log;
     readonly Action<byte[]> _append;
     readonly TimeProvider _time;
@@ -44,7 +44,7 @@ internal sealed class AssistantMessageJournal : IDisposable
     bool _failed;
 
     // Keeps the newest `detail` receipts per session and folds older ones into its checkpoint, rewriting the
-    // file each time it doubles, so its size follows recent sessions rather than every message ever seen.
+    // file each time it doubles, so message growth is bounded without losing a session's last evidence.
     public AssistantMessageJournal(string path, Action<string> log, TimeProvider? time = null, int detail = 16, int compactLines = 4096)
     {
         (_log, _time, _path, _detail, _minLines, _compactAt) = (log, time ?? TimeProvider.System, path, detail, compactLines, compactLines);
@@ -73,6 +73,8 @@ internal sealed class AssistantMessageJournal : IDisposable
             _file.Position = 0;
             using var reader = new StreamReader(_file, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
             while (reader.ReadLine() is { } line) { Load(line); _lines++; }
+            // Message timestamps do not say when a session last replayed; grant loaded detail a fresh retention window.
+            foreach (var ledger in _sessions.Values) { ledger.Touched = _time.GetUtcNow(); }
             _file.Position = _file.Length;
             _append = bytes => _file!.Write(bytes);
         }
@@ -112,8 +114,6 @@ internal sealed class AssistantMessageJournal : IDisposable
     public void Record(string session, int turnIndex, long offset, string text, DateTimeOffset at, bool deferFlush = false)
     {
         if (_failed) { throw Failure("write-failed"); }
-        // A pass begun before this session retired cannot number receipts from its start; its next replay will.
-        if (_retired.Contains(session)) { return; }
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         var now = _time.GetUtcNow();
         if (_sessions.TryGetValue(session, out var ledger)) { ledger.Touched = now; }
@@ -162,27 +162,23 @@ internal sealed class AssistantMessageJournal : IDisposable
         if (_file is not null && _lines >= _compactAt) { Compact(); }
     }
 
-    // Folds all but the newest receipts of each session into its checkpoint and drops sessions idle past
-    // retention. The image is written beside the journal and renamed over it, so a crash keeps one whole file.
+    // Idle detail can expire, but the checkpoint remains until an authoritative acknowledgement/transfer exists.
+    // The image is written beside the journal and renamed over it, so a crash keeps one whole file.
     void Compact()
     {
         var horizon = _time.GetUtcNow() - Retention;
-        var plan = new List<(string Session, Ledger Ledger, int Fold, AssistantReceiptCheckpoint? Checkpoint)>();
+        var plan = new List<(Ledger Ledger, int Fold, AssistantReceiptCheckpoint? Checkpoint)>();
         var image = new StringBuilder();
         long lines = 0;
         foreach (var (session, ledger) in _sessions)
         {
-            if (ledger.Touched < horizon && (ledger.Receipts.Count > 0 ? ledger.Receipts[^1].At : ledger.Checkpoint!.At) < horizon)
-            {
-                plan.Add((session, ledger, -1, null));
-                continue;
-            }
+            var detail = ledger.Touched < horizon ? 0 : _detail;
             // A pass in progress keeps its receipts until it ends, so it is never half proved by a moved checkpoint.
-            var fold = _replaying.Contains(session) ? 0 : Math.Max(0, ledger.Receipts.Count - _detail);
-            if (_replaying.Contains(session) && ledger.Receipts.Count > _detail) { _deferred.Add(session); }
+            var fold = _replaying.Contains(session) ? 0 : Math.Max(0, ledger.Receipts.Count - detail);
+            if (_replaying.Contains(session) && ledger.Receipts.Count > detail) { _deferred.Add(session); }
             var checkpoint = ledger.Checkpoint;
             foreach (var r in ledger.Receipts.Take(fold)) { checkpoint = new(session, 1, r.TurnIndex, r.Offset, Chain(checkpoint?.TextHash, r), r.At, r.Sequence); }
-            plan.Add((session, ledger, fold, checkpoint));
+            plan.Add((ledger, fold, checkpoint));
             if (checkpoint is not null) { image.Append(JsonSerializer.Serialize(checkpoint)).Append('\n'); lines++; }
             foreach (var r in ledger.Receipts.Skip(fold)) { image.Append(JsonSerializer.Serialize(r with { Sequence = r.Sequence - (checkpoint?.Covered - 1 ?? 0) })).Append('\n'); lines++; }
         }
@@ -215,16 +211,8 @@ internal sealed class AssistantMessageJournal : IDisposable
             return;
         }
         if (!renamed) { _compactAt = _lines * 2; return; }
-        foreach (var (session, ledger, fold, checkpoint) in plan)
+        foreach (var (ledger, fold, checkpoint) in plan)
         {
-            if (fold < 0)
-            {
-                _sessions.Remove(session);
-                if (ledger.Touched != default) { _retired.Add(session); }
-                _replaying.Remove(session);
-                _deferred.Remove(session);
-                continue;
-            }
             foreach (var r in ledger.Receipts.Take(fold)) { ledger.Offsets.Remove(r.Offset); }
             ledger.Receipts.RemoveRange(0, fold);
             (ledger.Checkpoint, ledger.Durable) = (checkpoint, ledger.Receipts.Count);
@@ -235,7 +223,6 @@ internal sealed class AssistantMessageJournal : IDisposable
     // Starts a full pass over the session's transcript: the folded prefix must be re-proved by this pass.
     public void BeginReplay(string session)
     {
-        _retired.Remove(session);
         _replaying.Add(session);
         if (_sessions.TryGetValue(session, out var ledger)) { (ledger.Touched, ledger.Replayed, ledger.ReplayChain, ledger.ReplayProved) = (_time.GetUtcNow(), 0, null, false); }
     }
