@@ -56,6 +56,11 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     // The resolver's session rule runs before the queue read, so a malformed session never reads storage.
                     if (targets is not null && (NotText(message, "account") || !RelayMessageTargetResolver.IsSession(session)))
                     { throw new RelayQueueException("bad-request"); }
+                    // A key-bound resolver needs the sender's exact pinned target key version; a malformed pin never reads storage.
+                    long? keyVersion = targets is not null && message.TryGetProperty("keyVersion", out var pin)
+                        ? pin.ValueKind == JsonValueKind.Number && pin.TryGetInt64(out var pinned) && pinned > 0
+                            ? pinned : throw new RelayQueueException("bad-request")
+                        : null;
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session, Convert.FromBase64String(capsule));
                     var requested = Text(message, "account");
@@ -65,7 +70,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     else if ((requested is null || requested == peer.Account) &&
                         await queue.BoundAsync(peer.Account, host, offer, lifetime.Token) is { } bound) { receipt = bound; }
                     // Queue only the trusted roster's match; failures never fall back to the named host.
-                    else if (await targets.ResolveAsync(peer.Account, requested, host, session, lifetime.Token) is { Code: { } code })
+                    else if (await targets.ResolveAsync(peer.Account, requested, host, session, keyVersion, lifetime.Token) is { Code: { } code })
                     { throw new RelayQueueException(code); }
                     else { receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token); }
                 }
