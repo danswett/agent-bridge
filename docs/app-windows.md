@@ -886,6 +886,7 @@ controls consume that same contract; this extraction does not disable or remove 
     15, so a result or a visible failure arrives in under 60 seconds. The row uses an accepted
     reply's real update state until a newer host event or connection supersedes it. A refusal,
     including one without readable reason text, is shown to the person and never retried or bypassed.
+    An accepted request without progress yet says "Update requested." until newer host state, never inventing progress.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it
     stays while the release waits), and the same line and button in Settings. No toast: toasts

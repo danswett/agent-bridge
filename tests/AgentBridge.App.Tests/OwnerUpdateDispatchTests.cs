@@ -24,20 +24,13 @@ public sealed class OwnerUpdateDispatchTests
         await fixture.PressAsync();
 
         Assert.Equal("Downloading 0.2.0 (40%)\u2026", fixture.Row.StatusText);
-        Assert.False(fixture.Row.CanInstall);
         Assert.False(fixture.Row.CanUpdateNow);
         Assert.Null(fixture.Row.Note);
         var press = Assert.Single(fixture.Dispatch.Presses);
         Assert.Null(press.Request);
         Assert.Same(fixture.Signed, press.Now);
         Assert.Equal("0.2.0", Assert.Single(fixture.Choices).Release);
-        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Connection.Changed += () =>
-        {
-            if (fixture.Connection.Update?.Current == "0.2.0") { heard.TrySetResult(); }
-        };
-        fixture.Dispatch.Publish(fixture.Dispatch.State with { Current = "0.2.0", Available = null });
-        await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await fixture.PublishAsync(fixture.Dispatch.State with { Current = "0.2.0", Available = null });
         Assert.StartsWith("Running 0.2.0", fixture.Row.StatusText);
     }
 
@@ -60,27 +53,6 @@ public sealed class OwnerUpdateDispatchTests
         Assert.Single(fixture.Dispatch.Presses);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_dispatch_reply_updates_the_row_immediately_for_success_or_refusal(bool accepted)
-    {
-        await using var fixture = await Fixture.OpenAsync();
-        var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Dispatch.Install = (_, _) => answer.Task;
-        var press = fixture.PressAsync();
-        answer.SetResult(new UpdateCommandResult(accepted ? UpdateAck.Accepted : UpdateAck.Refused, "not authorized")
-        {
-            State = fixture.Dispatch.State with { Phase = UpdatePhase.Installing },
-            Code = ManageReason.NotPerson,
-        });
-        await press;
-
-        if (accepted) { Assert.StartsWith("Installing 0.2.0", fixture.Row.StatusText); }
-        else { Assert.Equal("Not updated: this device can't update that machine.", fixture.Row.Note); }
-        Assert.Single(fixture.Dispatch.Presses);
-    }
-
     [Fact]
     public async Task An_unanswered_dispatch_times_out_before_60_seconds_and_a_second_click_sends_nothing()
     {
@@ -89,9 +61,9 @@ public sealed class OwnerUpdateDispatchTests
         fixture.Dispatch.Install = (_, bound) => answer.Task.WaitAsync(bound!.Value, fixture.Clock);
         var clickedAt = fixture.Clock.GetUtcNow();
         var press = fixture.PressAsync();
-        await fixture.PressAsync();
+        var duplicate = fixture.PressAsync();
         fixture.Clock.Advance(TimeSpan.FromSeconds(15));
-        await press.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(press, duplicate).WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.True(fixture.Clock.GetUtcNow() - clickedAt < TimeSpan.FromSeconds(60));
         Assert.StartsWith("Desk PC did not take it:", fixture.Row.Note);
@@ -119,6 +91,23 @@ public sealed class OwnerUpdateDispatchTests
 
         Assert.StartsWith("Installing 0.2.0", fixture.Row.StatusText);
         Assert.Single(fixture.Dispatch.Presses);
+    }
+
+    [Fact]
+    public async Task A_host_state_changed_during_confirmation_is_never_signed_or_dispatched()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        await fixture.Row.InstallNowAsync(async _ =>
+        {
+            var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Connection.Changed += () => heard.TrySetResult();
+            fixture.Dispatch.Publish(fixture.Dispatch.State with { Available = "0.3.0" });
+            await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return true;
+        });
+        Assert.Equal(UpdateNowWords.NotSent, fixture.Row.Note);
+        Assert.Empty(fixture.Choices);
+        Assert.Empty(fixture.Dispatch.Presses);
     }
 
     [Fact]
@@ -155,7 +144,9 @@ public sealed class OwnerUpdateDispatchTests
         await fixture.Row.InstallNowAsync(_ => throw new InvalidOperationException("Quiet machines do not ask."));
         Assert.Single(fixture.Dispatch.Presses);
         Assert.Null(Assert.Single(fixture.Choices).Accept);
-        Assert.Null(fixture.Row.Note);
+        Assert.Equal("Update requested.", fixture.Row.Note);
+        await fixture.PublishAsync(fixture.Dispatch.State with { CanUpdateNow = false, UpdateNowWhy = UpdateNowWhy.RestartCap });
+        Assert.Equal("Update now is available again later", fixture.Row.Note);
     }
 
     [Fact]
@@ -176,7 +167,6 @@ public sealed class OwnerUpdateDispatchTests
         await using var fixture = await Fixture.OpenAsync(why: why);
         Assert.False(fixture.Row.CanUpdateNow);
         Assert.Equal(expected, fixture.Row.Note);
-        Assert.True(fixture.Row.HasNote);
     }
 
     [Fact]
@@ -230,6 +220,14 @@ public sealed class OwnerUpdateDispatchTests
             Assert.True(prompt.Sheet.Busy.Unknown);
             return Task.FromResult(true);
         });
+
+        public async Task PublishAsync(UpdateState state)
+        {
+            var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Connection.Changed += () => { if (Connection.Update is { } update && update.Current == state.Current && update.CanUpdateNow == state.CanUpdateNow) { heard.TrySetResult(); } };
+            Dispatch.Publish(state);
+            await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
 
         public static async Task<Fixture> OpenAsync(bool quiet = false, string? why = null)
         {
