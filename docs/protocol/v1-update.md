@@ -492,7 +492,7 @@ host's own text (#826). "Bridge", never "host".
   A lost acknowledgement stays "no answer" unless a later terminal result names that same
   press's request.
   Each row says how its own update goes, a machine waiting for its turn says "Waiting its turn
-  in Update all machines", and one line under the button counts the outcomes: "Update all
+  in Update all machines", and one politely announced line under the button counts: "Update all
   machines: *N* updated, *N* under way, *N* not updated, *N* not sent, *N* no answer, *N*
   waiting to go" (counts of 0 left out). A row whose update waits reads "Update ready · *release*
   · *why*", the why being `waiting` as a sentence.

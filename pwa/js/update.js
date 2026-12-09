@@ -369,6 +369,7 @@ export function nowAnnouncement(s, said = null) {
 // again with what is busy now.
 export class UpdateControl {
   #busy = new Set();
+  #checks = new Map();
   #notes = new Map();
   #listeners = new Set();
   // Machines whose Update now confirmation is open.
@@ -406,11 +407,11 @@ export class UpdateControl {
 
   #emit() { for (const fn of this.#listeners) { try { fn(); } catch (e) { console.error(e); } } }
 
-  state(id) { return this.fleet.update(id); }
+  state(id) { this.#checking(id); return this.fleet.update(id); }
 
-  // { busy, asking, note, queued } for one machine's row. queued: waiting its turn in Update all machines.
+  // queued: waiting its turn; locked: selected in the running Update all machines.
   stateOf(id) {
-    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: this.#all?.machines.get(id)?.phase === 'queued' };
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: this.#all?.machines.get(id)?.phase === 'queued', locked: !!(this.#all?.running && this.#all.machines.has(id)) };
   }
 
   // Whether this device can offer Update now at all (it has a key to sign with).
@@ -427,11 +428,14 @@ export class UpdateControl {
     this.#emit();
     try {
       const before = this.fleet.update(id);
-      const result = readUpdateCommandResult(await this.fleet.call(id, kind === 'install' ? UPDATE.install : UPDATE.check, { request: this.newRequest() }));
+      const request = this.newRequest();
+      if (kind === 'check') { this.#checks.set(id, { request, seen: false }); }
+      const result = readUpdateCommandResult(await this.fleet.call(id, kind === 'install' ? UPDATE.install : UPDATE.check, { request }));
       // The state as the press found it: older than an update.state that came meanwhile, which
       // it must not replace.
       if (result.state && this.fleet.update(id) === before) { this.fleet.noteUpdate(id, result.state); }
       if (result.outcome === 'accepted') { this.fleet.watch?.(id); } else {
+        if (kind === 'check') { this.#checks.delete(id); }
         this.#notes.set(id, result.code === 'rate-limited' ? notUpdated(result.code, { retryAt: result.retryAt }) : line(result.reason ?? 'it refused'));
       }
     } catch (e) {
@@ -584,13 +588,23 @@ export class UpdateControl {
 
   get updatingAll() { return !!this.#all?.running; }
 
+  #checking(id) {
+    // An accepted ACK may still carry idle: only its request's completion releases the turn.
+    const s = this.fleet.update(id), check = this.#checks.get(id);
+    if (check) {
+      check.seen ||= s?.request === check.request;
+      if (s?.last?.request === check.request || (check.seen && s && s.request !== check.request && s.phase !== 'checking')) { this.#checks.delete(id); }
+    }
+    return this.#checks.has(id) || s?.phase === 'checking';
+  }
+
   async #waitForTurn(id, run) {
-    if (!this.#busy.has(id) && !this.#asking.has(id) && this.state(id)?.phase !== 'checking') { return true; }
+    if (!this.#busy.has(id) && !this.#asking.has(id) && !this.#checking(id)) { return true; }
     return new Promise((resolve) => {
       let timedOut = false;
       const changed = () => {
         if (!timedOut && this.#all === run && run.machines.has(id)
-          && (this.#busy.has(id) || this.#asking.has(id) || this.state(id)?.phase === 'checking')) { return; }
+          && (this.#busy.has(id) || this.#asking.has(id) || this.#checking(id))) { return; }
         clearTimeout(timer);
         off();
         offFleet?.();
@@ -654,6 +668,7 @@ export class UpdateControl {
   forget(id) {
     this.#forgets.set(id, (this.#forgets.get(id) ?? 0) + 1);
     this.#confirming.get(id)?.abort();
+    this.#checks.delete(id);
     this.#notes.delete(id);
     this.#said.delete(id);
     clearTimeout(this.#leaving.get(id)?.timer);
@@ -666,6 +681,7 @@ export class UpdateControl {
     this.#generation += 1;
     for (const abort of this.#confirming.values()) { abort.abort(); }
     this.#confirming.clear();
+    this.#checks.clear();
     this.#notes.clear();
     this.#said.clear();
     for (const l of this.#leaving.values()) { clearTimeout(l.timer); }

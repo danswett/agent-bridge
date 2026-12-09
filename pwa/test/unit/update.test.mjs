@@ -177,7 +177,7 @@ test('Install sends one press with a request of its own, and a refusal shows on 
   await pressing;
 
   assert.deepEqual(fleet.calls, [{ id: 'a', op: 'update.install', data: { request: 'r1' } }]);
-  assert.deepEqual(control.stateOf('a'), { busy: false, asking: false, note: "Only a person's phone, browser or Windows app can ask a machine to update.", queued: false });
+  assert.deepEqual(control.stateOf('a'), { busy: false, asking: false, note: "Only a person's phone, browser or Windows app can ask a machine to update.", queued: false, locked: false });
 });
 
 test('an accepted press takes the state the machine answered with, and an unreachable machine says so', async () => {
@@ -625,6 +625,7 @@ test('checks cannot take a queued machine away from Update all machines', async 
   };
   const control = new UpdateControl({ fleet, sign: fakeSign });
   const run = control.updateAll(['a', 'c']);
+  assert.equal(control.stateOf('c').locked, true);
   await control.checkAll(['c', 'd']);
   await control.press('c', 'check');
   assert.deepEqual(fleet.calls.map((c) => [c.id, c.op]), [['d', 'update.check']]);
@@ -632,43 +633,48 @@ test('checks cannot take a queued machine away from Update all machines', async 
   await run;
   assert.deepEqual(fleet.calls.slice(1).map((c) => [c.id, c.op]), [['a', 'update.install'], ['c', 'update.install']]);
   assert.equal(control.allSummary(), 'Update all machines: 2 under way.');
+  assert.equal(control.stateOf('c').locked, false);
 });
 
-test('Update all machines waits for an earlier check and its checking state to finish', async () => {
-  const fleet = allFleet();
-  const listeners = new Set();
-  fleet.onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  let answer;
-  const call = fleet.call;
-  fleet.call = (id, op, data) => op === 'update.check' ? new Promise((r) => { answer = r; }) : call(id, op, data);
-  const control = new UpdateControl({ fleet, sign: fakeSign });
-  const check = control.press('a', 'check');
-  const run = control.updateAll(['a', 'c']);
-  assert.ok(control.stateOf('a').queued);
-  answer({ outcome: 'accepted', state: { ...ready, phase: 'checking' } });
-  await check;
-  assert.deepEqual(fleet.calls, [], 'the accepted check is still running on the machine');
-  fleet.states.set('a', ready);
-  for (const fn of listeners) { fn(); }
-  await run;
-  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c']);
-  assert.equal(listeners.size, 0);
-});
+for (const [phase, completion, before] of [['checking', 'state'], ['idle', 'terminal'], ['idle', 'state'], ['idle', 'state', true]]) {
+  test(`Update all machines waits for an earlier check acknowledged as ${phase}, completed by ${completion}${before ? ' before the run' : ''}`, async (t) => {
+    const fleet = allFleet();
+    const listeners = new Set();
+    fleet.onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
+    let answer;
+    const call = fleet.call;
+    fleet.call = (id, op, data) => op === 'update.check' ? new Promise((r) => { answer = r; }) : call(id, op, data);
+    const control = new UpdateControl({ fleet, sign: fakeSign, newRequest: () => 'earlier-check' });
+    t.after(() => control.clear());
+    const check = control.press('a', 'check');
+    let run = before ? null : control.updateAll(['a', 'c']);
+    assert.equal(control.stateOf('a').queued, !before);
+    answer({ outcome: 'accepted', state: { ...ready, phase } });
+    await check;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(fleet.calls, [], 'the accepted check is still running on the machine');
+    if (completion === 'state') { fleet.states.set('a', { ...ready, phase: 'checking', request: 'earlier-check' }); control.state('a'); for (const fn of [...listeners]) { fn(); } }
+    fleet.states.set('a', { ...ready, available: '0.6.0', last: completion === 'terminal' ? { request: 'earlier-check', outcome: 'current' } : null });
+    for (const fn of listeners) { fn(); }
+    run ??= control.updateAll(['a', 'c']);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c']);
+    await run;
+    assert.equal(listeners.size, 0);
+    assert.equal(signs.at(-2).release, '0.6.0');
+  });
+}
 
 test('a check that never finishes does not strand later Update all machines', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let answer;
-  const fleet = allFleet([new Promise((r) => { answer = r; })]);
+  const fleet = allFleet([{ outcome: 'accepted', state: ready }]);
   const control = new UpdateControl({ fleet, sign: fakeSign });
   t.after(() => control.clear());
-  const check = control.press('a', 'check');
+  await control.press('a', 'check');
   const run = control.updateAll(['a', 'c']);
-  answer({ outcome: 'accepted', state: { ...ready, phase: 'checking' } });
-  await check;
   t.mock.timers.tick(120000);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(control.updatingAll, false);
   await run;
+  assert.equal(control.updatingAll, false);
   assert.equal(control.allSummary(), 'Update all machines: 1 under way, 1 not sent.');
   assert.match(control.stateOf('a').note, /check did not finish/);
 });

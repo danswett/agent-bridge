@@ -1150,7 +1150,7 @@ const drawnAs = new WeakMap();
 function updateRow(updates, id, name, now, together = false) {
   const s = updates?.state(id);
   if (!s) { return { key: null, el: null }; }
-  const { busy, asking, note, queued } = updates.stateOf(id);
+  const { busy, asking, note, queued, locked } = updates.stateOf(id);
   // Seen leaving for an Update now while online: its row reads so once it has gone (renderMachines).
   updates.restarting?.(id, true);
   const updateNow = updates.isUpdateNow?.(s.last?.request) ?? false;
@@ -1164,10 +1164,10 @@ function updateRow(updates, id, name, now, together = false) {
   const checking = s.phase === 'checking';
   if (checking && !s.waiting) { said = 'Checking\u2026'; }
   const last = checkFailed || (idle && s.last?.outcome === 'current') ? null : lastLine(s, now, { updateNow });
-  const check = canCheck(s) && !busy && !asking;
-  const install = canInstall(s) && !busy && !asking;
+  const check = canCheck(s) && !busy && !asking && !locked;
+  const install = canInstall(s) && !busy && !asking && !locked;
   const offerNow = updates.signs === true && canUpdateNow(s);
-  const pressNow = offerNow && !busy && !asking;
+  const pressNow = offerNow && !busy && !asking && !locked;
   const why = updates.signs === true ? updateNowReason(s) : null;
   const details = updateDetails(s, now);
   const key = [said, last, note, busy, asking, check, install, offerNow, pressNow, why, together, queued, ...details];
@@ -1411,6 +1411,9 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Update all machines (#6365): where two or more can take Update now, and while a run goes.
   const together = updates?.signs === true && (updates.updatingAll === true || (updates.canUpdateAll?.(hosts.map((d) => d.id)) ?? false));
   const allSaid = updates?.allSummary?.() ?? null;
+  let allRegion = list.parentElement?.querySelector(':scope > .machine-update-all-announce');
+  if (!allRegion && updates && list.parentElement) { allRegion = h('p', { class: 'sr-only machine-update-all-announce', 'aria-live': 'polite' }); list.after(allRegion); }
+  if (allRegion && allRegion.textContent !== (allSaid ?? '')) { allRegion.textContent = allSaid ?? ''; }
   const rows = new Map(hosts.map((d) => [d.id, updateRow(updates, d.id, d.name, now, together)]));
   // A machine that left for an Update now reads "Restarting to update…" for a while (#1159, until
   // #815's planned restart is negotiated), in its offline row, or in a row of its own while the
