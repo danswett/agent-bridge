@@ -176,6 +176,20 @@ public sealed class HostConnection : IAsyncDisposable
         };
     }
 
+    public async Task<string?> SetSessionTitleAsync(string id, string? title, CancellationToken ct = default)
+    {
+        JsonElement result;
+        try { result = await CallAsync(DisplayTitles.Op, new { id, title = title ?? "" }, TimeSpan.FromSeconds(15), ct); }
+        catch (HostErrorException e) { throw new IOException(e.Message, e); }
+        if (result.ValueKind != JsonValueKind.Object
+            || !result.TryGetProperty("id", out var savedId) || savedId.ValueKind != JsonValueKind.String || savedId.GetString() != id
+            || !result.TryGetProperty("displayTitle", out var savedTitle)
+            || savedTitle.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
+            || savedTitle.ValueKind == JsonValueKind.String && !DisplayTitles.Valid(savedTitle.GetString()))
+        { throw new JsonException("the host returned no matching saved display title"); }
+        return savedTitle.GetString();
+    }
+
     // The same, saying which host process it went to (instance), read with the connection it
     // goes on. knownHost: send nothing until that process is known, for an op that must never
     // reach a restarted host a second time. onlyTo: send only to that process, else throw
