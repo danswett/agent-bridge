@@ -375,7 +375,8 @@ then coalesces source-observed changes, removals, discovery clear and committed 
 changes within a fixed 75 ms window (failed saves do not wake publication),
 with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
 reconnects before that first publication; retries wake at their deadline even if the source is quiet.
-Discovery holds publish nothing; `fleet.share=false` explicitly
+A discovery hold still publishes and heartbeats: held agents' rows are omitted and the record is
+marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
