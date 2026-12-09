@@ -35,7 +35,7 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
-    [GeneratedRegex(@"\bdotnet\s+(?:build|run|test|publish|pack|restore|clean|msbuild)(?:\s|$)")]
+    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?\s+(?:(?:build|run|test|publish|pack|restore|clean|msbuild)(?:\s|$)|-|[`\\]\s*$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BuildCommand();
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
@@ -99,7 +99,7 @@ static partial class CachePolicy
         return commands.Count > 0 && commands.All(line =>
         {
             var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
-            return sdk.StartsWith("dotnet ", StringComparison.Ordinal) && !sdk.StartsWith("dotnet msbuild ", StringComparison.Ordinal)
+            return Regex.IsMatch(sdk, @"\Adotnet (?:build|run|test|publish|pack|restore|clean)\s")
                 && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')')
                 && !sdk.Contains('$') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
                 && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);

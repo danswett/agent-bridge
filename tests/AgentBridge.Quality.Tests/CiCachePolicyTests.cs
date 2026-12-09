@@ -178,6 +178,26 @@ public sealed class CiCachePolicyTests
     }
 
     [Theory]
+    [InlineData("dotnet.exe build x")]
+    [InlineData("DOTNET BUILD x")]
+    [InlineData("DoTnEt TeSt x")]
+    [InlineData("./dotnet build x")]
+    [InlineData(@".\dotnet.exe build x")]
+    [InlineData("& dotnet.exe build x")]
+    [InlineData("& './dotnet' build x")]
+    [InlineData("& \"C:\\Program Files\\dotnet\\dotnet.exe\" build x")]
+    [InlineData("dotnet --diagnostics build x")]
+    [InlineData("dotnet -d build x")]
+    [InlineData("dotnet `\nbuild x")]
+    [InlineData("dotnet \\\nbuild x")]
+    public void Every_planning_build_must_be_recognized_even_beside_a_flagged_command(string command)
+    {
+        var steps = PerJob + "\n      - run: dotnet build bootstrap --disable-build-servers\n"
+            + "      - run: |\n          " + command.Replace("\n", "\n          ", StringComparison.Ordinal) + "\n";
+        Assert.Contains(Check(Ci("plan", steps, Guarded)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
     [InlineData("dotnet build x # --disable-build-servers")]
     [InlineData("dotnet run --project x -- --disable-build-servers")]
     [InlineData("dotnet build x; echo --disable-build-servers")]
