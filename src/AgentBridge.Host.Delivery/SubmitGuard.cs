@@ -41,7 +41,7 @@ public static class SubmitGuard
         session is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } &&
         session.Activity.Background is { Agents: > 0 } or { Shells: > 0 };
 
-    public static bool Ready(Session session, CopilotInputBoxState? screen, bool allowWorkingWait = true) =>
+    public static bool Ready(Session session, CopilotInputBoxState? screen, bool allowWorkingWait = false) =>
         session.Agent == AgentKind.Copilot && session.Question is null && screen is not null &&
         (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly
             && (allowWorkingWait || !screen.BackgroundWait)) ||

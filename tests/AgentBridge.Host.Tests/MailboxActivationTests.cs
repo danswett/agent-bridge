@@ -192,12 +192,37 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
-    [Fact]
-    public void A_fresh_Working_delivery_override_with_a_verified_background_wait_can_still_submit()
+    [Theory]
+    [InlineData(SessionStatus.Idle, "paste"), InlineData(SessionStatus.Working, "paste")]
+    [InlineData(SessionStatus.Idle, "enter"), InlineData(SessionStatus.Working, "enter")]
+    [InlineData(SessionStatus.Idle, "recovery"), InlineData(SessionStatus.Working, "recovery")]
+    public void A_fresh_background_wait_holds_every_doorbell_key_until_the_turn_ends(SessionStatus status, string phase)
     {
         source.Activity = new() { Background = new() { Agents = 1 } };
-        console.AfterPaste = () => { source.DeliveryStatus = SessionStatus.Working; console.Rows[^1] += " Waiting for background agents ctrl+c clear input"; };
-        Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
+        var composer = phase == "recovery" ? Interrupted() : Composer();
+        void Wait()
+        {
+            source.DeliveryStatus = status;
+            console.Rows[^1] += " Waiting for background agents " + (phase == "paste" ? "ctrl+c stop agents" : "ctrl+c clear input");
+        }
+        if (phase == "paste")
+        {
+            Assert.True(composer.CanType(S, Ring));
+            Wait();
+            Assert.False(composer.CanType(S, Ring));
+        }
+        else if (phase == "enter") { console.AfterPaste = Wait; }
+        else { Wait(); }
+        if (phase == "recovery") { Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        else { Assert.Equal(phase == "paste" ? DoorbellKeys.NotTyped : DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true)); }
+        Assert.Equal(phase == "paste" ? 0 : 1, console.Sent.Count);
+        Assert.DoesNotContain(console.Sent, send => send.Enter);
+        if (phase != "paste")
+        {
+            source.DeliveryStatus = SessionStatus.Idle; console.Rows = Box(Ring);
+            Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
+            Assert.Single(console.Sent, send => send.Enter);
+        }
     }
 
     [Theory, InlineData(""), InlineData("someone else's words")]

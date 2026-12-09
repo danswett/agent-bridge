@@ -144,7 +144,9 @@ when that work ends and redraws the input box, so text typed into it can be cut
 off part-way and left unsent (#6307). An agent's delivery, on the lane or the
 legacy path, is therefore never typed during this wait: the lane holds it,
 nothing typed, and hands it off whole, once, after the turn ends; the legacy
-path refuses it as `busy`. An idle session whose footer only shows
+path refuses it as `busy`. Even with a stale `idle` status, a positively empty
+box with a running-turn footer reports `busy`, not `composerNotEmpty`; an
+occupied or unverified box retains the legacy refusal. An idle session whose footer only shows
 `esc stop agents` or `ctrl+c stop agents` (no wait label, no interrupt/edit hint)
 is idle and still receives. No native Ctrl+Q is authorized.
 

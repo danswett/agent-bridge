@@ -355,11 +355,15 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
-    [Fact]
-    public async Task A_background_wait_with_the_lane_off_refuses_an_agent_send_as_busy()
+    [Theory]
+    [InlineData(SessionStatus.Working, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Idle, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Working, 0, 1, "Waiting for background commands")]
+    [InlineData(SessionStatus.Idle, 0, 1, "Waiting for background commands")]
+    public async Task A_background_wait_with_the_lane_off_refuses_an_agent_send_as_busy(SessionStatus status, int agents, int shells, string label)
     {
-        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
-            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        var f = new Fixture { Status = status, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen(label + " ctrl+c stop agents") };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false);
         Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Code);
@@ -391,17 +395,19 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(SessionStatus.Idle, "draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "narrow", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "unreadable", LiteCodes.ComposerNotEmpty)]
-    [InlineData(SessionStatus.Idle, "turn", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "turn", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Idle, "idle-draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Working, "draft", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "narrow", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "unreadable", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "turn", LiteCodes.Busy)]
-    public async Task A_legacy_Copilot_screen_refusal_keeps_its_status_based_wire_code(SessionStatus status, string screen, string code)
+    public async Task A_legacy_Copilot_screen_refusal_distinguishes_a_busy_turn_from_a_draft_or_unknown_screen(SessionStatus status, string screen, string code)
     {
         var width = screen == "narrow" ? 79 : 96;
         var f = new Fixture { Status = status, Background = Background.Of(1, 0),
             Rows = screen == "unreadable" ? [] : [new('\u2500', width),
-                screen == "draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width), "Working ctrl+c interrupt"] };
+                screen is "draft" or "idle-draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width),
+                screen == "idle-draft" ? "Interactive \u00B7 @ files \u00B7 # issues" : "Working ctrl+c interrupt"] };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
