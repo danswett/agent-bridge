@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 $text = Get-Content -Raw (Join-Path $PSScriptRoot '..' '.github' 'workflows' 'pages.yml')
 $failures = [System.Collections.Generic.List[string]]::new()
 function Require([bool]$ok, [string]$what) { if (-not $ok) { $failures.Add($what) } }
+Require (-not (Test-Path (Join-Path $PSScriptRoot 'pages-gate.ps1'))) 'the legacy Pages gate must be retired'
+Require (-not (Test-Path (Join-Path $PSScriptRoot 'test-pages-gate.ps1'))) 'the combined Pages suite must replace the legacy test entry point'
 
 $on = [regex]::Match($text, '(?ms)^on:\r?\n(.*?)^\S').Groups[1].Value
 Require ($on -notmatch '(?m)^  push:') 'pages.yml still triggers on push; it must deploy only from workflow_run'
