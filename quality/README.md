@@ -901,8 +901,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      or empty families list preserves the existing `jobs` behavior. Pages' `pages-jobs.json`
      likewise accepts either its existing flat list or lists of complete alternative
      manifests; only an exact manifest whose jobs all succeeded is deployable.
-     The aggregate quality-gate is excluded because it waits on installer. The plan job must
-     succeed. Completed `skipped` siblings count as green, including GitHub's unexpanded
+     The aggregate gates are excluded: the named product/app checks determine main-green
+     independently of `quality-gate` and `app-gate`. The plan job must succeed.
+     Completed `skipped` siblings count as green, including GitHub's unexpanded
      matrix-family entry; a skipped product family is not product evidence. Every named job
      that ran must succeed or have an infra-only failure: a test/build failure holds main red, even beside skipped
      siblings. Missing, renamed or neutral named jobs never grant green.
@@ -1985,8 +1986,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
-  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which needs every
-  other job; give the fast lane's job names once it is split out), and the summary line names the gate jobs it matched. Cancelled
+  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which joins
+  plan/runner-pool/product/product-complete/HA/light, not app/installer), and the summary line names the gate jobs it matched. Cancelled
   and skipped runs and runs still going are left out of every median and counted apart, other conclusions are counted as "other",
   and red is the red-minutes rule. A median is the nearest-rank (lower) one, and an empty window says "no data". **Re-runs:** a
   re-run keeps its first created_at but restarts run_started_at, so its gate-from-created figure includes the earlier attempt and
