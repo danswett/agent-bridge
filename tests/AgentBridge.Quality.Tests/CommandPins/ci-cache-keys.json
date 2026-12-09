@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": [],
+  "Code": 2,
+  "Text": "ci-cache-keys: error:",
+  "Usage": [
+    "  ci-cache-keys --repo DIR --project PATH --sdk-version VERSION",
+    "      Offline content keys only; emits nugetKey and buildKey JSON.",
+    "      Does not restore, save a cache, run MSBuild or skip tests."
+  ]
+}
