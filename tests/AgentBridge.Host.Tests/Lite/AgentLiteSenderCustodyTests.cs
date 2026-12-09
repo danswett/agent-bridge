@@ -14,7 +14,7 @@ public partial class AgentLiteSenderTests
     {
         public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
         public string? Refuse;
-        public bool Hold(LiteCustodyItem item)
+        public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
         {
             if (Refuse is { } code) { throw new LiteCustodyException(code); }
             // Like the outbox, a held request id never takes another message.
@@ -166,6 +166,47 @@ public partial class AgentLiteSenderTests
         secondOffer.SetResult(delivered);
         Assert.Equal(LiteKind.Delivered, (await second).Kind);
         Assert.Empty(custody.Held);
+    }
+
+    // Expiry pruning by another send used to drop an id still in flight, so other words could take it and the old attempt's
+    // delivered answer then released them.
+    [Fact]
+    public async Task Expiry_never_prunes_a_request_still_in_flight()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var rig = new Rig();
+            var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
+            var outbox = new LiteSenderOutbox(profile, clock);
+            var offers = System.Threading.Channels.Channel.CreateUnbounded<TaskCompletionSource<LiteAck>>();
+            rig.Link.Reply = (_, ct) =>
+            {
+                var answer = new TaskCompletionSource<LiteAck>(TaskCreationOptions.RunContinuationsAsynchronously);
+                return offers.Writer.TryWrite(answer) ? answer.Task.WaitAsync(ct) : throw new InvalidOperationException();
+            };
+            var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, outbox, clock), _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(20));
+            Task<LiteOutcome> Send(string request, string text) => sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", text, Request: request), default).WaitAsync(TimeSpan.FromSeconds(10));
+            Task<TaskCompletionSource<LiteAck>> Offered() => offers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            var request = Guid.NewGuid().ToString("D");
+
+            var first = Send(request, "hello");
+            var firstOffer = await Offered();
+            clock.Advance(LiteSenderOutbox.Expiry + TimeSpan.FromHours(1));
+            var unrelated = Guid.NewGuid().ToString("D");
+            var next = Send(unrelated, "unrelated");
+            (await Offered()).SetResult(new LiteAck("delivered", null, unrelated, 0));
+            Assert.Equal(LiteKind.Delivered, (await next).Kind);
+
+            var other = await Send(request, "different words");
+            Assert.Equal((LiteKind.Refused, LiteSenderOutbox.Reused, true), (other.Kind, other.Code, other.NothingSent));
+            Assert.Equal("hello", Assert.Single(outbox.ReadAll()).Text);
+            firstOffer.SetResult(new LiteAck("delivered", null, request, 0));
+            Assert.Equal(LiteKind.Delivered, (await first).Kind);
+            Assert.Empty(new LiteSenderOutbox(profile, clock).ReadAll());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
 
     [Fact]

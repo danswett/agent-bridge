@@ -21,7 +21,8 @@ public sealed record LiteCustodyItem(Guid Request, string Peer, string Account, 
 public interface ILiteSenderCustody
 {
     // Throws LiteCustodyException when the item cannot be held; holding the same operation again is a no-op that returns false.
-    bool Hold(LiteCustodyItem item);
+    // Expiry never removes a request for which active returns true (an attempt still in flight).
+    bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null);
     void Release(Guid request);
 }
 
@@ -48,7 +49,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
         "the sender custody folder", "no cross-machine message is sent");
     string FileOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".bin");
 
-    public bool Hold(LiteCustodyItem item)
+    public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
     {
         lock (gate)
         {
@@ -62,7 +63,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
                     return false;
                 }
                 var now = time.GetUtcNow();
-                foreach (var old in index.Where(p => now - p.Value > Expiry).Select(p => p.Key).ToList()) { File.Delete(FileOf(old)); index.Remove(old); }
+                foreach (var old in index.Where(p => now - p.Value > Expiry && active?.Invoke(p.Key) != true).Select(p => p.Key).ToList()) { File.Delete(FileOf(old)); index.Remove(old); }
                 if (index.Count >= maxItems) { throw new LiteCustodyException(Full); }
                 var plain = JsonSerializer.SerializeToUtf8Bytes(item, Json);
                 try
@@ -168,7 +169,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         Flight flight;
         lock (flights)
         {
-            var fresh = custody.Hold(item);
+            // An id still in flight is never expired, so it stays bound to its message until its last attempt ends.
+            var fresh = custody.Hold(item, flights.ContainsKey);
             if (flights.TryGetValue(item.Request, out flight!)) { flight.Sole = false; } else { flights[item.Request] = flight = new() { Sole = fresh }; }
             flight.Out++;
         }

@@ -362,7 +362,8 @@ ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
 request), so the text survives a restart.
 Items older than 24 hours are pruned when a new request is held, not on a timer, so
 an idle profile keeps them until its next new send: until a later slice resends them,
-that pruning keeps a full outbox from refusing every send.
+that pruning keeps a full outbox from refusing every send. A request with an attempt
+still in flight is never pruned, so its id stays bound to its text.
 If custody cannot be written (`custodyUnavailable`) or the outbox is full
 (`custodyFull`, 1024 items after pruning entries older than 24 hours), the send
 refuses with `nothingSent: true`, whether or not it expects a reply. Same-host sends keep their local fast path
