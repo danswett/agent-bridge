@@ -563,10 +563,10 @@ public class CiPlanTests
             .SelectMany(id => ((YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[id])["needs"])
                 .Children.Select(n => n.ToString())).Distinct();
         Assert.Equal(new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
-            "app-installer", "light" }.Order(), needs.Order());
+            "app-pack", "app-installer", "light" }.Order(), needs.Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
-        Assert.Equal(new[] { "plan", "app" },
+        Assert.Equal(new[] { "plan", "app-pack" },
             installerNeeds.Children.Select(n => n.ToString()));
         Assert.StartsWith("!cancelled() && github.event_name != 'pull_request' && (", installer["if"].ToString(), StringComparison.Ordinal);
         var strategy = (YamlDotNet.RepresentationModel.YamlMappingNode)installer["strategy"];

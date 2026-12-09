@@ -794,7 +794,7 @@ suites:
     select: affected
     # Publish, pack, release-vs-dev host identity, the published app's self-test, the
     # installer's silent per-user install and the installed copy's self-test, publish dry run.
-    # The installer half reuses app's tested pack and notices from this run, without repacking.
+    # Published and installed checks reuse app-pack's pack from this run, in parallel.
     platforms: [win-x64, win-arm64]
     runner: hosted
     # What the app's build takes in from outside src/ (the protocol's example sessions, embedded
@@ -804,11 +804,11 @@ suites:
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app, app-installer; app-full.yml verify, app, app-installer
+    command: see ci.yml app-pack, app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app-pack, app, app-installer; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
-    tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
+    tier_jobs: [app-pack (win-arm64), app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
     status: exists
 
   - id: app-package-host
@@ -821,8 +821,8 @@ suites:
     platforms: [win-x64, win-arm64]
     runner: hosted
     builds: src/AgentBridge.Host
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app-pack, app and app-installer jobs
+    where: ci.yml app-pack, app, app-installer
     status: exists
 
   - id: app-publish
@@ -1509,8 +1509,8 @@ suites:
     runner: hosted
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
-    command: see ci.yml app (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app, attest; relay.yml scan, attest
+    command: see ci.yml app-pack (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
+    where: ci.yml app-pack, attest; relay.yml scan, attest
     status: partial
 
   # ---------------------------------------------------------------- accessibility

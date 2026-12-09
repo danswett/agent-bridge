@@ -524,13 +524,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    for reruns with `gh workflow run --ref`, fires only once the file has run or is on `main`), or
    listed in the catalog with `status: planned`. It also checks ci.yml's wiring to the plan, which
    only names hold together: every job whose `if:` reads the plan has exactly the one gate shape
-   (its own output, and it runs in the whole ring whatever the plan says, except `app` and
+   (its own output, and it runs in the whole ring whatever the plan says, except `app-pack`, `app` and
    `app-installer`, which always require their own output to be true: the whole ring alone
-   brings neither job to a pull request or main push, and a pull request's whole ring leaves the
+   brings none of these jobs to a pull request or main push, and a pull request's whole ring leaves the
    `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
-   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app` and
+   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app-pack`, `app` and
    `app-installer`, which `app-gate` checks with the same fail-closed steps and Arm64 waiver.
    The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) are each
    pinned to the jobs they follow. Both gates run `if: always()`; `publish-gate` needs both and requires both successes and
@@ -592,6 +592,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      on only for a draft pull request, whatever the plan says).
 
    The jobs, and what each one's for (#459):
+   - `app-pack` builds each unsigned package, immutable publish-folder artifact, installer input and SBOM
+     once. `app` and `app-installer` both depend on that producer, not on each other's self-test.
+     `app-gate` directly needs all three: publishing/signing still waits for packaging and both checks.
+     This removes the published-self-test/installer serialization (#6369); it does not establish
+     a measured merge-to-publication time or complete the under-15-minute target.
    - `app`'s published-app self-test is sharded (#1755, Part of #2454): `AgentBridge.exe --self-test <result.json>
      --self-test-shard i/n` runs the common start (display, the demo's rows) and then only shard `i` of `n`'s stages. The
      stages are named and run in a fixed order (`SelfTestStages.All`: layout, launch, approve, themes, signin, progress,
@@ -608,7 +613,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
-     distribution-notice and installed-app self-test checks. It waits for `app`, downloads that
+     distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
      and refuses missing input or a different commit, runtime, version, run or release hash
      before starting Setup. It never repacks or fetches a release from another run. The job
@@ -616,7 +621,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      inheriting a skipped check; the plan validator pins this condition too. The job
      summary and the separate installer-input artifact retain the input identity (the public
      self-test artifact carries only typed status fields); job duration excludes the wait
-     for `app`. App parallelism and product sharding remain separate #1755 slices.
+     for `app-pack`. Self-test sharding remains a separate #1755 slice.
    - `light` holds the small Linux checks on one runner: `design-gen`, `a11y-contrast`,
      `pwa-unit` with its coverage pass, `pwa-site-csp`, `playwright-apt` and `docs-links`. Each step runs when its
      suite is selected, and every selected one runs even after another fails. It isn't folded

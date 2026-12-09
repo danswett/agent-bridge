@@ -20,7 +20,7 @@ namespace AgentBridge.Quality;
 static partial class CachePolicy
 {
     const string MainPush = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
-    static readonly HashSet<string> Ships = ["app", "app-installer", "sign", "publish", "attest", "publish-gate"];
+    static readonly HashSet<string> Ships = ["app-pack", "app", "app-installer", "sign", "publish", "attest", "publish-gate"];
     static readonly string[] PerJob = ["NUGET_PACKAGES=", "NUGET_HTTP_CACHE_PATH=", "NUGET_PLUGINS_CACHE_PATH=", "DOTNET_CLI_HOME=", "MSBUILDDISABLENODEREUSE=1", "RUNNER_TEMP"];
     // The two documented exceptions (B221), by local action, and the one rule each may break:
     static readonly Dictionary<string, string> Exceptions = new(StringComparer.Ordinal)

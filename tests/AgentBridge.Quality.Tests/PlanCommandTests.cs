@@ -91,6 +91,26 @@ public sealed class PlanCommandTests : GitRepoTestBase
     public Task A_failed_native_planner_fails_the_workflow_step_without_outputs() =>
         Check("push", "quality/merge-rule.yml", true, "", "", false, "failed-native", workflow: true);
 
+    [Theory]
+    [InlineData("src/AgentBridge.App/View.cs", "true")]
+    [InlineData(".github/workflows/ci.yml", "true")]
+    [InlineData("quality/merge-rule.yml", "false")]
+    [InlineData("docs/guide.md", "false")]
+    public void Package_production_is_selected_with_its_consumers_but_not_for_unrelated_whole_ring_changes(string changed, string selected)
+    {
+        var catalog = CatalogYaml.Replace("where: ci.yml app, tier:", "where: 'ci.yml app-pack, app', tier:", StringComparison.Ordinal);
+        Commit("base", ("quality/catalog.yml", catalog), ("src/AgentBridge.App/App.csproj", "<Project />"),
+            ("tests/Example.Tests/Tests.csproj", "<Project />"));
+        Commit("change", (changed, "changed"));
+        var output = Path.Combine(Repo, "output");
+        Assert.Equal(0, Program.Run(["plan", "--repo", Repo, "--base", "HEAD^1", "--head", "HEAD",
+            "--ring", "2", "--main-push", "--jobs", "app-pack,app,app-installer",
+            "--narrow", "app-pack,app,app-installer", "--github-output", output, "--summary", output + "-summary"], TextWriter.Null));
+        var lines = File.ReadAllLines(output);
+        foreach (var job in new[] { "app-pack", "app", "app-installer" })
+            Assert.Contains($"{job}={selected}", lines);
+    }
+
     async Task Check(string eventName, string changed, bool whole, string another, string ringOverride, bool earlier, string variant = "", bool workflow = false)
     {
         var source = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -142,7 +162,8 @@ public sealed class PlanCommandTests : GitRepoTestBase
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", command })
                 child.ArgumentList.Add(arg);
             child.Environment["CI_PLAN_TEST_RUN"] = run;
-            child.Environment["JOBS"] = ((YamlMappingNode)select["env"])["JOBS"].ToString();
+            // Freeze the legacy output set for its byte fingerprints; new producer selection is tested above.
+            child.Environment["JOBS"] = jobs.Replace(',', ' ');
             child.Environment["EVENT"] = eventName == "unknown-base" ? "push" : eventName;
             child.Environment["DRAFT"] = ringOverride == "fast" ? "true" : "false";
             child.Environment["WHOLE_RING"] = whole ? "true" : "false";

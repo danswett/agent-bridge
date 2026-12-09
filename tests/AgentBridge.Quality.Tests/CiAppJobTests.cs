@@ -70,6 +70,7 @@ public sealed class CiAppJobTests
 
     [Theory]
     [InlineData("product")]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [InlineData("app-installer")]
     [InlineData("sign")]
@@ -81,7 +82,7 @@ public sealed class CiAppJobTests
             && Field((YamlMappingNode)step.Children[new YamlScalarNode("with")], "dotnet-version") != "8.0.x");
         Assert.True(setup >= 0);
         var preceding = setup;
-        if (job is "product" or "app")
+        if (job is "product" or "app-pack" or "app")
         {
             preceding = steps.FindIndex(step => Field(step, "run")?.Contains("nuget-mirror-config --mode ab-ci", StringComparison.Ordinal) == true);
             Assert.True(preceding > setup);
@@ -100,7 +101,7 @@ public sealed class CiAppJobTests
     [Fact]
     public void App_builds_the_native_identity_reader_before_checking_either_host()
     {
-        var steps = AppSteps();
+        var steps = JobSteps("app-pack");
         var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
         var identity = steps.FindIndex(s => Field(s, "name") == "Only the publish path builds a release host");
         Assert.True(build >= 0 && identity > build);
@@ -111,7 +112,7 @@ public sealed class CiAppJobTests
     [Fact]
     public void App_checks_both_host_flavors_natively_with_the_same_paths_and_fail_closed_comparisons()
     {
-        var run = Field(AppSteps().Single(s => Field(s, "name") == "Only the publish path builds a release host"), "run")!;
+        var run = Field(JobSteps("app-pack").Single(s => Field(s, "name") == "Only the publish path builds a release host"), "run")!;
         const string reader = "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path ";
         Assert.Contains("$packed = " + reader + "\"${{ matrix.out }}/publish/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
         Assert.Contains("$release = " + reader + "\"$env:RUNNER_TEMP/release-host/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
@@ -163,7 +164,7 @@ public sealed class CiAppJobTests
         var retry = Field(steps.Single(s => Field(s, "id") == "selftest-retry"), "run");
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest/result.json\"", first);
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest-retry/result.json\" -Arm64Retry", retry?.TrimEnd());
-        var sbom = Field(steps.Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
+        var sbom = Field(JobSteps("app-pack").Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
         Assert.Equal("dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish '${{ matrix.out }}/publish' --version $env:APP_VERSION --runtime '${{ matrix.runtime }}' --out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
     }
 
@@ -172,13 +173,14 @@ public sealed class CiAppJobTests
     {
         var steps = AppSteps();
         var retry = steps.Single(s => Field(s, "id") == "selftest-retry");
-        var sbomUpload = steps.FindLastIndex(s => Field(s, "name") is null && Field(s, "uses")?.StartsWith("actions/upload-artifact", StringComparison.Ordinal) == true
+        var packSteps = JobSteps("app-pack");
+        var sbomUpload = packSteps.FindLastIndex(s => Field(s, "name") is null && Field(s, "uses")?.StartsWith("actions/upload-artifact", StringComparison.Ordinal) == true
             && (s.Children[new YamlScalarNode("with")] as YamlMappingNode)?.Children[new YamlScalarNode("name")].ToString().StartsWith("sbom-", StringComparison.Ordinal) == true);
         var recorded = steps.FindIndex(s => Field(s, "if") == "steps.selftest-retry.outcome == 'failure'");
 
         Assert.Equal("true", Field(retry, "continue-on-error"));
-        Assert.True(sbomUpload > steps.IndexOf(retry), "the SBOM upload comes after the retry");
-        Assert.True(recorded > sbomUpload, "the failure is recorded after the package, installer input and SBOM uploads");
+        Assert.True(sbomUpload >= 0, "the producer uploads the SBOM before its dependent self-test runs");
+        Assert.True(recorded > steps.IndexOf(retry), "the second failure is explicitly recorded, not swallowed");
         Assert.Contains("exit 1", Field(steps[recorded], "run"), StringComparison.Ordinal);
         // The flake notice means the retry PASSED: with continue-on-error, success() is true even when it failed.
         Assert.Contains("steps.selftest-retry.outcome == 'success'", Field(steps.Single(s => Field(s, "name")?.StartsWith("The win-arm64 self-test passed on retry", StringComparison.Ordinal) == true), "if"), StringComparison.Ordinal);
