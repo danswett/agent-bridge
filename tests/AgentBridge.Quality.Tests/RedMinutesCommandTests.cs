@@ -87,7 +87,8 @@ public class RedMinutesCommandTests
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{")]
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{\"workflow_runs\":[]}")]
     [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n{\"total_count\":-1,\"workflow_runs\":[]}")]
-    [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 499\r\n\r\n{\"workflow_runs\":[]}")]
+    [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 499\r\n\r\n{\"total_count\":0,\"workflow_runs\":[]}")]
+    [InlineData("HTTP/2 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 500\r\n\r\n{\"total_count\":0,\"workflow_runs\":[]}")]
     public void Failed_or_incomplete_pages_never_become_a_healthy_report_or_cache(string response)
     {
         var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
@@ -99,6 +100,21 @@ public class RedMinutesCommandTests
             Assert.DoesNotContain("red_minutes", output.ToString());
             Assert.DoesNotContain("secret-invalid", output.ToString());
             Assert.False(File.Exists(cache));
+        }
+        finally { File.Delete(cache); }
+    }
+
+    [Fact]
+    public void Quota_just_above_ten_percent_allows_a_complete_report_and_cache()
+    {
+        var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var output = new StringWriter();
+            Assert.Equal(0, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
+                output, (_, _) => Page([]).Replace("4999", "501", StringComparison.Ordinal)));
+            Assert.Equal(0, Number(JsonSerializer.Deserialize<JsonElement>(output.ToString()), "red_minutes"));
+            Assert.True(File.Exists(cache));
         }
         finally { File.Delete(cache); }
     }
