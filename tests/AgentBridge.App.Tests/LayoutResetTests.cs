@@ -1,0 +1,74 @@
+using System.Runtime.InteropServices;
+using AgentBridge.App.Core;
+using Xunit;
+
+namespace AgentBridge.App.Tests;
+
+public sealed class LayoutResetTests : IDisposable
+{
+    const int Cycle = unchecked((int)0x802B0014);
+    static readonly string[] Layout = ["window", "reading", "panes"];
+    readonly string folder = Directory.CreateTempSubdirectory("ab-layout-reset-").FullName;
+    readonly List<string> log = [];
+
+    public void Dispose() => Directory.Delete(folder, recursive: true);
+
+    string Saved(string name)
+    {
+        var file = Path.Combine(folder, $"default-{name}.json");
+        File.WriteAllText(file, "{}");
+        return file;
+    }
+
+    [Fact]
+    public void A_run_ended_by_a_layout_cycle_sets_the_saved_layout_aside_and_keeps_everything_else()
+    {
+        var files = Layout.Select(Saved).ToArray();
+        var settings = Saved("settings");
+        var other = Path.Combine(folder, "other-window.json");
+        File.WriteAllText(other, "{}");
+
+        var moved = LayoutReset.Apply(new PreviousRun(true, Crash: "Microsoft.UI.Xaml.LayoutCycleException 0x802B0014") { CrashHResult = Cycle }, folder, "default", log.Add);
+
+        Assert.Equal(Layout.Select(name => $"default-{name}.json"), moved);
+        Assert.All(files, file => Assert.False(File.Exists(file)));
+        Assert.All(files, file => Assert.True(File.Exists(file + ".layout-reset")));
+        Assert.True(File.Exists(settings));
+        Assert.True(File.Exists(other));
+        Assert.Contains(log, line => line.Contains("layout reset", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_wrapped_layout_cycle_counts_and_a_missing_file_is_skipped()
+    {
+        var crash = RunMarker.DescribeCrash(new System.Reflection.TargetInvocationException(new COMException("private", Cycle)));
+        var window = Saved("window");
+
+        var moved = LayoutReset.Apply(new PreviousRun(true, Crash: crash) { CrashHResult = unchecked((int)0x80131604) }, folder, "default", log.Add);
+
+        Assert.Equal(["default-window.json"], moved);
+        Assert.False(File.Exists(window));
+    }
+
+    [Theory]
+    [InlineData(false, null, null)]
+    [InlineData(true, null, null)]
+    [InlineData(true, unchecked((int)0x80131509), "System.InvalidOperationException 0x80131509")]
+    [InlineData(false, Cycle, "Microsoft.UI.Xaml.LayoutCycleException 0x802B0014")]
+    public void Any_other_previous_run_keeps_the_saved_layout(bool unclean, int? hresult, string? crash)
+    {
+        var files = Layout.Select(Saved).ToArray();
+
+        Assert.Empty(LayoutReset.Apply(new PreviousRun(unclean, Crash: crash) { CrashHResult = hresult }, folder, "default", log.Add));
+        Assert.All(files, file => Assert.True(File.Exists(file)));
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public void A_layout_cycle_is_known_by_its_HResult_anywhere_in_the_chain()
+    {
+        Assert.True(LayoutReset.IsLayoutCycle(new COMException("cycle", Cycle)));
+        Assert.True(LayoutReset.IsLayoutCycle(new InvalidOperationException("outer", new COMException("cycle", Cycle))));
+        Assert.False(LayoutReset.IsLayoutCycle(new COMException("class not available", unchecked((int)0x80040111))));
+    }
+}

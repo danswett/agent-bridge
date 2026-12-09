@@ -45,7 +45,7 @@ public sealed partial class SessionView
                 if (index >= 0)
                 {
                     if (HistoryRows.GetOrCreateElement(index) is not FrameworkElement row) { return true; }
-                    HistoryColumn.UpdateLayout();
+                    if (!LaidOut(HistoryColumn)) { return DropRestore(); }
                     target = Math.Clamp(scroll.VerticalOffset + Top(row, scroll) - saved.TurnTop, 0, scroll.ScrollableHeight);
                 }
                 else if (historyShown.FirstOrDefault() is { } first && history?.Turns.TakeWhile(t => t.Id != first.Id).Any(t => t.Id == id) == true) { DrawEarlier(); return true; }
@@ -57,7 +57,7 @@ public sealed partial class SessionView
                 // This retry scrolls and lays out before any Anchoring: count it, or the guard cannot see it (#3857).
                 layoutStorm.Run();
                 ScrollProgrammatically(() => ConversationList.ScrollIntoView(blocks[block.Index]));
-                ConversationList.UpdateLayout();
+                if (!LaidOut(ConversationList)) { return DropRestore(); }
                 if (ConversationList.ContainerFromIndex(block.Index) is not FrameworkElement container) { return true; }
                 target = block.OffsetFor(scroll.VerticalOffset, Top(container, scroll), scroll.ScrollableHeight);
             }
@@ -67,6 +67,15 @@ public sealed partial class SessionView
             Anchoring(scroll, target);
         }
         finally { applyingReading = false; }
+        return true;
+    }
+
+    // The saved place cannot be laid out without a cycle: follow the end, laid out by the next pass, not this one.
+    bool DropRestore()
+    {
+        restoreReading = null;
+        anchor = null;
+        SetEndPin(true);
         return true;
     }
 }

@@ -27,6 +27,9 @@ namespace AgentBridge.App.Tests
 
         [Fact]
         public void A_block_restore_through_scroll_into_view_is_not_taken_as_the_persons_navigation() => new SessionView().A_block_restore_through_scroll_into_view_is_not_taken_as_the_persons_navigation();
+
+        [Fact]
+        public void A_layout_cycle_in_the_restores_own_layout_drops_the_restore_instead_of_leaving_the_queued_callback() => new SessionView().A_layout_cycle_in_the_restores_own_layout_drops_the_restore_instead_of_leaving_the_queued_callback();
     }
 }
 
@@ -104,6 +107,23 @@ namespace AgentBridge.App
             Assert.Equal(0, pinReleases);
             Assert.Null(navigationPending);
             Assert.Equal(472, Landed);
+        }
+
+        // WinUI's projected LayoutCycleException carries this HResult; any exception leaving the DispatcherQueue callback fail-fasts the app.
+        internal void A_layout_cycle_in_the_restores_own_layout_drops_the_restore_instead_of_leaving_the_queued_callback()
+        {
+            Recover();
+            SaveReading();
+            RecoverReading();
+            ConversationList.Layout = () => throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014));
+            Assert.True(RestoreReading());
+            Assert.Null(restoreReading);
+            Assert.Null(anchor);
+            Assert.True(pinEnd);
+            Assert.Equal(420, Landed);
+            ConversationList.Layout = () => throw new InvalidOperationException("not a cycle");
+            RecoverReading();
+            Assert.Throws<InvalidOperationException>(() => RestoreReading());
         }
     }
 }

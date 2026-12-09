@@ -171,6 +171,11 @@ The native panel stays in `KeepItemsInView`: the app's deferred correction owns 
 `KeepLastItemInView` can itself cycle with variable-height content
 ([WinUI issue 11128](https://github.com/microsoft/microsoft-ui-xaml/issues/11128));
 switching it during native layout also gives the native panel and the app competing scroll owners (#3782).
+A layout cycle (`0x802B0014`) cannot escape a queued correction: WinAppSDK fail-fasts on an exception leaving a
+`DispatcherQueue` callback even when `UnhandledException` marks it handled. A cycle in the reading-position restore
+drops the restore and follows the end; a cycle in another correction drops that correction, and `app.log` records it.
+If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
+`-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
