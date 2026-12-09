@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
@@ -46,17 +45,15 @@ public sealed class SessionScanCommandRunnerTests
     [InlineData(1150)]
     [InlineData(2200)]
     [InlineData(3000)]
-    public async Task Large_synthetic_catalogs_use_a_sub_five_second_scan_budget_and_answer_from_cache(int count)
+    public async Task Large_synthetic_catalogs_are_published_and_answered_from_cache(int count)
     {
         var inner = new Runner { Next = () => Task.FromResult(Sessions(count)) };
         var time = new FakeTimeProvider();
         var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
-        var elapsed = Stopwatch.StartNew();
 
         Assert.Equal(count, (await catalog.SessionsAsync("agency")).Count);
-        Assert.True(inner.Timeout < TimeSpan.FromSeconds(5));
+        Assert.Equal(Requested, inner.Timeout);
         Assert.Equal(count, catalog.CachedSessions("agency").Entries.Count);
-        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(5));
         Assert.Equal(1, inner.Calls);
     }
 
@@ -109,7 +106,7 @@ public sealed class SessionScanCommandRunnerTests
     }
 
     [Theory]
-    [InlineData(20, 4)]
+    [InlineData(20, 20)]
     [InlineData(2, 2)]
     public async Task A_noncooperating_scan_times_out_once_and_cannot_accumulate_replacement_processes(int requested, int limit)
     {
@@ -134,6 +131,96 @@ public sealed class SessionScanCommandRunnerTests
             release.TrySetResult(Failed);
             await scan.WaitAsync(TimeSpan.FromSeconds(5));
         }
+    }
+
+    [Fact]
+    public async Task A_refresh_during_a_foreground_scan_guarantees_a_post_event_scan()
+    {
+        var release = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Runner { Next = () => release.Task };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
+        var foreground = catalog.SessionsAsync("agency");
+        try
+        {
+            await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            catalog.Refresh("agency");
+            inner.Next = () => Task.FromResult(Sessions(0));
+            release.SetResult(Sessions(1));
+            Assert.Empty(await foreground.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(catalog.CachedSessions("agency").Ready);
+            Assert.Empty(catalog.CachedSessions("agency").Entries);
+            Assert.Equal(2, inner.Calls);
+        }
+        finally { release.TrySetResult(Failed); await foreground.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Fact]
+    public async Task A_foreground_request_for_another_executable_waits_for_its_own_catalog()
+    {
+        var release = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Runner { Next = () => release.Task };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
+        Assert.False(catalog.CachedSessions("agency-a").Ready);
+        await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var foreground = catalog.SessionsAsync("agency-b");
+        try
+        {
+            inner.Next = () => Task.FromResult(Sessions(1));
+            release.SetResult(Sessions(0));
+            Assert.Single(await foreground.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(2, inner.Calls);
+        }
+        finally { release.TrySetResult(Failed); await foreground.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Fact]
+    public async Task A_cold_foreground_wait_is_bounded_but_a_slower_background_scan_still_populates_the_catalog()
+    {
+        var release = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Runner { Next = () => release.Task };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(new SessionScanCommandRunner(inner, time), time);
+        var foreground = catalog.SessionsAsync("agency");
+        try
+        {
+            await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            time.Advance(TimeSpan.FromSeconds(4));
+            Assert.Empty(await foreground.WaitAsync(TimeSpan.FromSeconds(5)));
+            time.Advance(TimeSpan.FromSeconds(6));
+            Assert.False(inner.Token.IsCancellationRequested);
+            var recovered = catalog.SessionsAsync("agency");
+            release.SetResult(Sessions(1));
+            Assert.Single(await recovered.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(catalog.CachedSessions("agency").Ready);
+            Assert.Equal(1, inner.Calls);
+        }
+        finally { release.TrySetResult(Failed); await foreground.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Fact]
+    public async Task A_shorter_joining_timeout_does_not_cancel_or_back_off_the_shared_scan()
+    {
+        var release = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Runner { Next = () => release.Task };
+        var time = new FakeTimeProvider();
+        var runner = new SessionScanCommandRunner(inner, time);
+        var first = runner.RunAsync("agency", Scan, Requested);
+        try
+        {
+            await inner.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var joining = runner.RunAsync("agency", Scan, TimeSpan.FromSeconds(2));
+            time.Advance(TimeSpan.FromSeconds(2));
+            Assert.True((await joining.WaitAsync(TimeSpan.FromSeconds(5))).TimedOut);
+            Assert.False(inner.Token.IsCancellationRequested);
+            release.SetResult(Sessions(1));
+            Assert.Equal(0, (await first.WaitAsync(TimeSpan.FromSeconds(5))).ExitCode);
+            inner.Next = () => Task.FromResult(Sessions(0));
+            Assert.Equal(0, (await runner.RunAsync("agency", Scan, Requested)).ExitCode);
+            Assert.Equal(2, inner.Calls);
+        }
+        finally { release.TrySetResult(Failed); await first.WaitAsync(TimeSpan.FromSeconds(5)); }
     }
 
     [Fact]

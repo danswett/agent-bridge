@@ -9,7 +9,7 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
     readonly Action<string> log = log ?? (_ => { });
     readonly object gate = new();
     readonly Dictionary<(string Program, string Directory), DateTimeOffset> retryAfter = [];
-    static readonly TimeSpan Budget = TimeSpan.FromSeconds(4), Backoff = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan Budget = TimeSpan.FromSeconds(20), Backoff = TimeSpan.FromMinutes(5);
     static readonly CommandResult Skipped = new(false, false, -1, "");
     Task<CommandResult>? active, command;
     (string Program, string Directory) activeKey;
@@ -26,18 +26,24 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
                 : inner.RunAsync(program, arguments, workingDirectory, timeout, cancellationToken);
         }
         var key = (program, workingDirectory);
+        var budget = timeout >= TimeSpan.Zero && timeout < Budget ? timeout : Budget;
         lock (gate)
         {
             if (active is { IsCompleted: false })
-            { return activeKey == key ? active.WaitAsync(cancellationToken) : Task.FromResult(Skipped); }
+            { return activeKey == key ? WaitAsync(active, budget, cancellationToken) : Task.FromResult(Skipped); }
             // A runner that ignores cancellation must not accumulate abandoned processes.
             if (command is { IsCompleted: false } || retryAfter.TryGetValue(key, out var after) && time.GetUtcNow() < after)
             { return Task.FromResult(Skipped); }
             activeKey = key;
-            var budget = timeout >= TimeSpan.Zero && timeout < Budget ? timeout : Budget;
             active = Task.Run(() => ScanAsync(key, arguments.ToArray(), budget));
             return active.WaitAsync(cancellationToken);
         }
+    }
+
+    async Task<CommandResult> WaitAsync(Task<CommandResult> scan, TimeSpan budget, CancellationToken ct)
+    {
+        try { return await scan.WaitAsync(budget, time, ct); }
+        catch (TimeoutException) { return new(true, true, -1, ""); }
     }
 
     async Task<CommandResult> ScanAsync((string Program, string Directory) key, string[] arguments, TimeSpan budget)

@@ -10,9 +10,13 @@ commands retain their original directory, timeout and cancellation behavior.
 No fleet node is special; the runner and its state belong to each host process.
 Restarting that process discards its in-memory backoff and catalog.
 
-A scan has a four-second deadline, or the caller's shorter timeout. Concurrent
-requests for the same executable and directory share one attempt. Cancelling a
-waiter does not cancel the attempt for other waiters. An uncooperative command
+A foreground catalog wait ends after four seconds; the background scan can
+still finish and publish within Agency's existing twenty-second deadline.
+Concurrent requests for the same executable and directory share one attempt,
+but each joining wait honors its own shorter timeout. Cancelling or timing out
+a waiter does not cancel the shared attempt or impose failure backoff.
+Foreground and background catalog scans share coordination: a register/end
+event during either queues a post-event attempt. An uncooperative command
 blocks replacement attempts until it actually finishes.
 
 Timeouts, command failures and invalid catalog payloads impose a five-minute
@@ -35,3 +39,16 @@ The direct local resumable-store scan and end-to-end `launch.options`, fleet
 list and roster `lastSeen` acceptance also remain. Synthetic Agency payloads
 of 1150, 2200 and 3000 entries are not evidence of filesystem scan latency or
 live-host recovery. No live session directory is moved by this slice.
+
+## Review-fix verification
+
+The four new regressions first failed. All 35 focused fake-clock/parser cases
+then passed serially. Each mutation below failed its named test and was restored;
+isolated test homes left the real config fingerprint unchanged.
+
+| Disabled invariant | Red test in `SessionScanCommandRunnerTests` |
+|---|---|
+| Post-event rescan | `A_refresh_during_a_foreground_scan_guarantees_a_post_event_scan` |
+| Twenty-second background allowance; four-second foreground bound (separately) | `A_cold_foreground_wait_is_bounded_but_a_slower_background_scan_still_populates_the_catalog` |
+| Joining caller deadline | `A_shorter_joining_timeout_does_not_cancel_or_back_off_the_shared_scan` |
+| Foreground executable separation | `A_foreground_request_for_another_executable_waits_for_its_own_catalog` |
