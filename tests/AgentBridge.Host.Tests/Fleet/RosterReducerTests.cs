@@ -8,7 +8,7 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
-// The 5000x100 timing run would starve other timed tests (and be starved by them) if run in parallel.
+// The opt-in Azure benchmark must not contend with other timed tests in the same process.
 [CollectionDefinition("Roster reducer timing", DisableParallelization = true)]
 public sealed class RosterReducerTimingCollection;
 
@@ -18,8 +18,27 @@ public sealed class RosterReducerTests(ITestOutputHelper output)
 {
     static readonly DateTimeOffset Now = new(2026, 12, 9, 8, 0, 0, TimeSpan.Zero);
     const int Machines = 8;
+    const string BenchmarkOptIn = "AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK";
 
     [Fact]
+    public void The_timing_benchmark_requires_explicit_Azure_performance_worker_opt_in()
+    {
+        var method = typeof(RosterReducerTests).GetMethod(nameof(A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99))!;
+        var fact = Assert.Single(method.GetCustomAttributes(typeof(FactAttribute), false).Cast<FactAttribute>());
+        Assert.Equal(Environment.GetEnvironmentVariable(BenchmarkOptIn) == "1", fact.Skip is null);
+    }
+
+    sealed class AzureRosterBenchmarkFactAttribute : FactAttribute
+    {
+        public AzureRosterBenchmarkFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable(BenchmarkOptIn) != "1")
+            { Skip = $"Set {BenchmarkOptIn}=1 only on an approved Azure performance worker."; }
+        }
+    }
+
+    [AzureRosterBenchmarkFact]
+    [Trait("Category", "Performance")]
     public void A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99()
     {
         var fixture = new Fixture(5000, 100);

@@ -389,8 +389,15 @@ The publication now touches only the rows that changed:
 
 Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
 freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
-test runs in its own non-parallel xunit collection, so it does not starve other
-timed tests.
+benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
+performance worker dedicated to this measurement, set the process-only opt-in
+`AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
+`FullyQualifiedName~RosterReducerTests.A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99`
+with `dotnet test tests/AgentBridge.Host.Tests --filter <selector>`. Never set the
+opt-in globally, on an owner machine or on shared CI runners. Its non-parallel
+xunit collection prevents same-process contention, not contention from other
+processes. Deterministic reuse, presence, freshness and index-equivalence tests
+remain in the default suite.
 
 | 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
 |---|---|---|---|---|
