@@ -1880,7 +1880,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
-  `main-red.yml` handles completed CI push runs on main using main's trusted script, with no polling.
+  `main-red.yml` builds main's trusted Quality source and invokes
+  `agent-bridge-quality main-red --run-id N --repository OWNER/REPO` from bash, with no polling.
   Failure, timeout and startup failure open or update one bot-authored `main-red` issue; success
   closes it, including reruns. Every detector applies the newest decisive (red or green) attempt across
   main's recent push runs and all their attempts, whichever event started it: cancelled, skipped and
@@ -1911,7 +1912,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
   each but `quality-gate` is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
+  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
   lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
   before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
@@ -1928,7 +1929,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
   retained earlier entry published by the same detection is independent evidence and may already be recorded).
   Nothing here posts a status, check or label, so no merge verdict reads it.
-  Offline test: `quality/test-main-red.ps1` (catalog suite `main-red`).
+  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests` and
+  `MainRedWorkflowTests`. The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1`
+  (catalog suite `main-red`) remain for separate removal.
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no

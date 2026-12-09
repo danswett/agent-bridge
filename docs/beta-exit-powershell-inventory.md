@@ -321,6 +321,13 @@ not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
 fixtures still use it. The snapshot counts above and source-retirement rows
 remain open until reconciled with merged-PR evidence.
 
+The `main-red.yml` caller now builds trusted main's Quality source and invokes
+native `main-red` with bash. Its triggers, permissions, concurrency and event
+environment are unchanged; build and command failures still fail the job.
+The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1` remain for
+separate removal. This source cutover changes no installed automation; the
+pinned snapshot counts above remain historical.
+
 ### Weekly-report caller follow-on
 
 The weekly-report workflow now uses Bash for Pacific schedule selection and
