@@ -268,7 +268,9 @@ host-management op it gains.
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
 blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null` when cleared.
 Fresh caller classification refuses agents, MCP children and credentialed script principals.
-Unlike `session.rename`, a current person-pinned relay device may also call it.
+Unlike `session.rename`, a relay device of the owner's account may also call it:
+with pin enforcement on, it needs a current person pin; with pins off, the relay must
+list it as a person app (`app`, `pwa` or `phone`).
 See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
 cross-device snapshots: the fleet name and the display title are separate.
 
