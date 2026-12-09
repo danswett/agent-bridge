@@ -636,6 +636,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         if (message is { } m && Json.Get(m, "content") is { ValueKind: JsonValueKind.String } s) { text = Json.Text(s); }
         else
         {
+            if (message is { } all && Json.Arr(all, "content") is { } items && items.EnumerateArray().Any(b => b.ValueKind != JsonValueKind.Object)) { unreadable?.Invoke(); return null; }
             var blocks = Blocks(message).ToList();
             if (blocks.Any(b => Json.Str(b, "type") == "tool_result")) { return null; }
             var sb = new StringBuilder();

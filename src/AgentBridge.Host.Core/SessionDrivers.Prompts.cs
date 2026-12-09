@@ -10,7 +10,6 @@ public sealed partial class SessionDriver
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
     sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label);
-    long stamped;
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
@@ -31,17 +30,6 @@ public sealed partial class SessionDriver
             var attributed = AttributePrompts(read, time.GetUtcNow(), discarded);
             Observe(full, time.GetUtcNow(), arm, prompt, prompts);
             return (attributed, ShownLocked(), promptTurn is { } turn && promptAttributions.TryGetValue(turn, out var from) ? from : PromptSender);
-        }
-    }
-
-    public void CompleteReply(long generation, DateTimeOffset? pending)
-    {
-        lock (gate)
-        {
-            if (pending is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
-            // Stamped once per delivery: a retried completion must not keep extending the arm.
-            if (this.generation == generation && pendingAt is not null && (pending is null || stamped != generation))
-            { (pendingAt, stamped) = (pending, pending is null ? stamped : generation); }
         }
     }
 

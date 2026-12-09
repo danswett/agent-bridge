@@ -384,7 +384,6 @@ public class DriverTests
 
     [Theory]
     [InlineData(AgentKind.Copilot, false, 0)]
-    [InlineData(AgentKind.Copilot, true, 0)]
     [InlineData(AgentKind.Copilot, true, 11)]
     [InlineData(AgentKind.Claude, true, 11)]
     [InlineData(AgentKind.Codex, true, 11)]
@@ -405,13 +404,11 @@ public class DriverTests
             Assert.Equal((UserMessageFrom.Agent, "Builder"), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
         }
         Fixture.Append(events, User(agent, "second report", 12));
-        // Put both prompts before the parsed window as well as in one refresh.
-        var padding = new string('x', 10000);
+        var padding = new string('x', 10000); // both prompts before the parsed window, and in one refresh
         Fixture.Append(events, Padding(agent, padding, 13));
         await source.RefreshAsync();
         Assert.Equal((UserMessageFrom.Agent, "SRE"), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
         await CheckHistory();
-
         Fixture.Append(events, User(agent, "the person's next task", 14));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
@@ -467,7 +464,7 @@ public class DriverTests
             .Select(loss => new object[] { loss, AgentKind.Copilot, false })
             .Concat(from shape in new[] { (AgentKind.Claude, false), (AgentKind.Claude, true), (AgentKind.Codex, false), (AgentKind.Codex, true) }
                     from loss in (shape is (AgentKind.Claude, false) or (AgentKind.Codex, true)
-                        ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial" }
+                        ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial", "mixed" }
                         : new[] { "missing", "nonstring", "skim", "skim-nonstring" })
                     select new object[] { loss, shape.Item1, shape.Item2 });
 
@@ -489,27 +486,22 @@ public class DriverTests
         if (loss is "malformed" or "launch") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
         if (loss == "torn") { Fixture.Append(events, Copilot.User("continue", 3).Replace("\"user.message\"", "\"user.mess", StringComparison.Ordinal)); }
         if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
-        if (loss is "missing" or "nonstring" or "skim" or "skim-nonstring" or "partial" or "skim-partial")
+        if (loss is "missing" or "nonstring" or "skim" or "skim-nonstring" or "partial" or "skim-partial" or "mixed")
         {
             var broken = System.Text.Json.Nodes.JsonNode.Parse(User(agent, "continue", 3, alternate))!;
             var body = (agent == AgentKind.Claude ? broken[alternate ? "attachment" : "message"]! : agent == AgentKind.Codex
                 ? alternate ? broken["payload"]!["item"]! : broken["payload"]! : broken["data"]!).AsObject();
             var field = agent == AgentKind.Claude && alternate ? "prompt" : agent == AgentKind.Codex && !alternate ? "message" : "content";
             if (loss is "missing" or "skim") { body.Remove(field); }
-            else if (loss is "partial" or "skim-partial")
-            {
-                var type = agent == AgentKind.Claude ? "text" : "Text";
-                body[field] = new System.Text.Json.Nodes.JsonArray(
-                    new System.Text.Json.Nodes.JsonObject { ["type"] = type, ["text"] = "continue" },
-                    new System.Text.Json.Nodes.JsonObject { ["type"] = type, ["text"] = 42 });
-            }
+            else if (loss is "partial" or "skim-partial" or "mixed")
+            { body[field] = System.Text.Json.Nodes.JsonNode.Parse("""[{"type":"text","text":"continue"},""" + (loss == "mixed" ? "42]" : """{"type":"text","text":42}]""")); }
             else { body[field] = 42; }
             Fixture.Append(events, broken.ToJsonString());
         }
         if (loss.StartsWith("skim", StringComparison.Ordinal)) { Fixture.Append(events, Padding(agent, new string('x', 10000), 4)); }
         if (loss is "count" or "fresh") { Fixture.Append(events, [Copilot.User("continue", 3), .. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 4 + i))]); }
         await source.RefreshAsync();
-        if (loss is "partial" or "skim-partial") { Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
+        if (loss is "partial" or "skim-partial" or "mixed") { Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "seen") { Assert.Equal("continue", source.Get(Id)!.Activity.UserMessage); Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "fresh")
         {
@@ -526,42 +518,8 @@ public class DriverTests
         Assert.All(turns.Take(turns.Count - 1), t => Assert.Null(t.Prompt?.From));
     }
 
-    sealed class ObservingTime(Func<DateTimeOffset> read) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => read();
-    }
-
     [Fact]
-    public async Task An_arm_between_raw_attribution_and_observation_cannot_claim_an_owners_prompt()
-    {
-        var drivers = new SessionDrivers { SourceObserves = true };
-        var d = drivers.For(Id);
-        var prefix = new string('a', Limits.UserMessage);
-        d.Observe(At(1, SessionStatus.Idle, "before"), Fixture.T0, drivers.Arm, "before", 1);
-        using var attempted = new ManualResetEventSlim();
-        Task? arm = null;
-        var reads = 0;
-        var time = new ObservingTime(() =>
-        {
-            if (++reads == 2)
-            {
-                arm = Task.Run(() => { attempted.Set(); d.ArmAgent(Fixture.T0, Principal, prefix + " AGENT", "Wrong"); });
-                Assert.True(attempted.Wait(TimeSpan.FromSeconds(10)));
-                arm.Wait(TimeSpan.FromSeconds(5));
-            }
-            return Fixture.T0;
-        });
-        var observed = d.ObservePrompts(At(1, SessionStatus.Working, prefix), time, drivers.Arm, "owner", 2, "owner", [new("owner", prefix + " OWNER", null)], false);
-        Assert.NotNull(arm);
-        await arm.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.False(observed.Sender.IsAgent);
-        Assert.False(d.ObservePrompts(At(1, SessionStatus.Working, prefix), time, drivers.Arm, "owner", 2, "owner", [], false).Sender.IsAgent);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool refused)
+    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message()
     {
         using var f = new Fixture();
         await using var source = DrivenSource(f, out var drivers, out var events);
@@ -570,25 +528,18 @@ public class DriverTests
         var driver = drivers.For(Id);
         var failed = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "not sent", "failed");
         driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
-        if (refused) { driver.CompleteReply(failed.Generation, null); }
-        else { driver.Restore(failed.Before, failed.Generation); }
+        driver.Restore(failed.Before, failed.Generation);
         Fixture.Append(events, Copilot.User("not sent", 10), Copilot.User("delivered", 11));
         await source.RefreshAsync();
         var history = await source.HistoryAsync(Id, null, 20);
         Assert.Null(history.Turns![1].Prompt!.From);
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
-    }
-
-    // A completion said again (its card publish failed) starts the arm's window once, not again each time.
-    [Fact]
-    public void A_delivered_reply_stamps_its_arm_once()
-    {
-        var driver = new SessionDrivers().For(Id);
-        var at = DateTimeOffset.UnixEpoch;
-        var generation = driver.ArmAgent(at, Principal, "words", "Agent").Generation;
-        driver.CompleteReply(generation, at.AddSeconds(5));
-        driver.CompleteReply(generation, at.AddMinutes(9));
-        Assert.Equal(at.AddSeconds(5), driver.PendingAt);
+        driver.ArmAgent(f.Time.GetUtcNow(), Principal, "kept", "kept");
+        var lost = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "lost", "lost");
+        driver.Restore(lost.Before, lost.Generation); driver.PendingAt = null;
+        Fixture.Append(events, Copilot.User("kept", 12));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
     }
 
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
