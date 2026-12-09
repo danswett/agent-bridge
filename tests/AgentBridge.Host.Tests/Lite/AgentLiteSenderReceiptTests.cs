@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
@@ -31,28 +33,37 @@ public partial class AgentLiteSenderTests
         return (sender, outcome.Request);
     }
 
-    [Fact]
-    public async Task A_lookup_after_a_lost_acknowledgement_says_what_the_receiver_did_and_types_nothing_more()
+    [Theory, InlineData(true, false, true, "delivered", null), InlineData(false, false, true, "refused", "busy")]
+    [InlineData(false, true, true, "unconfirmed", null), InlineData(true, false, false, "unknown", null)]
+    public async Task A_lookup_reports_only_what_the_receiver_did_and_sends_no_text(bool typed, bool mayHaveTyped, bool reaches, string outcome, string? code)
     {
-        using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
-        var reply = await sender.ReceiptAsync(Caller, request, default);
-        Assert.Equal(new LiteReceiptReply("delivered", null, request), reply);
+        using var r = new Rig(); LostAck(r, new LiteDelivery(typed, typed ? null : "busy") { MayHaveTyped = mayHaveTyped }, reaches);
+        var (sender, request) = await Unconfirmed(r);
+        Assert.Equal(new LiteReceiptReply(outcome, code, request), await sender.ReceiptAsync(Caller, request, default));
         var asked = JsonSerializer.SerializeToElement(r.Link.Request!);
         Assert.Equal("", asked.GetProperty("text").GetString());
     }
 
-    [Fact]
-    public async Task A_lookup_reports_the_first_attempts_own_refusal_and_that_is_the_only_refused_it_can_return()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Recreating_only_the_sender_cannot_confirm_different_text_from_the_surviving_receivers_journal(bool script)
     {
-        using var r = new Rig(); LostAck(r, new LiteDelivery(false, "busy")); var (sender, request) = await Unconfirmed(r);
-        Assert.Equal(new LiteReceiptReply("refused", "busy", request), await sender.ReceiptAsync(Caller, request, default));
+        using var r = new Rig(); Receiving(r);
+        var caller = script ? AgentCredential.Script("cred-script", Self, "fixture", DateTimeOffset.UtcNow) : Caller;
+        var first = await r.Sender().SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        var restarted = r.Sender();
+        var reused = await restarted.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "changed", Request: first.Request), default);
+        Assert.Equal((LiteKind.Delivered, LiteKind.Refused, LiteReceiver.Replay), (first.Kind, reused.Kind, reused.Code));
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, first.Request), await restarted.ReceiptAsync(caller, first.Request, default));
+        Assert.Equal("hello", r.Deliver.Text);
     }
 
-    [Fact]
-    public async Task A_lookup_of_a_refusal_that_may_have_typed_says_unconfirmed_never_refused()
+    [Theory, InlineData("receipt", "delivered", null), InlineData("receipt", "delivered", "wrong")]
+    [InlineData("receipt-refused", "busy", null), InlineData("receipt-refused", "busy", "wrong")]
+    public async Task A_receipt_without_the_original_payload_digest_never_confirms_an_outcome(string status, string code, string? digest)
     {
-        using var r = new Rig(); LostAck(r, new LiteDelivery(false, "busy") { MayHaveTyped = true }); var (sender, request) = await Unconfirmed(r);
-        Assert.Equal(new LiteReceiptReply("unconfirmed", null, request), await sender.ReceiptAsync(Caller, request, default));
+        using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
+        r.Link.Reply = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(new { status, code, request, killEpoch = 0, dataSha256 = digest }).Deserialize<LiteAck>()!);
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
     // The pipe reports an expects-reply receiver refusal as unconfirmed under its request id, so the sender keeps it for a lookup.
@@ -64,13 +75,6 @@ public partial class AgentLiteSenderTests
         var sender = r.Sender(); var sent = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
         Assert.Equal((LiteKind.Refused, "busy", false), (sent.Kind, sent.Code, sent.NothingSent));
         Assert.Equal(new LiteReceiptReply("unconfirmed", null, sent.Request), await sender.ReceiptAsync(Caller, sent.Request, default));
-    }
-
-    [Fact]
-    public async Task A_lookup_of_a_send_that_never_reached_the_receiver_says_unknown_without_a_lookup_failure_code()
-    {
-        using var r = new Rig(); LostAck(r, reaches: false); var (sender, request) = await Unconfirmed(r);
-        Assert.Equal(new LiteReceiptReply("unknown", null, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
     [Fact]
@@ -239,43 +243,19 @@ public partial class AgentLiteSenderTests
         Assert.Equal((LiteKind.Refused, "requestReused", true), (reused.Kind, reused.Code, reused.NothingSent));
     }
 
-    // A receiver from before #3891 answered `receipt` + `refused:<code>` even for a refusal that may have typed, so only the new status is trusted.
-    [Theory, InlineData("receipt", "refused:busy"), InlineData("receipt", "refused")]
-    [InlineData("receipt-refused", ""), InlineData("receipt-refused", "busy:x"), InlineData("receipt-refused", null)]
-    public async Task Only_a_receipt_refused_answer_with_a_plain_code_says_refused(string status, string? code)
+    [Theory, InlineData("receipt", "refused:busy", "unknown"), InlineData("receipt", "refused", "unknown"), InlineData("receipt", "refused:", "unknown")]
+    [InlineData("receipt-refused", "", "unknown"), InlineData("receipt-refused", "busy:x", "unknown"), InlineData("receipt-refused", null, "unknown")]
+    [InlineData("receipt", "delivered:garbage", "unknown"), InlineData("receipt", "pending:detail", "unknown"), InlineData("receipt", "queued:detail", "unknown")]
+    [InlineData("receipt", "unconfirmed:detail", "unknown"), InlineData("receipt", "in-flight:detail", "unknown"), InlineData("receipt", "delivered:", "unknown")]
+    [InlineData("receipt", "delivered", "delivered"), InlineData("receipt", "pending", "pending"), InlineData("receipt", "queued", "queued")]
+    [InlineData("receipt", "unconfirmed", "unconfirmed"), InlineData("receipt", "in-flight", "in-flight"), InlineData("receipt-refused", "busy", "refused")]
+    public async Task Only_exact_canonical_receipts_with_a_plain_refusal_code_confirm_an_outcome(string status, string? code, string outcome)
     {
         using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request, 0));
-        var unknown = "lookup: " + (status == "receipt" && code == "refused:busy" ? AgentLiteSender.UnprovenRefusal : AgentLiteSender.BadAck);
-        Assert.Equal(new LiteReceiptReply("unknown", unknown, request), await sender.ReceiptAsync(Caller, request, default));
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt-refused", "busy", request, 0));
-        Assert.Equal(new LiteReceiptReply("refused", "busy", request), await sender.ReceiptAsync(Caller, request, default));
-    }
-
-    [Theory, InlineData("refused"), InlineData("refused:")]
-    public async Task A_receipt_without_a_nonempty_refusal_code_stays_uncertain(string code)
-    {
-        using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r, new FakeTimeProvider());
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", code, request, 0));
-        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
-    }
-
-    [Theory]
-    [InlineData("delivered:garbage"), InlineData("pending:detail"), InlineData("queued:detail")]
-    [InlineData("unconfirmed:detail"), InlineData("in-flight:detail"), InlineData("delivered:")]
-    public async Task A_colon_suffix_on_a_non_refusal_receipt_is_an_unreadable_acknowledgement(string code)
-    {
-        using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", code, request, 0));
-        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
-    }
-
-    [Theory, InlineData("delivered"), InlineData("pending"), InlineData("queued"), InlineData("unconfirmed"), InlineData("in-flight")]
-    public async Task An_exact_canonical_non_refusal_receipt_preserves_the_recorded_outcome(string outcome)
-    {
-        using var r = new Rig(); LostAck(r); var (sender, request) = await Unconfirmed(r);
-        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", outcome, request, 0));
-        Assert.Equal(new LiteReceiptReply(outcome, null, request), await sender.ReceiptAsync(Caller, request, default));
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request, 0) { DataSha256 = EnvelopeBody.HashOf("hello"u8) });
+        var resultCode = outcome == "refused" ? code : outcome == "unknown"
+            ? "lookup: " + (status == "receipt" && code == "refused:busy" ? AgentLiteSender.UnprovenRefusal : AgentLiteSender.BadAck) : null;
+        Assert.Equal(new LiteReceiptReply(outcome, resultCode, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
     [Fact]

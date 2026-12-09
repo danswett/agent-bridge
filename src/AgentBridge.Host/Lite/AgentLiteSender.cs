@@ -226,11 +226,11 @@ public sealed class AgentLiteSender(
                 case "unknown": return Unknown(null);
                 case "refused": return Unknown("lookup: refused:" + (ack.Code ?? "refused"));
                 // Only this status says the first attempt was refused before anything typed (#3891).
-                case "receipt-refused" when ack.Code is { Length: > 0 } code && !code.Contains(':'): return new LiteReceiptReply("refused", code, request);
+                case "receipt-refused" when ack.DataSha256 == sent.Digest && ack.Code is { Length: > 0 } code && !code.Contains(':'): return new LiteReceiptReply("refused", code, request);
                 // An older receiver's `refused:<code>` may be a refusal that typed, so it stays uncertain.
                 case "receipt" when ack.Code is { Length: > 0 } code:
                     if (code.StartsWith("refused:", StringComparison.Ordinal) && code.Length > "refused:".Length) { return Unknown("lookup: " + UnprovenRefusal); }
-                    return ReceiptOutcomes.Contains(code) && code != "refused" ? new LiteReceiptReply(code, null, request) : Unknown("lookup: " + BadAck);
+                    return ack.DataSha256 == sent.Digest && ReceiptOutcomes.Contains(code) && code != "refused" ? new LiteReceiptReply(code, null, request) : Unknown("lookup: " + BadAck);
                 default: return Unknown("lookup: " + BadAck);
             }
         }

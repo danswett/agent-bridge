@@ -305,7 +305,10 @@ first attempt became. The receiver journal/probe answers it; that alone does not
 3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `pending`, `queued`, `unconfirmed`,
    `in-flight`), `status: "receipt-refused"` with `code` the refusal code (a refusal not proven `NoKeysSent` is journaled `unconfirmed`,
    #3891), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
-   original acknowledgement did not already, and exposes no session or text.
+   original acknowledgement did not already, and exposes no session or text. Receipt answers also carry `dataSha256`, the original
+   signed payload digest retained with the journal entry, unchanged by reoffers or completion. Sender B requires it to match its
+   retained digest before confirming any outcome, including refusal; missing/mismatched proof (including older receivers) is
+   `unknown` with `lookup: unreadable acknowledgement`. Thus a sender-only restart cannot confirm different text under a reused id.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are

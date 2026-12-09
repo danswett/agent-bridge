@@ -17,7 +17,11 @@ public sealed record LiteAck(
     [property: JsonPropertyName("killEpoch")] long KillEpoch,
     // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
     [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null,
-    [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null);
+    [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null)
+{
+    [JsonPropertyName("dataSha256"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DataSha256 { get; init; }
+}
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
 public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
@@ -105,8 +109,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
             return Replays.Peek(key, owner) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
-                : o.State == "refused" ? new LiteAck("receipt-refused", o.Code, body.Request, mode.KillEpoch)
-                : new LiteAck("receipt", o.State, body.Request, mode.KillEpoch);
+                : new LiteAck(o.State == "refused" ? "receipt-refused" : "receipt", o.State == "refused" ? o.Code : o.State, body.Request, mode.KillEpoch) { DataSha256 = o.DataSha256 };
         }
         DeliveryPriorityRequest priority;
         try { priority = DeliveryPriorityRequest.Read(data); }
@@ -114,7 +117,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason, Topic = priority.Topic };
         var query = deliver as ILiteReplayQuery;
         var replay = false;
-        switch (Replays.Add(key, out var generation, owner))
+        switch (Replays.Add(key, out var generation, owner, body.DataSha256))
         {
             case ReplayStore.Result.Seen:
                 if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
@@ -162,14 +165,14 @@ public sealed class ReplayStore(TimeProvider time)
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
     // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
-    public readonly record struct Outcome(string State, string? Code);
+    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null);
     // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
     readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
     readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
     readonly object gate = new();
     long nextGeneration;
     public int Count { get { lock (gate) { return ids.Count; } } }
-    public Result Add(string key, out long generation, string principal = "")
+    public Result Add(string key, out long generation, string principal = "", string? dataSha256 = null)
     {
         generation = 0;
         lock (gate)
@@ -182,7 +185,7 @@ public sealed class ReplayStore(TimeProvider time)
                 if (ids.Count >= Max) { return Result.Full; }
             }
             generation = ++nextGeneration;
-            ids[key] = new(now + Lifetime, new Outcome("in-flight", null), principal, generation);
+            ids[key] = new(now + Lifetime, new Outcome("in-flight", null, dataSha256), principal, generation);
             return Result.Added;
         }
     }
@@ -190,7 +193,7 @@ public sealed class ReplayStore(TimeProvider time)
     // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
     public void Record(string key, long generation, string state, string? code)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code } }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.
