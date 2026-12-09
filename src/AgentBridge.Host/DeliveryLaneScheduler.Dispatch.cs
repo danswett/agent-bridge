@@ -12,6 +12,19 @@ internal sealed partial class DeliveryLaneScheduler
 {
     readonly record struct Authority(DeliverySender Sender, Func<bool> Current, Func<bool> Revoked,
         Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
+    // Sticky revocation shared by the lane and mailbox readers on other threads: once any probe sees revoked it stays
+    // revoked, so a racing probe that saw none cannot clear it (a plain `x |= f()` reads x before f() and can).
+    sealed class RevocationLatch(Func<bool>? probe)
+    {
+        int seen;
+        public bool Seen => Volatile.Read(ref seen) == 1;
+        public bool Probe()
+        {
+            if (Seen) { return true; }
+            if (probe?.Invoke() == true) { Volatile.Write(ref seen, 1); return true; }
+            return Seen;
+        }
+    }
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     // Items an in-progress dispatch admitted; a topic supersede never replaces one of them.
@@ -66,8 +79,8 @@ internal sealed partial class DeliveryLaneScheduler
             if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
             if (first is '/' or '!')
             { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
-            var revokedProof = false;
-            bool Revoked() => revokedProof |= revoked?.Invoke() == true;
+            var revokedProof = new RevocationLatch(revoked);
+            bool Revoked() => revokedProof.Probe();
             DeliveryOfferStatus Refuse(string reason, string code)
             {
                 LatchJournalUncertainty();
@@ -77,7 +90,7 @@ internal sealed partial class DeliveryLaneScheduler
                 return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.", code);
             }
             if (Dispatch is null || Revoked() || !current())
-            { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof ? "revokedAuthority" : "authorityChanged"); }
+            { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof.Seen ? "revokedAuthority" : "authorityChanged"); }
             if (admitting?.Invoke() == false)
             { return Refuse("not accepting new offers", Lite.LiteCodes.LaneStopped); }
             if (durable is not null && (durable.Request != request || durable.Target != target ||

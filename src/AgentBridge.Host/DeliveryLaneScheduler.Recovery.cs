@@ -30,8 +30,8 @@ internal sealed partial class DeliveryLaneScheduler
                     continue;
                 }
                 var fence = authority(saved);
-                var revoked = false;
-                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null, null);
+                var revoked = new RevocationLatch(fence.Revoked);
+                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, revoked.Probe, null, null);
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = MailboxSenderClass.Of(saved.Sender);
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
