@@ -35,12 +35,17 @@ public sealed class UpdateComponentTableTests
         Assert.Empty(Check(File.ReadAllText(Path.Combine(root, Doc)), Components(root)));
     }
 
-    [Fact]
-    public void MissingRowFails()
+    [Theory]
+    [InlineData("AgentBridge.Hook", null)]
+    [InlineData("AgentBridge.Injector", "restart now")]
+    [InlineData("AgentBridge.Host", "target")]
+    public void MissingRowFails(string component, string? pin)
     {
         var root = RepoRoot();
-        var doc = string.Join('\n', File.ReadAllLines(Path.Combine(root, Doc)).Where(l => !l.StartsWith("| `AgentBridge.Hook` |", StringComparison.Ordinal)));
-        Assert.Contains("no row: AgentBridge.Hook", Check(doc, Components(root)));
+        var doc = string.Join('\n', File.ReadAllLines(Path.Combine(root, Doc)).Where(l => !l.StartsWith($"| `{component}` |", StringComparison.Ordinal)));
+        Assert.Contains($"no row: {component}", Check(doc, Components(root)));
+        if (pin is not null)
+            Assert.Contains($"{pin} pin stale: {component}", Check(doc, Components(root).Where(c => c != component).ToArray()));
     }
 
     [Fact]
@@ -149,6 +154,8 @@ public sealed class UpdateComponentTableTests
             if (cells[2] != "yes" && RestartNowPinned.Contains(name)) { errors.Add($"restart now pin stale: {name}"); }
             if (cells[3] != "yes" && TargetPinned.Contains(name)) { errors.Add($"target pin stale: {name}"); }
         }
+        errors.AddRange(RestartNowPinned.Where(n => !rows.ContainsKey(n)).Select(n => $"restart now pin stale: {n}"));
+        errors.AddRange(TargetPinned.Where(n => !rows.ContainsKey(n)).Select(n => $"target pin stale: {n}"));
         errors.AddRange(dependencies.Where(p => !rows.ContainsKey(p.Name)).Select(p => $"dependency pin stale: {p.Name}"));
         return errors;
     }

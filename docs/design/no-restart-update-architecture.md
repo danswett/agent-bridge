@@ -32,10 +32,9 @@ its own folder (HostLauncher/Program.cs:12, :43), with roster `restarting` (host
 
 ## 2. Shape
 
-Background download/verify -> immutable leased slot -> gates -> atomic `active-slot.json` ->
-host-only switch/re-resolve/health; other components swap on next start. Nothing live is replaced
-(#3343), no app is required (S5), and only slot hostw/host restarts (S4), never app/consoles/hooks/PWA.
-Rollback changes a pointer, not bytes (#2225 §10.2).
+Background download/verify -> immutable leased slot -> gates -> atomic `active-slot.json` -> host-only
+switch/re-resolve/health; other components swap on next start. Nothing live is replaced (#3343), no app
+is required (S5), only slot hostw/host restarts (S4), never app/consoles/hooks/PWA. Rollback changes a pointer, not bytes (#2225 §10.2).
 
 ## 3. (a) Staging in the background
 
@@ -56,14 +55,13 @@ disk budget and defer/refuse with `low-disk` (epic item 7), never fill the disk.
 **Each component starts from the pointer's slot at that moment; a running process keeps its
 pinned slot until it ends for its own reasons (D2).** Injector calls finish on their leased slot.
 Hook refreshes its serve copy at host startup (Program.cs:934-938) and spools while it is away.
-The shown app stays pinned; self-relaunch requires tray-only, no question/approval/Needs-you,
-and `SettleFor` quiet. Only the tray icon re-registers; otherwise next open/sign-in. Hosts serve
-**every running app generation**, known from leases, with negotiated capabilities rather than
-a hard version match. Before publication, require BOTH candidate and rollback hosts to support
-every leased app AND the candidate app that may start while health is pending; otherwise defer.
-"Reopen Slipgates to finish updating" remains a counted defect if a too-old app is refused.
-Compatible rollback skew must not trigger `VersionSkewHeal` back into the failed release.
-Its slot wiring must respect recovery and release lockout; this changes today's heal contract.
+The shown app stays pinned; optional self-relaunch requires tray-only, no question/approval/Needs-you
+and `SettleFor` quiet; it never gates host updating. Only the tray icon re-registers; otherwise next open/sign-in.
+Hosts serve **every running app generation**, known from leases, with negotiated capabilities, not a hard version match.
+Before publication, BOTH candidate and rollback hosts must support every leased app AND the candidate app
+that may start while health is pending; otherwise defer. Refusing a too-old app remains a counted
+"Reopen Slipgates to finish updating" defect. Compatible rollback skew must not trigger `VersionSkewHeal`
+back into the failed release; slot wiring must respect recovery and release lockout, changing today's heal contract.
 
 PWA uses Pages, fills its new service-worker cache before takeover and offers Reload (pwa/sw.js).
 Relay uses Azure Container Apps revision swaps/smoke rollback (docs/relay-deploy.md); hosts reconnect.
@@ -72,19 +70,20 @@ Calls finish on old leased slots, new calls use new slots. Future workers drain/
 
 ## 5. (c) Restart only the host, in seconds
 
-The host is the one critical process. It holds the pipe, the relay connection, delivery and the
-roster entry, and its code changes in every release.
+The host is the one critical process: pipe, relay connection, delivery and roster; its code changes every release.
+**Owner override, Dec 9 (#6362):** host updates never wait for active sessions or outstanding questions;
+reattach them afterward. This replaces the older slot quiet-moment gate, not delivery's draft/question/effect fences.
 
 **Switch sequence**:
 
 1. **Gates.** All of these must pass before the switch starts:
    - validated slot and halt-policy permission;
-   - quiet machine: drain while the old host serves, outside the outage (`SettledRestart.SettleFor`,
-     90 s usage, plus up to 15 s delivery gate; SettledRestart.cs:16, app-windows.md:842-846);
    - person press, Update all or allowed window. An owner press bypasses the window (epic item 1).
    Start/find the root alias in observe-only mode, including on legacy machines; complete startup
    reconciliation before taking the commit lock. It starts no host yet.
 2. **Commit.** Under the package lock:
+   - fence new effects; checkpoint custody within 2 s, never waiting for effects to finish; persistence failure/timeout
+     aborts before publication with a reason. Unresolved effects stay durably pending with attempt/process bindings across restart for reconciliation, never blind replay;
    - quiesce registry mutations, capture an immutable session-id/pid/start baseline, and durably
      queue registration/discovery events until the new host takes over; acknowledge only persisted
      events. Existing sessions keep serving. The baseline and replay cutoff must leave no handoff gap;
@@ -150,10 +149,9 @@ roster entry, and its code changes in every release.
      After two failed switches the release is locked out until a newer release; counts survive exits.
    `UpdateApplyRetry.BeforeCommitAsync` (E, App.Core/UpdateApplyRetry.cs:29) is pre-commit only.
 
-**Custody:** app `UpdateCoordinator` or host stager (U7) commits; the acknowledged root observer
-outlives both hosts and owns post-commit health/recovery, never depending on a clean exit.
-Successful-health cleanup also revalidates generation and transaction identity under the same lock.
-Clear only that transaction after matching health or completed recovery.
+**Custody:** app `UpdateCoordinator` or host stager (U7) commits; the acknowledged root observer outlives
+both hosts and owns post-commit health/recovery without a clean exit. Successful-health cleanup revalidates
+generation and transaction identity under the same lock; clear only that transaction after matching health or completed recovery.
 
 **Time budget:** S4 outage from old exit to new health must be under 60 s.
 S1 ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) must measure these targets:
@@ -164,21 +162,19 @@ S1 ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) must measure 
 | Restore, relay connect, first heartbeat | ≤ 15 s | S1 to measure |
 | Health gate | ≤ 30 s | caps the outage |
 
-Download/staging/drain (90 s usage + 15 s delivery) precede outage while the old host serves.
+Download/staging precede outage while the old host serves. The <=2 s custody checkpoint counts toward
+the <60 s switch budget; no session/question-idle or 90 s usage/15 s delivery-drain wait is permitted.
 
-**Mid-send/mid-launch restart (U5 acceptance, not implemented here).** Use today's native
-send/launch ids, journals and hooks, no new vendor hooks. Sender custody persists until a durable
-receiver acknowledgment; transport loss retries the SAME id, never a new message or launch.
-The receiver durably deduplicates messages and launch requests across host generations, retaining
-admission/effect evidence before acknowledgment. A lost acknowledgment replays a result, not an effect.
-Launches queue by request id and reconcile any already-created process before starting once.
-During the target's update the sender sees `pending: host updating`, never an update-only refusal
-or success claim. Target reattach is <= 20 s normally and < 60 s including recovery; exceeding
-the bound reports overdue pending with the reason, retaining custody, not dropping work.
-Exactly-once completion is the acceptance target, NOT authority to replay uncertain keys or launches:
-[message delivery](../message-delivery.md) and [composer recovery](interrupted-composer-recovery.md)
-still fence drafts, questions, process identity and uncertain effects. Unknown stays pending for
-reconciliation; update completion cannot silently clear it or claim a delivery.
+**Mid-send/mid-launch restart (U5 acceptance, not implemented here).** Use today's native send/launch ids,
+journals and hooks, no new vendor hooks. Sender custody persists until durable receiver acknowledgment;
+transport loss retries the SAME id, never a new message or launch. The receiver durably deduplicates across
+host generations, retaining admission/effect evidence before acknowledgment. A lost acknowledgment replays
+a result, not an effect. Launches queue by request id and reconcile any already-created process before starting once.
+The sender sees `pending: host updating`, never an update-only refusal or success claim. Target reattach is
+<=20 s normally and <60 s including recovery; overdue pending names the reason and retains custody, never drops work.
+Exactly-once completion is the acceptance target, NOT replay authority: [message delivery](../message-delivery.md)
+and [composer recovery](interrupted-composer-recovery.md) still fence drafts, questions, process identity and uncertain
+effects. Unknown stays pending for reconciliation; update completion cannot silently clear it or claim delivery.
 
 **H1, phase-aware:** owner's 21:28 PT Dec 8 decision ([#6381](https://github.com/danswett/agent-bridge/issues/6381),
 [#6382](https://github.com/danswett/agent-bridge/issues/6382)) defers messaging restrictions to Phase 2.
@@ -221,10 +217,9 @@ stale pins fail, including shrink-then-regrow. New rows authorize no restart. Ta
 | `release-feed` | cloud worker | no | no | The Cloudflare release relay (infra/cloudflare/release-feed). Not on the machine. |
 <!-- component-table:end -->
 
-**The check** (tests/AgentBridge.Host.Core.Tests/UpdateComponentTableTests.cs) rejects missing
-`src/`, `pwa` or `release-feed` rows, unknown/duplicate rows, invalid values/references, empty
-reasons, Target yes without Restart now yes, differing yes pins and stale/unpinned per-column
-dependencies. Restart now pins App/Host/HostLauncher/Injector; Target pins Host.
+**The check** (tests/AgentBridge.Host.Core.Tests/UpdateComponentTableTests.cs) rejects missing `src/`, `pwa`
+or `release-feed` rows, unknown/duplicate rows, invalid values/references, empty reasons, Target yes without
+Restart now yes, differing/stale yes pins and stale/unpinned per-column dependencies. Restart now pins App/Host/HostLauncher/Injector; Target pins Host.
 Design edits and `src/**` changes select host-core, including new app-only components.
 
 ## 7. (e) How S4 and S5 get there: ordered slices
@@ -244,8 +239,8 @@ Slices U1-U11 follow. Each slice starts with its tests and stays under the size 
 | U1 | This doc and the table check | — | — | The check passes on main and fails on a `src/` folder with no row (test). |
 | U2 | D1 pointer, plus D2 root alias with the *switch* exit code and re-resolve | U1 | update-coordinator.md D1/D2, `HostwBundle` | Tests: two prepared slots. A switch exit code makes the root alias start the other slot's hostw exactly once. An invalid pointer fails closed. A pointer replace mid-read leaves readers on one generation. |
 | U3 | D3a-c migration and stable entries | U2 | `SlotMigration` design, `SlotPreparation` | Legacy `current` is intact. The first commit routes the logon task and Run entry through the root aliases (tests). The first switch on a legacy machine uses the stop marker, not 75: a test starts from a running legacy launcher and checks that both the launcher and the host exit before the root alias starts, and that the legacy launcher never restarts the old host. |
-| U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On a fleet VM with the setting on: these hold across three switches, from host logs: the same session ids and instance ids before and after; the app not restarted; the host serving within 20 s of exit. |
-| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign/late health and missing/stale observer ack; startup reconciles. Unpublished commit leaves old pair/count intact; crash/hang after commit recovers without 75; first failure restores legacy/marker. Missing live sessions or unresolved discovery fail health; registrations during baseline/exit/health replay without loss. Crash observer before/after rollback publication, process start and ledger write: restart once, account once, clean up, no generation reuse, two failures lock out. Race unrelated newer commit: preserve its pair/pointer/transaction. Recovery serves <60 s with reason. Fake host drops mid-send and mid-launch, before/after effect and ack, returns: pending then one delivery and one launch, same ids, no draft keys, no new hooks. |
+| U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On an authorized disposable VM with the setting on: three switches with an active session and outstanding question, without waiting for either; logs prove both reattach, session/instance ids unchanged, question correlation preserved, app not restarted, host serving within 20 s of exit. |
+| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign/late health and missing/stale observer ack; startup reconciles. Unpublished commit leaves old pair/count intact; crash/hang after commit recovers without 75; first failure restores legacy/marker. Missing live sessions or unresolved discovery fail health; registrations during baseline/exit/health replay without loss. Crash observer before/after rollback publication, process start and ledger write: restart once, account once, clean up, no generation reuse, two failures lock out. Race unrelated newer commit: preserve its pair/pointer/transaction. Recovery serves <60 s with reason. Fake host drops mid-send and mid-launch with an active session and outstanding question, before/after effect and ack: switch without idle wait, checkpoint <=2 s, pending then one delivery and one launch, same ids; session/question reattach with correlation intact, custody preserved, uncertain effects stay pending, no draft/question keys or new hooks. |
 | U6 | Roster freshness across the switch (S4) | U4, #6308 | `restarting` witness, heartbeat | `lastSeen` advances within one heartbeat after connection; still-live baseline/replayed sessions retain ids/list entries. Missing or unknown discovery fails health; only verified process termination permits omission. No PWA gap beyond `restarting` (test/VM log). |
 | U7 | Headless staging and commit by the host (S5) | U4 | `ReleaseDiscovery`, slot types moved to a shared library, #3810/#3938/#3948 where they fit | With the app closed on a fleet VM, an owner press takes the machine from release N to N+1 through U4's switch. The app opened later relaunches into N+1. |
 | U8 | App swap and bidirectional rollback compatibility | U4 | negotiated pipe hello | Tests: app N works with host N+1; a shown app stays, hidden/idle app relaunches. Defer N+2 if it drops leased app N support. Launch app N+1 after publication but before failed health: rollback host N serves it without closing it or healing back to the failed release. Missing reverse compatibility defers publication. |
