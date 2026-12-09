@@ -15,6 +15,17 @@ from R8b's brief, which cites the 18eaece1 write-up (`merge-rule-triggers-propos
 be read from this session, so its figures are quoted and not re-derived.
 The concurrency argument was corrected Dec 7, 2026 PT; no historical counts were remeasured.
 
+## Completed-only trigger update
+
+The [completed-only slice](https://github.com/danswett/agent-bridge/issues/6326) deliberately
+removes PR-head workflow starts, superseding this historical proposal's recommendation to
+preserve rerun-start invalidation. It does **not** prove equivalent invalidation: an earlier
+success may stand until completion or another admitted event/backstop. Main CI starts were
+already excluded by the current workflow; completions, required-check logic and head binding
+remain. The [quality guide](../../quality/README.md) records the current event-latency residual
+and evidence for retaining all 11 workflow inputs and the shared writer lock. No deployed
+savings, safe per-head publication fence or preservation of start-time revocation is claimed.
+
 ## What happened
 
 Between 02:00 and 03:20 PT on Nov 23, 869 `Merge rule` runs were created: 322 skipped, 476 cancelled, 49 succeeded,
