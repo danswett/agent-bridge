@@ -298,6 +298,8 @@ invalidate and trigger bounded resync. A drop clears pending state and leaves no
 own live channel, then a live registry on a ready relay, then a probe, with a stale copy last; offline rows retain stale registry counts. Visible rows redraw at
 freshness/cache expiry and on foreground return; account cleanup cancels these clocks. Counts remain labelled
 `stale` and `unverified` until `hostSign` lands; unsupported relays retain host probes, never an unordered baseline.
+Truncated records without an integer `total` supply no count; probes remain the fallback.
+Sign-out stops registry ingestion before clearing account caches or awaiting account cleanup.
 
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,

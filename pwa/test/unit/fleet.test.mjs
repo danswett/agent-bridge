@@ -660,9 +660,9 @@ function withRegistry(hostsById) {
   connection.registry = new FleetRegistryView({ now: () => wall.t, mono: () => wall.t });
   const heard = [];
   fleet.onChange(() => heard.push(1));
-  const put = (machine, sessions, seq = 1) => {
+  const put = (machine, sessions, seq = 1, extra = {}) => {
     connection.registry.applyChanged({ t: 'registry-changed', machine, online: true,
-      record: { v: 1, machine, epoch: '0123456789abcdef', seq, at: new Date(wall.t).toISOString(), truncated: false, sessions } });
+      record: { v: 1, machine, epoch: '0123456789abcdef', seq, at: new Date(wall.t).toISOString(), truncated: false, sessions, ...extra } });
     connection.emit('registry', connection.registry);
   };
   const session = (n) => ({ id: '000000000000a' + n, node: 'agent_bridge_000000000000000' + n, state: 'idle', since: new Date(wall.t).toISOString() });
@@ -682,6 +682,19 @@ test("a registry-only count is labelled unverified, redrawn, and discarded at si
   assert.equal(fleet.facts('a'), null);
   assert.deepEqual(connection.registry.snapshot(), []);
 });
+
+for (const total of [undefined, null, 1.5, 5]) {
+  test(`a truncated registry count uses a known total or falls back to the probe (${total})`, async () => {
+    const { connection, fleet, put, session } = withRegistry({ a: { machine: { sessions: 3 }, capabilities: [] } });
+    put('a', total === undefined ? [] : [session(1)], 1, { truncated: true, ...(total === undefined ? {} : { total }) });
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · unverified' : '');
+    fleet.probe(); await fleet.idle();
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · unverified' : '3 sessions');
+    connection.presence = []; connection.known = [{ id: 'a', kind: 'host' }];
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · stale · unverified' : '');
+    fleet.clear();
+  });
+}
 
 for (const [state, age, fail, ready, offline, expected] of [
   ['live registry beats a probe', 0, false, true, false, '1 session · 0.1.0 · unverified'],

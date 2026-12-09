@@ -231,7 +231,8 @@ export class FleetStatus {
     const link = this.hosts.shows(id) ? this.hosts.link(id) : null;
     const live = link?.phase === 'open' && link.client?.synced;
     // A machine shown has its channel's count; else a live registry copy (fresher than a probe); else the probe's; a stale copy last.
-    const reg = this.connection.registry?.snapshot().find((x) => x.id === id && x.record);
+    const reg = this.connection.registry?.snapshot().find((x) => x.id === id && x.record
+      && (!x.record.truncated || Number.isInteger(x.record.total)));
     const m = this.#machines.get(id) ?? (reg ? { hostVersion: null, dev: false, sessions: null } : null);
     if (!m) { return null; }
     const offline = !this.connection.presence.some((d) => d.id === id) && this.connection.known?.some((d) => d.id === id);

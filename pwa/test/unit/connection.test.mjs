@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { BridgeConnection, PROBE_AFTER_MS, PROBE_TIMEOUT_MS, QUIET_AFTER_MS, REPLACED_GUARD_MS, REPLACED_WORDING } from '../../js/connection.js';
 import { CONNECTION_CHANGED } from '../../js/channels.js';
 import { AnswerService } from '../../js/answer-service.js';
@@ -597,3 +599,36 @@ test('bootstrap overflow releases pending changes, cancels retries on disconnect
   t.mock.timers.tick(60_000);
   assert.equal(r.watched, 1);
 });
+
+for (const frame of ['baseline', 'change']) {
+  test(`sign-out rejects a late registry ${frame} while account cleanup is pending`, async (t) => {
+    const { conn, relays } = connected();
+    t.after(() => conn.stop());
+    await conn.start();
+    const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+    r.onRegistry(registryPart(machine));
+    if (frame === 'change') { r.onRegistry(registryKnown()); }
+    let finish, clearing = false;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const elements = { signout: {}, feedback: {} };
+    const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+    const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
+    vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
+      $: (id) => elements[id], connection: conn, sentImages: { clear: async () => {} }, setLinked() {},
+      hosts: { forget() {} }, fleet: { clear: () => conn.registry.applyGet([]) }, page: { clear() {} },
+      reading: { stop() {} }, feedbackDialog: { open: false },
+      accountStore: { clear() { clearing = true; return pending; } },
+      notices: { forget: async () => {} }, dropKeptUsage: async () => {}, setTimeout() {},
+      location: { pathname: '/', replace() {} },
+    });
+    const signingOut = elements.signout.onclick();
+    await flush();
+    assert.equal(clearing, true);
+    if (frame === 'baseline') { r.onRegistry(registryKnown()); }
+    else { r.onRegistry({ ...registryPart(machine), t: 'registry-changed', revision: 6 }); }
+    const rows = conn.registry.snapshot();
+    finish(); await signingOut;
+    assert.deepEqual(rows, []);
+    assert.deepEqual(conn.registry.snapshot(), []);
+  });
+}
