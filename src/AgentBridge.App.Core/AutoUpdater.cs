@@ -219,6 +219,7 @@ public sealed class AutoUpdater
     DateTimeOffset? heldAt;
     int rateLimited;
     string? lastProbe;
+    string? deliveryHoldLoggedFor;
     // Held by a tick, and by Restart to update from before it reads the release downloaded until
     // it has installed it or given up: neither changes what the other is working with.
     readonly SemaphoreSlim work = new(1, 1);
@@ -1823,7 +1824,11 @@ public sealed class AutoUpdater
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             installing = false;
             lastProbe = DeliveryHold;
-            log($"auto-update: waiting to install {to}: {DeliveryHold}");
+            if (deliveryHoldLoggedFor != to)
+            {
+                log($"auto-update: waiting to install {to}: {DeliveryHold}");
+                deliveryHoldLoggedFor = to;
+            }
             HoldOver(); Changed(); return NotNow;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))

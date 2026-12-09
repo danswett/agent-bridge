@@ -1061,7 +1061,9 @@ controls consume that same contract; this extraction does not disable or remove 
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
     is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
-    and waits as below. An install going
+    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
+    logged when the refused release changes, not once per retry. Local Restart to update and
+    an Update now whose host has already departed still report stop failures. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,

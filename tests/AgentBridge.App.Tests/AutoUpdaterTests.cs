@@ -4416,34 +4416,90 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     // #6493 (8 seen): the host refused to stop while a delivery or typing outlasted its fence, and the
     // device's Install was failed, ended and backed off, so the device had to press again.
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task A_devices_Install_the_host_would_not_stop_for_while_a_delivery_typed_is_kept_and_goes_at_the_next_tick()
+    public async Task An_install_the_host_would_not_stop_for_while_a_delivery_typed_is_kept_across_retries(bool betweenTurns)
     {
-        prefs = prefs with { AutoUpdate = false };
+        updaterUi = new Recording([]);
+        if (betweenTurns) { InstallBetweenTurns(); }
+        else { prefs = prefs with { AutoUpdate = false }; }
         await StartAsync();
         host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
 
-        await AskedAsync(UpdateAskKind.Install);
+        if (!betweenTurns) { await AskedAsync(UpdateAskKind.Install); }
         await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held by delivery");
 
         Assert.False(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
-        Assert.Equal(Press, auto.State.Request);
+        Assert.Equal(betweenTurns ? null : Press, auto.State.Request);
         Assert.Null(prefs.LastUpdate);
         Assert.Equal((null, null, (string?)null), (prefs.UpdateRetryAt, prefs.UpdatedFrom, prefs.UpdateRequest));
         Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
         Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
 
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2 && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+
+        Assert.False(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(betweenTurns ? null : Press, auto.State.Request);
+        Assert.Null(prefs.LastUpdate);
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there after another refusal");
+
         // The delivery done: the next minute's tick installs it, with no press from the device.
         host.StopsWhenAsked();
         time.Advance(TimeSpan.FromMinutes(1));
         await auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
 
         Assert.True(updater.Applied);
-        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
-        Assert.Equal(("0.1.0", Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+        Assert.Equal(3, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+    }
+
+    [Theory]
+    [InlineData(true, false, HostStopRequest.DeliveryBusy)]
+    [InlineData(false, true, HostStopRequest.DeliveryBusy)]
+    [InlineData(false, false, "the host refused to stop for another reason")]
+    [Trait("Category", "Network")]
+    public async Task A_delivery_hold_does_not_hide_a_local_departed_or_unrelated_stop_failure(bool local, bool departed, string refusal)
+    {
+        prefs = prefs with { AutoUpdate = local };
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
+
+        if (local)
+        {
+            await auto.TickAsync();
+            Assert.Contains(refusal, await auto.RestartToUpdateAsync());
+        }
+        else if (departed)
+        {
+            Departs(Committed);
+            await NowAsync();
+        }
+        else
+        {
+            await AskedAsync(UpdateAskKind.Install);
+            await TwoIdleTicksAsync();
+        }
+
+        Assert.False(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        var last = Assert.IsType<UpdateResult>(auto.State.Last);
+        Assert.Equal((UpdateOutcome.Failed, refusal, local ? null : Press),
+            (last.Outcome, last.Reason, last.Request));
+        Assert.Null(auto.State.Request);
+        Assert.NotNull(prefs.UpdateRetryAt);
+        Assert.DoesNotContain(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
     }
 
     [Fact]
