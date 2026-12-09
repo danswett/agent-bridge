@@ -374,7 +374,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     Device = sub.Device,
                     Session = WatchKey,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, title, body, now),
+                    Plain = WatchMessage(sub, title, body, now, notices),
                     Watch = notices?.ToArray(),
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
@@ -388,13 +388,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         Signal();
     }
 
-    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
+    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at, IReadOnlyList<WatchNotice>? notices) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
     {
         Notification = new PushNotification
         {
             Title = title,
             Body = body,
-            Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
+            Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
+                ? PushNotice.Navigate(sub.App, machine.Id, finished.Session, null)
+                : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, WatchKey),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
@@ -407,12 +409,12 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             && s.StatusSince == n.Since && (n.Rule switch
             {
                 WatchRule.Prompt => s.Status == SessionStatus.Waiting && s.Question?.Id == n.Question,
-                WatchRule.Finished => s.Status == SessionStatus.Idle,
+                WatchRule.Finished => s.Status == SessionStatus.Idle && s.Question is null && !Failed(s),
                 _ => false,
             })).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
-        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created);
+        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created, current);
         return true;
     }
 

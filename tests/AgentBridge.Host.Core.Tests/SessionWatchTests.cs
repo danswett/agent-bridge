@@ -212,13 +212,63 @@ public class SessionWatchTests
         w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), id, response: "Done.")], T.AddHours(-2));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_unobserved_turn_needs_new_main_answer_evidence_in_its_own_idle_episode(bool newAnswer)
+    {
+        var w = Watch();
+        Delivered(w);
+        var idle = S(SessionStatus.Idle, T.AddMinutes(-30), response: newAnswer ? "New answer." : "Done.");
+        var notices = w.Evaluate([idle], T);
+        Assert.Equal(newAnswer ? 1 : 0, notices.Count);
+        Assert.Equal(newAnswer ? 1 : 0, w.Evaluate([idle], T.AddMinutes(31)).Count);
+    }
+
+    [Theory]
+    [InlineData(null, false, false)]
+    [InlineData(null, true, true)]
+    [InlineData(SessionStatus.Idle, false, false)]
+    [InlineData(SessionStatus.Idle, true, true)]
+    [InlineData(SessionStatus.Working, false, true)]
+    public void A_delegate_wait_only_delivers_if_the_main_turn_ran_or_its_answer_changed(SessionStatus? before, bool newAnswer, bool delivered)
+    {
+        var w = Watch();
+        if (before is { } status) w.Evaluate([S(status, T.AddHours(-3), response: "Old answer.")], T.AddHours(-3));
+        var waiting = S(SessionStatus.Waiting, T.AddHours(-2), response: "Old answer.") with { WaitingOn = "delegate" };
+        w.Evaluate([waiting], T.AddHours(-2));
+        w.Evaluate([waiting], T.AddMinutes(-90));
+        var idle = S(SessionStatus.Idle, T.AddMinutes(-30), response: newAnswer ? "New answer." : "Old answer.");
+        Assert.Equal(delivered ? 1 : 0, w.Evaluate([idle], T).Count);
+    }
+
+    [Theory]
+    [InlineData(AttentionKind.Error, false, false)]
+    [InlineData(AttentionKind.Error, true, false)]
+    [InlineData(AttentionKind.SignInNeeded, false, false)]
+    [InlineData(AttentionKind.SignInNeeded, true, false)]
+    [InlineData(AttentionKind.Error, false, true)]
+    [InlineData(AttentionKind.SignInNeeded, false, true)]
+    public void Failed_turn_attention_clears_delivery_and_removing_it_does_not_restore_an_old_answer(AttentionKind kind, bool delivered, bool waiting)
+    {
+        var w = Watch();
+        if (delivered) Delivered(w);
+        else w.Evaluate([S(SessionStatus.Working, T.AddHours(-3), response: "Done.")], T.AddHours(-3));
+        var idle = S(SessionStatus.Idle, T.AddHours(-2), response: "Done.");
+        var failed = idle with { Status = waiting ? SessionStatus.Waiting : SessionStatus.Idle, Attention = new Attention { Kind = kind, Since = T.AddHours(-2) } };
+        w.Evaluate([failed], T.AddMinutes(-60));
+        Assert.DoesNotContain(w.Evaluate([failed], T), n => n.Rule == WatchRule.Finished);
+        Assert.Empty(w.Evaluate([idle], T.AddMinutes(31)));
+    }
+
     [Fact]
     public void A_delivered_session_idle_for_thirty_minutes_is_offered_for_ending_and_not_before()
     {
         var w = Watch();
         Delivered(w);
-        Assert.Empty(w.Evaluate([S(SessionStatus.Idle, T.AddMinutes(-29), response: "Done.")], T));
-        var n = Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddMinutes(-30), response: "Done.")], T));
+        var idle = S(SessionStatus.Idle, T.AddHours(-2), response: "Done.");
+        Assert.Empty(w.Evaluate([idle], idle.StatusSince.AddMinutes(29)));
+        var n = Assert.Single(w.Evaluate([idle], idle.StatusSince.AddMinutes(30)));
         Assert.Equal((WatchRule.Finished, null), (n.Rule, n.Owner));
     }
 
@@ -227,8 +277,8 @@ public class SessionWatchTests
     {
         var w = Watch(null, "s1");
         Delivered(w);
-        Assert.Equal(Boss, Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-1), response: "Done.")], T)).Owner);
-        Assert.Empty(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-1), response: "Done.")], T.AddMinutes(29)));
+        Assert.Equal(Boss, Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T)).Owner);
+        Assert.Empty(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T.AddMinutes(29)));
     }
 
     [Fact]

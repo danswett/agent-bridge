@@ -1130,16 +1130,18 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
         Assert.Equal("150 finished and idle (end them?): " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
-        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?host={Machine}&needsyou=1", notice.GetProperty("navigate").GetString());
+        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, sessions[0].Id, null), notice.GetProperty("navigate").GetString());
         Assert.DoesNotContain("private", notice.GetRawText());
         Assert.Equal(sessions, source.Sessions);
         Assert.DoesNotContain(logs, l => l.StartsWith("session watch:", StringComparison.Ordinal));
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_finished_offer_is_revalidated_after_a_transient_push_failure(bool stillIdle)
+    [InlineData("idle")]
+    [InlineData("working")]
+    [InlineData("error")]
+    [InlineData("sign-in")]
+    public async Task A_finished_offer_is_revalidated_after_a_transient_push_failure(string change)
     {
         Start();
         Subscribe(Phone);
@@ -1150,12 +1152,18 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(1, sender.Attempts);
         Assert.Equal(1, notifier.Pending);
 
-        if (!stillIdle) source.Sessions[0] = session with { Status = SessionStatus.Working };
+        source.Sessions[0] = change switch
+        {
+            "working" => session with { Status = SessionStatus.Working },
+            "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
+            "sign-in" => session with { Attention = SignedOut },
+            _ => session,
+        };
         sender.Respond = null;
         await After(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(stillIdle ? 2 : 1, sender.Attempts);
-        Assert.Equal(stillIdle ? 1 : 0, Received().Count);
+        Assert.Equal(change == "idle" ? 2 : 1, sender.Attempts);
+        Assert.Equal(change == "idle" ? 1 : 0, Received().Count);
         Assert.Equal(0, notifier.Pending);
     }
 
@@ -1183,6 +1191,7 @@ public sealed class PushNotifierTests : IDisposable
         var notice = Assert.Single(Received()).Notification;
         Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
         Assert.Equal("1 finished and idle (end them?): aaaaaaaa", notice.GetProperty("body").GetString());
+        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, finished.Id, null), notice.GetProperty("navigate").GetString());
     }
 
     [Theory]
@@ -1191,6 +1200,8 @@ public sealed class PushNotifierTests : IDisposable
     [InlineData("removed")]
     [InlineData("new-episode")]
     [InlineData("held")]
+    [InlineData("error")]
+    [InlineData("sign-in")]
     public async Task A_queued_finished_offer_is_dropped_when_the_idle_episode_is_no_longer_current(string change)
     {
         Start();
@@ -1207,6 +1218,8 @@ public sealed class PushNotifierTests : IDisposable
                 "working" => session with { Status = SessionStatus.Working },
                 "ending" => session with { Status = SessionStatus.Ending },
                 "new-episode" => session with { StatusSince = T.AddMinutes(1) },
+                "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
+                "sign-in" => session with { Attention = SignedOut },
                 _ => session,
             });
         if (change == "held") source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
