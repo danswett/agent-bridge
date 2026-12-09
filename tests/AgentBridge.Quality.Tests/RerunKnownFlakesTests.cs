@@ -110,6 +110,10 @@ public sealed class RerunKnownFlakesTests
     [InlineData("known", true)] [InlineData("ansi", true)] [InlineData("ansi-unknown", false)]
     [InlineData("colon-escape", false)] [InlineData("private-escape", false)] [InlineData("dry", true)]
     [InlineData("gate", true)] [InlineData("gate-unknown", false)] [InlineData("gate-alone", false)]
+    [InlineData("app-gate", true)] [InlineData("app-gate-unknown", false)] [InlineData("app-gate-alone", false)]
+    [InlineData("app-gate-unrelated", false)] [InlineData("app-gate-build", false)] [InlineData("app-gate-contract", false)]
+    [InlineData("app-gate-installer", true)] [InlineData("app-gate-timeout", true)] [InlineData("app-gate-linux-timeout", false)]
+    [InlineData("app-gate-quality", false)]
     [InlineData("complete-failure", true)] [InlineData("complete-timeout", true)]
     [InlineData("complete-alone", false)] [InlineData("complete-unrelated", false)]
     [InlineData("complete-unknown", false)] [InlineData("complete-build", false)]
@@ -144,6 +148,7 @@ public sealed class RerunKnownFlakesTests
                 Assert.Contains("run 100 once from attempt=1", evidence, StringComparison.Ordinal);
                 Assert.Contains("job=7", evidence, StringComparison.Ordinal);
                 Assert.DoesNotContain("name=product-complete", evidence, StringComparison.Ordinal);
+                Assert.DoesNotContain("name=app-gate", evidence, StringComparison.Ordinal);
                 if (fake.Timeout) Assert.Contains("Windows timeout", evidence, StringComparison.Ordinal);
                 if (comments.Length > 0) Assert.Contains($"rerun-known-flakes: test=A.B.C.Method run=100 attempt=1 job={fake.FailedName}", comments[0][^1], StringComparison.Ordinal);
             }
@@ -214,7 +219,20 @@ public sealed class RerunKnownFlakesTests
                 case "contract-failed-mixed": logs["7"] += "\n[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]"; break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
-            if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));
+            if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal))
+            { jobs.Add(Job(8, "quality-gate", "failure")); logs["8"] = "Error: selected but did not succeed"; }
+            if (scenario.StartsWith("app-gate", StringComparison.Ordinal))
+            {
+                jobs.Add(Job(8, "app-gate", "failure", "ubuntu-latest"));
+                logs["8"] = "Error: selected but did not succeed";
+                if (scenario != "app-gate-unrelated") job["name"] = "app (win-x64)";
+                if (scenario == "app-gate-installer") job["name"] = "app-installer (win-x64)";
+                if (scenario == "app-gate-quality") { jobs.Add(Job(9, "quality-gate", "failure")); logs["9"] = logs["8"]; }
+                if (scenario == "app-gate-linux-timeout") job["labels"] = new JsonArray("ubuntu-latest");
+                if (scenario == "app-gate-alone") job["conclusion"] = "success";
+                if (scenario == "app-gate-build") logs["7"] = "error CS1002: ; expected";
+                if (scenario == "app-gate-contract") logs["7"] = "  Failed TypedDeliveryContractTests.Delivers [1 s]";
+            }
             if (scenario.StartsWith("complete", StringComparison.Ordinal))
             {
                 jobs.Add(Job(10, "product-complete", "failure", "ubuntu-latest"));
