@@ -690,7 +690,7 @@ emitted record cannot be written, the door does not commit, so the host serves t
 reader of a session holds the log at a time, from before it requests the page until it commits; a second
 concurrent read waits about a second, then is refused as unavailable without requesting a page. MCP
 `read_inbox` is unavailable when `AGENT_BRIDGE_PROFILE` names no profile folder. The log keeps each ingested frame, body included, in a folder private to the
-user, and drops records older than 7 days; a read also deletes another session's log idle that long. The states stay distinct: the host's
+user, and drops records older than 7 days; a read also deletes another session's log, and any compaction temp a crash left, idle that long. The states stay distinct: the host's
 claim (served, not committed), the door's ingested and emitted records, and the host's `read`
 (committed). Whether the model processed a body is not proven by any of them.
 

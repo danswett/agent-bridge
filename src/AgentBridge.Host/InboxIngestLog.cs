@@ -34,14 +34,14 @@ internal sealed class InboxIngestLog : IDisposable
 
     public void Dispose() => held.Dispose();
 
-    // A session never read again never reopens its log, so each reader deletes other sessions' logs idle past retention, under
-    // their own lock and only if still idle once it is held. Their empty lock files stay: deleting one could split a session's lock.
+    // A session never read again never reopens its log, so each reader deletes other sessions' logs, and temps a crash left mid-compaction,
+    // idle past retention, under their own lock and only if still idle once it is held. Their empty lock files stay: deleting one could split a session's lock.
     void Sweep(string folder)
     {
         var cutoff = time.GetUtcNow().Subtract(Retention).UtcDateTime;
-        foreach (var other in Directory.EnumerateFiles(folder, "*.log").Where(f => f != path && File.GetLastWriteTimeUtc(f) < cutoff))
+        foreach (var other in new[] { "*.log", "*.log.tmp" }.SelectMany(p => Directory.EnumerateFiles(folder, p)).Where(f => f != path && File.GetLastWriteTimeUtc(f) < cutoff))
         {
-            try { using var _ = new FileStream(other + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); if (File.GetLastWriteTimeUtc(other) < cutoff) { File.Delete(other); } }
+            try { using var _ = new FileStream((other.EndsWith(".tmp", StringComparison.Ordinal) ? other[..^4] : other) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); if (File.GetLastWriteTimeUtc(other) < cutoff) { File.Delete(other); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }

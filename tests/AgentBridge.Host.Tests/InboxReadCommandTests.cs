@@ -156,21 +156,24 @@ public sealed class InboxReadCommandTests
         finally { Directory.Delete(folder, recursive: true); }
     }
 
-    // A session never read again never reopens its log, so a read of another session drops it once it is idle past retention.
+    // A session never read again never reopens its log, so a read of another session drops it, and any compaction temp a crash left, once idle past retention.
     [Fact]
-    public async Task A_read_deletes_another_sessions_log_once_it_is_idle_past_seven_days()
+    public async Task A_read_deletes_another_sessions_log_and_abandoned_temp_once_idle_past_seven_days()
     {
         var folder = Folder();
         try
         {
             Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), TextWriter.Null));
             var old = Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Single();
-            File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-6));
+            File.Copy(old, old + ".tmp");
+            foreach (var f in new[] { old, old + ".tmp" }) { File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddDays(-6)); }
             new InboxIngestLog(folder, "another-session").Dispose();
-            Assert.True(File.Exists(old));
-            File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-8));
+            Assert.True(File.Exists(old) && File.Exists(old + ".tmp"));
+            foreach (var f in new[] { old, old + ".tmp" }) { File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddDays(-8)); }
+            using (new FileStream(old + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { new InboxIngestLog(folder, "another-session").Dispose(); }
+            Assert.True(File.Exists(old + ".tmp"));
             new InboxIngestLog(folder, "another-session").Dispose();
-            Assert.False(File.Exists(old));
+            Assert.False(File.Exists(old) || File.Exists(old + ".tmp"));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
