@@ -332,6 +332,40 @@ public sealed class TypedDeliveryContractTests
         Assert.Equal(console.HostTyped, console.Box);
     }
 
+    // #6176 review: a lane-off Copilot recovery Enter the agent records a moment later still delivers; the one look right
+    // after the Enter read Unconfirmed, inviting a resend of words already taken.
+    [Fact]
+    public async Task A_lane_off_Copilot_recovery_waits_keyless_for_the_agent_to_record_its_Enter()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.EnterSwallowed, width: 300)
+        { LateRecord = record => clock.OnNextWait(record) };
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = true,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25),
+            SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock,
+        });
+        var deliver = new LiteDeliver([], source, replier, console, _ => { });
+        var request = Guid.NewGuid().ToString("D");
+        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [], sender, new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(Body)), 0, 0), []);
+        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest
+        {
+            Id = id, Request = request, Text = Body, HandoffText = () => Body, StillCurrent = () => true, RequireIdle = true,
+        }, envelope, default, resume: true);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal([SubmitKey.Enter, SubmitKey.Enter], console.Submits);
+        Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
+        Assert.Empty(console.Box);
+    }
+
     [Fact]
     public async Task A_multiline_lite_handoff_that_fits_after_collapsing_is_delivered()
     {

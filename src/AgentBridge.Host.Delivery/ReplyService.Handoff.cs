@@ -210,11 +210,20 @@ public sealed partial class ReplyService
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
-                    return recorded() == true ? ReplyResult.ResumeDelivered : reason;
                 }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
+            // #6176 review: as AgentResumeHandoff confirms, the Enter's record is awaited keyless, typing and the claim released,
+            // so one taken a moment late is delivered rather than read once too early and left Unconfirmed.
+            var entered = options.Time.GetTimestamp();
+            var taken = recorded();
+            while (taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout)
+            {
+                await Task.Delay(options.PollInterval, options.Time);
+                taken = recorded();
+            }
+            return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }
 

@@ -176,18 +176,23 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
         // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
         if (Box.Length == 0 || turn) { return; }
-        Recorded.Add(Box);
-        Fixture.Append(transcript, agent switch
+        var taken = Box;
+        var entry = agent switch
         {
-            AgentKind.Claude => ClaudePrompt(Box, second++),
+            AgentKind.Claude => ClaudePrompt(taken, second++),
             AgentKind.Codex => Codex.Event(new { type = "item_completed", item = new { type = "UserMessage",
-                content = new object[] { new { type = "text", text = Box, text_elements = Array.Empty<object>() } } } }, second++),
+                content = new object[] { new { type = "text", text = taken, text_elements = Array.Empty<object>() } } } }, second++),
             // Copilot CLI records a Ctrl+Q prompt as queued (docs/host-replies.md).
-            _ when key == SubmitKey.Queue => Copilot.Event("user.message", new { content = Box, attachments = Array.Empty<object>(), delivery = "queued" }, second++),
-            _ => Copilot.User(Box, second++),
-        });
+            _ when key == SubmitKey.Queue => Copilot.Event("user.message", new { content = taken, attachments = Array.Empty<object>(), delivery = "queued" }, second++),
+            _ => Copilot.User(taken, second++),
+        };
+        void Record() { Recorded.Add(taken); Fixture.Append(transcript, entry); }
+        if (LateRecord is { } late) { LateRecord = null; late(Record); } else { Record(); }
         Box = "";
     }
+
+    // Set, the next taken Enter clears the box at once and hands the agent's record of it to this, to write later.
+    public Action<Action>? LateRecord { get; set; }
 
     static string ClaudePrompt(string text, int s)
     {

@@ -336,7 +336,8 @@ public sealed class LiteDeliver(
         {
             result = await replier.ReplyAsync(attributed, peer, ct);
             // With no lane to park in, a handoff whose Enter was swallowed gets the handoff's one fenced recovery Enter now (#6176 review):
-            // it presses only when the box still holds exactly these words, and only the agent recording them makes it delivered.
+            // it presses only when the box still holds exactly these words, and only the agent recording them, within the reply's
+            // confirm window, makes it delivered.
             if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again } && await again() == ReplyResult.ResumeDelivered)
             { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
         }
