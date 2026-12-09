@@ -9,7 +9,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("own"), InlineData("foreign"), InlineData("unknown"), InlineData("revoked"), InlineData("hash")]
     [InlineData("submit"), InlineData("submit-unknown"), InlineData("submit-fence"), InlineData("worker"), InlineData("worker-exited"), InlineData("worker-fence")]
-    public async Task Interrupted_own_type_gets_one_Enter_foreign_type_gets_none_and_empty_drains_only_fresh_UUIDs(string mode)
+    public async Task Interrupted_own_type_is_cleared_whole_type_gets_one_Enter_and_foreign_type_gets_none(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -25,7 +25,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct) };
         source.QueueDeferral = scheduler.ReadDeferral;
-        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "own" or "submit" or "submit-fence" or "worker-exited";
+        var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "submit" or "submit-fence";
         // submit-fence: the host's final check refuses Enter after the paste, which proves no submit key went.
         if (mode == "submit-fence") console.AfterPaste = () => { current = false; console.AfterPaste = null; };
         var original = Guid.NewGuid(); scheduler.Offer(original, id, sender, "body", () => current);
@@ -47,12 +47,23 @@ public sealed partial class DeliveryLaneSchedulerTests
         console.BeforeInject = null; worker.TrySetResult();
         Assert.Equal(mode == "worker-fence", logs.Any(l => l.EndsWith(" refused=fence", StringComparison.Ordinal)));
         Assert.Equal((recovered ? 1 : 0, recovered ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
+        if (mode is "own" or "worker-exited" or "worker")
+        {
+            if (mode == "worker") { Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); }
+            Assert.Equal(("\u001b[1;5F\u0015", "", 0), (console.Cleared, console.Text, console.Submits));
+            Assert.Single(logs, line => line.EndsWith("removed 12 owned characters", StringComparison.Ordinal));
+            await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+            await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+            Assert.Equal((1, DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered),
+                (console.Submits, scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
+            return;
+        }
         if (delivered)
         { Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = "";
             await source.RefreshAsync(); await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
             Assert.Equal((2, DeliveryOfferState.Delivered), (console.Submits, scheduler.Query(fresh, id, sender).State)); return; }
         current &= mode != "foreign";
-        recovered |= mode == "worker"; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
         Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
         Assert.Equal(scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.Reason); current |= mode == "foreign";
         if (recovered) Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = ""; await screens.RefreshAsync(id);
