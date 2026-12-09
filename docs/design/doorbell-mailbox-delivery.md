@@ -227,6 +227,15 @@ journal fault: an offer is refused before its payload is saved, the lane is not 
 rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
 verb is wired with the person gate.
 
+**Torn tail (#6403).** Power loss, a full disk or an interrupted write can leave the journal's
+last append without its newline. Append flushes only after the newline and nothing is acknowledged
+before that, so on open the host drops just the bytes after the last newline (logged with their
+count), only after every complete line has parsed and replayed, and keeps every complete record; a
+cut terminal after a handoff replays as unconfirmed, never as dropped or delivered. A complete line
+that does not parse or that replay refuses, or an unterminated tail longer than one record (64 KiB),
+still refuses the open and leaves the file as found; MAC and batch damage keep the handling above. A
+tail found while running still refuses further appends for that run.
+
 ## 3. The read path
 
 Two doors, one host operation:
@@ -253,7 +262,14 @@ incarnation, that the blob's owner flag matches the journal class under admissio
 authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
 than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
 `target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
-held for now; anything unverifiable is held, logged by id, and not shown.
+held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
+it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
+`[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
+after the sections; a page of only held messages starts with it, never with `No unread messages.`
+(#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
+holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
+rings, and the reader never shows it. A known message whose authority is not current holds the whole
+ring, since session-wide fences (account, binding, question, status) live in that authority.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any

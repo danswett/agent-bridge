@@ -267,7 +267,13 @@ commands, ASCII filter, storage and remaining #1777 work. No registry name is pu
 `{ "id": "<listed session id>", "title": "<display title>" }` sets a host-held display title;
 empty/blank clears it. Result: `{ "id", "displayTitle" }` (`displayTitle: null` when cleared).
 The local app or person-invoked host CLI may call it, with fresh caller classification,
-as may a relay device with a current person pin. Agents, MCP children and script principals cannot.
+as may a relay device of the owner's account: with pin enforcement on (`permissions.trustedPeers`),
+one with a current person pin; with it off (the default, and pins have no app path), one the relay
+lists as a person app (`app`, `pwa` or `phone`), whatever its pin (#6361). A host on the account,
+and so the fleet tools on it, is refused. The relay holds a device to the kind it signed in with;
+that is not a boundary against a hostile client on the account, which pins provide (#6381).
+Agents, MCP children and script principals cannot.
+A refusal is plain words that say where to rename instead.
 After a durable save in `session-titles.json` beside `fleet-names.json`, `updatedAt` advances and
 normal session upserts/patches reach every subscriber; `sessions.list` includes it after reconnect
 or host restart. It is never read from agent files or published to the fleet registry:
