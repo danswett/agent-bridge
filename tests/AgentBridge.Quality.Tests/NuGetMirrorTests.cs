@@ -3,12 +3,90 @@ using System.Xml.Linq;
 
 namespace AgentBridge.Quality.Tests;
 
-// quality/nuget-mirror.ps1, which run.ps1 uses when AGENT_BRIDGE_NUGET_SOURCE is set (#475). It
-// starts pwsh, so ring 0 leaves it to ring 1.
-[Trait("Category", "Process")]
 public class NuGetMirrorTests
 {
     const string Mirror = "https://mirror.example/nuget/v3/index.json?feed=a&b";
+
+    [Fact]
+    public void The_local_runner_bootstraps_native_mirror_generation_before_restoring_the_selector()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var runner = File.ReadAllText(Path.Combine(root, "quality", "run.ps1"));
+        Assert.False(File.Exists(Path.Combine(root, "quality", "nuget-mirror.ps1")));
+        Assert.DoesNotContain("New-NuGetMirrorConfig", runner);
+        Assert.Contains("dotnet run --project $bootstrap -c Release -- nuget-mirror-config --source-env AGENT_BRIDGE_NUGET_SOURCE --out $mirrorConfig", runner);
+        var generate = runner.IndexOf("dotnet run --project $bootstrap", StringComparison.Ordinal);
+        var failure = runner.IndexOf("if ($LASTEXITCODE -ne 0)", generate, StringComparison.Ordinal);
+        var build = runner.IndexOf("$build = dotnet build", StringComparison.Ordinal);
+        Assert.True(generate < failure && failure < build, "A native refusal must stop before selector restore/build.");
+        Assert.Contains("throw \"Generating the NuGet mirror config failed.\"", runner[generate..build]);
+        Assert.Contains("[guid]::NewGuid()", runner[..generate]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [Trait("Category", "Process")]
+    public async Task The_local_runner_preserves_native_diagnostics_and_cleans_up_its_config(int nativeExit)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var calls = Path.Combine(folder, "calls");
+            var script = Path.Combine(folder, "quality", "run.ps1");
+            Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+            File.Copy(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "run.ps1"), script);
+            var start = new ProcessStartInfo("pwsh")
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
+            };
+            start.Environment["MIRROR_TEST_SCRIPT"] = script;
+            start.Environment["MIRROR_TEST_CALLS"] = calls;
+            start.Environment["MIRROR_TEST_EXIT"] = nativeExit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["AGENT_BRIDGE_NUGET_SOURCE"] = "https://synthetic:secret@mirror.example/feed";
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", """
+                function dotnet {
+                    Add-Content -LiteralPath $env:MIRROR_TEST_CALLS -Value ($args -join '|')
+                    $global:LASTEXITCODE = 0
+                    if ($args[0] -eq 'run') {
+                        [IO.Directory]::CreateDirectory((Split-Path -Parent $args[-1])) > $null
+                        [IO.File]::WriteAllText($args[-1], 'synthetic config')
+                        $global:LASTEXITCODE = [int]$env:MIRROR_TEST_EXIT
+                        'native mirror diagnostic'
+                    } elseif ($args[0] -ne 'build') { '{"suites":[]}' }
+                }
+                & $env:MIRROR_TEST_SCRIPT -Json
+                """ })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            var stdout = await output;
+            var diagnostics = stdout + await error;
+            var invoked = File.ReadAllLines(calls);
+            if (nativeExit == 0)
+            {
+                Assert.Equal(0, process.ExitCode);
+                Assert.Equal("{\"suites\":[]}", stdout.Trim());
+                Assert.Equal(3, invoked.Length);
+                Assert.Contains("|-p:RestoreConfigFile=", invoked[1]);
+            }
+            else
+            {
+                Assert.NotEqual(0, process.ExitCode);
+                Assert.Contains("Generating the NuGet mirror config failed.", diagnostics);
+                Assert.Contains("native mirror diagnostic", diagnostics);
+                Assert.Single(invoked);
+            }
+            Assert.StartsWith("run|--project|", invoked[0]);
+            Assert.Contains("|--source-env|AGENT_BRIDGE_NUGET_SOURCE|--out|", invoked[0]);
+            Assert.DoesNotContain("synthetic", diagnostics + string.Concat(invoked));
+            Assert.DoesNotContain("secret", diagnostics + string.Concat(invoked));
+            Assert.Empty(Directory.GetFiles(folder, "*.config", SearchOption.AllDirectories));
+        }
+        finally { Fixture.Delete(folder); }
+    }
 
     [Theory]
     [InlineData("generic", Mirror)]
@@ -16,25 +94,19 @@ public class NuGetMirrorTests
     [InlineData("ab-ci", "HTTPS://PACKAGEFEEDPROXY.MICROSOFT.IO/a/../nuget/v3/index.json")]
     [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io")]
     [InlineData("ab-ci", "https://packagefeedproxy.microsoft.io/feed/\u00e9/index.json")]
-    public void Native_and_legacy_generators_write_equivalent_configurations(string mode, string source)
+    public void Quality_and_package_free_bootstrap_write_byte_identical_configurations(string mode, string source)
     {
         var folder = Fixture.ScratchFolder();
         try
         {
-            var legacy = Path.Combine(folder, "legacy.config");
             var native = Path.Combine(folder, "native.config");
-            var (exit, error) = Generate(source, legacy, mode == "ab-ci" ? "New-AbCiNuGetConfig" : "New-NuGetMirrorConfig");
+            var (exit, error) = Generate(source, native, mode);
             Assert.True(exit == 0, error);
-            Assert.Equal(0, NugetMirrorConfigCommand.Run(["--mode", mode, "--out", native],
-                new StringWriter(), new StringReader(source)));
-            Assert.True(XNode.DeepEquals(XDocument.Load(legacy), XDocument.Load(native)),
-                "Native and legacy NuGet XML must have identical elements, attributes and values.");
-            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(native));
             var bootstrap = Path.Combine(folder, "bootstrap.config");
             Assert.Equal(0, AgentBridge.QualityBootstrap.BootstrapProgram.RunCommand(
                 ["nuget-mirror-config", "--mode", mode, "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", bootstrap],
                 new StringWriter(), new StringReader("unused"), _ => source));
-            Assert.Equal(File.ReadAllBytes(legacy), File.ReadAllBytes(bootstrap));
+            Assert.Equal(File.ReadAllBytes(native), File.ReadAllBytes(bootstrap));
         }
         finally
         {
@@ -78,7 +150,7 @@ public class NuGetMirrorTests
             var (exit, error) = Generate("azure-default", path);
 
             Assert.NotEqual(0, exit);
-            Assert.Contains("AGENT_BRIDGE_NUGET_SOURCE must be", error);
+            Assert.StartsWith("nuget-mirror-config:", error);
             Assert.False(File.Exists(path));
         }
         finally
@@ -95,7 +167,7 @@ public class NuGetMirrorTests
         try
         {
             var path = Path.Combine(folder, "mirror.nuget.config");
-            var (exit, error) = Generate("https://packagefeedproxy.microsoft.io/nuget/v3/index.json", path, "New-AbCiNuGetConfig");
+            var (exit, error) = Generate("https://packagefeedproxy.microsoft.io/nuget/v3/index.json", path, "ab-ci");
 
             Assert.True(exit == 0, error);
             var configuration = XDocument.Load(path).Root!;
@@ -138,10 +210,10 @@ public class NuGetMirrorTests
         try
         {
             var path = Path.Combine(folder, "mirror.nuget.config");
-            var (exit, error) = Generate(source, path, "New-AbCiNuGetConfig");
+            var (exit, error) = Generate(source, path, "ab-ci");
 
             Assert.NotEqual(0, exit);
-            Assert.Contains("AGENT_BRIDGE_NUGET_SOURCE must be https://packagefeedproxy.microsoft.io/", error);
+            Assert.StartsWith("nuget-mirror-config:", error);
             Assert.False(File.Exists(path));
             if (source.Length > 0) { Assert.DoesNotContain(source, error); }
         }
@@ -151,26 +223,11 @@ public class NuGetMirrorTests
         }
     }
 
-    static (int Exit, string Error) Generate(string source, string path, string function = "New-NuGetMirrorConfig")
+    static (int Exit, string Error) Generate(string source, string path, string mode = "generic")
     {
-        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "nuget-mirror.ps1");
-        var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-        // Through the environment, so no value needs quoting for PowerShell.
-        start.Environment["MIRROR_TEST_SCRIPT"] = script;
-        start.Environment["MIRROR_TEST_SOURCE"] = source;
-        start.Environment["MIRROR_TEST_PATH"] = path;
-        // pwsh's own error view is coloured (ANSI) and wrapped to the console width on Linux, which split the message in
-        // CI (#4218). The script's message is written as is instead: no formatting to depend on, on any platform.
-        start.Environment["NO_COLOR"] = "1";
-        start.Environment["TERM"] = "dumb";
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
-                     "$ErrorActionPreference = 'Stop'; try { . $env:MIRROR_TEST_SCRIPT; " + function + " -Source $env:MIRROR_TEST_SOURCE -Path $env:MIRROR_TEST_PATH } " +
-                     "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }" })
-            start.ArgumentList.Add(arg);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-        var error = process.StandardError.ReadToEndAsync();
-        process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return (process.ExitCode, error.Result);
+        using var output = new StringWriter();
+        var exit = NugetMirrorConfigCommand.Run(["--mode", mode, "--source-env", "AGENT_BRIDGE_NUGET_SOURCE", "--out", path],
+            output, new StringReader("unused"), _ => source);
+        return (exit, output.ToString());
     }
 }
