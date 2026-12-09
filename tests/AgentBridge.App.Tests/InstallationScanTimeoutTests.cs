@@ -1,9 +1,13 @@
 using AgentBridge.App.Core;
 using Microsoft.Extensions.Time.Testing;
+using System.Runtime.InteropServices;
 using Xunit;
 
 public sealed class InstallationScanTimeoutTests
 {
+    static readonly TimeSpan Patience = TimeSpan.FromSeconds(
+        OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 30 : 5);
+
     [Fact]
     public async Task A_clear_59_second_scan_is_reused_by_the_remaining_preflight_checks()
     {
@@ -62,9 +66,9 @@ public sealed class InstallationScanTimeoutTests
         }, default);
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await entered.Task.WaitAsync(Patience);
             clock.Advance(InstallationFiles.ReleaseWait);
-            var detail = Assert.IsType<string>(await scan.WaitAsync(TimeSpan.FromSeconds(5)));
+            var detail = Assert.IsType<string>(await scan.WaitAsync(Patience));
             var failure = new UpdateBlockedException(detail).Message;
             Assert.Contains("Restart Manager", failure, StringComparison.Ordinal);
             Assert.Contains("timed out", failure, StringComparison.Ordinal);
@@ -173,7 +177,7 @@ public sealed class InstallationScanTimeoutTests
         {
             Interlocked.Increment(ref scans);
             Assert.True(entered.Writer.TryWrite(token));
-            Assert.True(token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)), "scan was not canceled");
+            Assert.True(token.WaitHandle.WaitOne(Patience), "scan was not canceled");
             return InstallationFiles.Unknown;
         }, cancel.Token);
         var finish = clock.FinishAsync(check);
@@ -181,7 +185,7 @@ public sealed class InstallationScanTimeoutTests
         {
             for (var attempt = 0; attempt < 3; attempt++)
             {
-                var token = await entered.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                var token = await entered.Reader.ReadAsync().AsTask().WaitAsync(Patience);
                 clock.Advance(attempt == 0 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
                 Assert.True(token.IsCancellationRequested);
             }
