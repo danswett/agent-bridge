@@ -119,15 +119,39 @@ public class DurableMessageClaimReaderTests
     public static IEnumerable<object[]> InvalidValues() => Fixture["invalidValues"]!.AsArray()
         .Select(v => new object[] { v!.ToJsonString() });
 
+    static byte[] InvalidWrapper(JsonNode vector)
+    {
+        var root = Wrapper();
+        var (parent, member) = MemberAt(root, (string)vector["path"]!);
+        parent[member] = vector["rawValue"] is { } raw
+            ? JsonNode.Parse((string)raw!)
+            : vector["value"]?.DeepClone();
+        return Bytes(root);
+    }
+
     [Theory]
     [MemberData(nameof(InvalidValues))]
     public void Shared_negative_vectors_refuse_types_versions_spellings_and_unsupported_claim_values(string test)
     {
         var vector = JsonNode.Parse(test)!;
-        var root = Wrapper();
-        var (parent, member) = MemberAt(root, (string)vector["path"]!);
-        parent[member] = vector["value"]?.DeepClone();
-        Assert.Equal((string)vector["refusedBy"]!, Code(Bytes(root)));
+        Assert.Equal((string)vector["refusedBy"]!, Code(InvalidWrapper(vector)));
+    }
+
+    [Theory]
+    [InlineData("claimSigningVersion", "2.0")]
+    [InlineData("claimSigningVersion", "2e0")]
+    [InlineData("claim.binding.version", "1.0")]
+    public void Raw_number_vectors_replay_the_exact_noncanonical_token(string path, string token)
+    {
+        var vector = Fixture["invalidValues"]!.AsArray().Single(v =>
+            (string)v!["path"]! == path && (string?)v["rawValue"] == token)!;
+        var bytes = InvalidWrapper(vector);
+        using var doc = JsonDocument.Parse(bytes);
+        var value = doc.RootElement;
+        foreach (var member in path.Split('.')) { value = value.GetProperty(member); }
+        Assert.Equal(JsonValueKind.Number, value.ValueKind);
+        Assert.Equal(token, value.GetRawText());
+        Assert.Equal((string)vector["refusedBy"]!, Code(bytes));
     }
 
     [Theory]

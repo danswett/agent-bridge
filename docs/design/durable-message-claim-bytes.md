@@ -196,6 +196,11 @@ retain their fixed `CapsuleException` categories. No refusal retries v1.
 The shared [wrapper corpus](../protocol/vectors/durable-message-claim-reader.json)
 defines required-member deletion cases and replacement-value rejection cases
 against C0, for later client implementations to replay alongside the byte vectors.
+Each `invalidValues` entry replaces its dotted `path` with `value`, or instead
+with the complete JSON token in the `rawValue` string. Insert `rawValue` verbatim,
+without numeric parsing or reserialization, so ordinary fixture parsing preserves
+invalid spellings such as `2.0`, `2e0` and `1.0`. Empty `records` and
+`knownDifferences` keep the corpus compatible with generic protocol replayers.
 This is not signature verification, current authorization or a wire-format rollout.
 
 ## What is authenticated, and by whom
