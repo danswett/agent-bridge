@@ -12,7 +12,7 @@ internal static partial class LaunchExitDiagnostics
             .Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .Where(e => Sensitive.IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? "")).Concat(spec.Arguments.Zip(spec.Arguments.Skip(1).Append("")).SelectMany(a => Assignments.Matches(a.First)
             .Where(m => Sensitive.IsMatch(Toml(m.Groups[1].Value))).SelectMany(m => Regex.Replace(m.Groups[2].Value.Trim(), @"^(""""""|'''|""|')([\s\S]*)\1$", "$2") is var v ? new[] { v, Toml(v) } : []).Append(a.First.Split('=', 2) is [var key, var value] ? Sensitive.IsMatch(key) ? value.Trim(' ', '"', '\'') : "" : a.First.StartsWith('-') && Sensitive.IsMatch(a.First) ? a.Second : "")));
-        return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value))], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
+        return ([.. spec.Arguments.SelectMany(value => Words.Matches(value).Select(m => m.Value)).Distinct(StringComparer.OrdinalIgnoreCase)], [.. credentials.Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
     static string Toml(string v) => Controls().Replace(Regex.Replace(v, @"\\(?:[ \t]*\r?\n\s*|(?<pair>u[dD][89abAB][0-9A-Fa-f]{2}\\u[dD][c-fC-F][0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", m => m.Groups["pair"].Success ? string.Concat((char)Convert.ToInt32(m.Value[2..6], 16), (char)Convert.ToInt32(m.Value[8..12], 16)) : m.Groups[4].Success ? m.Groups[4].Value switch { "t" => "\t", "n" => "\n", "b" or "f" or "r" or "e" => "", var c => c } : m.Value[1] is 'u' or 'U' or 'x' ? Convert.ToInt64(m.Value[2..], 16) is var n && n <= 0x10FFFF && n is < 0xD800 or > 0xDFFF ? char.ConvertFromUtf32((int)n) : m.Value : ""), ""); // Decode TOML basic-string and JSON (surrogate-pair) escapes, normalized like captured output.
     public static string? Describe((int? Code, string Output) exit, (string[] Words, string[] Values) privateOutput)
@@ -26,11 +26,11 @@ internal static partial class LaunchExitDiagnostics
         output = OrphanPrivateKeyEnd.Replace(output, m => new string('\0', m.Length));
         output = UrlCredentials().Replace(output, m => m.Groups[1].Value + new string('\0', m.Length - m.Groups[1].Length - 1) + "@");
         foreach (Match m in SensitiveRows.Matches(output).Concat(Sensitive.Matches(Glued.Replace(output, "\u2028")))) { Array.Fill(hidden, true, m.Index, m.Length); } // A one-word row after a hard break continues a token.
+        foreach (var m in privateOutput.Words.Where(word => word.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase)
+            .SelectMany(word => Regex.Matches(output, Wrapped(word), Ignore)).Concat(Words.Matches(output).Where(m =>
+                privateOutput.Words.Concat(privateOutput.Values).Any(word => word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)))))
+        { Array.Fill(hidden, true, m.Index, m.Length); }
         output = Regex.Replace(string.Concat(output.Select((c, i) => hidden[i] ? '\0' : c)), "\0+", "[redacted]");
-        foreach (var value in privateOutput.Words.Where(word => word.Length >= 3).OrderByDescending(value => value.Length))
-        { output = Regex.Replace(output, Wrapped(value), "[redacted]", Ignore); }
-        output = Words.Replace(output, m => privateOutput.Words.Concat(privateOutput.Values).Any(word =>
-            word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
         output = output.Replace("\u2028", "", StringComparison.Ordinal).Replace('\u2029', '\n');
         output = string.Join('\n', output.Split('\n').TakeLast(MaxLines));
         // Cut only complete UTF-8 scalars, keeping the final error rather than a banner.
@@ -40,7 +40,7 @@ internal static partial class LaunchExitDiagnostics
         output = string.Concat(runes.Skip(first).Select(r => r.ToString()));
         return $"exit code {exit.Code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unavailable"}; console stdout/stderr:\n{output}";
     }
-    static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant), Assignments = new(@"([^=:\s{},]+)\s*[=:]\s*(?=(""""""(?:\\[\s\S]|[^\\])*?""""""|'''[\s\S]*?'''|""(?:\\.|[^""\\])*""|'[^']*'|[^,}]*))", RegexOptions.CultureInvariant), Glued = new(@"[\n\u2029](?=\S+(?:[\n\u2028\u2029]|$))", RegexOptions.CultureInvariant);
+    static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant), Assignments = new(@"((?:""(?:\\.|[^""\\])*""|'[^']*'|[^=:\s{}.,""']+)(?:\.(?:""(?:\\.|[^""\\])*""|'[^']*'|[^=:\s{}.,""']+))*)\s*[=:]\s*(?=(""""""(?:\\[\s\S]|[^\\])*?""""""|'''[\s\S]*?'''|""(?:\\.|[^""\\])*""|'[^']*'|[^,}]*))", RegexOptions.CultureInvariant), Glued = new(@"[\n\u2029](?=\S+(?:[\n\u2028\u2029]|$))", RegexOptions.CultureInvariant);
     static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => char.IsWhiteSpace(c) ? @"\s*" : Regex.Escape(c.ToString())));
     static string KeyLine(string start) => Wrapped("-----" + start + " ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY") + "(?:" + Wrapped(" BLOCK") + @")?[\n\u2028\u2029]*" + Wrapped("-----");
     static readonly Regex PrivateKey = new(KeyLine("BEGIN") + @"[\s\S]*?(?:" + KeyLine("END") + "|$)");

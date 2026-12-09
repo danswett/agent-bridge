@@ -22,12 +22,12 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             + "invalid --model private-model\nGITHUB_TOKEN=fixture-credential-value\n"
             + "Bearer fixture-bearer-value\n\u001b[31mruntime failed\u001b[0m\n"
             + "ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
-            + "secret task instruc\ntions", "secret task instructions", "private-model");
+            + "secret task instruc\ntions", "secret task instructions red redacted red", "private-model");
         var published = result.Reason + string.Join('\n', logged.Where(line => line.Contains("exited before its session registered")));
         foreach (var secret in new[] { "secret task", "instructions", "private-model", "fixture-credential-value",
             "fixture-bearer-value", "ghp_abcdefghijklmnopqrstuvwxyz0123456789" })
         { Assert.DoesNotContain(secret, published); }
-        Assert.DoesNotContain('\u001b', published); Assert.Contains("failed", published);
+        Assert.DoesNotContain("[[redacted]", published); Assert.DoesNotContain('\u001b', published); Assert.Contains("failed", published);
     }
     [Fact]
     public void Key_blocks_and_known_environment_secrets_are_redacted_before_tail_truncation()
@@ -42,8 +42,8 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
-        spec = new StartSpec("fixture.exe", ["-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}", "-c", "env.API_KEY=\"\\u007e\\u0060\\u007C\\U0000003f\\t\\\\\\u003b\"",         "-c", "env={\"\\u0054OKEN\"=\"\\u003c\\u003e{}\"}",         "--mcp-config", "{\"mcpServers\":{\"f\":{\"env\":{\"API_KEY\": \"?~/;.\", \"TOKEN\":\"\\ud83d\\udd11!@#\"}}}}"], app);
-                result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\"\n~`|?\t\\;\n<>{}\n?~/;.\n\U0001F511!@#"), LaunchExitDiagnostics.PrivateOutput(spec)); Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.Equal(12, result!.Split("[redacted]").Length);
+        spec = new StartSpec("fixture.exe", ["user's secret=<>+%~, it's: x", "-c", "mcp_servers.fixture.env.API_KEY=\"!@#$%^&*\"", "--github-token", ")(*&", "-", ".", "/", "-c", "env.TOKEN = '%^&!'", "--config=mcp_servers.fixture.env.API_KEY=\"#$%^&*!@\"", "-c", "mcp_servers.fixture.env={API_KEY=\"&*!@#$%^\"}", "-c", "env={API_KEY=\"\"\"*&^\\\"\"\"%$#@!\"\"\", PASSWORD=\"%$\\\"#@\\\\!\\\"\"}", "-c", "env.API_KEY=\"\\u007e\\u0060\\u007C\\U0000003f\\t\\\\\\u003b\"", "-c", "env={\"\\u0054OKEN\"=\"\\u003c\\u003e{}\"}", "--mcp-config", "{\"mcpServers\":{\"f\":{\"env\":{\"API_KEY\": \"?~/;.\", \"TOKEN\":\"\\ud83d\\udd11!@#\", \"ACCESS KEY\":\"*=!?#~\"}}}}", "-c", "mcp_servers.fixture.env.\"API KEY\"=\"+&!%~^?\""], app);
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime basic authentication\n!@#$%^&*\n)(*&\n%^&!\n#$%^&*!@\n&*!@#$%^\n*&^\"\"\"%$#@!\n%$\"#@\\!\"\n~`|?\t\\;\n<>{}\n?~/;.\n\U0001F511!@#\n*=!?#~\n+&!%~^?\n<>+%~"), LaunchExitDiagnostics.PrivateOutput(spec)); Assert.Contains("file-not-found app.dll /runtime basic authentication", result); Assert.DoesNotContain("*=!?#~", result); Assert.DoesNotContain("+&!%~^?", result); Assert.DoesNotContain("<>+%~", result); Assert.Equal(15, result!.Split("[redacted]").Length);
     }
     [Theory]
     [InlineData("http", "alice:orchard")]
