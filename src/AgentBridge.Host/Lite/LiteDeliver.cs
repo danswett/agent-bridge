@@ -49,6 +49,8 @@ public sealed class LiteDeliver(
     internal BusyQueueArmKeeper? ArmKeeper { get; init; }
     // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
     internal LaneNoticeSink? Notices { get; init; }
+    // #5865: the lane's mailbox reads (LocalApi inbox.read); null without a lane.
+    internal InboxReadOps? Inbox { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
