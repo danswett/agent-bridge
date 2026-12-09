@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using AgentBridge.App.Core;
 using Xunit;
 
@@ -13,6 +15,49 @@ public sealed partial class SlotPreparationTests
         "../escape", @"..\escape", "two/parts", @"two\parts", "..", "0.2..0",
         "/absolute", @"C:\absolute", @"\\server\share", "0.2.0:stream", "0.0.0", "0.3.0"
     };
+    [Theory, InlineData("0.2.0-rc--candidate"), InlineData("0.2.0-RC.1"), InlineData("0.2.0--")]
+    public void Release_keys_allow_identifier_hyphens_and_share_case_aliases(string version)
+    {
+        MakePackage(manifestVersion: version);
+        var first = Prepare(version);
+        var second = Prepare(version.ToLowerInvariant());
+        Assert.Equal(first.RelativePath, second.RelativePath);
+        Assert.Equal(version, first.Version);
+        Assert.Equal(version.ToLowerInvariant(), second.Version);
+        Assert.Single(Directory.GetDirectories(Path.Combine(Root, "slots")));
+    }
+
+    [Theory, InlineData("slot"), InlineData("file"), InlineData("nested"), InlineData("parent"), InlineData("ancestor")]
+    public void Unsafe_write_custody_is_rejected_without_repairing_permissions(string target)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        MakePackage(); Prepare();
+        var path = target switch { "file" => Path.Combine(Slot, "AgentBridge.exe"), "nested" => Path.Combine(Slot, "Assets"),
+            "parent" => Path.GetDirectoryName(Slot)!, "ancestor" => Root, _ => Slot };
+        var directory = Directory.Exists(path);
+        FileSystemSecurity acl = directory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+        var before = acl.GetSecurityDescriptorBinaryForm();
+        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            target is "parent" or "ancestor" ? FileSystemRights.DeleteSubdirectoriesAndFiles : FileSystemRights.Write, AccessControlType.Allow));
+        void Set() { if (directory) new DirectoryInfo(path).SetAccessControl((DirectorySecurity)acl); else new FileInfo(path).SetAccessControl((FileSecurity)acl); }
+        try
+        {
+            Set(); var unsafeAcl = acl.GetSecurityDescriptorSddlForm(AccessControlSections.All);
+            Assert.Throws<InvalidDataException>(() => Prepare());
+            FileSystemSecurity after = directory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+            Assert.Equal(unsafeAcl, after.GetSecurityDescriptorSddlForm(AccessControlSections.All));
+            if (target is "parent" or "ancestor") { Directory.Delete(Slot, true); Assert.Throws<InvalidDataException>(() => Prepare()); }
+        }
+        finally { acl.SetSecurityDescriptorBinaryForm(before, AccessControlSections.Access); Set(); }
+    }
+
+    [Fact]
+    public void Excessive_archive_nesting_is_refused_before_any_extraction()
+    {
+        MakePackage(extra: "lib/app/" + string.Concat(Enumerable.Repeat("a/", 33)) + "file");
+        Assert.Throws<InvalidDataException>(() => Prepare());
+        Assert.False(Directory.Exists(Root));
+    }
     [Theory, MemberData(nameof(InvalidVersions))]
     public void Invalid_or_mismatched_release_identities_are_rejected_before_writing(string version)
     {
@@ -141,13 +186,14 @@ public sealed partial class SlotPreparationTests
         Assert.False(Directory.Exists(Root));
     }
 
-    [Theory, InlineData(false, false), InlineData(true, false), InlineData(true, true)]
-    public void Sidecars_cannot_override_the_helpers_embedded_layout(bool bundled, bool incomplete)
+    [Theory, InlineData(false, false, "agent-bridge-hostw"), InlineData(true, false, "agent-bridge-hostw"), InlineData(true, true, "agent-bridge-hostw")]
+    [InlineData(true, false, "AgentBridge"), InlineData(true, false, "agent-bridge-host"), InlineData(false, false, "AgentBridge"), InlineData(false, false, "agent-bridge-host")]
+    public void Sidecars_cannot_override_an_executables_embedded_layout(bool bundled, bool incomplete, string executable)
     {
         MakePackage();
         var image = HostwBundleTests.Bundle(omit: incomplete ? "dependency.dll" : null);
         if (!bundled) BinaryPrimitives.WriteInt64LittleEndian(image.AsSpan(0x210), 0);
-        ReplaceEntry("agent-bridge-hostw.exe", image);
+        ReplaceEntry(executable + ".exe", image);
         if (bundled) { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.False(Directory.Exists(Root)); }
         else { Prepare(); Assert.True(Directory.Exists(Slot)); }
     }
