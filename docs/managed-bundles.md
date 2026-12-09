@@ -8,11 +8,11 @@ Only a person can approve pins (no agents, app processes or script credentials);
 ```
 
 Only credential-free HTTPS and lowercase full Git SHA-1 commits are accepted; metadata is limited to 65,536 UTF-8 bytes.
-Redirects, hooks, Git environment/config overrides, links, submodules and interactive credentials are refused or disabled.
+Git 2.36 or newer is required; redirects, hooks, Git environment/config overrides, links, submodules and interactive credentials are refused or disabled.
 Preparation has a two-minute budget; Ctrl+C cancels it through Git's child-process cleanup, preserving the active pin.
 Separate `versions\<commit>-<slot>` directories are selected by a flushed, atomically replaced `current.json` (current/previous).
 Resolve `agent-bridge-host bundles show <installPath>` once per operation and use `current.path`; no in-place checkout or junction.
 Existing readers retain their directory. Exclusive writer/shared reader locks exclude partial publication; busy `show` returns nonzero.
 Failed preparation/publication preserves the pin. Old/failed directories remain; missing selected directories report corruption.
-Proxy/TLS environment settings remain inherited; each Git output stream is capped at 1 MiB, including the recursive tree listing.
+Only non-`GIT_*` proxy/TLS environment settings remain inherited; each decoded Git output stream is capped at 1,048,576 UTF-16 code units, including the recursive tree listing.
 Content stays inert: no restart, hooks, fleet-tools changes or smoke execution. Canary, rollback, keep-current and app/PWA skew are later slices.
