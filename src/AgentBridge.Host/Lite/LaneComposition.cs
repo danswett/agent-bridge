@@ -13,6 +13,10 @@ internal enum LaneStatus { Off, Refused, Ready, Stopped }
 
 internal readonly record struct LaneResolution(LaneStatus Status, DeliveryLaneScheduler? Scheduler = null, string? Reason = null);
 
+// #6335: the production mailbox submit seam the person paths (slices 3-5) ask before they type: Mailbox to offer the reply to
+// the lane, Typed to keep today's path, Refused to send neither. A look only; the lane's Offer decides again under its lock.
+internal interface IPersonMailbox { MessageRoute PersonRoute(DeliveryQueueItem item); }
+
 // A scheduler notice with what the journal showed when it was raised. State is the journal's memory, not proof
 // of durable acceptance: a refusal can have no record, and a failed append after a handoff reads Unconfirmed.
 // Durable evidence is State not null with JournalUncertain false.
@@ -22,7 +26,7 @@ internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, 
 // liteKill.On. With either off, nothing here is built: no journal, no key, no scheduler. Only Resolve builds them.
 // The journal cannot open: the lane refuses for the rest of this host run (a restart is the retry); there is no
 // legacy idle-only fallback. Restart recovery rechecks the saved account/process against current host authority.
-internal sealed class LaneComposition : IDisposable
+internal sealed class LaneComposition : IDisposable, IPersonMailbox
 {
     readonly Func<AgentMessagingSettings> settings;
     readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
@@ -299,6 +303,27 @@ internal sealed class LaneComposition : IDisposable
     public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
+
+    // Typed while the mailbox is unwired or lane delivery or the mailbox setting is off (6191's behavior, unchanged), or the lane
+    // would type it; Mailbox when it is chosen or the shared store refuses (the lane records that refusal, so the cap holds on both
+    // routes); Refused, never offered or typed, when a wired lane is refused, stopped or its journal is in doubt.
+    public MessageRoute PersonRoute(DeliveryQueueItem item)
+    {
+        if (OpenMailbox is null) { return MessageRoute.Typed; }
+        var status = Resolve().Status;
+        if (status == LaneStatus.Off) { return MessageRoute.Typed; }
+        MailboxDelivery? mail;
+        lock (sync) { mail = mailbox; }
+        // Resolve says Ready once the scheduler is built, even after the pump stops, so the pump and journal are asked again.
+        if (status != LaneStatus.Ready || mail is null || !Accepting || Uncertain) { return MessageRoute.Refused; }
+        if (mail.Off) { return MessageRoute.Typed; }
+        return mail.Choose(item) switch
+        {
+            { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,
+            { Route: MessageRoute.Mailbox or MessageRoute.Refused } => MessageRoute.Mailbox,
+            _ => MessageRoute.Typed,
+        };
+    }
 
     // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.
     void Capture(LaneNotice notice)

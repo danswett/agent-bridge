@@ -237,6 +237,35 @@ public sealed class MailboxDeliveryTests : IDisposable
             DeliveryWatch? watch = null) => throw new InvalidOperationException("typed");
     }
 
+    // #6335: the person paths' submit seam. Off (or a mode this host lacks), unwired, lane off or an unproven reader keeps 6191's
+    // typed route, even over a full store; a proven reader is mailed, and so is a store refusal the lane records with its code.
+    [Theory]
+    [InlineData("off", "Typed"), InlineData("unknown-mode", "Typed"), InlineData("unwired", "Typed")]
+    [InlineData("lane-off", "Typed"), InlineData("unproven", "Typed"), InlineData("all", "Mailbox")]
+    [InlineData("full", "Mailbox")]
+    public void A_person_reply_is_mailed_only_for_a_covered_proven_reader_and_otherwise_keeps_the_typed_route(string why, string route)
+    {
+        mode = why switch { "off" => MessageDeliverySettings.Off, "unknown-mode" => "later", _ => MessageDeliverySettings.All };
+        if (why == "unproven") { doors.Close(target); }
+        var gate = new DeliveryGate(time);
+        using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = why != "lane-off" }, () => true, gate, new NoReplies(),
+            new((_, _) => Task.FromResult(box), time), folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time),
+            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+        {
+            OpenMailbox = why == "unwired" ? null : (journal, _) =>
+            {
+                var store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, _ => { }, () => 2L << 30, _ => { }, time,
+                    why is "full" or "unknown-mode" ? new MailboxCaps(64, 0, 0) : null);
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                    journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
+            },
+        };
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(route, ((AgentBridge.Host.Lite.IPersonMailbox)lane).PersonRoute(item).ToString());
+        Assert.Empty(composer.Typed);
+    }
+
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
     // #5984: a pump replaced inside either window recovers that look.
