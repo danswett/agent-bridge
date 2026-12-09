@@ -401,7 +401,7 @@ internal sealed partial class DeliveryLaneScheduler
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
-                RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
+                RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);

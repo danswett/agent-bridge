@@ -71,7 +71,7 @@ in body text into `(`.
 
 **When it is typed.** A doorbell is one handoff through the existing lane, with every existing
 fence (authority, settings and kill snapshot, process binding, protected prompt, question):
-- **Idle:** at the same idle safe point or guarded Copilot background-only wait used today.
+- **Idle:** at the same idle safe point used today; Copilot's background-only wait is not idle (#6307).
 - **Working (Copilot):** under the Chief's steering admission for #3574
   ([ruling](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7447256250)):
   composer empty or holding only the host's own partial text, no foreign draft, no visible
@@ -136,7 +136,7 @@ Rules:
     A later incarnation rings only after it proves its own reader (section 5).
   - `lane-clear`: for the same bound incarnation, under every handoff fence (authority, settings
     and kill snapshot, process binding, protected prompt, question), the session is positively idle
-    or in the guarded background-only wait, the composer is positively empty (#5527's positive-empty
+    (not in the background-only wait, #6307), the composer is positively empty (#5527's positive-empty
     resolution), the ring's text is absent from the transcript as a consumed user message, and
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
