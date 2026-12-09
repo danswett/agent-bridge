@@ -112,7 +112,11 @@ public sealed partial class FleetNamesTests
     {
         await Title(channel, "Original");
         if (title.Length == 0) { await Title(channel, title); }
-        else { await Assert.ThrowsAsync<ArgumentException>(() => Title(channel, title)); }
+        else
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(() => Title(channel, title));
+            Assert.Equal("Use 1 to 120 plain-text characters without controls or invisible characters, or leave the name blank to clear it.", error.Message);
+        }
         service = MakeService();
         await source.RefreshAsync();
         Assert.Equal(title.Length == 0 ? null : "Original", source.Get(Id)!.DisplayTitle);
@@ -132,13 +136,14 @@ public sealed partial class FleetNamesTests
     }
 
     [Theory]
-    [InlineData("""{"id":"missing","title":"Title"}""")]
-    [InlineData("""{"title":"Title"}""")]
-    [InlineData("""{"id":"$id","title":7}""")]
-    public async Task Display_title_requests_refuse_unknown_sessions_and_malformed_inputs(string json)
+    [InlineData("""{"id":"missing","title":"Title"}""", "This session is no longer listed. Refresh the session list and choose a current session to rename.")]
+    [InlineData("""{"title":"Title"}""", "Choose a session and enter a name, then try renaming it again.")]
+    [InlineData("""{"id":"$id","title":7}""", "Choose a session and enter a name, then try renaming it again.")]
+    public async Task Display_title_requests_refuse_unknown_sessions_and_malformed_inputs(string json, string reason)
     {
-        await Assert.ThrowsAsync<ArgumentException>(() => service.HandleAsync(channel, DisplayTitles.Op,
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.HandleAsync(channel, DisplayTitles.Op,
             JsonSerializer.Deserialize<JsonElement>(json.Replace("$id", Id, StringComparison.Ordinal))));
+        Assert.Equal(reason, error.Message);
         Assert.False(File.Exists(Path.Combine(fixture.Root, "session-titles.json")));
     }
 }
