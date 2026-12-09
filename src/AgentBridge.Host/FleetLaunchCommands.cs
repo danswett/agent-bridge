@@ -75,8 +75,11 @@ public static class FleetLaunchCommands
                     var watching = remote ? exchange(WatchOp, launch with { Target = view.Target, WatchUntil = deadline })
                         : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
                     var status = await LaunchWatch.UntilAsync(watching, deadline + LaunchWatch.ReplyMargin, time);
-                    (view, exit) = remote ? Received(launch, status) : Watched(launch, view, status);
-                    if (remote && view.Outcome is "refused" or "unconfirmed")
+                    // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
+                    var placed = view.PlacementReason;
+                    (view, exit) = remote ? Received(launch with { Target = view.Target }, status) : Watched(launch, view, status);
+                    if (remote) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
+                    if (remote && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
                     { view = view with { Outcome = "pending", Uncertain = true }; exit = 7; }
                     else if (remote && view.Outcome == "failed") { exit = 9; }
                 }

@@ -20,6 +20,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
 {
     readonly AgentLaunchCallerCheck callers = new(audit, time);
     readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
+    readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet, bool Unmetered)> unconfirmed = [];
 
     public const string StatusOp = "launch.status";
@@ -119,7 +120,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             var key = Key(caller.Principal, sourceRequest);
             if (store is null) { throw new FleetLaunchDenied("unavailable"); }
             if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
-            await store.WatchAsync(key, deadline);
+            // A peer names its own deadline: hold the watch at most 15 minutes (past the CLI's 600 s default), then answer what is recorded.
+            await store.WatchAsync(key, new[] { deadline, clock.GetUtcNow().AddMinutes(15) }.Min());
             if (Check() is { } stopped) { throw new FleetLaunchDenied(stopped); }
             var watched = Told(store.Get(key) ?? throw new FleetLaunchDenied("scope"));
             var permissions = watched.Session is { } sessionId
