@@ -141,6 +141,12 @@ unavailability stay distinct. This is an inert result-only cut of
 delivery wiring, a new proof schema, or resolution of OPEN O1/O3. Command/control
 contracts remain for the later typed-client cut X0.
 
+F1's refusal-parity proof for [5651](https://github.com/danswett/agent-bridge/issues/5651)
+uses signed requests through `LiteReceiver` and the real `LiteDeliver` with fake screens.
+Occupied drafts, discovered questions and trust dialogs preserve the direct path's
+refusal codes without typing; an empty-screen control still delivers. This proves
+the existing Lite path only, not the pending durable drain/recovery eligibility handoff.
+
 S3's per-socket key controls are implemented in `RelayMessageKeys`: an approved
 host publishes its own signed key record, and a sender resolves a same-account
 target's record only through the trusted current roster. Account and publishing
