@@ -46,7 +46,7 @@ static class TelemetryOpenCommand
             throw new ArgumentException("--repo must be OWNER/REPO.");
         var excluded = options.GetValueOrDefault("--exclude-author")
             ?? throw new ArgumentException("--exclude-author is required.");
-        if (!Regex.IsMatch(excluded, @"\A[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?\z",
+        if (!Regex.IsMatch(excluded, @"\A[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?\z",
             RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             throw new ArgumentException("--exclude-author must be a GitHub login.");
         if (options.ContainsKey("--now") && !options.ContainsKey("--snapshot"))
