@@ -446,6 +446,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         var outcome = "unavailable";
+        using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
         try
         {
             for (var attempt = 0; ; attempt++)
@@ -466,7 +467,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 }
                 catch (Exception e) when (sessionId is not null && TransientLookup(e))
                 {
-                    if (attempt < 3) { await LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), ct); continue; }
+                    if (attempt < 3)
+                    {
+                        await LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), ct);
+                        // A credential revoked or ended during backoff gets no further reads.
+                        if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+                        continue;
+                    }
                     outcome = e.Message == PublicationPending ? "registryIncomplete" : "unavailable";
                     throw new InvalidOperationException("refused: " + (outcome == "unavailable" ? "lookupUnavailable" : outcome));
                 }

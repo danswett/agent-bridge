@@ -38,6 +38,8 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             + " is not signed in, the person runs `agent-bridge sign-in` at this machine");
         if (!mayRetry && captured.Account != pinned) { throw Mismatch(pinned, captured.Account, "its relay reconnected for"); }
         CheckAccount(captured, mayRetry);
+        if (RegistryReads.LookupAccount is { } first && (first.Value ??= captured.Account) != captured.Account)
+        { throw Mismatch(first.Value, captured.Account, "its relay reconnected for"); }
         FleetRosterSnapshot snapshot;
         try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
         finally { CheckOn(); CheckAccount(captured, mayRetry); }

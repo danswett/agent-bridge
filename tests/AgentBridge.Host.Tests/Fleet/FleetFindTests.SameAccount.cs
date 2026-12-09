@@ -88,6 +88,21 @@ public sealed partial class FleetFindTests
         Assert.Equal(2, reads);
     }
 
+    [Fact]
+    public async Task A_lookup_retry_after_backoff_that_finds_another_account_refuses_naming_both()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var (who, reads) = (AccountA, 0);
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountB) { Reading = () => { if (++reads == 1) { throw new IOException("blip"); } } };
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: LiteRoster(frames, new LiteKill(root), link, () => who))
+        { LogLookup = _ => { }, LookupRetryDelay = (_, _) => { who = link.Account = AccountB; link.Connection = new(); return Task.CompletedTask; } };
+        var message = await Refusal(op, find: true);
+        NamesBothRedacted(message);
+        Assert.Contains("reconnected", message);
+        Assert.Equal(1, reads);
+    }
+
     [Theory, InlineData(true), InlineData(false)]
     public async Task A_sign_in_change_after_the_read_refuses_naming_both_before_the_registry_completion_guard(bool find)
     {

@@ -139,6 +139,21 @@ public sealed partial class FleetListTests
         Assert.False(RegistryReads.FreshRequested);
     }
 
+    [Fact]
+    public async Task A_credential_revoked_during_lookup_backoff_is_refused_before_another_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var lines = new List<string>();
+        var source = new LookupRoster(() => ++reads == 1 ? throw new TimeoutException("blip")
+            : Task.FromResult(new FleetRosterSnapshot("account", [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)])));
+        var op = Lookup(source, [], lines, () => store.RevokeSession("sess-1", "test"));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}""")));
+        Assert.Equal("refused: the credential is no longer live", failure.Message);
+        Assert.Equal(1, reads);
+        Assert.Equal(["fleet.find outcome=unavailable"], lines);
+    }
+
     [Theory]
     [InlineData("unverified")]
     [InlineData("no-record")]
