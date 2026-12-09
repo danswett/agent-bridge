@@ -1125,7 +1125,11 @@ controls consume that same contract; this extraction does not disable or remove 
     the app re-attaches, at once and then backing off to every 30 minutes, and logs what it did
     at most hourly. A connected link is asked for the host's status again. Otherwise, when the
     host answers on its pipe, the link's attempt under way is ended and a new one started
-    (`HostConnection.Reconnect`, which never runs two attempts at once). The updater never starts
+    (`HostConnection.Reconnect`, which never runs two attempts at once). A cancelled reattachment
+    also wakes that loop instead of leaving a hung attempt until the updater's next retry.
+    Reconnection reconciles the host's authoritative session list by full ID, including removals;
+    the list stays incomplete until the host finishes its snapshot, including a resumed one.
+    The updater never starts
     a host: whether one runs is the person's, and the app's own start's.
   * A release check the feed refuses for its rate limit (GitHub's unauthenticated 60 requests an
     hour per address, which machines behind one address share) holds the checks off. GitHub's

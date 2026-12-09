@@ -44,6 +44,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     Func<string?>? othersProbe;
     // How the app's link reaches the host, when a test makes it hang.
     Func<CancellationToken, Task<LocalChannel>>? linkConnect;
+    Func<CancellationToken, Task<LocalChannel>>? managerConnect;
     // The app's updater as Settings shares it, when a test plays Settings too.
     ObservedUpdater? shared;
     // The app's UI thread, when a test watches what the updater posts there.
@@ -488,7 +489,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             : host.Connect(new LockedDispatcher(), start: false);
         connection.Start();
         manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
-            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+            ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
             StartTimeout = TimeSpan.FromSeconds(5),
             StopTimeout = TimeSpan.FromSeconds(2),
@@ -3284,6 +3285,70 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.Contains("the host answers on its pipe", StringComparison.Ordinal) && l.Contains("ended the link's attempt under way and started a new one", StringComparison.Ordinal));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made again", TimeSpan.FromSeconds(30));
         Assert.Empty(processes.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_cancelled_reattach_reconnects_and_reconciles_full_session_ids_before_becoming_complete(bool patches)
+    {
+        const string kept = "b65e202d-161a-4a56-a377-000000000001";
+        const string gone = "b65e202d-161a-4a56-a377-000000000002";
+        const string added = "b65e202d-161a-4a56-a377-000000000003";
+        if (patches)
+        {
+            host.Instance = "the-same-host-run";
+            host.Capabilities.Add(AgentBridge.Protocol.Capabilities.SessionsPatch);
+        }
+        var hung = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) == 2)
+            {
+                using var registered = ct.Register(() => cancelled.TrySetResult());
+                hung.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync(null, Make.Session(kept), Make.Session(gone));
+        connection.Reconnect();
+        await hung.Task.WaitAsync(FakeHost.Patience);
+        await host.SendAsync(Events.SessionRemove, new SessionRemoved(gone));
+        await host.SendAsync(Events.SessionUpsert, Make.Session(added));
+        var synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HoldSynced = synced;
+        var probed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probed.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("the cancelled probe must not finish");
+        };
+        try
+        {
+            var tick = auto.TickAsync();
+            await probed.Task.WaitAsync(FakeHost.Patience);
+            time.Advance(TimeSpan.FromSeconds(10));
+            await tick.WaitAsync(TimeSpan.FromSeconds(20));
+            await cancelled.Task.WaitAsync(FakeHost.Patience);
+            await Wait.UntilAsync(() => connection.Sessions.Get(added) is not null, "the reconciled session");
+
+            Assert.False(connection.Sessions.Complete);
+            Assert.False(updater.Applied);
+            synced.TrySetResult();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the reconciled snapshot whole");
+            Assert.Equal(new[] { kept, added }.Order(), connection.Sessions.All.Select(s => s.Id).Order());
+            Assert.Null(connection.Sessions.Get(gone));
+            Assert.Equal(3, connects);
+            Assert.Empty(processes.Started);
+            Assert.Empty(tasks.Ran);
+            Assert.Contains(log, l => l.Contains("re-attaching to the host was cancelled", StringComparison.Ordinal));
+        }
+        finally { synced.TrySetResult(); }
     }
 
     [Fact]
