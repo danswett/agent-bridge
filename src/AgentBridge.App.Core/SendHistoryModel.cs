@@ -37,11 +37,13 @@ public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layo
     public string NameFor(string? identity)
     {
         if (identity is null) { return "Target not recorded"; }
-        if (identity.StartsWith("script:", StringComparison.Ordinal)) { return $"Script {identity[7..]}"; }
-        var parts = (identity.StartsWith("agent:", StringComparison.Ordinal) ? identity[6..] : identity).Split('/', 2);
+        var script = identity.StartsWith("script:", StringComparison.Ordinal);
+        var parts = (script ? identity[7..] : identity.StartsWith("agent:", StringComparison.Ordinal) ? identity[6..] : identity).Split('/', 2);
         var machine = Roster().Where(r => r.Machine == parts[0]).ToArray();
-        var session = parts.Length == 2 ? machine.FirstOrDefault(r => r.Session == parts[1]) : null;
-        return $"{(session is null ? "Session no longer in roster" : session.Title)} on {machine.FirstOrDefault()?.MachineName ?? "an unknown machine"}";
+        var sessions = parts.Length == 2 ? machine.Where(r => r.Session == parts[1] || AgentBridge.Protocol.FleetSessionId.ForNode(r.Session, parts[1]) is not null).ToArray() : [];
+        var title = script ? $"Script {(parts.Length == 2 ? parts[1] : "name not recorded")}"
+            : sessions is [var session] ? session.Title : "Session no longer in roster";
+        return $"{title} on {machine.FirstOrDefault()?.MachineName ?? "an unknown machine"}";
     }
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)

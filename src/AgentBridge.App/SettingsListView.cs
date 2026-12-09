@@ -32,6 +32,7 @@ public sealed class SettingsListView : UserControl
     public StackPanel BeforeList { get; } = new() { Spacing = 8 };
     public Func<object, UIElement>? RowFactory { get; set; }
     public Action? BeforeDraw { get; set; }
+    public void ResetPage() => page = 0;
 
     public SettingsListView()
     {
@@ -49,7 +50,7 @@ public sealed class SettingsListView : UserControl
     void ReadRows()
     {
         values = ItemsSource?.Cast<object>().ToArray() ?? [];
-        page = 0;
+        page = Math.Min(page, Math.Max(0, (values.Count - 1) / PageSize));
         Draw();
     }
 

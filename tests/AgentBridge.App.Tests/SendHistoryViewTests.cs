@@ -18,15 +18,11 @@ public sealed class SendHistoryViewTests
         var commands = new HoldingCommands();
         var view = CreateView(new SendHistoryModel(commands, Layout));
         var pending = Open(view);
-        commands.Complete(new(true, false, 0, JsonSerializer.Serialize(new
+        CompletePairs(commands, 1000, i => new
         {
-            complete = true,
-            pairs = Enumerable.Range(0, 1000).Select(i => new
-            {
-                principal = $"sender-{i}", target = "lead", counts = new { attempted = 1, refused = 1 },
-                first = DateTimeOffset.UnixEpoch.AddMinutes(i), last = DateTimeOffset.UnixEpoch.AddMinutes(i),
-            }),
-        })));
+            principal = $"sender-{i}", target = "lead", counts = new { attempted = 1, refused = 1 },
+            first = DateTimeOffset.UnixEpoch.AddMinutes(i), last = DateTimeOffset.UnixEpoch.AddMinutes(i),
+        });
         await pending;
 
         var list = Property<object>(view, "Content");
@@ -55,31 +51,28 @@ public sealed class SendHistoryViewTests
         var commands = new HoldingCommands();
         var model = new SendHistoryModel(commands, Layout)
         {
-            Roster = () => [new("m", "sender", "Builder", "Build PC"), new("m", "lead", "Chief", "Build PC")],
+            Roster = () => [new("m", "12345678-1234-1234-1234-123456789abc", "Chief", "Build PC")],
         };
         var view = CreateView(model);
         var pending = Open(view);
-        commands.Complete(new(true, false, 0, JsonSerializer.Serialize(new
+        CompletePairs(commands, 26, i => new
         {
-            complete = true,
-            pairs = Enumerable.Range(0, 26).Select(i => new
-            {
-                principal = "agent:m/sender", target = "m/lead", counts = i == 0 ? new { attempted = 1, refused = 1 } : new { attempted = 1, refused = 0 },
-                first = DateTimeOffset.UnixEpoch.AddMinutes(i), last = DateTimeOffset.UnixEpoch.AddMinutes(i),
-            }),
-        })));
+            principal = "script:m/dispatcher", target = "m/agent_bridge_1234567812341234", counts = i == 0 ? new { attempted = 1, refused = 1 } : new { attempted = 1, refused = 0 },
+            first = DateTimeOffset.UnixEpoch.AddMinutes(i), last = DateTimeOffset.UnixEpoch.AddMinutes(i),
+        });
         await pending;
         var list = Property<object>(view, "Content");
         Property<object>(list, "Content").GetType().GetProperty("IsExpanded")!.SetValue(Property<object>(list, "Content"), true);
         Click(Field(list, "next"));
         Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
-        Field(view, "sender").GetType().GetProperty("Text")!.SetValue(Field(view, "sender"), "builder");
+        Field(view, "sender").GetType().GetProperty("Text")!.SetValue(Field(view, "sender"), "dispatcher");
         Field(view, "receiver").GetType().GetProperty("Text")!.SetValue(Field(view, "receiver"), "BUILD pc");
         Assert.Equal(25, Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>().Count());
         Field(view, "refused").GetType().GetProperty("IsChecked")!.SetValue(Field(view, "refused"), true);
         var row = Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
-        Assert.Contains("REFUSED - Builder on Build PC to Chief on Build PC", Property<string>(row, "Text"));
-        Assert.DoesNotContain("agent:m", Property<string>(row, "Text"));
+        Assert.Contains("REFUSED - Script dispatcher on Build PC to Chief on Build PC", Property<string>(row, "Text"));
+        Assert.DoesNotContain("script:m", Property<string>(row, "Text"));
+        Assert.DoesNotContain("agent_bridge_", Property<string>(row, "Text"));
         Assert.Equal(700, Property<int>(row, "FontWeight"));
         Field(view, "receiver").GetType().GetProperty("Text")!.SetValue(Field(view, "receiver"), "missing");
         Assert.Empty(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
@@ -97,6 +90,8 @@ public sealed class SendHistoryViewTests
         var rows = Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>().ToArray();
         Assert.Equal(source.Take(25), rows);
         Click(Field(list, "next"));
+        Assert.Same(source[25], Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>()));
+        list.GetType().GetProperty("ItemsSource")!.SetValue(list, source.ToArray());
         Assert.Same(source[25], Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>()));
         list.GetType().GetProperty("ItemsSource")!.SetValue(list, source.Take(1).ToArray());
         Assert.Same(source[0], Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>()));
@@ -177,6 +172,8 @@ public sealed class SendHistoryViewTests
     }
 
     static Task Open(object view) => (Task)view.GetType().GetMethod("Opened")!.Invoke(view, null)!;
+    static void CompletePairs(HoldingCommands commands, int count, Func<int, object> pair) =>
+        commands.Complete(new(true, false, 0, JsonSerializer.Serialize(new { complete = true, pairs = Enumerable.Range(0, count).Select(pair) })));
     static object Field(object view, string name) => view.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(view)!;
     static T Property<T>(object value, string name) => (T)value.GetType().GetProperty(name)!.GetValue(value)!;
     static void Click(object button) => button.GetType().GetMethod("Press")!.Invoke(button, null);

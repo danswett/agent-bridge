@@ -53,15 +53,18 @@ public sealed class SendHistoryModelTests
     {
         var model = new SendHistoryModel(new FakeCommands(new(false, false, -1, "")), Layout)
         {
-            Roster = () => [new("m1", "same-node", "Builder", "Build PC"), new("m2", "same-node", "Lead", "Other PC")],
+            Roster = () => [new("m1", "12345678-1234-1234-1234-123456789abc", "Builder", "Build PC"), new("m2", "12345678-1234-1234-1234-123456789abc", "Lead", "Other PC")],
         };
-        Assert.Equal("Builder on Build PC", model.NameFor("agent:m1/same-node"));
-        Assert.Equal("Lead on Other PC", model.NameFor("m2/same-node"));
+        Assert.Equal("Builder on Build PC", model.NameFor("agent:m1/12345678-1234-1234-1234-123456789abc"));
+        Assert.Equal("Lead on Other PC", model.NameFor("m2/agent_bridge_1234567812341234"));
         Assert.Equal("Session no longer in roster on Build PC", model.NameFor("m1/ended"));
         Assert.Equal("Target not recorded", model.NameFor(null));
-        Assert.Equal("Script dispatcher", model.NameFor("script:dispatcher"));
+        Assert.Equal("Script dispatcher on Build PC", model.NameFor("script:m1/dispatcher"));
+        model.Roster = () => [new("m1", "12345678-1234-1234-1234-123456789abc", "Builder", "Build PC"), new("m1", "12345678-1234-1234-5678-123456789abc", "Other", "Build PC")];
+        Assert.Equal("Session no longer in roster on Build PC", model.NameFor("m1/agent_bridge_1234567812341234"));
         model.Roster = () => [];
-        Assert.Equal("Session no longer in roster on an unknown machine", model.NameFor("agent:m1/same-node"));
+        Assert.Equal("Script dispatcher on an unknown machine", model.NameFor("script:m1/dispatcher"));
+        Assert.Equal("Session no longer in roster on an unknown machine", model.NameFor("agent:m1/12345678-1234-1234-1234-123456789abc"));
     }
 
     [Fact]

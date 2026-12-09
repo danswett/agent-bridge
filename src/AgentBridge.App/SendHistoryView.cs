@@ -29,10 +29,10 @@ public sealed class SendHistoryView : UserControl
         foreach (var element in new UIElement[] { note, refresh, status, sender, receiver, refused }) { list.BeforeList.Children.Add(element); }
         Content = list;
         refresh.Click += (_, _) => Opened();
-        sender.TextChanged += (_, _) => Draw();
-        receiver.TextChanged += (_, _) => Draw();
-        refused.Checked += (_, _) => Draw();
-        refused.Unchecked += (_, _) => Draw();
+        sender.TextChanged += (_, _) => Draw(resetPage: true);
+        receiver.TextChanged += (_, _) => Draw(resetPage: true);
+        refused.Checked += (_, _) => Draw(resetPage: true);
+        refused.Unchecked += (_, _) => Draw(resetPage: true);
     }
 
     public void Attach(SettingsViewModel? model)
@@ -50,8 +50,9 @@ public sealed class SendHistoryView : UserControl
         finally { working = false; Draw(); }
     }
 
-    void Draw()
+    void Draw(bool resetPage = false)
     {
+        if (resetPage) { list.ResetPage(); }
         refresh.IsEnabled = viewModel is not null;
         AutomationProperties.SetItemStatus(refresh, working ? "Reading the send history..." : "");
         var model = viewModel?.SendHistory;
