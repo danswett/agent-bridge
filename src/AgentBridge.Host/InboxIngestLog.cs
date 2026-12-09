@@ -29,10 +29,22 @@ internal sealed class InboxIngestLog : IDisposable
         var folder = PrivateFolder.Ensure(Path.Combine(profile, "inbox-ingest"), "the inbox ingest folder", "no message is ingested or committed");
         path = Path.Combine(folder, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32] + ".log");
         held = Hold(path + ".lock");
-        try { Load(); } catch { held.Dispose(); throw; }
+        try { Load(); Sweep(folder); } catch { held.Dispose(); throw; }
     }
 
     public void Dispose() => held.Dispose();
+
+    // A session never read again never reopens its log, so each reader deletes other sessions' logs idle past retention, under
+    // their own lock and only if still idle once it is held. Their empty lock files stay: deleting one could split a session's lock.
+    void Sweep(string folder)
+    {
+        var cutoff = time.GetUtcNow().Subtract(Retention).UtcDateTime;
+        foreach (var other in Directory.EnumerateFiles(folder, "*.log").Where(f => f != path && File.GetLastWriteTimeUtc(f) < cutoff))
+        {
+            try { using var _ = new FileStream(other + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); if (File.GetLastWriteTimeUtc(other) < cutoff) { File.Delete(other); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
 
     // Waits about a second for another reader of the session, then gives up with an IOException.
     static FileStream Hold(string file)

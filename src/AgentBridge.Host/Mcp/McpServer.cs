@@ -16,7 +16,8 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-// ingest: the profile folder that keeps read_inbox's ingest log (#6400); none in tests that do not exercise it.
+// ingest: the profile folder that keeps read_inbox's ingest log (#6400); empty when the profile names none, so read_inbox is
+// unavailable; null only in tests that do not exercise it.
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
@@ -75,7 +76,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException) { current = null; }
             return current;
         }
-        await new McpServer(Ensure, McpEndpoint.ProfileFolder(env)).RunAsync(input, output, ct);
+        await new McpServer(Ensure, McpEndpoint.ProfileFolder(env) ?? "").RunAsync(input, output, ct);
         if (current is not null) { await current.DisposeAsync(); }
         return 0;
     }
@@ -102,8 +103,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 using (c.Log)
                 {
                     try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                    await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
                 }
-                await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
             }
         }
     }
@@ -152,6 +153,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
 
     static JsonObject Failure(string text) => new() { ["isError"] = true, ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }) };
 
+    static McpToolException Unrecorded() => new("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
+
+    // An empty folder: the profile names none, so there is no ingest log and nothing may be shown.
+    static InboxIngestLog OpenLog(string folder, string session)
+    {
+        try { return folder.Length == 0 ? throw new IOException("no profile folder") : new InboxIngestLog(folder, session); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
+    }
+
     async Task<JsonObject> CallAsync(JsonObject? parameters, CancellationToken ct)
     {
         try
@@ -166,21 +176,22 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
-                var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
-                if (page is null) { return result; }
-                InboxIngestLog? log = null;
-                string[] keys = [];
-                if (ingest is not null && result["content"]![0]!["text"] is JsonValue shown)
+                // Held from before the page is requested until its commit, so reads of one session fetch, show and commit in turn.
+                var log = ingest is null || a["page"] is JsonValue ? null : OpenLog(ingest, session);
+                try
                 {
-                    try { log = new InboxIngestLog(ingest, session); (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
+                    if (page is null) { return result; }
+                    string[] keys = [];
+                    if (log is not null && result["content"]![0]!["text"] is JsonValue shown)
                     {
-                        log?.Dispose();
-                        throw new McpToolException("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
+                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
                     }
+                    (commit, log) = ((conn, session, page, log, keys), null);
+                    return result;
                 }
-                commit = (conn, session, page, log, keys);
-                return result;
+                finally { log?.Dispose(); }
             }
             JsonObject value = name switch
             {

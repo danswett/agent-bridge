@@ -110,6 +110,27 @@ public sealed class McpInboxTests
         Assert.Equal(["inbox.read", "inbox.commit", "inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
     }
 
+    // A page fetched before the log is held could be shown after another reader's later page, so the second read fetches nothing.
+    [Fact]
+    public async Task A_read_while_another_read_of_the_session_is_fetching_requests_no_page()
+    {
+        var (folder, inner, conn) = (Directory.CreateTempSubdirectory().FullName, new MemoryStream(), new Conn("agent:m/s1", "inbox.read"));
+        conn.OnCall = op => { if (op == "inbox.read") { conn.OnCall = null; new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(3)), inner).GetAwaiter().GetResult(); } };
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), new MemoryStream());
+        Assert.True((bool)JsonNode.Parse(Encoding.UTF8.GetString(inner.ToArray()))!["result"]!["isError"]!);
+        Assert.Equal(["inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
+    }
+
+    // AGENT_BRIDGE_PIPE can reach a host while AGENT_BRIDGE_PROFILE names no folder: with no ingest log, nothing is fetched or shown.
+    [Fact]
+    public async Task Without_a_profile_folder_for_its_ingest_log_read_inbox_is_unavailable_and_requests_nothing()
+    {
+        var (conn, output) = (new Conn("agent:m/s1", "inbox.read"), new MemoryStream());
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), "").RunAsync(Lines(Call(2)), output);
+        Assert.True((bool)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]!);
+        Assert.Empty(conn.Calls);
+    }
+
     [Fact]
     public async Task A_replay_by_page_commits_nothing_and_a_failed_commit_leaves_the_server_answering()
     {

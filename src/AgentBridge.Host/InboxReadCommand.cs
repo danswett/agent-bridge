@@ -58,6 +58,15 @@ public static class InboxReadCommand
         Func<string, object?, Task<JsonElement>> request, string? ingest = null)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
+        const string Unrecorded = "inbox read: could not record the page before printing it; it was not printed or committed";
+        InboxIngestLog? log = null;
+        // Held from before the page is requested until its commit, so reads of one session fetch, print and commit in turn.
+        if (ingest is not null && options.Page is null)
+        {
+            try { log = new InboxIngestLog(ingest, options.Session); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { error.WriteLine(Unrecorded); return Exit.Unavailable; }
+        }
+        using var held = log;
         JsonElement reply;
         try
         {
@@ -68,15 +77,9 @@ public static class InboxReadCommand
         catch (Exception e) when (Failure(e)) { return Unreachable(error); }
         if (Refusal(reply) is { } refused) { return Refuse(refused, error); }
         if (Text(reply, "text") is not { } text || Text(reply, "page") is not { } page) { return Unreachable(error); }
-        InboxIngestLog? log = null;
         string[] keys = [];
-        if (ingest is not null && options.Page is null)
-        {
-            try { log = new InboxIngestLog(ingest, options.Session); (text, keys) = log.Admit(text); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { log?.Dispose(); error.WriteLine("inbox read: could not record the page before printing it; it was not printed or committed"); return Exit.Unavailable; }
-        }
-        using var held = log;
+        try { if (log is not null) { (text, keys) = log.Admit(text); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { error.WriteLine(Unrecorded); return Exit.Unavailable; }
         try { output.Write(text); output.WriteLine(); output.Flush(); }
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         { error.WriteLine("inbox read: could not print the page; it was not committed"); return Exit.PrintFailed; }

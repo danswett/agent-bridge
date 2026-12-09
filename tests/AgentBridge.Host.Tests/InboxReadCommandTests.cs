@@ -151,6 +151,26 @@ public sealed class InboxReadCommandTests
             Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), output));
             Assert.Equal(InboxReadCommand.Exit.Unavailable, code);
             Assert.Equal("", other.ToString());
+            Assert.Single(events, "inbox.read");
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A session never read again never reopens its log, so a read of another session drops it once it is idle past retention.
+    [Fact]
+    public async Task A_read_deletes_another_sessions_log_once_it_is_idle_past_seven_days()
+    {
+        var folder = Folder();
+        try
+        {
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), TextWriter.Null));
+            var old = Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Single();
+            File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-6));
+            new InboxIngestLog(folder, "another-session").Dispose();
+            Assert.True(File.Exists(old));
+            File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-8));
+            new InboxIngestLog(folder, "another-session").Dispose();
+            Assert.False(File.Exists(old));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }

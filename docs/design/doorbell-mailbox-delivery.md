@@ -316,7 +316,7 @@ local log (`<profile>\inbox-ingest`, private to the user, frames kept 7 days), a
 them *emitted* before it commits. A frame already emitted (or a part of a message emitted whole) is
 left out when served again; one ingested but never emitted stays on its uncommitted page and is
 shown when the host serves it again. If the emitted mark cannot be written the page is not
-committed. Concurrent reads of one session are refused rather than interleaved. Claim (served, uncommitted), ingested, emitted and
+committed. Concurrent reads of one session are refused rather than interleaved: a door holds the log from before it requests a page until it commits. Claim (served, uncommitted), ingested, emitted and
 `read` (committed) are separate states, and none proves the model *processed* the body (#6400).
 A `--page` replay is shown as it is and not logged. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
