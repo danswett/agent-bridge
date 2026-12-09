@@ -88,7 +88,9 @@ internal sealed class RelayMessageOutbox : IDisposable
         lock (gate)
         {
             Ready();
-            return Directory.EnumerateFiles(folder, "*.bin").Select(path =>
+            // File-system entries, not files only: a directory standing in for a record must reach
+            // Read's plain-file guard and throw, or restart recovery silently drops the request.
+            return Directory.EnumerateFileSystemEntries(folder, "*.bin").Select(path =>
             {
                 if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var request))
                 { throw new InvalidDataException("Relay sender record has an invalid filename."); }

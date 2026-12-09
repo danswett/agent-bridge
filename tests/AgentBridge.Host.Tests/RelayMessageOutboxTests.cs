@@ -128,6 +128,19 @@ public sealed class RelayMessageOutboxTests : IDisposable
     }
 
     [WindowsFact(WindowsOnly)]
+    public void A_record_replaced_by_a_directory_is_explicit_damage_and_never_omitted_from_pending()
+    {
+        var binding = Binding();
+        using (var outbox = Open()) { outbox.Prepare(binding, Body, Resolve); }
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "relay-message-outbox"), "*.bin"));
+        File.Delete(file);
+        Directory.CreateDirectory(file);
+        using var restarted = Open();
+        Assert.Throws<InvalidDataException>(() => restarted.Pending());
+        Assert.Throws<InvalidDataException>(() => restarted.Prepare(binding, Body, NoResolve));
+    }
+
+    [WindowsFact(WindowsOnly)]
     public void A_record_moved_to_another_request_cannot_be_retried_under_that_id()
     {
         var binding = Binding();
