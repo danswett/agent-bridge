@@ -9,7 +9,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 public sealed record AgentLaunchStatus(string Request, string State, string? Session, string? Code,
-    DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil, string? Permissions = null);
+    DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil);
 
 // #3237 S3: session.launch on the pipe from a live read+reply+launch agent credential, with the
 // caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
@@ -59,12 +59,12 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
-    public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data) =>
-        GrantedAsync(Local(caller), caller.Session, data, (grants, input) => grants.PrepareAsync(caller, input));
-    internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
+    public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data, Task? closed = null) =>
+        GrantedAsync(Local(caller), caller.Session, data, (grants, input) => grants.PrepareAsync(caller, input), closed: closed);
+    internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input, Task? closed = null) =>
         GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null), subject.Session,
             JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed),
-            () => (fleetGrants ?? throw new FleetLaunchDenied("unavailable")).RemoteSubject(subject));
+            () => (fleetGrants ?? throw new FleetLaunchDenied("unavailable")).RemoteSubject(subject), closed);
     // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
     // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
@@ -74,14 +74,14 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, string session, JsonElement data,
-        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare, Action? remote = null)
+        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare, Action? remote = null, Task? closed = null)
     {
         FleetLaunchInput? input = null;
         FleetLaunchContext? context = null;
         try
         {
             input = FleetGrantLaunch.Parse(data);
-            if (FleetGrantLaunch.Ungranted(input)) { return await UngrantedAsync(caller, session, input, remote); }
+            if (FleetGrantLaunch.Ungranted(input)) { return await UngrantedAsync(caller, session, input, remote, closed); }
             if (fleetGrants is null) { throw new FleetLaunchDenied("unavailable"); }
             context = await prepare(fleetGrants, input);
             if (context.Replay is { } replay) { return replay; }
@@ -98,18 +98,14 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
     }
-    // Phase 1 (owner Dec 8, #6381; #6384): a fleet launch whose grant is the all-zero id runs the ordinary agent launch pipeline
-    // under the launching agent's own principal, local or remote. The own-account boundary (the local credential, or the signed
-    // own-account envelope a remote one arrived in), the kill switch and the launch gate stay; no grant store, counters or caps.
-    async Task<FleetLaunchReceipt> UngrantedAsync(LaunchCaller caller, string session, FleetLaunchInput input, Action? remote)
+    // Phase 1 (#6381, #6384): own-principal launches keep live identity and machine gates, without grant scopes or counters.
+    async Task<FleetLaunchReceipt> UngrantedAsync(LaunchCaller caller, string session, FleetLaunchInput input, Action? remote, Task? closed)
     {
         string? Check()
         {
             try { remote?.Invoke(); }
             catch (FleetLaunchDenied e) { return e.Message; }
-            if (input.WatchUntil is not null && caller.Credential is { } local
-                && (!credentials.IsLive(local) || local.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return "policy"; }
-            return UngrantedGate(session, input);
+            return caller.Credential is { } local && (!credentials.IsLive(local) || local.Kind != "session") ? "policy" : UngrantedGate(session, input);
         }
         if (Check() is { } why) { throw new FleetLaunchDenied(why); }
         if (input.Target is { } target && (fleetGrants?.Device is not { Length: 32 } device
@@ -121,7 +117,11 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             if (store is null) { throw new FleetLaunchDenied("unavailable"); }
             if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
             // A peer names its own deadline: hold the watch at most 15 minutes (past the CLI's 600 s default), then answer what is recorded.
-            await store.WatchAsync(key, new[] { deadline, clock.GetUtcNow().AddMinutes(15) }.Min());
+            using var stop = new CancellationTokenSource();
+            var watching = store.WatchAsync(key, new[] { deadline, clock.GetUtcNow().AddMinutes(15) }.Min(), stop.Token);
+            await Task.WhenAny(watching, closed ?? watching);
+            if (closed?.IsCompleted == true) { stop.Cancel(); }
+            await watching;
             if (Check() is { } stopped) { throw new FleetLaunchDenied(stopped); }
             var watched = Told(store.Get(key) ?? throw new FleetLaunchDenied("scope"));
             var permissions = watched.Session is { } sessionId
@@ -147,7 +147,6 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             null, null, result.Outcome is LaunchOutcome.Started or LaunchOutcome.Unconfirmed ? null : FleetGrantLaunch.Reason(result));
     }
 
-    // The Phase 1 gate, checked before the launch pipeline and again at dispatch after its waits.
     string? UngrantedGate(string session, FleetLaunchInput input)
     {
         var (settings, problem) = HostSettings.Load(folder);
@@ -164,6 +163,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     {
         // Fleet refusals (granted or Phase 1 ungranted) are audited once by the outer catch, using the same limiter as legacy launches.
         fleetPath |= fleet is not null;
+        var unmetered = fleetPath && fleet is null;
         InvalidOperationException Refusal(string why) =>
             fleetPath ? new($"refused: {why}") : Refused(caller.Credential!, data, why);
         var principal = caller.Principal;
@@ -184,9 +184,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
-        if (caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
+        if (!unmetered && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (caller.Credential is null && fleet is null && !approved.Contains(request.Workspace ?? "", StringComparer.Ordinal))
+        if (fleet is null && !approved.Contains(request.Workspace ?? "", StringComparer.Ordinal))
         { throw Refusal("the launch must name a workspace this machine lets agents launch in"); }
         if (grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
@@ -209,7 +209,6 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 _ => "busy: too many launch requests are kept on this machine; try again in a moment",
             });
         }
-        var unmetered = fleetPath && fleet is null;
         var verdict = unmetered ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
         if (!verdict.Allowed)
         {
@@ -277,9 +276,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             ? $"refused: requestUsed: launch request {request} of this caller has expired; its outcome is no longer kept and it is not launched again"
             : $"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
-            record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null,
-            record.State == LaunchRequestState.Launched && record.Session is { } session
-                ? sessions.AgentLaunchPermissions(LaunchId(credentials.PrincipalOf(caller), request).ToString("D"), credentials.PrincipalOf(caller), session) : null);
+            record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
     }
 
     public async Task<AgentLaunchStatus> WatchAsync(AgentCredential caller, JsonElement data, Task closed)

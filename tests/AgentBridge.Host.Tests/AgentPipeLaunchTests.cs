@@ -222,16 +222,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close, bool ungranted)
     {
         var pipe = Open(grantOnly: true);
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         var key = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(caller), request);
         pipe.Launch.Requests!.Enqueue(key, "fixture");
-        var body = JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) });
-        var watch = pipe.Handle(pipe.Channel, "launch.watch", body);
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(1);
+        var body = ungranted ? JsonSerializer.SerializeToElement(Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { WatchUntil = deadline },
+            ProtocolJson.Options) : JsonSerializer.SerializeToElement(new { request, deadline });
+        var watch = pipe.Handle(pipe.Channel, ungranted ? FleetLaunchCommands.WatchOp : LaunchWatch.Op, body);
         Assert.False(watch.IsCompleted);
         if (close)
         {
@@ -242,7 +246,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         {
             pipe.Credentials.Revoke("parent", "test");
             pipe.Launch.Requests.Refuse(key, "fixture");
-            Assert.Contains("no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)))).Message);
+            if (ungranted) { Assert.Equal("policy", Assert.IsType<FleetLaunchReceipt>(await watch.WaitAsync(TimeSpan.FromSeconds(5))).Reason); }
+            else { Assert.Contains("no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)))).Message); }
         }
     }
 
@@ -409,23 +414,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(LaunchOutcome.Unconfirmed, result.Result.Outcome);
     }
 
-    // Phase 1 (#6381, #6384): the all-zero grant launches under the launching agent's own principal, never a person's or HA's.
     JsonElement Ungranted(string permissions = "ask") => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request),
         Guid.Empty, "SG Builder 271", "App", "claude", Permissions: permissions, Prompt: "hello"), ProtocolJson.Options);
-
-    [Fact]
-    public async Task Phase1_an_ungranted_fleet_launch_starts_under_the_launching_agents_own_principal()
-    {
-        using var key = P256KeyPair.Generate();
-        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
-        var pipe = Open(grantKey: key, grantOnly: true);
-        var receipt = await GrantedLaunch(pipe, Ungranted());
-        Assert.Equal((LaunchOutcome.Started, true, Guid.Empty, "ask", launcher.RegisteredSession),
-            (receipt.Result.Outcome, receipt.Registered, receipt.Grant, receipt.Permissions, receipt.Result.Session));
-        var principal = Assert.Single(launcher.Peers);
-        Assert.Equal(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), principal);
-        Assert.DoesNotContain("homeassistant", principal, StringComparison.Ordinal);
-    }
 
     [Theory]
     [InlineData("\"launchesPerOriginPerHour\":3", "\"launchesPerOriginPerHour\":1")]
@@ -451,36 +441,38 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ask", false)]
-    [InlineData("allowAll", false)]
-    [InlineData("ask", true)]
-    [InlineData("allowAll", true)]
-    public async Task Phase1_wait_confirms_late_registration_with_effective_permissions(string permissions, bool remote)
+    [InlineData("ask", false, true)]
+    [InlineData("allowAll", false, true)]
+    [InlineData("ask", true, true)]
+    [InlineData("allowAll", true, true)]
+    [InlineData("ask", false, false)]
+    [InlineData("ask", true, false)]
+    public async Task Phase1_fleet_callers_confirm_registration_with_their_own_principal_and_effective_permissions(string permissions, bool remote, bool late)
     {
         using var key = P256KeyPair.Generate();
         launcher.Ledger = new LaunchStatusLedger(null, _ => { });
         var path = Path.Combine(folder, HostSettings.FileName);
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true"));
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
-        launcher.LateRegistration = true;
+        launcher.LateRegistration = late;
         var sender = remote ? OpenSender(key) : ((FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller)?)null;
         var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true,
-            credentials: sender?.Pipe.Credentials, remoteLaunch: sender?.Sender);
+            credentials: sender?.Pipe.Credentials, remoteLaunch: sender?.Sender, scope: AgentProtocol.ScopeReadReply, depth: 1);
+        var caller = pipe.Credentials.Of(pipe.Channel)!;
+        Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Subject(pipe.Credentials, "123", new('a', 32), caller));
         var input = Ungranted(permissions).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Target = remote ? new('a', 32) : null };
-        using StringWriter output = new(), error = new();
-        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-", "--wait"], folder, output, error,
-            "fixture", async (op, data) =>
+        var result = await FleetLaunchCommandsTests.Run(["fleet", "launch", "--json", "-", "--wait"], async (op, data) =>
             {
                 if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
                 var response = pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
                 if (op is LaunchWatch.Op or FleetLaunchCommands.WatchOp)
                 { Assert.False(response.IsCompleted); launcher.RegisterPending!(); }
                 return JsonSerializer.SerializeToElement(await response, ProtocolJson.Options);
-            }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
-        using var json = JsonDocument.Parse(output.ToString());
-        string? Text(string name) => json.RootElement.GetProperty(name).GetString();
-        Assert.Equal((0, "started", true, false, permissions, launcher.RegisteredSession, 1), (exit, Text("outcome"), json.RootElement.GetProperty("registered").GetBoolean(),
-            json.RootElement.GetProperty("uncertain").GetBoolean(), Text("permissions"), Text("sessionId"), launcher.Launches));
+            }, input: JsonSerializer.Serialize(input, ProtocolJson.Options));
+        string? Text(string name) => result.Json.GetProperty(name).GetString();
+        Assert.Equal((0, "started", true, false, permissions, launcher.RegisteredSession, 1), (result.Exit, Text("outcome"), result.Json.GetProperty("registered").GetBoolean(),
+            result.Json.GetProperty("uncertain").GetBoolean(), Text("permissions"), Text("sessionId"), launcher.Launches));
+        Assert.Equal(remote ? AgentProtocol.Principal(sender!.Value.Link.Self, caller.Session) : pipe.Credentials.PrincipalOf(caller), Assert.Single(launcher.Peers));
         if (remote)
         {
             var unknown = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input with
@@ -516,15 +508,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         using var key = P256KeyPair.Generate();
         var pipe = Open(grantKey: key, grantOnly: true);
         var path = Path.Combine(folder, HostSettings.FileName);
-        var setting = (reason, atDispatch) switch
-        {
-            ("kill-switch", _) => ("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}"),
-            (_, true) => ("\"allowAllLaunch\":true", "\"allowAllLaunch\":false"),
-            _ => ((string?)null, (string?)null),
-        };
+        var (from, to) = reason == "kill-switch"
+            ? ("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}")
+            : ("\"allowAllLaunch\":true", "\"allowAllLaunch\":false");
         var flipped = false;
-        void Flip() { flipped = true; if (setting.Item1 is { } from) { var text = File.ReadAllText(path); Assert.Contains(from, text); File.WriteAllText(path, text.Replace(from, setting.Item2)); } }
-        if (atDispatch && reason == "scope") { File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true")); }
+        void Flip() { flipped = true; var text = File.ReadAllText(path); Assert.Contains(from, text); File.WriteAllText(path, text.Replace(from, to)); }
+        if (reason == "scope") { File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true")); }
         if (atDispatch) { launcher.BeforePrepare = Flip; } else { Flip(); }
         var receipt = await GrantedLaunch(pipe, Ungranted(reason == "scope" ? "allowAll" : "ask"));
         Assert.Equal((LaunchOutcome.Refused, reason, 0, true), (receipt.Result.Outcome, receipt.Reason, launcher.Launches, flipped));
@@ -1150,7 +1139,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
     }
 
-    // Phase 1 (#6384): no grant names the subject, so only the stated subject whose digest the sender signed is believed.
     [Fact]
     public async Task Phase1_a_signed_ungranted_remote_launch_starts_under_the_senders_session_and_an_unsigned_subject_is_scope()
     {

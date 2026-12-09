@@ -25,17 +25,19 @@ public sealed class FleetAutoLaunchTests
     [InlineData("scope", false)]
     [InlineData("lost", false)]
     [InlineData("disk", false)]
-    public async Task Placement_records_the_best_exact_target_and_never_retries_a_grant_refusal(string? refusal, bool chooseLocal)
+    [InlineData(null, false, true)]
+    [InlineData(null, true, true)]
+    public async Task Placement_records_the_best_exact_target_and_never_retries_a_grant_refusal(string? refusal, bool chooseLocal, bool ungranted = false)
     {
         using var f = new Fixture();
         var credentials = new AgentCredentials(f.Root, Self);
         var now = DateTimeOffset.UtcNow;
-        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, ungranted ? AgentProtocol.ScopeReadReply : AgentProtocol.ScopeReadReplyLaunch, depth: ungranted ? 1 : 0);
         var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
         var link = new Link();
         var requests = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
         var sends = 0;
-        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto",
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), ungranted ? Guid.Empty : Guid.NewGuid(), "worker", "repo", "claude", "auto",
             LaunchProfile: "default", Permissions: "ask");
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
             (query, _) => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);

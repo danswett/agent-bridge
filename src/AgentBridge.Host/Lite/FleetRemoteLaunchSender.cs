@@ -55,13 +55,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var account = link.Account;
         if (string.IsNullOrEmpty(account)) { return Refuse("target-offline"); }
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a settings change or a caller that lapsed meanwhile signs and sends nothing.
         if (!On()) { return Refuse("kill-switch"); }
         if (signed is not { } sign) { return Refuse("policy"); }
-        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var device = Resolve(input.Target);
         if (device is null) { return Refuse(input.Target is null ? "policy" : "target-offline"); }

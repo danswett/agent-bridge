@@ -22,7 +22,7 @@ public sealed class FleetLaunchCommandsTests
         new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", registered, new(1, 2, 1), new(3, 10, 6));
     static MemoryStream PromptStream(string prompt, bool bom = false) =>
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
-    static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
+    internal static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
         Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
     {
@@ -55,7 +55,7 @@ public sealed class FleetLaunchCommandsTests
                 Assert.InRange(deadline, before.AddSeconds(2), DateTimeOffset.UtcNow.AddSeconds(2));
                 return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(request, state,
                     state is "launched" or "waiting-on-person" ? Session.ToString("D") : null,
-                    state == "failed" ? "process-exited" : code, before, before, null, Permissions: "ask"), ProtocolJson.Options));
+                    state == "failed" ? "process-exited" : code, before, before, null), ProtocolJson.Options));
             }
             var pending = Receipt(false) with { Result = new(LaunchOutcome.Unconfirmed), Permissions = null, Usage = null };
             return Task.FromResult(JsonSerializer.SerializeToElement(
@@ -73,37 +73,37 @@ public sealed class FleetLaunchCommandsTests
         if (code is not null) { Assert.Equal(code, result.Json.GetProperty("reason").GetString()); }
     }
 
-    // Phase 1 (#6381): the all-zero grant asks for an ungranted launch; its started receipt has no generation, caps or usage.
-    [Fact]
-    public async Task Phase1_an_ungranted_started_receipt_is_confirmed_without_grant_counters()
-    {
-        string[] flags = [.. Flags];
-        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
-        var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", true, null, null);
-        var result = await Run(flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
-            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
-        Assert.Equal((0, "started", true), (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
-    }
-
     [Theory]
-    [InlineData(null)]
-    [InlineData("invalid")]
-    [InlineData("allowAll")]
-    public async Task Phase1_wait_does_not_confirm_missing_invalid_or_mismatched_permissions(string? permissions)
+    [InlineData("ask", false, 0)]
+    [InlineData("ask", true, 0)]
+    [InlineData(null, true, 7)]
+    [InlineData("invalid", true, 7)]
+    [InlineData("allowAll", true, 7)]
+    [InlineData("ask", true, 0, null, true)]
+    [InlineData(null, true, 5, "recorded", true)]
+    [InlineData(null, true, 7, "scope", true)]
+    public async Task Phase1_wait_checks_permissions_and_preserves_placement_and_recorded_refusals(
+        string? permissions, bool wait, int expected, string? refusal = null, bool auto = false)
     {
-        var launch = Input with { Grant = Guid.Empty, Permissions = "ask" };
-        var now = DateTimeOffset.UtcNow;
+        var target = auto ? new string('a', 32) : null;
+        string[] flags = [.. Flags, "--permissions", "ask", .. wait ? new[] { "--wait" } : [], .. auto ? new[] { "--target", "auto" } : []];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
         var operations = new List<string>();
-        var result = await Run(["fleet", "launch", "--json", "-", "--wait"], (op, _) =>
+        var result = await Run(flags, (op, data) =>
         {
             operations.Add(op);
-            object response = op == LaunchProtocol.Launch
-                ? new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null)
-                : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null, now, now, null, permissions) : new { };
-            return Task.FromResult(JsonSerializer.SerializeToElement(response, ProtocolJson.Options));
-        }, input: JsonSerializer.Serialize(launch, ProtocolJson.Options));
-        Assert.Equal((7, false, true), (result.Exit, result.Json.GetProperty("registered").GetBoolean(), result.Json.GetProperty("uncertain").GetBoolean()));
-        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, LaunchWatch.Op }, operations);
+            if (op == FleetLaunchCommands.WatchOp) { Assert.Equal(target, Assert.IsType<FleetLaunchInput>(data).Target); }
+            var pending = op == LaunchProtocol.Launch && wait;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(pending ? LaunchOutcome.Unconfirmed : refusal is null ? LaunchOutcome.Started : LaunchOutcome.Refused) { Session = pending || refusal is not null ? null : Session.ToString("D") },
+                pending ? null : permissions, !pending && refusal is null, null, null, pending || refusal == "recorded" ? null : refusal)
+                { Target = target, PlacementReason = auto && op == LaunchProtocol.Launch ? "Recommendation only." : null };
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal((expected, expected == 0 ? "started" : refusal == "recorded" ? "refused" : "pending", expected == 0, expected == 7),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean(), result.Json.GetProperty("uncertain").GetBoolean()));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch }.Concat(wait ? [FleetLaunchCommands.WatchOp] : []), operations);
+        if (auto) { Assert.Equal((target, "Recommendation only."), (result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString())); }
     }
 
     [Theory]
@@ -710,29 +710,6 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(1, launches);
         Assert.Equal(target, result.Json.GetProperty("target").GetString());
         Assert.Contains("Recommendation", result.Json.GetProperty("placementReason").GetString());
-    }
-
-    [Theory]
-    [InlineData(null, 0, "started")]
-    [InlineData("recorded", 5, "refused")]
-    [InlineData("scope", 7, "pending")]
-    public async Task Phase1_auto_wait_keeps_the_chosen_machine_and_a_recorded_refusal(string? refusal, int exit, string outcome)
-    {
-        var target = new string('a', 32);
-        string[] flags = [.. Flags, "--target", "auto", "--wait", "2"];
-        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
-        var result = await Run(flags, (op, data) =>
-        {
-            var receipt = JsonSerializer.SerializeToNode(op != FleetLaunchCommands.WatchOp
-                ? new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null) : refusal is null
-                ? new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", true, null, null)
-                : new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Refused), null, false, null, null, refusal == "recorded" ? null : refusal), ProtocolJson.Options)!.AsObject();
-            if (op == FleetLaunchCommands.WatchOp) { Assert.Equal(target, Assert.IsType<FleetLaunchInput>(data).Target); }
-            else { receipt["target"] = target; receipt["placementReason"] = "Recommendation only."; }
-            return Task.FromResult(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? JsonSerializer.SerializeToElement(receipt) : JsonSerializer.SerializeToElement(new { }));
-        });
-        Assert.Equal((exit, outcome, target, "Recommendation only."), (result.Exit, result.Json.GetProperty("outcome").GetString(),
-            result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString()));
     }
 
     [Fact]

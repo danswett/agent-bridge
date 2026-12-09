@@ -71,17 +71,18 @@ public static class FleetLaunchCommands
                 {
                     view = view with { Outcome = "pending" };
                     stage = LaunchWatch.Op;
-                    var remote = launch.Grant == Guid.Empty && launch.Target is not null;
-                    var watching = remote ? exchange(WatchOp, launch with { Target = view.Target, WatchUntil = deadline })
+                    var ungranted = launch.Grant == Guid.Empty;
+                    var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = deadline };
+                    var watching = ungranted ? exchange(WatchOp, selected)
                         : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
                     var status = await LaunchWatch.UntilAsync(watching, deadline + LaunchWatch.ReplyMargin, time);
                     // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
                     var placed = view.PlacementReason;
-                    (view, exit) = remote ? Received(launch with { Target = view.Target }, status) : Watched(launch, view, status);
-                    if (remote) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
-                    if (remote && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
+                    (view, exit) = ungranted ? Received(selected, status) : Watched(launch, view, status);
+                    if (ungranted) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
+                    if (ungranted && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
                     { view = view with { Outcome = "pending", Uncertain = true }; exit = 7; }
-                    else if (remote && view.Outcome == "failed") { exit = 9; }
+                    else if (ungranted && view.Outcome == "failed") { exit = 9; }
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";
@@ -207,14 +208,6 @@ public static class FleetLaunchCommands
             if (view.SessionId is not null && view.SessionId != session) { throw new JsonException("session mismatch"); }
         }
         if (status.State == "launched" && session is null) { throw new JsonException("missing session"); }
-        if (status.Permissions is not (null or "ask" or "allowAll")
-            || status.Permissions is not null && input.Permissions is not null && status.Permissions != input.Permissions)
-        { throw new JsonException("invalid permissions"); }
-        if (input.Grant == Guid.Empty && status.State == "launched" && status.Permissions is not null)
-        {
-            return (view with { Outcome = "started", State = status.State, Registered = true, Uncertain = false,
-                SessionId = session, Session = Guid.Parse(session!).ToString("N")[..16], Permissions = status.Permissions, Reason = null }, 0);
-        }
         // The request store cannot prove the grant's process-bound registration and counter commit.
         var pending = status.State is "queued" or "launching" or "starting" or "following" or "launched" || status.Code == "unconfirmed";
         var refused = status.State == "refused";
@@ -248,7 +241,6 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
-        // Phase 1 (#6381): an ungranted launch has no grant generation, caps or usage to report.
         var granted = input.Grant != Guid.Empty;
         if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
             || granted && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)

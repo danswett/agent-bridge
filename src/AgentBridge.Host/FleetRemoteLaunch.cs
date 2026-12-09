@@ -30,7 +30,7 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay.
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
-    public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data)
+    public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote launch off, before any parse or side effect.
         if (!gate.On) { return Refuse("kill-switch"); }
@@ -64,7 +64,7 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
             return FleetGrantLaunch.Stated(data) is { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
                 && a == action.Account && h == action.SourceDevice && h == channel.PeerId
                 && FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) == action.Subject
-                ? await launch.LaunchGrantedRemoteAsync(stated, input) : Refuse("scope", input, channel.PeerId);
+                ? await launch.LaunchGrantedRemoteAsync(stated, input, closed) : Refuse("scope", input, channel.PeerId);
         }
         var found = grants.TryGetUsable(input.Grant);
         if (!found.Usable) { return Refuse(FleetGrantLaunch.StoreReason(found.Problem), input, channel.PeerId); }

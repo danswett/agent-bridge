@@ -38,7 +38,6 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     { PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
 
-    // Phase 1 (#6381): the all-zero grant id asks for an ungranted launch; any other id is a Phase 2 grant the store must hold.
     internal static bool Ungranted(FleetLaunchInput input) => input.Grant == Guid.Empty;
     internal string Device => device;
     // The wire keeps times to the millisecond, but the subject digest signs ticks, so a stated subject carries its start as ticks.
@@ -226,10 +225,10 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     // A local subject keeps the credential-store principal; a remote one is keyed by its own source host.
     string Principal(GrantSubject s) => s.SourceHost == device ? credentials.SessionPrincipal(s.Session)
         : AgentProtocol.Principal(s.SourceHost, s.Session);
-    internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller)
+    internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller, bool ungranted = false)
     {
-        if (!credentials.IsLive(caller) || caller.Kind != "session" || caller.Scope != AgentProtocol.ScopeReadReplyLaunch
-            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch) { throw new FleetLaunchDenied("policy"); }
+        if (!credentials.IsLive(caller) || caller.Kind != "session" || !ungranted && (caller.Scope != AgentProtocol.ScopeReadReplyLaunch
+            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch)) { throw new FleetLaunchDenied("policy"); }
         return new(account, device, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
     }
     internal static string StoreReason(GrantStoreProblem problem) => problem switch
