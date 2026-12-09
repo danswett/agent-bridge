@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
+using AgentBridge.App.Core;
 using Xunit;
 
 public sealed partial class SlotPreparationTests
