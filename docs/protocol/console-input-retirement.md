@@ -104,6 +104,7 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 2. **Delete:** after all route-offs land, remove dead code and console-only tests; preserve tests of retained behavior.
 
 All route-offs also require qualified f-u update-independent lifetime/status and e-s sender/discovery (§7 of the contract).
+For each runtime, r-t may enable headless by default only after g, that runtime's r-q answer/permission and r-c/r-k/r-x reply paths, and r-l lanes qualify together; otherwise retain its legacy launch exclusively. A newly launched headless runtime must support app/PWA answers, ordinary replies and agent/lane mail through the inbox/runtime API, never a console fallback.
 Target <=400 WHOLE, hard <=460 per implementation cut; subdivide estimated larger cuts, never assume a deletion exemption.
 
 | Slice | Depends on | Scope | Estimated WHOLE lines |
@@ -113,7 +114,7 @@ Target <=400 WHOLE, hard <=460 per implementation cut; subdivide estimated large
 | r-k Claude replies | c, h, r-0, r-c | Claude reply route-off | 200–400 |
 | r-x Codex replies | d, g, h, r-0, r-k | Codex reply route-off; no question/approval paths | 200–400 |
 | r-q answers (serial provider cuts) | b, c, d, g | Every answer/permission/approval path through `Answer(questionId)`; r-q-copilot -> r-q-claude -> r-q-codex | 300–460 each |
-| r-t launch | b, c, d, f | Headless launch default; trust typing route-off | 300–460 |
+| r-t launch | b, c, d, f, g, r-l, qualified r-q and r-c/r-k/r-x for the enabled runtime | Headless default only with API answers/replies/mail; trust typing route-off | 300–460 |
 | r-s stop and recovery | f, h, r-t | Exit keys and deaf-session recovery (shares `LaunchService.cs` with r-t) | 200–400 |
 | r-l lanes and Lite | b, c, d, e, f, h | Doorbell and lane typed route-off | 300–460 |
 | r-z1…r-zN delete | all of the above | Files and tests by file | at most 460 each |
