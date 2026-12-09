@@ -843,9 +843,10 @@ public sealed class SessionService
         var takeBack = BeginTakeBack(request.Id, request.Request);
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
+        // The mailbox sees the clear as asked, so it never files a reply whose clear this wiring would drop (#6476).
+        var (asked, repeat) = (request, false);
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var repeat = false;
-        var result = PersonMailbox?.Offer(request, channel.PeerId, out repeat) is { } mailed ? mailed
+        var result = PersonMailbox?.Offer(asked, channel.PeerId, out repeat) is { } mailed ? mailed
             : ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
         // A mailbox answer from history (a retry, even after a restart) sent nothing: it takes nothing back from a later agent.
         if (!repeat && result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)

@@ -162,7 +162,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             try
             {
-                journal = open();
+                journal ??= open();
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null ? null : openQueue();
@@ -331,8 +331,11 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         };
     }
 
-    // This run's lane journal, once opened.
     DeliveryJournal? Known() { lock (sync) { return journal; } }
+
+    // Loads this run's lane journal even with lane delivery off, so a person reply's history outlives a restart into an off lane.
+    internal bool Recall()
+    { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
 
     // Whether this run's lane journal knows the UUID, under any sender or route.
     internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);
