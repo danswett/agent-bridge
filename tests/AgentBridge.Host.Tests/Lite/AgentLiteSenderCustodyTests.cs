@@ -3,6 +3,7 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -96,10 +97,38 @@ public partial class AgentLiteSenderTests
         Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("offline", false)]
+    [InlineData("refused-rate", false)]
+    [InlineData("refused-busy", true)]
+    public async Task Overlapping_attempts_that_never_left_release_the_custody_they_took(string second, bool held)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var sender = Custodial(rig, custody);
+        var request = Guid.NewGuid().ToString("D");
+        var entered = new TaskCompletionSource();
+        var gate = new TaskCompletionSource();
+        rig.Link.Reply = async (_, _) => { entered.SetResult(); await gate.Task; throw new LitePeerOfflineException("gone"); };
+        var first = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        await entered.Task;
+        rig.Link.Reply = (_, _) => second switch
+        {
+            "offline" => throw new LitePeerOfflineException("gone"),
+            "refused-rate" => Task.FromResult(new LiteAck("refused", LiteReceiver.Rate, request, 0)),
+            _ => Task.FromResult(new LiteAck("refused", "busy", request, 0)),
+        };
+
+        await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        gate.SetResult();
+        await first;
+
+        Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(request)));
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
     public void The_outbox_survives_a_restart_protected_and_never_rebinds_a_request_to_other_text()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -119,10 +148,9 @@ public partial class AgentLiteSenderTests
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
 
-    [Fact]
+    [WindowsFact("sender custody uses DPAPI")]
     public void The_outbox_is_bounded_and_expired_custody_makes_room()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
         {

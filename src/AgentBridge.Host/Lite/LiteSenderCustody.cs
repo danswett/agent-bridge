@@ -155,8 +155,9 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     readonly TimeProvider time = time ?? TimeProvider.System;
     // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message
     // while any attempt may still answer, and a late answer cannot release a later operation that reused the id.
-    // Sole: this link held it and no other attempt has joined. Settled: an answer released it.
-    sealed class Flight { public int Out; public bool Sole, Settled; }
+    // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
+    // Settled: an answer released it.
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled; }
     readonly Dictionary<Guid, Flight> flights = [];
 
     public string Self => inner.Self;
@@ -171,7 +172,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         {
             // An id still in flight is never expired, so it stays bound to its message until its last attempt ends.
             var fresh = custody.Hold(item, flights.ContainsKey);
-            if (flights.TryGetValue(item.Request, out flight!)) { flight.Sole = false; } else { flights[item.Request] = flight = new() { Sole = fresh }; }
+            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh }; }
             flight.Out++;
         }
         var id = item.Request.ToString("D");
@@ -183,15 +184,21 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         finally
         {
             // Delivered settles the request id whichever attempt it answers. A send that never left, or a refusal made before delivery
-            // (an off receiver refuses with no request id), releases only when no earlier or concurrent attempt with this id may have left.
+            // (an off receiver refuses with no request id), releases only custody this flight took, once its last attempt ends and
+            // none of its attempts may have left: overlapping attempts that all never left must not pin the outbox until expiry.
             // Pending, queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
-                if ((ack is { Status: "delivered" } && ack.Request == id) || (flight.Sole && (!left || ack is { Status: "refused" } &&
-                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off }))))
-                { flight.Settled = true; }
-                if (--flight.Out == 0) { flights.Remove(item.Request); if (flight.Settled) { custody.Release(item.Request); } }
+                if (ack is { Status: "delivered" } && ack.Request == id) { flight.Settled = true; }
+                else if (left && !(ack is { Status: "refused" } &&
+                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
+                { flight.Left = true; }
+                if (--flight.Out == 0)
+                {
+                    flights.Remove(item.Request);
+                    if (flight.Settled || (flight.Fresh && !flight.Left)) { custody.Release(item.Request); }
+                }
             }
         }
     }
