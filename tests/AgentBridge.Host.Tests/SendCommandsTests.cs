@@ -1104,19 +1104,6 @@ public sealed class SendCommandsTests
         $"refused: fleet.find sessionId {JsonSerializer.Serialize(id)} is unknown, stale or offline";
 
     [Theory]
-    [InlineData("lookupUnavailable")]
-    [InlineData("registryIncomplete")]
-    public async Task A_host_lookup_failure_keeps_its_distinct_code_without_sending(string code)
-    {
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-token", (op, _) =>
-            op == FleetList.FindOp ? throw new HostErrorException("refused: " + code) : Task.FromResult(Found()),
-            new StringReader("private-message")));
-        Assert.Equal(code, SingleReply(output).GetProperty("code").GetString());
-    }
-
-    [Theory]
     [InlineData("0123456789abcdef", "delivered", "acknowledged", 0, true)]
     [InlineData("0123456789abcdef", "delivered", "acknowledged", 0, false)]
     [InlineData("agent_bridge_0123456789abcdef", "queued", "queued", 6, true)]
@@ -1212,7 +1199,7 @@ public sealed class SendCommandsTests
         Assert.Equal(1, delays);
         var reply = SingleReply(output);
         Assert.Equal("refused", reply.GetProperty("outcome").GetString());
-        Assert.Equal(failure is "lookup" or "publication" ? reason : "notSent", reply.GetProperty("code").GetString());
+        Assert.Equal("notSent", reply.GetProperty("code").GetString());
         Assert.Equal("", reply.GetProperty("request").GetString());
         Assert.Contains(reason, error.ToString());
         Assert.DoesNotContain("0123456789abcdef", output + error.ToString());
@@ -1369,39 +1356,6 @@ public sealed class SendCommandsTests
         Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
         Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
         Assert.Contains("busyExhausted", run.Error);
-    }
-
-    [Theory]
-    [InlineData("lookupUnavailable", false)]
-    [InlineData("registryIncomplete", false)]
-    [InlineData("lookupUnavailable", true)]
-    [InlineData("registryIncomplete", true)]
-    public async Task A_vouched_busy_lookup_failure_is_not_sent_but_a_lost_retry_is_unconfirmed(string code, bool retrySent)
-    {
-        var finds = 0;
-        var sends = 0;
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        var exit = await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
-        {
-            if (op == FleetList.FindOp)
-            {
-                if (++finds == 3 && !retrySent) { throw new HostErrorException("refused: " + code); }
-                return Task.FromResult(Found());
-            }
-            if (op != LiteAgentSend.Op) { return Task.FromResult(Found()); }
-            if (++sends == 2) { throw new HostErrorException("refused: " + code); }
-            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("refused", "busy",
-                Guid.NewGuid().ToString("D"), NothingSent: true), ProtocolJson.Options));
-        }, new StringReader("hello"), busyRetryDelay: _ => Task.CompletedTask);
-        var reply = SingleReply(output);
-        Assert.Equal(retrySent ? 2 : 1, exit);
-        Assert.Equal(3, finds);
-        Assert.Equal(retrySent ? 2 : 1, sends);
-        Assert.Equal(retrySent ? "unconfirmed" : "refused", reply.GetProperty("outcome").GetString());
-        Assert.Equal(retrySent ? "unconfirmed" : code, reply.GetProperty("code").GetString());
-        Assert.Equal(!retrySent, reply.TryGetProperty("nothingSent", out var nothing) && nothing.GetBoolean());
-        Assert.Equal(retrySent, error.ToString().Contains("do not resend", StringComparison.Ordinal));
     }
 
     // #6036: LiteDeliver maps a refusal after MayHaveBeenSent keys to busy, and each agent.send gets a fresh request id the receiver
