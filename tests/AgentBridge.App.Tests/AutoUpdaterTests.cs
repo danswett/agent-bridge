@@ -2038,6 +2038,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     // #6366: between checks the relay is probed, at most every PollEvery: a new list there is checked for on that tick, and one
     // confirming the list the last check read moves the card's last-checked time on (FoundAsOf), never the check's (CheckedAt).
     [Fact]
+    [Trait("Category", "Network")]
     public async Task A_probe_checks_at_once_for_a_new_relay_list_and_one_confirming_the_last_moves_the_last_checked_time_on()
     {
         shared = new ObservedUpdater(updater, time);
@@ -2118,6 +2119,52 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.CheckEvery);
         await auto.TickAsync();
         Assert.Equal(old ? 3 : 4, updater.Checks);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_relay_change_deferred_by_a_Settings_download_is_checked_before_the_feed_hold_ends()
+    {
+        shared = new ObservedUpdater(updater, time);
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.CheckEvery);
+        updater.CheckFails = Limited(time.GetUtcNow() + TimeSpan.FromHours(1));
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.CheckFails = null;
+        updater.Ready = null;
+        var gate = updater.DownloadGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? download = null;
+        updater.Probe = () =>
+        {
+            download = shared.DownloadAsync(_ => { });
+            return new(true, null);
+        };
+        var tick = auto.TickAsync();
+        try
+        {
+            await Wait.UntilAsync(() => shared.CheckDeferred, "the check deferred by Settings' download", TimeSpan.FromSeconds(5));
+            Assert.Equal(2, updater.Checks);
+        }
+        finally { gate.TrySetResult(); }
+        await tick;
+        Assert.NotNull(download);
+        await download;
+
+        updater.Probe = () => new(false, null);
+        updater.Found = "0.3.0";
+        updater.CheckDropsReady = true;
+        time.Advance(TimeSpan.FromMinutes(1));
+        updater.DiscoveredAt = time.GetUtcNow();
+        await auto.TickAsync();
+
+        Assert.Equal((3, "0.3.0", false), (updater.Checks, auto.Pending, shared.CheckDeferred));
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(3, updater.Checks);
     }
 
     [Fact]

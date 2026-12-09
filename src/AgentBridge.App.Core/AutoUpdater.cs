@@ -1117,8 +1117,14 @@ public sealed class AutoUpdater
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
                 if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
+                var changed = relayChanged;
                 relayChanged = false;
-                try { found = await updater.CheckAsync(); }
+                try
+                {
+                    found = await updater.CheckAsync();
+                    // A Settings download can defer this check without consuming the relay's change.
+                    relayChanged = changed && updater.CheckDeferred;
+                }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
                     if (RateLimited(e, out var retryAt))
