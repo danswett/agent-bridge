@@ -8,7 +8,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 {
     // TypedDelivery contract, #6199: an interrupted paste left in the box while a background turn ran merged with the person's
     // later words. Busy with no turn generating, the recovery takes exactly ours back out (no Enter); a person's words after it
-    // get no key; at idle our own prefix still gets the one fenced #6110 Enter. Under 80 columns the background footer hides
+    // get no key; at idle our own prefix is taken back too. Under 80 columns the background footer hides
     // the shell and vim labels, so it waits; a clear refused before any key keeps ours owned for the next look. "wrapped": the
     // whole words pasted and soft-wrapped over rows, Enter refused by the final check. "incident": the live state still idle
     // under the background footer. A clear fenced by authority, a question or an uncertain worker sends nothing and keeps
@@ -70,12 +70,12 @@ public sealed partial class DeliveryLaneSchedulerTests
             console.Footer = background; await screens.RefreshAsync(id);
         }
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-        var removed = mode is not ("turn" or "typed" or "idle" or "narrow" or "sent" or "spaced" or "capped");
+        var removed = mode is not ("turn" or "typed" or "narrow" or "sent" or "spaced" or "capped");
         Assert.Equal(removed ? "\u001b[1;5F\u0015" : null, console.Cleared);
-        Assert.Equal((removed ? "" : mode == "typed" ? partial + " and my own words" : mode == "idle" ? console.Text : partial, mode == "idle" ? 1 : 0),
+        Assert.Equal((removed ? "" : mode == "typed" ? partial + " and my own words" : partial, 0),
             (console.Text, console.Submits));
         Assert.Equal(removed, logs.Any(l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal)));
-        Assert.Equal(mode == "idle", logs.Any(l => l.Contains("lane recovered", StringComparison.Ordinal)));
+        Assert.DoesNotContain(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
         Assert.Equal(mode == "sent", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
         if (mode == "capped") { Assert.Contains(logs, l => l.EndsWith(" refused=busy", StringComparison.Ordinal)); }
         Assert.Equal(mode == "typed" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
