@@ -211,6 +211,10 @@ public sealed class CiCachePolicyTests
 
     [Theory]
     [InlineData("dotnet build x # --disable-build-servers")]
+    [InlineData("dotnet build x > --disable-build-servers")]
+    [InlineData("dotnet build x >> --disable-build-servers")]
+    [InlineData("dotnet build x 2> --disable-build-servers")]
+    [InlineData("dotnet build x < --disable-build-servers")]
     [InlineData("dotnet run --project x -- --disable-build-servers")]
     [InlineData("dotnet build x; echo --disable-build-servers")]
     [InlineData("dotnet msbuild x --disable-build-servers")]

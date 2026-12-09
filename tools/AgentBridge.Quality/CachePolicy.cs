@@ -104,7 +104,7 @@ static partial class CachePolicy
             if (PrebuiltQualityCommand().IsMatch(line.Trim())) { return true; }
             var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
             return Regex.IsMatch(sdk, @"\Adotnet (?:build|run|test|publish|pack|restore|clean)\s")
-                && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')')
+                && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')' or '<' or '>')
                 && !sdk.Any(c => c is '$' or '@') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
                 && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);
         });
