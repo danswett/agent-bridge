@@ -43,7 +43,9 @@ internal static class StopAudit
                     ClientKind: path == "relay" ? client?.Kind : null, ClientPlatform: path == "relay" ? client?.Platform : null));
         bool Prepare(int pid, DateTimeOffset at)
         {
-            if (guard?.Invoke(pid, at) == false) { return false; }
+            // Before dispatch, a failed authority check is a denial, recorded by the refusal audit below.
+            try { if (guard?.Invoke(pid, at) == false) { return false; } }
+            catch (Exception) { return false; }
             attempted = true;
             // A cache miss after restart must never replay an old or uncertain side effect.
             if (prior.Length != 0) { return false; }

@@ -62,11 +62,14 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, control.Terminations);
     }
 
-    [Fact]
-    public async Task Self_end_denied_before_intent_has_no_attempt_to_end()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Self_end_denied_before_intent_has_no_attempt_to_end(bool throws)
     {
-        Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery((_, _) => false)).Outcome);
-        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == Ops.SessionStop && r.Gate?.Phase == "intent");
+        Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery((_, _) => throws ? throw new IOException("authority unavailable") : false)).Outcome);
+        var row = Assert.Single(GateAuditProjection.Load(Folder).Rows, r => r.Action == Ops.SessionStop);
+        Assert.Equal(("terminal", "refused", "refused"), (row.Gate!.Phase, row.Outcome, row.Gate.ReasonCode));
         Assert.Equal((0, 0), (injector.Calls, control.Terminations));
     }
 
@@ -104,11 +107,14 @@ public sealed partial class FleetStopTests
         }
     }
 
-    [Fact]
-    public async Task Self_end_enter_that_never_got_the_injector_slot_is_refused_not_uncertain()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Self_end_enter_that_never_started_is_refused_not_uncertain(bool slotTimeout)
     {
         control.ExitOnTyping = false;
-        injector.SubmitFailure = new InjectorWorkerException(new OperationCanceledException(), Task.CompletedTask) { Unstarted = true };
+        if (slotTimeout) { injector.SubmitFailure = new InjectorWorkerException(new OperationCanceledException(), Task.CompletedTask) { Unstarted = true }; }
+        else { injector.SubmitResult = new(InjectionStatus.NothingTyped, "screen"); }
         Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery()).Outcome);
         Assert.Equal((2, 0), (injector.Calls, control.Terminations));
     }
@@ -136,15 +142,6 @@ public sealed partial class FleetStopTests
         var typed = Assert.Single(injector.Plans);
         Assert.True(typed.Sends.Single() is { Text: "/exit", Submit: SubmitKey.None, Expect.Count: 3, Checks.Count: > 0 });
         Assert.NotNull(typed.Final);
-    }
-
-    [Fact]
-    public async Task Self_end_enter_refused_before_any_key_is_still_refused()
-    {
-        control.ExitOnTyping = false;
-        injector.SubmitResult = new(InjectionStatus.NothingTyped, "screen");
-        Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery()).Outcome);
-        Assert.Equal(0, control.Terminations);
     }
 
     [Theory]
