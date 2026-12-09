@@ -540,7 +540,8 @@ public sealed class HostManager
         {
             try { return read(); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
-                or System.ComponentModel.Win32Exception or COMException or NotSupportedException)
+                or System.ComponentModel.Win32Exception or COMException or NotSupportedException
+                or InvalidCastException or MissingMemberException)
             {
                 return $"unknown ({e.GetType().Name})";
             }
@@ -1166,6 +1167,7 @@ public sealed class WindowsLogonTasks : ILogonTasks
 {
     const int CreateOrUpdate = 6;
     const int LogonInteractiveToken = 3;
+    const int TaskStateUnknown = 0;
     const int TaskStateRunning = 4;
     const int FileNotFoundHResult = unchecked((int)0x80070002);
     readonly object? providedFolder;
@@ -1217,7 +1219,12 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { task = Call(folder, "GetTask", name); }
         catch (Exception e) when (e is FileNotFoundException
             || e is COMException && (!diagnostic || e.HResult == FileNotFoundHResult)) { return false; }
-        try { return Convert.ToInt32(Invoke(task!, "State", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture) == TaskStateRunning; }
+        try
+        {
+            var state = Convert.ToInt32(Invoke(task!, "State", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture);
+            if (diagnostic && state == TaskStateUnknown) { throw new InvalidOperationException("Task Scheduler could not determine the task's state"); }
+            return state == TaskStateRunning;
+        }
         finally { Release(task); }
     }
 

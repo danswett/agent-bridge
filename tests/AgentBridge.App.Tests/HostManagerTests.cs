@@ -1185,6 +1185,8 @@ public sealed class HostManagerTests : IAsyncLifetime
     [InlineData(false, null)]
     [InlineData(true, nameof(InvalidOperationException))]
     [InlineData(true, nameof(System.Runtime.InteropServices.COMException))]
+    [InlineData(true, nameof(InvalidCastException))]
+    [InlineData(true, nameof(MissingMethodException))]
     public async Task A_host_that_will_not_exit_names_the_launcher_and_task_state_in_the_busy_error(bool pipeOpen, string? taskFailure)
     {
         var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
@@ -1194,6 +1196,8 @@ public sealed class HostManagerTests : IAsyncLifetime
         {
             nameof(InvalidOperationException) => new InvalidOperationException("private scheduler detail"),
             nameof(System.Runtime.InteropServices.COMException) => new System.Runtime.InteropServices.COMException("private RPC detail"),
+            nameof(InvalidCastException) => new InvalidCastException("private scheduler cast detail"),
+            nameof(MissingMethodException) => new MissingMethodException("private scheduler member detail"),
             _ => null,
         };
         var m = new HostManager(manager.Layout, inspectionError is null ? tasks : new UnreadableTaskState(tasks, inspectionError), processes, ct =>
@@ -1268,6 +1272,38 @@ public sealed class HostManagerTests : IAsyncLifetime
             Assert.False(scheduler.Exists(m.TaskName));
             Assert.False(scheduler.IsRunning(m.TaskName));
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unknown_scheduler_state_is_unknown_in_the_busy_error_without_changing_lifecycle_checks()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var scheduler = new WindowsLogonTasks(new ObservedTaskFolder(state: 0));
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (InvalidOperationException)", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        Assert.False(scheduler.IsRunning(m.TaskName));
+        Assert.True(scheduler.Exists(m.TaskName));
     }
 
     public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
