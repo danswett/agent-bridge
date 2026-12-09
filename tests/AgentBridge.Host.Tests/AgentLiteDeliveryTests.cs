@@ -5,6 +5,7 @@ using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -2145,6 +2146,30 @@ public sealed class AgentLiteDeliveryTests
         f.Claims = claims.Open();
         Assert.Equal(ClaimUnconfirmed, await Send(f));
         Assert.Single(f.Typed);
+    }
+    // The claim tests above hand Claims to LiteDeliver directly; they stayed green if the host stopped passing its ledger
+    // through LiteComposition.Create, which would silently retype every resend (#6140 review).
+    [Fact]
+    public async Task The_host_composition_answers_a_delivered_resend_from_its_ledger_without_typing_again()
+    {
+        using var claims = new Claimed();
+        var folder = Directory.CreateTempSubdirectory("ab-lite-compose-").FullName;
+        using var key = AgentBridge.Transport.P256KeyPair.Generate();
+        try
+        {
+            var ledger = claims.Open();
+            var f = new Fixture { Claims = ledger }; f.Launch(LaunchProtocol.Ask);
+            Assert.Equal(new LiteDelivery(true, null), await Send(f));
+            var launcher = new LaunchService(new DeliveryGate(), f, new NoBridge(), f, null!, null!, null!, new() { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
+            // The composition's own launch record never saw the target, so without the ledger its gates would refuse notReplyTarget.
+            var composed = LiteComposition.Create(f, f, f, () => new AgentMessagingSettings(), () => true, () => "acct", launcher, folder, key, f.Log.Add, claims: ledger);
+            Assert.Equal(new LiteDelivery(true, null), await composed.DeliverAsync(Envelope("hi"), "hi", default));
+            Assert.Single(f.Typed);
+        }
+        finally { Directory.Delete(folder, true); }
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        Assert.Contains("processes, claims: replyClaims);", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")));
     }
     // D2b: with the flag on, a reply that only reached Claude's queue is reported queued, not delivered; flag off is unchanged.
     [Theory]
