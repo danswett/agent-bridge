@@ -112,7 +112,8 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
-    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; all unless set here (#6344).
+    // messageDelivery.mailbox (#5865): all when absent (#6344), but an unreadable file may have said off,
+    // so Off uses Closed rather than Default.
     public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
 
     public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
