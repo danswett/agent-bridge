@@ -650,6 +650,7 @@ public sealed class HostManager
             begin();
             installing = true;
             updateRecovery = recovery;
+            updateRestart = null;
             // On the thread pool, so Quit can wait for it from the UI thread.
             // The other profiles' hosts first, which the update ends without a stop of their own.
             var giveUp = quit.Token;

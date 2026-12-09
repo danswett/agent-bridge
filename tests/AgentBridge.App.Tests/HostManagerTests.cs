@@ -447,24 +447,25 @@ public sealed class HostManagerTests : IAsyncLifetime
         public Task StoppingAsync() => release;
     }
 
-    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown)
+    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown, Func<LocalEndpoint>? endpoint = null)
     {
         var m = new HostManager(manager.Layout, tasks, old, ct =>
         {
             if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
-            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
         Hermetic(m);
         return m;
     }
 
-    void RestartFakeHost(ref int replacements, ref int pipeDown)
+    void RestartFakeHost(ref int replacements, ref int pipeDown, TaskCompletionSource? recovered = null)
     {
         Interlocked.Increment(ref replacements);
         host.Status = host.Status with { ProcessId = 4343 };
         host.Start();
         Volatile.Write(ref pipeDown, 0);
+        recovered?.TrySetResult();
     }
 
     sealed class DrainingProcesses(Func<int, bool> alive, FakeTimeProvider clock, Action start, Func<int, DateTimeOffset?>? started = null, Task? pauseClock = null) : IProcesses
@@ -495,8 +496,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         var monitor = new UsageMonitor([new PendingUsage(probe.Task)], sessions,
             new UsageOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app }, clock);
         Task? drain = null;
-        var pipeDown = 0;
-        var replacements = 0;
+        int pipeDown = 0, replacements = 0;
         var old = new DrainingProcesses(pid => pid is 4242 or 77 && Volatile.Read(ref drain) is not { IsCompleted: true }, clock,
             () => RestartFakeHost(ref replacements, ref pipeDown));
         var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
@@ -515,8 +515,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         var applied = false;
         try
         {
-            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true))
-                .WaitAsync(TimeSpan.FromSeconds(15));
+            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(TimeSpan.FromSeconds(15));
             var returnedAt = clock.GetUtcNow();
             clock.Advance(TimeSpan.FromSeconds(90));
             Assert.NotNull(drain);
@@ -546,25 +545,20 @@ public sealed class HostManagerTests : IAsyncLifetime
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, false, true)]
-    public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false)
+    [InlineData(true, false, true, true)]
+    public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pipeDown = 0;
-        var reused = 0;
-        var departed = 0;
-        var replacements = 0;
-        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource waiting = Signal(), recovered = Signal(), retryQueued = Signal(), retryRelease = Signal();
+        int pipeDown = 0, reused = 0, departed = 0, replacements = 0;
+        Task? exiting = null;
         var old = new DrainingProcesses(pid =>
         {
             if (pid != 4242 || Volatile.Read(ref departed) == 1) { return false; }
             if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
             return true;
-        }, clock, () =>
-        {
-            RestartFakeHost(ref replacements, ref pipeDown);
-            recovered.TrySetResult();
-        }, _ => startKnown ? Make.T0.AddSeconds(Volatile.Read(ref reused)) : null, waiting.Task);
+        }, clock, () => RestartFakeHost(ref replacements, ref pipeDown, recovered),
+            _ => startKnown ? Make.T0.AddSeconds(Volatile.Read(ref reused)) : null, waiting.Task);
         var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
         host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
         host.Start();
@@ -585,6 +579,21 @@ public sealed class HostManagerTests : IAsyncLifetime
                 Assert.Equal(0, replacements);
                 Assert.True(File.Exists(StopMarker));
                 Assert.False(m.UpdateUnderWay);
+                if (retryQuit)
+                {
+                    m.StopQueued = () => { retryQueued.TrySetResult(); retryRelease.Task.GetAwaiter().GetResult(); };
+                    var retry = m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
+                    await retryQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    var quitLog = new List<string>();
+                    exiting = Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add));
+                    await Wait.UntilAsync(() => !m.UpdateUnderWay, "Quit to capture the retry");
+                    retryRelease.TrySetResult();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Volatile.Write(ref departed, 1);
+                    await exiting;
+                    Assert.True(await m.IsRunningAsync(), "Quit must recover this retry, not await an older canceled restart");
+                    Assert.Empty(quitLog);
+                }
                 Volatile.Write(ref departed, 1);
                 await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             }
@@ -602,7 +611,9 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
         finally
         {
-            await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            m.StopQueued = null;
+            retryRelease.TrySetResult();
+            await (exiting ?? m.StopAsync()).WaitAsync(TimeSpan.FromSeconds(5));
             await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
         }
     }
@@ -621,11 +632,8 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting, bool lostReply = false, bool foregroundExpired = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pipeDown = 0;
-        var departed = 0;
-        var replacements = 0;
+        TaskCompletionSource waiting = Signal(), release = Signal();
+        int pipeDown = 0, departed = 0, replacements = 0;
         var old = new DrainingProcesses(pid =>
         {
             if (pid != 4242 || Volatile.Read(ref departed) == 1 || beforeRecovery && Volatile.Read(ref pipeDown) == 1) { return false; }
@@ -726,19 +734,10 @@ public sealed class HostManagerTests : IAsyncLifetime
         replacement.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
         replacement.Start();
         var clock = new FakeTimeProvider(Make.T0);
-        var oldStopped = 0;
-        var useReplacement = 0;
-        var starts = 0;
+        int oldStopped = 0, useReplacement = 0, starts = 0;
         var old = new DrainingProcesses(pid => pid == 4343 || pid == 4242 && Volatile.Read(ref oldStopped) == 0,
             clock, () => Interlocked.Increment(ref starts));
-        var m = new HostManager(manager.Layout, tasks, old,
-            ct => LocalClient.ConnectAsync(Volatile.Read(ref useReplacement) == 1 ? replacement.Endpoint : host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
-            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        {
-            Time = clock,
-            Poll = TimeSpan.FromMilliseconds(1),
-        };
-        Hermetic(m);
+        var m = RecoveryManager(old, clock, () => false, () => Volatile.Read(ref useReplacement) == 1 ? replacement.Endpoint : host.Endpoint);
         m.SetStartAtSignIn(true);
         tasks.StillRunningWhile = () =>
         {
