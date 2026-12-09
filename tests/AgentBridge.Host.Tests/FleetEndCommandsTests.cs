@@ -1,0 +1,207 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+using BatchRequest = AgentBridge.Host.FleetEndBatchRequest;
+using BatchReceipt = AgentBridge.Host.FleetEndBatchReceipt;
+using BatchResult = AgentBridge.Host.FleetEndBatchResult;
+
+public sealed class FleetEndCommandsTests
+{
+    readonly Guid request = Guid.NewGuid(), grant = Guid.NewGuid();
+    static readonly string[] Ids = Enumerable.Range(1, 200).Select(i => $"{i:x8}-1234-4567-89ab-0123456789ab").ToArray();
+    readonly List<(string Op, object? Data)> calls = [];
+
+    async Task<(int Exit, string Output, string Error)> Run(string[] args, Func<BatchRequest, JsonElement>? reply = null,
+        string? token = "fixture-token")
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(),
+            "--grant", grant.ToString(), .. args], "unused", output, error, token, (op, data) =>
+        {
+            calls.Add((op, data));
+            if (op is Ops.Hello or AgentProtocol.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            Assert.Equal("fleet.end.batch", op);
+            var batch = Assert.IsType<BatchRequest>(data);
+            return Task.FromResult(reply?.Invoke(batch) ?? JsonSerializer.SerializeToElement(
+                new BatchReceipt(batch.Request, batch.Sessions.Select(s => new BatchResult(s, "ended", null)).ToArray()), ProtocolJson.Options));
+        });
+        return (exit, output.ToString(), error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Repeated_ids_send_one_authenticated_request_and_mixed_results_are_successful(bool json)
+    {
+        string[] ids = [.. Ids.Take(3), Ids[3].Replace("-", "")[..16]];
+        var result = await Run([.. ids.SelectMany(s => new[] { "--session-id", s }),
+            "--profile", "fixture", "--target", new string('a', 32), .. json ? new[] { "--json" } : []], b =>
+            JsonSerializer.SerializeToElement(new BatchReceipt(b.Request,
+                [new(Ids[0], "ended", null), new(Ids[1], "already-ended", null),
+                    new(Ids[2], "refused", "scope"), new(ids[3], "unproved", "still-running")]), ProtocolJson.Options));
+        Assert.Equal(0, result.Exit);
+        Assert.Empty(result.Error);
+        Assert.Equal([Ops.Hello, AgentProtocol.Hello, "fleet.end.batch"], calls.Select(c => c.Op));
+        var input = Assert.IsType<BatchRequest>(calls[^1].Data);
+        Assert.Equal((request, grant), (input.Request, input.Grant));
+        Assert.Equal(ids, input.Sessions);
+        Assert.Equal(new string('a', 32), input.Target);
+        if (json)
+        {
+            var data = JsonSerializer.Deserialize<JsonElement>(result.Output);
+            Assert.True(data.GetProperty("uncertain").GetBoolean());
+            Assert.Equal(["ended", "already-ended", "refused", "unproved"],
+                data.GetProperty("results").EnumerateArray().Select(r => r.GetProperty("outcome").GetString()));
+        }
+        else { Assert.Contains("refused:scope", result.Output); Assert.Contains("unproved:still-running", result.Output); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_newline_file_accepts_the_maximum_batch_and_prints_each_result(bool json)
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllLines(file, Ids);
+            var result = await Run(["--session-ids-file", file, .. json ? new[] { "--json" } : []]);
+            Assert.Equal(0, result.Exit);
+            Assert.Empty(result.Error);
+            Assert.Equal(Ids, Assert.IsType<BatchRequest>(calls[^1].Data).Sessions);
+            if (json) { Assert.Equal(200, JsonSerializer.Deserialize<JsonElement>(result.Output).GetProperty("results").GetArrayLength()); }
+            else { Assert.Equal(200, result.Output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Length); }
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData("--session-id")]
+    [InlineData("--session-id", "invalid")]
+    [InlineData("--session-id", "0000000000000000")]
+    [InlineData("--session-id", "0000000112344567", "--session-id", "0000000112344567")]
+    [InlineData("--session-id", "00000001-1234-4567-89ab-0123456789ab", "--session-id", "0000000112344567")]
+    [InlineData("--session-id", "0000000112344567", "--session", "0000000212344567")]
+    [InlineData("--session-id", "0000000112344567", "--session-ids-file", "unused")]
+    [InlineData("--session-id", "0000000112344567", "--json", "--json")]
+    public async Task Invalid_or_ambiguous_selectors_refuse_before_authentication(params string[] args)
+    {
+        var result = await Run([.. args, "--json"]);
+        Assert.Equal(2, result.Exit);
+        Assert.Empty(calls);
+        Assert.Contains("bad-argument", result.Error);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(201)]
+    [InlineData(17000)]
+    public async Task Empty_excessive_or_oversized_files_refuse_without_sending(int lines)
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllLines(file, Enumerable.Repeat(Ids[0], lines));
+            Assert.Equal(2, (await Run(["--session-ids-file", file, "--json"])).Exit);
+            Assert.Empty(calls);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public async Task An_unreadable_ids_file_is_a_sanitized_argument_failure()
+    {
+        var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString(), "ids.txt");
+        var result = await Run(["--session-ids-file", file, "--json"]);
+        Assert.Equal(2, result.Exit);
+        Assert.Empty(calls);
+        Assert.DoesNotContain(file, result.Output + result.Error);
+    }
+
+    [Theory]
+    [InlineData("request")]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("unknown")]
+    [InlineData("proof-reason")]
+    [InlineData("whole-and-results")]
+    public async Task Malformed_receipts_are_whole_request_uncertainty_and_never_retried(string fault)
+    {
+        var result = await Run(["--session-id", Ids[0], "--session-id", Ids[1], "--json"], b =>
+            JsonSerializer.SerializeToElement(new BatchReceipt(fault == "request" ? Guid.NewGuid() : b.Request,
+                fault == "missing" ? [] : [new(Ids[0], fault == "unknown" ? "started" : "ended",
+                    fault == "proof-reason" ? "scope" : null), new(Ids[fault == "duplicate" ? 0 : 1], "ended", null)],
+                fault == "whole-and-results" ? "scope" : null), ProtocolJson.Options));
+        Assert.Equal(7, result.Exit);
+        Assert.True(JsonSerializer.Deserialize<JsonElement>(result.Output).GetProperty("uncertain").GetBoolean());
+        Assert.Single(calls, c => c.Op == "fleet.end.batch");
+    }
+
+    [Theory]
+    [InlineData("grant-revoked", 5)]
+    [InlineData("audit-unavailable", 6)]
+    public async Task Whole_request_refusals_exit_nonzero(string reason, int exit)
+    {
+        var result = await Run(["--session-id", Ids[0], "--json"], b =>
+            JsonSerializer.SerializeToElement(new BatchReceipt(b.Request, [], reason), ProtocolJson.Options));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(reason, JsonSerializer.Deserialize<JsonElement>(result.Output).GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task Missing_credentials_and_lost_replies_never_retry_or_expose_exception_text()
+    {
+        Assert.Equal(4, (await Run(["--session-id", Ids[0], "--json"], token: null)).Exit);
+        Assert.Empty(calls);
+        var result = await Run(["--session-id", Ids[0], "--json"], _ => throw new IOException("private fixture text"));
+        Assert.Equal(7, result.Exit);
+        Assert.DoesNotContain("private fixture text", result.Output + result.Error);
+        Assert.Single(calls, c => c.Op == "fleet.end.batch");
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_slow_batch_waits_for_all_results_without_changing_the_legacy_timeout(bool batch, int exit)
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowEndChannel(time);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", grant.ToString(),
+            batch ? "--session-id" : "--session", Ids[0], "--json"], "unused", output, error, "fixture", null,
+            connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(TimeSpan.FromSeconds(20));
+        object receipt = batch ? new BatchReceipt(request, [new(Ids[0], "ended")])
+            : new FleetStopReceipt(request, grant, 1, "ended", null, SessionId: Ids[0]);
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = receipt }, ProtocolJson.Options));
+        Assert.Equal(exit, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(batch ? "completed" : "unconfirmed",
+            JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
+    }
+
+    sealed class SlowEndChannel(FakeTimeProvider time) : IClientChannel
+    {
+        public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string PeerId => "fixture";
+        public string PeerName => "Fixture";
+        public string PeerKind => "host";
+        public bool IsOpen => true;
+        public Task Closed => throw new NotSupportedException();
+        public Exception? CloseReason => null;
+        public System.Threading.Channels.ChannelReader<ChannelEvent> Events => throw new NotSupportedException();
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+        {
+            if (op is "fleet.end" or "fleet.end.batch") { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), []) : new { };
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
+        }
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => throw new NotSupportedException();
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}

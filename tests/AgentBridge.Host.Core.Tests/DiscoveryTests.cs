@@ -500,6 +500,19 @@ public class DiscoveryTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]
+    public async Task Windows_names_nobody_for_a_file_that_is_closed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        var path = f.CodexLock(A);
+        var inspector = new SystemProcessInspector();
+
+        Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
+            () => inspector.FileHolders(path), Environment.ProcessId, held: false));
+    }
+
+    [Fact]
     public async Task An_ended_Codex_registration_is_not_a_session_even_while_its_process_still_runs()
     {
         using var f = new Fixture();

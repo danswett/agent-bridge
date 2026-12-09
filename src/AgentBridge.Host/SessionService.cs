@@ -53,6 +53,7 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
+    public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
@@ -119,7 +120,7 @@ public sealed class SessionService
         // A refusal for a cap names the cap and the limits in force, on a row of its own (the launch intent row only says "reserved"); best effort, the refusal stands.
         if (result is { Outcome: LaunchOutcome.Refused, Reason: { } why } && why.StartsWith("fleet launch limit:", StringComparison.Ordinal))
         { audit.Append(new AgentAuditEntry("local", request.Request ?? "", principal, [], "fleet.launch.cap", request.Request ?? "", "refused", why) { Grant = "fleet" }); }
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // An agent's own session.launch (#3237 S3), after AgentPipeLaunch's checks: the card's launch
@@ -146,7 +147,7 @@ public sealed class SessionService
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
             refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
+        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
@@ -228,6 +229,9 @@ public sealed class SessionService
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
+    // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
+    // null until the mailbox is activated (#5865), as on the pipe.
+    internal Func<JsonElement, object>? Inbox { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -279,6 +283,8 @@ public sealed class SessionService
     {
         switch (op)
         {
+            case DisplayTitles.Op:
+                return await (SessionTitles ?? throw new InvalidOperationException("refused: display-title storage is unavailable")).SetAsync(source, data, Time);
             case Ops.Hello:
                 {
                     // Computed for each hello, so it says what is true now: agent-ha-bridge
@@ -761,6 +767,29 @@ public sealed class SessionService
 
     bool DevicesOffered(IProtocolChannel channel) => SignInEntrypointApproved && SignIn is not null && SignInDevices is not null && channel is SecureChannel;
 
+    // A relay device's inbox.person (#5970): one host-log row per call, ok or refused with a fixed reason.
+    // The row names the device, the verb and a valid session id; never a body, sender, filter or text.
+    internal object InboxFromDevice(SecureChannel channel, JsonElement data, bool person)
+    {
+        // Read as MailboxPersonCommands reads it, so the row names what runs; unreadable is "invalid", still audited.
+        InboxPersonRequest? asked = null;
+        try { asked = data.Deserialize<InboxPersonRequest>(ProtocolJson.Options); }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or NotSupportedException) { }
+        var verb = asked?.Verb is { } named and ("show" or "spill" or "purge" or "ring") ? named : "invalid";
+        var session = asked?.Session is { } id && MailboxStore.ValidSession(id) ? id : "invalid";
+        void Audit(string outcome) => log($"relay inbox.person: device={channel.PeerId} verb={verb} session={session} {outcome}");
+        if (!person || Inbox is null)
+        {
+            Audit(person ? "refused reason=not-active" : "refused reason=no-person-pin");
+            throw new InvalidOperationException(person ? "the inbox is not active on this machine" : "the inbox requires a current person pin");
+        }
+        object reply;
+        try { reply = Inbox(data); }
+        catch { Audit("refused reason=failed"); throw; }
+        Audit(reply is InboxPersonReply { Refused: { } why } ? $"refused reason={why}" : "ok");
+        return reply;
+    }
+
     List<string> Offered(IProtocolChannel channel)
     {
         List<string> offered = [Capabilities.SessionsRead, Capabilities.SessionsPatch, Capabilities.SessionsHandles, Capabilities.HelloChanged, Capabilities.SessionsFocus];
@@ -791,6 +820,8 @@ public sealed class SessionService
         if (Restore is not null) { offered.Add(RestoreProtocol.Capability); }
         if (Manage is not null) { offered.AddRange(Manage.Offered(channel)); }
         if (Diagnostics?.Offered(channel) == true) { offered.Add(DiagnosticsProtocol.Capability); }
+        // RemoteAuthorization takes it away from all but a current person pin; the pipe offers its own.
+        if (Inbox is not null && channel is SecureChannel) { offered.Add(MailboxPersonCommands.Op); }
         // Transfers are signed by a device through the relay, and go through its blob store.
         if (transfers is not null && channel is SecureChannel)
         {

@@ -29,7 +29,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     // The token this server sent, kept only to redact it from a later refusal (it is already this process's own AGENT_BRIDGE_TOKEN; nothing new is exposed).
     readonly string? sentToken;
 
-    McpHost(LocalChannel channel, HelloResult hello, string? principal, TimeSpan timeout, string? token)
+    McpHost(LocalChannel channel, HelloResult hello, string? principal, string? scope, TimeSpan timeout, string? token)
     {
         sentToken = token;
         this.channel = channel;
@@ -37,6 +37,16 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         Hello = hello;
         Principal = principal;
         capabilities = new HashSet<string>(hello.Capabilities, StringComparer.Ordinal);
+        // Plain hello deliberately omits agent acting ops. Discovery uses the accepted session's scope;
+        // the host still checks the live credential, grants and policy on every call.
+        if (McpInbox.SessionOf(principal) is not null
+            && scope is AgentProtocol.ScopeRead or AgentProtocol.ScopeReadReply or AgentProtocol.ScopeReadReplyLaunch)
+        {
+            capabilities.Add(McpInbox.Capability);
+            capabilities.Add("fleet.list");
+            capabilities.Add(LaunchProtocol.Options);
+            if (scope == AgentProtocol.ScopeReadReplyLaunch) { capabilities.Add("sessions.launch"); }
+        }
     }
 
     public HelloResult Hello { get; }
@@ -61,12 +71,16 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         {
             var hello = await channel.HelloAsync(ct);
             string? principal = null;
+            string? scope = null;
             if (token is not null)
             {
                 var accepted = await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { token }, wait, ct), token);
                 principal = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("principal", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                scope = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
             }
-            return new McpHost(channel, hello, principal, wait, token);
+            var host = new McpHost(channel, hello, principal, scope, wait, token);
+            if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability)) { await McpInbox.RegisterAsync(host, session, ct); }
+            return host;
         }
         catch (LocalRefusedException e)
         {
@@ -104,7 +118,8 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     }
 
     public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
-        Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { }, timeout ?? this.timeout, ct), sentToken);
+        Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { },
+            op == LaunchWatch.Op && timeout is null ? null : timeout ?? this.timeout, ct), sentToken);
 
     public ValueTask DisposeAsync() => channel.DisposeAsync();
 

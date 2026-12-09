@@ -68,6 +68,14 @@ message, retaining the exact key version and composition time. Key-resolution
 refusals surface as `key-unavailable`; a caller-supplied original composition is
 reused only for the unchanged binding/body, never resealed on retry. It adds no
 admission, durable sender retention or runtime caller.
+An inert `RelayMessageTargetResolver` may resolve a `message-put` target from the
+trusted roster's rows for the authenticated account: the named host must list the
+session. Unknown and other-account targets (including an optional `account`
+naming another account) fail as `target-unknown` and `target-other-account`; an
+unreadable or late (5 s) roster is `unavailable`. None is rerouted. An identical
+retry returns that host's committed receipt before the roster is read. With a
+resolver, a put naming no host stays `bad-request` until host-less binding lands.
+No production roster adapter or caller configures it yet.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
@@ -215,6 +223,17 @@ Ingress checks capsule framing, commits before returning a receipt, and refuses
 subscribe/ack. It does not authenticate encrypted sender evidence or advertise
 `agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
 sender status, successor routing and worker lifecycle wiring remain deferred.
+An inert receipt-query handler now reads sender-authorized mailbox receipts,
+including failed-expiry outcomes and permanent `expired-retention` tombstones.
+Responses include target host/request correlation; non-owners see only unknown.
+The current v2 reader accepts only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention` records. Reads of `delivered-to-session` and non-expiry
+failures (`queue-bound`, `target-ended`, `revoked`, `key-unavailable`) are deferred
+with their terminal-outcome writers and schema support; seeded records with those
+states currently return storage `unavailable`, not a receipt. The schema has no
+stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
+configured retention duration. Admission refusals are not stored failure receipts.
+Production receipt-query dispatch remains deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

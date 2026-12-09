@@ -2,6 +2,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Threading.Channels;
 using Xunit;
 
 public sealed class InstallReleaseWaitTests : IAsyncLifetime
@@ -115,19 +116,29 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         var clock = new InstallationReleaseClock(Make.T0);
         var phase = 0;
         var scans = 0;
+        var pending = Channel.CreateUnbounded<(CancellationToken Token, TaskCompletionSource Exited)>();
+        using var release = new CancellationTokenSource();
         var budget = new InstallationFiles.Budget(clock)
         {
             LockedFiles = () => phase == 1 && failure == "footprint" ? throw new IOException("fixture") : [],
         };
-        string? Probe(CancellationToken _)
+        string? Probe(CancellationToken token)
         {
-            var scan = Interlocked.Increment(ref scans);
+            Interlocked.Increment(ref scans);
             if (phase == 0) { return null; }
             if (phase == 2) { return "fixture (pid 42) holding runtime.dll"; }
             if (failure == "deadline")
             {
-                clock.Advance(scan == 2 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
-                return null;
+                var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, release.Token);
+                try
+                {
+                    Assert.True(pending.Writer.TryWrite((token, exited)));
+                    Assert.True(stop.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(30)), "fixture scan was not canceled");
+                    token.ThrowIfCancellationRequested();
+                    return null;
+                }
+                finally { exited.TrySetResult(); }
             }
             throw failure switch
             {
@@ -141,7 +152,26 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         var manager = Manager(clock);
         Assert.Null(await budget.ProbeForInstallAsync(Probe, default));
         phase = 1;
-        await clock.FinishAsync(manager.CheckInstallationFilesAsync(Probe, budget, fresh: true));
+        var check = manager.CheckInstallationFilesAsync(Probe, budget, fresh: true);
+        var finish = clock.FinishAsync(check);
+        try
+        {
+            if (failure == "deadline")
+            {
+                // Expire only an entered scan; no abandoned worker may advance time during the next check.
+                for (var attempt = 0; attempt < 3; attempt++)
+                {
+                    var scan = await pending.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+                    clock.Advance(attempt == 0 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                    Assert.True(scan.Token.IsCancellationRequested);
+                    await scan.Exited.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+            }
+            await finish;
+            Assert.Equal(failure == "footprint" ? 1 : 4, scans);
+            Assert.Equal(failure == "deadline" ? TimeSpan.FromSeconds(132) : TimeSpan.FromSeconds(2), budget.Elapsed);
+        }
+        finally { await release.CancelAsync(); }
         phase = 2;
         var begun = false;
         var applied = false;
@@ -286,7 +316,8 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
             else
             {
-                await FinishAsync(update, () => true, clock);
+                // Only fast-forward the file scan, not the fake host's asynchronous pipe stop.
+                await FinishAsync(update, () => !begun, clock);
                 Assert.True(begun);
                 Assert.Single(host.Sent(HostOps.Stop));
             }

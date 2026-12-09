@@ -16,7 +16,7 @@
 // is not on screen as it runs shown as escapes (hidden-text.js, #220), and Copy takes what is drawn.
 // An approval's message is never Markdown: it is drawn exactly as written (parseApproval).
 
-import { notesFor, revealLineSeparators, reveal, unescapeShown } from './hidden-text.js';
+import { notesFor, revealLineSeparators, reveal, unescapeShown, hasPowerShellLookAlikes, POWERSHELL_LOOK_ALIKES_NOTE } from './hidden-text.js';
 
 const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
 const MAX_DEPTH = 12;
@@ -638,7 +638,13 @@ function build(node, doc) {
     if (typeof a.title === 'string') { e.setAttribute('title', proseText(a.title)); }
   }
   if (node.tag === 'ol' && /^\d{1,9}$/.test(a.start ?? '')) { e.setAttribute('start', a.start); }
+  if (node.tag === 'th') { e.setAttribute('scope', 'col'); }
   if (CLASSES.has(a.class)) { e.className = a.class; }
+  if (node.tag === 'div' && a.class === 'md-table') {
+    e.setAttribute('tabindex', '0');
+    e.setAttribute('role', 'region');
+    e.setAttribute('aria-label', 'Scrollable table');
+  }
   for (const child of node.children ?? []) { e.append(build(child, doc)); }
   return e;
 }
@@ -704,7 +710,10 @@ function codeBlock(raw, doc) {
 export function approvalNotes(text) {
   // Read from the raw message, as main reads an approval's notes (#423): a CRLF host's line endings
   // are ordinary, and a bare CR is one.
-  return notesFor(unescapeShown(String(text ?? '')));
+  const raw = unescapeShown(String(text ?? ''));
+  const notes = notesFor(raw);
+  if (hasPowerShellLookAlikes(raw)) { notes.push(POWERSHELL_LOOK_ALIKES_NOTE); }
+  return notes;
 }
 
 // What a drawn block held that its escapes stand for, said in words beside it (ui.md §6.4):

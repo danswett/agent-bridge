@@ -165,6 +165,40 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.match(checkLaunch({ workspace: 'B', attachments: [{ id: REQUEST }, { id: REQUEST.toUpperCase() }] }), /twice/);
 });
 
+test('a transfer is refused in the host\'s words for its source, session or missing command', () => {
+  const transfer = { from: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', session: REQUEST, command: { body: 'a', by: 'b', mac: 'c' } };
+  const check = (changes) => checkLaunch({ workspace: 'B', transfer: { ...transfer, ...changes } });
+  assert.equal(check({}), null);
+  assert.equal(check({ session: REQUEST.toUpperCase() }), null);
+  for (const from of [undefined, null, '', 'not-a-device', transfer.from.toUpperCase(), `${transfer.from}\n`, 1]) {
+    assert.equal(check({ from }), 'transfer.from must be the device id of the machine the session is on');
+  }
+  for (const session of [undefined, null, '', 'not-a-uuid', REQUEST.replaceAll('-', ''), 1]) {
+    assert.equal(check({ session }), 'transfer.session must be the UUID of a session on that machine');
+  }
+  for (const command of [undefined, null]) {
+    assert.equal(check({ command }), 'transfer.command is missing: a transfer needs a command signed by the device asking for it');
+  }
+});
+
+test('a transfer command takes only nonempty base64url parts within the host\'s limits', () => {
+  const command = { body: 'a-_0'.repeat(512), by: 'B'.repeat(96), mac: 'c'.repeat(64) };
+  const check = (command) => checkLaunch({ workspace: 'B', transfer: { from: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', session: REQUEST, command } });
+  assert.equal(check(command), null);
+  for (const name of ['body', 'by', 'mac']) {
+    for (const value of [undefined, null, '', 1, 'a=', 'a+', 'a/', 'a\n', 'a b', 'é', `${command[name]}a`]) {
+      assert.equal(check({ ...command, [name]: value }), 'the signed command is malformed', `${name}: ${JSON.stringify(value)}`);
+    }
+  }
+  assert.equal(check({}), 'the signed command is malformed');
+});
+
+test('a transfer keeps the host\'s refusal order for workspace and resume', () => {
+  assert.equal(checkLaunch({ transfer: {} }), 'a session from another machine has no folder here; name the workspace it opens in');
+  assert.equal(checkLaunch({ resume: REQUEST, transfer: {} }), 'a transferred session is brought from another machine; name a session to resume or one to transfer, not both');
+  assert.equal(checkLaunch({ workspace: '', transfer: {} }), 'transfer.from must be the device id of the machine the session is on');
+});
+
 test('a prompt reaches the agent on one line, as the machine flattens it', () => {
   assert.equal(flattenPrompt('  first\nsecond\u2028third\t '), 'first second third');
   assert.equal(flattenPrompt(undefined), '');

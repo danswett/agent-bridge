@@ -18,6 +18,7 @@ public sealed partial class FleetNamesTests
 
     [Theory]
     [InlineData("away", true, false, "SG Quality Lead", "present")]
+    [InlineData("away", true, false, " SG Quality Lead ", "present")]
     [InlineData("host", true, false, "SG Quality Lead", "absent")]
     [InlineData("away", false, false, "SG Quality Lead", "absent")]
     [InlineData("away", true, false, "sg quality lead", "absent")]
@@ -93,6 +94,8 @@ public sealed partial class FleetNamesTests
         Assert.True(failure is IOException or UnauthorizedAccessException);
         Assert.Equal(2, roster.Reads);
         Assert.Equal("Original", await PublishedNameAsync());
+        Assert.Equal([Id], service.FleetNames!.Find(new IndexedSource(source), "Original"));
+        Assert.Empty(service.FleetNames.Find(new IndexedSource(source), "Replacement"));
     }
 
     [Fact]

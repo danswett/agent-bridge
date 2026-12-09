@@ -204,6 +204,98 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.Equal(1, agency.Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Agency_sessions_are_ranked_by_the_later_of_catalog_time_and_current_transcript_activity(bool missingCatalogTime)
+    {
+        var now = DateTimeOffset.UtcNow;
+        Resumable(First, app, "Long running");
+        Resumable(Second, app, "Short session");
+        var firstEvents = Path.Combine(f.CopilotHome, "session-state", First, "events.jsonl");
+        var secondEvents = Path.Combine(f.CopilotHome, "session-state", Second, "events.jsonl");
+        File.WriteAllText(firstEvents, "");
+        File.WriteAllText(secondEvents, "");
+        File.SetLastWriteTimeUtc(firstEvents, now.AddHours(-4).UtcDateTime);
+        File.SetLastWriteTimeUtc(secondEvents, now.AddHours(-5).UtcDateTime);
+        var output = JsonSerializer.Serialize(new
+        {
+            sessions = new[]
+            {
+                new { session_id = First, can_resume = true, summary = "Long running", folder = app, updated_at = missingCatalogTime ? null : (DateTimeOffset?)now.AddHours(-3) },
+                new { session_id = Second, can_resume = true, summary = "Short session", folder = app, updated_at = (DateTimeOffset?)now.AddHours(-1) },
+            },
+        });
+        var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog, config: Config(c => c with { ResumeCount = 1 }));
+        await catalog.SessionsAsync(AgencyExe);
+
+        Assert.Equal(Second, Assert.Single((await service.OptionsAsync()).Resumable).Id);
+        File.SetLastWriteTimeUtc(firstEvents, now.UtcDateTime);
+        Assert.Equal(First, Assert.Single((await service.OptionsAsync()).Resumable).Id);
+        Assert.Equal(1, agency.Count);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public async Task A_person_can_resume_a_stored_session_outside_the_picker_but_not_while_it_is_running(int resumeCount, bool agencyKnowsIt)
+    {
+        Resumable(First, app, "Long ago", DateTimeOffset.UtcNow.AddYears(-1));
+        Resumable(Second, app, "Newer", DateTimeOffset.UtcNow);
+        var agency = new Scans();
+        if (agencyKnowsIt) { agency.Lists((Second, app), (First, app)); }
+        else { agency.Lists(); }
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog, config: Config(c => c with { ResumeCount = resumeCount }));
+        await catalog.SessionsAsync(AgencyExe);
+        Assert.DoesNotContain((await service.OptionsAsync()).Resumable, e => e.Id == First);
+        starter.AfterStart = _ => Resumable(First, app, "Long ago");
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        var started = Assert.Single(starter.Specs);
+        Assert.Equal(app, started.WorkingDirectory);
+        Assert.Contains(First, started.Arguments);
+        var again = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Refused, again.Outcome);
+        Assert.Equal("that session is already running; two agents on one session would corrupt it", again.Reason);
+        Assert.Single(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_persons_by_id_resume_still_requires_a_stored_session_in_an_approved_folder()
+    {
+        Resumable(First, elsewhere, "Not approved");
+        var service = Launcher(Config(c => c with { ResumeCount = 0 }));
+
+        var unapproved = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+        var missing = await service.LaunchAsync(Resume(Second), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, unapproved.Outcome);
+        Assert.Equal("Resume refused: the original directory must exist and be an approved workspace.", unapproved.Reason);
+        Assert.Equal(LaunchOutcome.Refused, missing.Outcome);
+        Assert.StartsWith("No resumable session", missing.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_by_id_resume_does_not_replace_a_persons_unoffered_model_with_a_default()
+    {
+        Resumable(First, app, "Old work");
+        var service = Launcher(Config(c => c with { ResumeCount = 0 }));
+
+        var result = await service.LaunchAsync(Resume(First) with { Model = "not-offered" }, "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("model not offered", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
     [Fact]
     public async Task A_failed_scan_answers_with_the_last_good_list_and_with_nothing_only_if_none_ever_worked()
     {

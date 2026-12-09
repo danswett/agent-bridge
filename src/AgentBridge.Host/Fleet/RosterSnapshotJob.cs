@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -10,11 +11,20 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     readonly SemaphoreSlim gate = new(1, 1);
+    readonly object lifetime = new();
     readonly string target = Path.Combine(folder, "roster-snapshot.json");
     Task<FleetRosterSnapshot>? pendingRead;
     Task? loop;
+    Lazy<Task>? shutdown;
 
-    public void Start() => loop ??= LoopAsync();
+    public void Start()
+    {
+        lock (lifetime)
+        {
+            if (shutdown is not null) { log("roster snapshot: refused (stopping); no immediate retry"); return; }
+            loop ??= Task.Run(LoopAsync);
+        }
+    }
 
     bool Allowed()
     {
@@ -25,7 +35,11 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     public async Task CycleAsync(CancellationToken ct = default)
     {
-        if (!await gate.WaitAsync(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+        lock (lifetime)
+        {
+            if (shutdown is not null) { log("roster snapshot: refused (stopping); no immediate retry"); return; }
+            if (!gate.Wait(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+        }
         string? temporary = null;
         var committing = false;
         try
@@ -89,7 +103,8 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             var name = Regex.Replace(session.Name ?? "", @"\A(Copilot|Claude|Agency): ", "").Trim();
             if (!Matches(name, @"\ASG ((Worker|Builder|Lead|Product|Migration|Chief|of|Staff|Engineering|Platform|Quality|Audit|Docs|Split|Reviewer|Architect|Merge|Coordinator|Creative|SRE|CI|Diet|Head|Client|Experience|Team|Security|Relay)( |\z)){1,5}([0-9]{1,3})?\z"))
             { name = "session " + shortId; }
-            var state = machine.Online && Matches(session.State, @"\A[a-z_]{1,20}\z") ? session.State : "unknown";
+            var state = machine.Online && (session.State == RegistrySessionStates.AwaitingAnswer
+                || Matches(session.State, @"\A[a-z_]{1,20}\z")) ? session.State : "unknown";
             var minutes = (long)Math.Max(0, Math.Floor((now - session.Since).TotalMinutes));
             rows.Add(new
             {
@@ -110,18 +125,45 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     async Task LoopAsync()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
+        var interval = TimeSpan.FromMinutes(1);
+        var started = clock.GetTimestamp();
+        long previousTick = -1;
+        using var timer = new PeriodicTimer(interval, clock);
         try
         {
-            do { await CycleAsync(stop.Token); } while (await timer.WaitForNextTickAsync(stop.Token));
+            do
+            {
+                // Timer callbacks can precede the high-resolution minute boundary slightly.
+                var tick = (clock.GetElapsedTime(started) + TimeSpan.FromSeconds(1)).Ticks / interval.Ticks;
+                if (tick <= previousTick) { continue; }
+                var missed = tick - previousTick - 1;
+                previousTick = tick;
+                if (missed > 0) { log($"roster snapshot: missed wakes ({missed}); no catch-up replay"); }
+                await CycleAsync(stop.Token);
+            } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        await stop.CancelAsync();
-        if (loop is not null) { await loop; }
-        stop.Dispose();
+        Lazy<Task> completion;
+        lock (lifetime) { completion = shutdown ??= new(StopAsync); }
+        return new(completion.Value);
+    }
+
+    async Task StopAsync()
+    {
+        try { await stop.CancelAsync(); }
+        finally
+        {
+            try { if (loop is not null) { await loop; } }
+            finally
+            {
+                await gate.WaitAsync();
+                gate.Release();
+                stop.Dispose();
+            }
+        }
     }
 }

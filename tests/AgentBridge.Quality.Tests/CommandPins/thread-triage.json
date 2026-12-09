@@ -1,0 +1,10 @@
+{"Order":100,"Args":[],"Code":2,"Text":"missing required option","Usage":[
+  "  thread-triage --repo owner/name --pr N --head SHA --thread ID --role quality",
+  "                --holder-session-id UUID --action addressed|not-defect|fix --body-file FILE [--apply]",
+  "      Quality publisher only; role/holder inputs are declarations, not authentication.",
+  "      Dry run by default. Replies then resolves addressed/non-defect threads; FIX stays",
+  "      unresolved and notifies the explicit current holder through generic host send.",
+  "      No arm/merge authority. Exit 2 refuses or reports partial/unconfirmed effects;",
+  "      exit 6 means notification queued, not delivered. Never retry effects blindly.",
+  ""
+]}

@@ -12,8 +12,10 @@ public sealed class CommandCleanupException(Exception inner)
 
 // The job is assigned atomically at creation: even an immediately exiting wrapper cannot
 // leave descendants behind. Ordinary launch/session processes must not use this runner.
-public sealed class VersionCommandRunner(Func<IReadOnlyDictionary<string, string?>>? environment = null) : ICommandRunner
+public sealed class VersionCommandRunner(Func<IReadOnlyDictionary<string, string?>>? environment = null, TimeProvider? time = null) : ICommandRunner
 {
+    readonly TimeProvider time = time ?? TimeProvider.System;
+
     public async Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("Contained commands are currently supported on Windows only."); }
@@ -99,18 +101,12 @@ public sealed class VersionCommandRunner(Func<IReadOnlyDictionary<string, string
         using var exited = new ProcessWait(process);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var registration = ThreadPool.RegisterWaitForSingleObject(exited, (_, _) => completion.TrySetResult(), null, Timeout.Infinite, true);
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
         try
         {
-            await Task.WhenAll(completion.Task, text, discarded).WaitAsync(limit.Token);
+            if (!await WaitForOutputAsync(Task.WhenAll(completion.Task, text, discarded), timeout, time, cancellationToken))
+            { return new CommandResult(true, true, -1, ""); }
             if (!GetExitCodeProcess(process, out var exitCode)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
             return new CommandResult(true, false, unchecked((int)exitCode), await text);
-        }
-        catch (OperationCanceledException) when (limit.IsCancellationRequested)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return new CommandResult(true, true, -1, "");
         }
         finally
         {
@@ -131,6 +127,22 @@ public sealed class VersionCommandRunner(Func<IReadOnlyDictionary<string, string
                 throw new CommandCleanupException(e);
             }
             finally { registration.Unregister(null); }
+        }
+    }
+
+    internal static async Task<bool> WaitForOutputAsync(Task output, TimeSpan timeout, TimeProvider time, CancellationToken cancellationToken = default)
+    {
+        using var deadline = new CancellationTokenSource(timeout, time);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        try
+        {
+            await output.WaitAsync(limit.Token);
+            return true;
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return false;
         }
     }
 

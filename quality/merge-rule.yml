@@ -38,7 +38,7 @@ hold_labels: [hold, do-not-merge]
 # its commit, so any new push drops it. Statuses from anyone else, the workflows' own token above
 # all, are ignored: a pull request's workflow can't post its own receipt.
 # agent-bridge-receipts is the receipts GitHub App (Commit statuses: write only; its key stays on
-# a Quality machine, quality/post-receipt.ps1), named as GraphQL names it, without REST's "[bot]". It has its own
+# a Quality machine; the native post-receipt command publishes), named without REST's "[bot]". It has its own
 # rate pool, so danswett's quota running out can't stop receipts. danswett stays as the fallback:
 # the App's key lives on one machine, and a receipt must still be postable when it is down.
 # danswett is also the identity reviewer readers post their own receipts as (owner decision
@@ -98,7 +98,7 @@ codex_waiver:
 # Unknown failing steps, more than one failed step and missing/empty step data hold.
 # Cancellation needs proof tests never ran; a step that failed before it needs its own evidence.
 # A bare name covers a dynamic family: at least one entry, and every present instance green.
-# The aggregate quality-gate waits on installer, so only its test inputs are listed.
+# The required quality-gate excludes packaging; app tests below still hold main independently.
 # Installer, sign and publish jobs do not hold, but their results are printed by the evaluator.
 # A pull request with one of these labels is the fix, and skips this check alone: every
 # other requirement, the independent review included, still applies. Adding a label takes triage
@@ -106,6 +106,7 @@ codex_waiver:
 main_green:
   workflow: ci.yml
   exempt_labels: [fixes-main]
+  # Legacy compatibility only: exempt_labels waives the main-green gate for any changed path.
   exempt_paths: [tests/AgentBridge.*.Tests/**, pwa/test/**]
   reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
@@ -181,6 +182,7 @@ sensitive_paths:
   - .github/**
   - quality/**
   - tools/AgentBridge.Quality/**
+  - tools/AgentBridge.QualityBootstrap/**
   - tests/AgentBridge.Quality.Tests/**
   - build/**
   - infra/**
@@ -273,6 +275,12 @@ sensitive_paths:
   - apple/Package.swift
   - apple/scripts/**
   - src/AgentBridge.Host.Delivery/**
+  # The host's delivery lanes and pump: which session a typed message reaches, once (#4791).
+  - src/AgentBridge.Host/DeliveryLaneScheduler*.cs
+  - src/AgentBridge.Host/DeliveryDispatchPump.cs
+  - src/AgentBridge.Host/Lite/Lane*.cs
+  - src/AgentBridge.Host/Lite/LiteDeliver.cs
+  - tests/AgentBridge.Host.Tests/TypedDelivery/**
   - tools/AgentBridge.RelaySmoke/**
   - tools/epic-dashboard/**
   - pwa/js/host-client.js
@@ -316,3 +324,19 @@ sensitive_paths:
   - pwa/js/*update*
   - pwa/js/*push*
   - pwa/js/*forget*
+
+# Owner Q1, Dec 6 (#4791): messaging reliability sticks. A pull request that changes a delivery file
+# changes a typed-delivery contract test (tests below) too, or its description says the statement,
+# case-insensitively. Read only with the head's checks and files; an incomplete file list fails closed.
+outcome_guard:
+  paths:
+    - src/AgentBridge.Host/DeliveryLaneScheduler*.cs
+    - src/AgentBridge.Host/DeliveryDispatchPump.cs
+    - src/AgentBridge.Host/Lite/Lane*.cs
+    - src/AgentBridge.Host/Lite/LiteDeliver.cs
+    - src/AgentBridge.Host.Delivery/ReplyService*.cs
+    - src/AgentBridge.Host.Delivery/SubmitGuard.cs
+    - src/AgentBridge.Host.Delivery/AgentReplies/**
+  tests:
+    - tests/AgentBridge.Host.Tests/TypedDelivery/**
+  statement: no outcome change

@@ -8,7 +8,7 @@
 
 import { readAttention, readMachineSignIn } from './auth-state.js';
 import { marksExact } from './escaped.js';
-import { fieldAnswerReason, resultAnswerReason } from './answers.js';
+import { fieldAnswerReason, resultAnswerReason, INVISIBLE } from './answers.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -21,6 +21,7 @@ export const Ops = Object.freeze({
   sessionAnswer: 'session.answer',
   sessionReply: 'session.reply',
   sessionStop: 'session.stop',
+  sessionTitle: 'session.title',
   sessionHistory: 'session.history',
   pushSubscribe: 'push.subscribe',
   pushUnsubscribe: 'push.unsubscribe',
@@ -46,7 +47,7 @@ export const Outcomes = Object.freeze(['delivered', 'unconfirmed', 'stale', 'bus
 const tolerant = (known, fallback) => (v) => (known.includes(v) ? v : fallback);
 export const readAgent = tolerant(['copilot', 'claude', 'codex'], 'unknown');
 // ending: the host is ending the session (session.stop).
-export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending'], 'idle');
+export const readStatus = tolerant(['working', 'waiting', 'idle', 'ending', 'errored'], 'idle');
 export const readToolStatus = tolerant(['running', 'done', 'failed'], 'done');
 export const readQuestionKind = tolerant(['form', 'approval'], 'form');
 export const readFieldType = tolerant(['choice', 'multi', 'boolean', 'text', 'number'], 'text');
@@ -75,10 +76,20 @@ export const readStopOutcome = tolerant(StopOutcomes, 'failed');
 // Absent and null mean the same thing, so anything of the wrong type is treated as absent.
 const str = (v) => (typeof v === 'string' ? v : null);
 const optionId = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 64 ? v : null);
+const displayTitle = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 120
+  && [...v].some((c) => !INVISIBLE.test(c)) && [...v].every((c) => c === ' ' || !INVISIBLE.test(c)) ? v : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const obj = (v) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null);
 
 export const NO_TIME = '0001-01-01T00:00:00.000Z';
+
+export function displayName(s) { return s.displayTitle || s.title || 'Untitled session'; }
+
+export function readTitleResult(raw) {
+  const r = obj(raw);
+  if (!r || !str(r.id) || (r.displayTitle !== null && !displayTitle(r.displayTitle))) { return null; }
+  return { id: r.id, displayTitle: r.displayTitle };
+}
 
 export function readPrompt(raw) {
   const p = obj(raw);
@@ -309,6 +320,7 @@ export function readSession(raw) {
     ...(s.finished == null ? {} : { finished: readSessionEvidence(s.finished, 'value', (v) => typeof v === 'boolean' ? v : null) }),
     agent: readAgent(s.agent),
     title: str(s.title),
+    displayTitle: displayTitle(s.displayTitle),
     cwd: str(s.cwd),
     repository: str(s.repository),
     branch: str(s.branch),
@@ -336,6 +348,8 @@ export function readSession(raw) {
     queueDeferral: obj(s.queueDeferral) ? {
       reason: str(s.queueDeferral.reason),
       draftBlocked: s.queueDeferral.draftBlocked === true,
+      laneError: ['composer-unverified', 'foreign-draft'].includes(s.queueDeferral.laneError) ? s.queueDeferral.laneError : null,
+      pendingCount: num(s.queueDeferral.pendingCount),
       since: str(s.queueDeferral.since),
       oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
       oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),

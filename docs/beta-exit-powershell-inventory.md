@@ -6,12 +6,29 @@ Static reconciliation for [the inventory issue][i4959], part of
 This is repository evidence, not deployment, installed-copy cleanup, enablement,
 permission to run a task/probe, or beta acceptance.
 
+The [culprit workflow cutover][i5719] removes `quality/revert-culprit.ps1`
+and `quality/test-revert-culprit.ps1`, migrates the workflow to the native command
+and keeps native parity tests. The rows/counts below retain the pinned baseline;
+retirement closure awaits this slice's merged receipt, not runtime activation.
+
+Post-cut source retirement in this slice:
+[`5567`](https://github.com/danswett/agent-bridge/issues/5567) removes
+`tools/agents/wake-watch.ps1`; native Quality `wake-watch` and its parity tests
+remain. No repository workflow or script calls the removed source.
+The counts, path rows and states below retain their pinned snapshot; this note
+does not claim a merged retirement receipt or installed-copy cleanup.
+The retired source-pin parser row is omitted; its baseline counts remain unchanged and its guard/adapter are native.
+The mirror retirement slice [5811](https://github.com/danswett/agent-bridge/issues/5811)
+also removes `quality/nuget-mirror.ps1` after the last local runner caller moves
+to the package-free native bootstrap. Native policy/output tests remain; the
+pinned counts are unchanged and closure still requires the merged PR receipt.
+
 ## Scope, counts and closure
 
 At this cut, `git ls-files` finds **100 tracked `.ps1`/`.psm1` files outside
 `src/`**: `.github` 3, `build` 29, `infra` 1, `ops` 1, `quality` 52,
 `spikes` 4, `tools` 10. The [issue's original tree][baseline] had 131:
-**131 - 38 deleted + 7 added = 100**. Tables below account for all 100 current
+**131 - 38 deleted + 7 added = 100**. Tables below retain the baseline's remaining
 paths and all 38 deletions. The seven additions are not unexplained count drift:
 
 | Added path since original tree | Introducing merged PR |
@@ -104,7 +121,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `build/pack-app.ps1` | Publish app components and Velopack packages | CI, FULL app preparation, update-gap | QB native packaging orchestration | [4956][i4956] | not started |
 | `build/publish-prerelease.ps1` | Validate/publish/prune pre-releases | `ci.yml` publish and dry-run jobs | QB native release publisher; spacing-only cutover is separate | [4956][i4956] | not started |
 | `build/rehearsal-azure-vmw.ps1` | Manage disposable rehearsal VMs and generated tasks | Shadow-soak harness; rehearsal operator | QL/HJ native isolated rehearsal lifecycle, preserve holds | [4956][i4956], [4951][i4951] | not started |
-| `build/release-notes.ps1` | Gather commits/releases and write package notes | Pack, CI signing metadata | `release-notes` render [PR 5003][p5003], gather [PR 5207][p5207]; callers/removal remain | [4956][i4956] | not started |
+| `build/release-notes.ps1` | Gather commits/releases and write package notes | None; workflow callers use native gather/render | `release-notes` render [PR 5003][p5003], gather [PR 5207][p5207]; caller cutover [5729](https://github.com/danswett/agent-bridge/issues/5729), source and test callers retired [5814](https://github.com/danswett/agent-bridge/issues/5814); native byte-format goldens retained | [4956][i4956] | retired in source; merged receipt pending |
 | `build/release-spacing.ps1` | Decide release age/window | `publish-prerelease.ps1` | `release-spacing` merged [PR 5008][p5008]; linked caller/removal slice | [4956][i4956] | in flight ([PR 5153][p5153]) |
 | `build/resolve-rehearsal-azure-user.ps1` | Resolve explicit override or existing Azure sign-in | Shadow-soak harness | QL native explicit identity resolution, no new sign-in authority | [4956][i4956] | not started |
 | `build/select-release-commit.ps1` | Select eligible FAST/FULL release candidate | Offline tests; documented release-train interface | QB native candidate policy; `release-full-run` is only a lookup primitive | [4956][i4956] | not started |
@@ -136,11 +153,11 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/ci-speed.ps1` | Collect CI timings and calculate gate/queue durations | Quality catalog; documented measurement interface | Offline evaluator [PR 5288][p5288]; native collection/command/cutover remain | [4956][i4956] | not started |
 | `quality/efficiency-active-session.Tests.ps1` | Adapter-driven rates/cancel/viewer fixtures | `EfficiencyActiveSessionTests` | QA native adapter/parity tests | [4956][i4956] | not started |
 | `quality/efficiency-active-session.ps1` | Drive active-session efficiency through adapters | Companion fixtures, efficiency recipe | QA native efficiency driver; not the retired baseline calculator | [4956][i4956] | not started |
-| `quality/fixtures/product-retry-trx.ps1` | Synthesize adapter TRX evidence | `test-product-retry.ps1` | QA native fixture builders | [4956][i4956] | not started |
+| `quality/fixtures/product-retry-trx.ps1` | Synthesize adapter TRX evidence | `test-product-retry.ps1` | QA `adapter-trx-fixture` writes synthetic failed/passed/skipped adapter TRX offline; script and caller retirement remain | [4956][i4956] | not started (source/caller retirement) |
 | `quality/fixtures/watchdog-logs.ps1` | Synthesize hang/crash/sequence evidence | Retry fixtures | QA native fixture builders, preserve killed-vs-crashed cases | [4956][i4956] | not started |
 | `quality/lab/agent-sim.ps1` | Simulated agent transcript/hook driver | Beta acceptance and fixtures | QL native simulator, never fake product acceptance | [4956][i4956] | not started |
 | `quality/lab/beta-acceptance.ps1` | Published-installer acceptance harness | `beta-acceptance.yml` | QL native harness; incomplete stages must remain NOT RUN | [4956][i4956] | not started |
-| `quality/lab/nightly-verdict.ps1` | Bind both held lab roles to one cut/relay | `lab-nightly.yml` | QL native verdict, preserve lab holds | [4956][i4956] | not started |
+| `quality/lab/nightly-verdict.ps1` | Bind both held lab roles to one cut/relay | `lab-nightly.yml` | `lab-nightly-gate --verdict`, preserve lab holds | [4956][i4956] | source deleted; native caller in this cut ([5732](https://github.com/danswett/agent-bridge/issues/5732)); no activation |
 | `quality/lab/provision.ps1` | Nonexecuting clean-VM resource plan | Lab runner draft and fixtures | QL native planner, no provisioning permission implied | [4956][i4956] | not started |
 | `quality/lab/release-gate.ps1` | Refuse held lab release verification | `lab-release-verify.yml` | QL native fail-closed gate | [4956][i4956] | not started |
 | `quality/lab/release-verify.ps1` | Bind nightly outcome to requested release | `lab-release-verify.yml` | QL native release evidence binding | [4956][i4956] | not started |
@@ -154,12 +171,11 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
 | `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow/helper cutover remains | [4956][i4956] | not started |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
-| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | CI, smoke workflow, `quality/run.ps1` | `nuget-mirror-config` [PR 5010][p5010]; wrappers remain | [4956][i4956] | not started |
+| `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1` use the package-free native bootstrap; `ab-ci-smoke.yml` uses the signed exact-commit tool | `nuget-mirror-config` [PR 5010][p5010]; native output/policy and bootstrap byte-parity tests | [4956][i4956] | source deleted in [5811](https://github.com/danswett/agent-bridge/issues/5811); merged receipt pending |
 | `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | `pages.yml`, gate fixtures | QA native candidate selection; FULL lookup alone is insufficient | [4956][i4956] | not started |
 | `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | `pages-gate` evaluator [PR 5181][p5181]; caller/removal remain | [4956][i4956] | not started |
-| `quality/plan.ps1` | Project selector output into CI job outputs | CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294], script retirement remains | [4956][i4956] | not started |
+| `quality/plan.ps1` (retired) | Project selector output into CI job outputs | Native CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294]; changed-file cases and frozen legacy output/summary fingerprints replace the script oracle | [4956][i4956] | source retired |
 | `quality/post-receipt.ps1` | Exact-head receipt batch publication | Approved repo-side publisher; offline CI tests | `post-receipt` [PR 4965][p4965]; approved publisher cutover is separate | [4952][i4952] | not started |
-| `quality/product-os-pin.ps1` | Check allowed runner-routing source shape | `ProductOsPinTests` | QA native static source/runner guard, not removal of the pin | [4956][i4956] | not started |
 | `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
 | `quality/product-test-shards.ps1` | Execute selected shard and record outcome | Product jobs in `ci.yml` | QA native shard executor; filter/command primitives are not whole parity | [4956][i4956] | not started |
 | `quality/red-minutes.ps1` | Fetch runs and calculate red spells | Revert helper, catalog, fixtures | `red-minutes` [PR 5004][p5004]; caller/removal remain | [4956][i4956] | not started |
@@ -199,8 +215,8 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `tools/agents/wake-watch.ps1` | Conditional repo-event wake watch | Legacy documented agent interface | `wake-watch` [PR 4966][p4966]; script/caller retirement remains | [4952][i4952] | not started |
 | `tools/ha-contract/Export-HaContract.ps1` | Record legacy daemon contract via isolated stubs | Drift checker, HA fixture regeneration | FP archive/export boundary; recorded comparison does not replace exporter | [4958][i4958] | not started |
 | `tools/ha-contract/Export-HaPublication.ps1` | Record legacy publication fixture | Manual fixture regeneration | FP archive exporter or gated retirement | [4958][i4958] | not started |
-| `tools/ha-contract/Publish-HaContractDrift.ps1` | Maintain one parity issue from drift outcome | `ha-contract-drift.yml` | `ha-contract-publish` [PR 5201][p5201]; workflow/source cutover remains | [4958][i4958] | not started |
-| `tools/ha-contract/Test-HaContractDrift.ps1` | Export then compare legacy/current fixtures | `ha-contract-drift.yml` | `ha-contract-compare` [PR 5201][p5201] handles recorded input only; export boundary remains | [4958][i4958] | not started |
+| `tools/ha-contract/Publish-HaContractDrift.ps1` | Maintain one parity issue from drift outcome | `ha-contract-drift.yml` | Native `ha-contract-publish`; scheduled report keeps its issue-only credentials | [4958][i4958] | retired in source; hosted cutover proof pending |
+| `tools/ha-contract/Test-HaContractDrift.ps1` | Export then compare legacy/current fixtures | `ha-contract-drift.yml` | Native `ha-contract-compare`, including exit-2 exporter failures; fixtures and exporter retained | [4958][i4958] | retired in source; hosted cutover proof pending |
 | `tools/lab/forms-soak/Invoke-FormsSoak.ps1` | Isolated forms console/screen-reader rig | Forms-soak README/task recipe | QL native harness, not product acceptance or live-run permission | [4956][i4956] | not started |
 | `tools/lab/forms-soak/Redaction.ps1` | Redact rig output | Forms rig, companion fixtures | QL shared native redactor | [4956][i4956] | not started |
 | `tools/lab/forms-soak/Test-Redaction.ps1` | Redaction secret-shape fixtures | CI and Quality catalog | QL native redaction regression tests | [4956][i4956] | not started |
@@ -382,6 +398,7 @@ this repository-only inventory. A future installed-copy/evidence cut is separate
 [i4956]: https://github.com/danswett/agent-bridge/issues/4956
 [i4958]: https://github.com/danswett/agent-bridge/issues/4958
 [i4959]: https://github.com/danswett/agent-bridge/issues/4959
+[i5719]: https://github.com/danswett/agent-bridge/issues/5719
 [p4567]: https://github.com/danswett/agent-bridge/pull/4567
 [p4753]: https://github.com/danswett/agent-bridge/pull/4753
 [p4825]: https://github.com/danswett/agent-bridge/pull/4825

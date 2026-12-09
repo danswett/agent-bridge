@@ -1,4 +1,4 @@
-# Checks quality/lab/nightly-verdict.ps1, the cut verdict and workflow fences
+# Checks LabNightlyGateCommand's native cut verdict and workflow fences
 # of the held nightly clean-VM run (.github/workflows/lab-nightly.yml), offline: nothing
 # here calls Azure or GitHub, and it writes only its own scratch folder, which it removes.
 #
@@ -13,7 +13,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$verdict = Join-Path $PSScriptRoot 'nightly-verdict.ps1'
+$verdict = Join-Path $PSScriptRoot '..' '..' 'tools' 'AgentBridge.Quality' 'bin' 'Release' 'net10.0' 'agent-bridge-quality.dll'
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "lab-nightly-$([guid]::NewGuid().ToString('n'))"
 
 $failures = 0
@@ -60,7 +60,9 @@ function Write-Results([scriptblock]$change = { }) {
     $dir
 }
 function Get-Verdict([string]$dir) {
-    & $verdict -ResultsDir $dir -RunId $runId -CutId $cutId -Sha $sha -Relay 'staging' -CiRun $ciRun -X64Digest $cutDigests['win-x64'] -Arm64Digest $cutDigests['win-arm64']
+    $json = dotnet $verdict lab-nightly-gate --verdict --results-dir $dir --run-id $runId --cut-id $cutId --sha $sha --relay staging --ci-run $ciRun --x64-digest $cutDigests['win-x64'] --arm64-digest $cutDigests['win-arm64']
+    if ($LASTEXITCODE -notin 0, 1) { throw "native verdict refused: $json" }
+    $json | ConvertFrom-Json
 }
 function Step($result, [string]$name) { @($result.steps | Where-Object { $_.name -eq $name })[0] }
 
@@ -157,7 +159,11 @@ Check "Without the cut's verified CI run and both roles' digests there is no ver
         $arguments = $good.Clone()
         foreach ($key in $bad.Keys) { $arguments[$key] = $bad[$key] }
         $given = $null
-        try { $given = & $verdict @arguments } catch { continue }
+        try {
+            $json = dotnet $verdict lab-nightly-gate --verdict --results-dir $arguments.ResultsDir --run-id $arguments.RunId --cut-id $arguments.CutId --sha $arguments.Sha --relay $arguments.Relay --ci-run $arguments.CiRun --x64-digest $arguments.X64Digest --arm64-digest $arguments.Arm64Digest
+            if ($LASTEXITCODE -eq 2) { continue }
+            $given = $json | ConvertFrom-Json
+        } catch { continue }
         throw "$($bad | ConvertTo-Json -Compress) gave a verdict: $($given.outcome)"
     }
 }
@@ -197,3 +203,4 @@ Check "Every job after gate refuses a re-run attempt in its own if:, before any 
 Remove-Item -LiteralPath $scratch -Recurse -Force
 if ($failures) { Write-Output "$failures failed"; exit 1 }
 Write-Output 'all passed'
+exit 0

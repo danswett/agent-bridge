@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -88,6 +89,48 @@ public class RelayMessageIngressTests
         Assert.NotNull(await Queue(store).LookupAsync("7", World.Id("T"), World.Id("H"), "agent:sender", first));
     }
 
+    [Fact]
+    public async Task A_put_whose_socket_closed_mid_commit_is_held_once_after_reopen_and_never_requeued_after_ack()
+    {
+        var store = new Store(); var first = Guid.NewGuid(); var put = Put(first); var host = World.Id("T");
+        await using var app = await App(store);
+        var closed = await Socket.Open(app);
+        store.Block = true;
+        var unanswered = closed.Ask(put);
+        await store.Writing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        closed.Abort(); // The socket closes mid-commit: the write is abandoned and no reply is ever sent.
+        store.Release.SetResult();
+        await closed.DisposeAsync();
+        Assert.Empty(await Queue(store).PendingAsync("7", host));
+        await using (var lost = await Socket.Open(app))
+        {
+            lost.LoseReply = true;
+            lost.Send(put);
+            // The relay commits, then its message-result send fails as the socket drops: the sender never sees it.
+            Assert.Equal("queued", (await lost.Lost.Task.WaitAsync(TimeSpan.FromSeconds(5))).GetProperty("state").GetString());
+        }
+        Assert.Equal(first, Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
+        var second = Put(Guid.NewGuid());
+        await using (var reopened = await Socket.Open(app))
+        {
+            var writes = store.Inner.Writes;
+            Assert.Equal("queued", (await reopened.Ask(put)).GetProperty("state").GetString());
+            Assert.Equal(writes, store.Inner.Writes);
+            Assert.Equal("queued", (await reopened.Ask(second)).GetProperty("state").GetString());
+        }
+        Assert.Equal(first, Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
+        Assert.Equal("delivered-to-host", (await Queue(store).AcknowledgeAsync("7", host, first)).State);
+        await using (var again = await Socket.Open(app))
+        {
+            var writes = store.Inner.Writes;
+            Assert.Equal("delivered-to-host", (await again.Ask(put)).GetProperty("state").GetString());
+            Assert.Equal(writes, store.Inner.Writes);
+        }
+        Assert.Equal(second.GetProperty("request").GetGuid(),
+            Assert.Single(await Queue(store).PendingAsync("7", host)).Message.Request);
+        await Assert.ThrowsAsync<TimeoutException>(() => unanswered);
+    }
+
     [Theory]
     [InlineData(null, true, "H", "host", "unsupported")]
     [InlineData(false, true, "H", "host", "unsupported")]
@@ -171,6 +214,293 @@ public class RelayMessageIngressTests
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
     }
 
+    [Theory]
+    [InlineData("oversize", "host", true, "frame-too-large")]
+    [InlineData("json", "host", true, "bad-request")]
+    [InlineData("put", "app", true, "not-approved")]
+    [InlineData("put", "host", false, "not-approved")]
+    public async Task Message_socket_refuses_oversize_and_unauthenticated_frames_before_queuing(
+        string frame, string kind, bool approved, string code)
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H"), kind, approved);
+        await using (var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer))
+        {
+            var put = JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid()));
+            byte[] bytes = frame switch
+            {
+                "oversize" => [.. put[..^1], .. ",\"pad\":\""u8, .. Enumerable.Repeat((byte)'x', Wire.MaxFrame), .. "\"}"u8],
+                "json" => "{\"t\":\"message-put\""u8.ToArray(),
+                _ => put
+            };
+            await socket.HandleAsync(bytes);
+            Refused(await peer.Next(), code);
+            Assert.Equal(frame == "put" && kind == "host" ? 1 : 0, peer.Approvals);
+        }
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_puts_only_through_ingress_admission_and_subscribed_target_drains_same_store()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var sockets = app.Services.GetRequiredService<RelayMessageSockets>();
+        var sender = new Peer(World.Id("H")); var target = new Peer(World.Id("T")); var request = Guid.NewGuid();
+        await using (var socket = sockets.Attach(sender))
+        {
+            // The inert handlers' own put path would accept both; only ingress admission refuses them.
+            var unframed = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unframed["capsule"] = Convert.ToBase64String(new byte[200]);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unframed));
+            Refused(await sender.Next(), "bad-request");
+            var unapproved = JsonNode.Parse(Put(Guid.NewGuid()).GetRawText())!; unapproved["host"] = World.Id("G");
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(unapproved));
+            Refused(await sender.Next(), "not-approved");
+            Assert.Empty(store.Inner.Names);
+            await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+            Assert.Equal("queued", (await sender.Next()).GetProperty("state").GetString());
+        }
+        var host = sockets.Attach(target);
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        var deliver = await target.Next("message-deliver");
+        Assert.Equal(request, deliver.GetProperty("request").GetGuid());
+        Assert.Null((await target.Next()).GetProperty("error").GetString());
+        await host.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
+        Assert.Equal(RelayMessageQueue.DeliveredToHost, (await target.Next()).GetProperty("state").GetString());
+        Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
+        target.Disconnect.Cancel();
+        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_subscribe_without_a_worker()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T"));
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "message-subscribe" }));
+        Refused(await peer.Next(), "unsupported");
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_put_and_ack_without_waiting_for_approval_and_keeps_correlation()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), "unsupported", request);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(
+            new { t = "message-ack", request, host = World.Id("T").ToUpperInvariant(), session = "a" }));
+        Correlated(await peer.Next(), "unsupported", request);
+        Assert.Equal(0, peer.Approvals);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_approval_failure_refuses_a_parsed_put_with_its_correlation_but_not_an_unparsed_frame()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+        Correlated(await peer.Next(), "unavailable", request);
+        await socket.HandleAsync("{\"t\":\"message-put\""u8.ToArray());
+        var unparsed = await peer.Next();
+        Refused(unparsed, "bad-request");
+        Assert.Equal(Guid.Empty, unparsed.GetProperty("request").GetGuid());
+        Assert.Equal(JsonValueKind.Null, unparsed.GetProperty("host").ValueKind);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Theory]
+    [InlineData("message-subscribe")]
+    [InlineData("message-ack")]
+    public async Task Message_socket_approval_failure_on_subscribe_or_ack_replies_unavailable_instead_of_escaping(string t)
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("T")) { Fail = new TimeoutException() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(new { t, request, host = World.Id("T"), session = "a" }));
+        Correlated(await peer.Next(), "unavailable", request);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static void Correlated(JsonElement reply, string code, Guid request)
+    {
+        Refused(reply, code);
+        Assert.Equal(request, reply.GetProperty("request").GetGuid());
+        Assert.Equal(World.Id("T").ToLowerInvariant(), reply.GetProperty("host").GetString());
+    }
+
+    [Fact]
+    public async Task Message_socket_disconnect_during_token_ignoring_approval_ends_the_put_without_custody()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var pending = socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(Guid.NewGuid())));
+        peer.Disconnect.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        peer.Hold.SetResult(true);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    sealed class Peer(string device, string kind = "host", bool approved = true) : IRelayMessagePeer
+    {
+        readonly Channel<JsonElement> sent = Channel.CreateUnbounded<JsonElement>();
+        public readonly CancellationTokenSource Disconnect = new();
+        public int Approvals;
+        public TaskCompletionSource<bool>? Hold;
+        public Exception? Fail;
+        public string Account => "7";
+        public string Device => device;
+        public string Kind => kind;
+        public CancellationToken Disconnected => Disconnect.Token;
+        public Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref Approvals);
+            return Fail is { } e ? Task.FromException<bool>(e) : Hold?.Task ?? Task.FromResult(approved);
+        }
+        public Task SendAsync(object control, CancellationToken ct)
+        { sent.Writer.TryWrite(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
+        // A worker tick may re-offer the head; callers name the control they expect next.
+        public async Task<JsonElement> Next(string t = "message-result")
+        {
+            while (true)
+            {
+                var m = await sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                if (m.GetProperty("t").GetString() == t) { return m; }
+            }
+        }
+    }
+
+    sealed class Evidence : IRelayMessageAdmissionLog
+    {
+        public readonly List<RelayMessageAdmissionRecord> Records = [];
+        public void Record(RelayMessageAdmissionRecord record) { lock (Records) { Records.Add(record); } }
+    }
+
+    [Theory]
+    [InlineData(true, RelayMessageAdmissionReason.Unsupported)]
+    [InlineData(false, RelayMessageAdmissionReason.Unavailable)]
+    public async Task Message_socket_put_refused_before_admission_still_records_one_correlated_reason(
+        bool disabled, RelayMessageAdmissionReason reason)
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store, enabled: !disabled);
+        var custody = disabled ? null : store;
+        var sockets = new RelayMessageSockets(Ingress(app, custody, evidence), custody,
+            NullLoggerFactory.Instance, TimeProvider.System);
+        // Disabled messaging must not wait on approval; an enabled socket fails the approval check.
+        var peer = disabled ? new Peer(World.Id("H")) { Hold = new() } : new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = sockets.Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), RelayMessageAdmission.Key(reason), request);
+        var record = Assert.Single(evidence.Records);
+        Assert.Equal(("7", World.Id("H"), World.Id("T").ToLowerInvariant(), request),
+            (record.Account, record.SenderDevice, record.TargetHost, record.Request));
+        Reason(record, reason, RelayMessageAdmission.Key(reason), admitted: false);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
+        new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
+            NullLogger<RelayMessageQueue>.Instance, evidence);
+
+    // Each put must leave exactly one record, whatever the outcome.
+    static async Task<(JsonElement Reply, RelayMessageAdmissionRecord Record)> Admit(RelayMessageIngress ingress,
+        Evidence evidence, JsonElement put, bool hostSocket = true)
+    {
+        var before = evidence.Records.Count;
+        var reply = JsonSerializer.SerializeToElement(
+            await ingress.HandleAsync("7", World.Id("H"), hostSocket, put, CancellationToken.None));
+        var record = Assert.Single(evidence.Records.Skip(before));
+        Assert.Equal(("7", World.Id("H")), (record.Account, record.SenderDevice));
+        return (reply, record);
+    }
+
+    static void Reason(RelayMessageAdmissionRecord record, RelayMessageAdmissionReason reason, string key, bool admitted)
+    { Assert.Equal(reason, record.Reason); Assert.Equal(key, record.Key); Assert.Equal(admitted, record.Admitted); }
+
+    [Fact]
+    public async Task Every_admitted_or_refused_put_records_one_reason_key_and_no_message_text()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var request = Guid.NewGuid(); var put = Put(request, "private-session-name");
+
+        var (reply, record) = await Admit(ingress, evidence, put);
+        Assert.Equal("queued", reply.GetProperty("state").GetString());
+        Reason(record, RelayMessageAdmissionReason.Queued, "queued", admitted: true);
+        Assert.Equal((World.Id("T"), request), (record.TargetHost, record.Request));
+        var text = JsonSerializer.Serialize(record);
+        Assert.DoesNotContain("private-session-name", text);
+        Assert.DoesNotContain("agent:sender", text);
+        Assert.DoesNotContain(put.GetProperty("capsule").GetString()!, text);
+
+        Reason((await Admit(ingress, evidence, put)).Record, RelayMessageAdmissionReason.Queued, "queued", true);
+        Reason((await Admit(ingress, evidence, Put(request, "changed"))).Record,
+            RelayMessageAdmissionReason.RequestConflict, "request-conflict", false);
+        Reason((await Admit(ingress, evidence, Put(Guid.NewGuid()), hostSocket: false)).Record,
+            RelayMessageAdmissionReason.NotApproved, "not-approved", false);
+        Reason((await Admit(ingress, evidence, Put(Guid.NewGuid(), capsule: "AQID"))).Record,
+            RelayMessageAdmissionReason.BadRequest, "bad-request", false);
+        Reason((await Admit(ingress, evidence, JsonSerializer.SerializeToElement(
+            new { t = "message-ack", request, host = World.Id("T"), session = "a" }))).Record,
+            RelayMessageAdmissionReason.Unsupported, "unsupported", false);
+        store.Fail = true;
+        var (unavailable, failed) = await Admit(ingress, evidence, Put(Guid.NewGuid()));
+        Refused(unavailable, "unavailable");
+        Reason(failed, RelayMessageAdmissionReason.Unavailable, "unavailable", false);
+    }
+
+    [Fact]
+    public async Task Replaying_a_put_whose_custody_expired_records_one_expired_refusal()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var request = Guid.NewGuid(); var put = Put(request);
+        Assert.True((await Admit(ingress, evidence, put)).Record.Admitted);
+
+        // Another replica with a TTL commits the expiry; this ingress only sees the stored outcome.
+        var later = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow.AddHours(1));
+        Assert.Empty(await new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, later,
+            TimeSpan.FromMinutes(1)).PendingAsync("7", World.Id("T")));
+
+        var (reply, record) = await Admit(ingress, evidence, put);
+        Assert.Equal(("failed", "expired"), (reply.GetProperty("state").GetString(), reply.GetProperty("reason").GetString()));
+        Reason(record, RelayMessageAdmissionReason.Expired, "expired", admitted: false);
+        Assert.Equal(request, record.Request);
+    }
+
+    [Fact]
+    public async Task A_put_over_the_mailbox_bound_records_one_bound_refusal_and_takes_no_custody()
+    {
+        var store = new Store(); var evidence = new Evidence(); await using var app = await App(store);
+        var ingress = Ingress(app, store, evidence);
+        var queue = Queue(store);
+        // Halve on each refusal so even the smallest capsule no longer fits.
+        for (var size = RelayMessageQueue.MaxCapsuleBytes; size > 0;)
+        {
+            try
+            {
+                await queue.AcceptAsync("7", World.Id("T"), new(Guid.NewGuid(), World.Id("H"), "agent:sender", "fill",
+                    RandomNumberGenerator.GetBytes(size)));
+            }
+            catch (RelayQueueException e) when (e.Code == "queue-bound") { size /= 2; }
+        }
+        var writes = store.Inner.Writes;
+
+        var (reply, record) = await Admit(ingress, evidence, Put(Guid.NewGuid()));
+        Refused(reply, "queue-bound");
+        Reason(record, RelayMessageAdmissionReason.QueueBound, "queue-bound", admitted: false);
+        Assert.Equal(writes, store.Inner.Writes);
+    }
+
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
@@ -205,9 +535,12 @@ public class RelayMessageIngressTests
             await socket.ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
             return socket;
         }
+        public bool LoseReply;
+        public readonly TaskCompletionSource<JsonElement> Lost = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Send(JsonElement control) => incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(control));
         public async Task<JsonElement> Ask(JsonElement control)
         {
-            incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(control));
+            Send(control);
             return await replies.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         }
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken ct)
@@ -223,6 +556,9 @@ public class RelayMessageIngressTests
                 case "ready":
                     Assert.DoesNotContain("agentStoreForwardV1", m.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
                     ready.TrySetResult(); break;
+                case "message-result" when LoseReply:
+                    Abort(); Lost.TrySetResult(m);
+                    throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);
                 case "message-result": replies.Writer.TryWrite(m); break;
             }
             return Task.CompletedTask;

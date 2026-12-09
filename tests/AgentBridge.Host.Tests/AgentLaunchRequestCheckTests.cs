@@ -17,20 +17,61 @@ public sealed class AgentLaunchRequestCheckTests
     public void A_plain_ask_only_request_is_allowed() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
+    [Theory, InlineData("[]"), InlineData("""["fleet-kusto","fleet-ado"]""")]
+    public void An_agent_session_launch_may_carry_ordered_task_profile_opt_ins(string value) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request("\"agent\":\"agency\",\"mcpProfiles\":" + value), []));
+
+    [Theory, InlineData("\"fleet-ado\""), InlineData("[3]"), InlineData("[null]"), InlineData("""["fleet-ado","fleet-ado"]""")]
+    public void Malformed_task_profile_opt_ins_are_refused(string value) =>
+        Assert.NotNull(AgentLaunchRequestCheck.Check(Request("\"agent\":\"agency\",\"mcpProfiles\":" + value), []));
+
     [Fact]
     public void An_agent_launch_may_name_its_new_sessions_role() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));
 
     [Theory]
+    [InlineData("lead")]
+    [InlineData("builder")]
+    [InlineData("reviewer")]
+    [InlineData("helper")]
+    public void A_claim_with_a_known_display_role_is_allowed(string role) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(
+            Request($"\"claim\":\"assigned-slice\",\"displayRole\":\"{role}\""), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"displayRole\":null")]
+    public void A_claim_without_a_display_role_has_a_named_refusal(string role) =>
+        Assert.Equal("claim requires displayRole", AgentLaunchRequestCheck.Check(
+            Request("\"claim\":\"assigned-slice\"" + role), []));
+
+    [Theory]
     [InlineData("\"claim\":42")]
-    [InlineData("\"claim\":\"\"")]
-    [InlineData("\"claim\":\"a\\nb\"")]
     [InlineData("\"endWhenIdle\":\"true\"")]
     [InlineData("\"queueDeadline\":\"tomorrow\"")]
     [InlineData("\"followingDeadline\":42")]
     [InlineData("\"surprise\":true")]
     public void Invalid_or_unknown_launch_metadata_refuses(string fields) =>
         Assert.NotNull(AgentLaunchRequestCheck.Check(Request(fields), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a\\nb")]
+    public void A_malformed_claim_with_a_known_role_has_a_format_specific_refusal(string claim) =>
+        Assert.Equal("claim must be 1 to 200 characters without control characters",
+            AgentLaunchRequestCheck.Check(Request($"\"claim\":\"{claim}\",\"displayRole\":\"builder\""), []));
+
+    [Theory]
+    [InlineData("\"endWhenIdle\":true")]
+    [InlineData("\"endWhenIdle\":true,\"displayRole\":\"builder\"")]
+    [InlineData("\"endWhenIdle\":false,\"displayRole\":\"lead\"")]
+    public void End_when_idle_is_accepted_for_a_new_session_that_is_not_a_lead(string fields) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request(fields), []));
+
+    [Fact]
+    public void End_when_idle_is_refused_for_a_lead() =>
+        Assert.Equal("endWhenIdle is refused for a lead", AgentLaunchRequestCheck.Check(
+            Request("\"endWhenIdle\":true,\"displayRole\":\"lead\""), []));
 
     [Theory]
     [InlineData("\"permissions\":\"allowAll\"")]

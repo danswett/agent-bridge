@@ -10,7 +10,7 @@ static class MainRed
         string Branch = "main", string Repository = "o/r");
     internal sealed record Job(string Name, string? Conclusion, IReadOnlyList<string> Tests, bool LogReadable = true);
     internal sealed record Issue(int Number, string Author, string Body, string State = "OPEN", string Title = "");
-    internal sealed record Comment(string Author, string Body, DateTimeOffset? CreatedAt = null);
+    internal sealed record Comment(string Author, string Body, DateTimeOffset? CreatedAt = null, long Id = 0);
     internal sealed record Selection(Run? MissingAttempt, IReadOnlyList<Run> Publish, Run? Recovery);
     internal enum Step { Done, Issues, Comments, Jobs, Create, Comment, Close }
     internal sealed record Evidence(IReadOnlyList<Issue>? Issues = null, IReadOnlyList<Comment>? Comments = null,
@@ -21,7 +21,7 @@ static class MainRed
     static bool Eq(string? a, string? b) => IgnoreCase.Equals(a, b);
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, IgnoreCase);
     static bool Red(string? conclusion) => new[] { "failure", "timed_out", "startup_failure" }.Contains(conclusion, IgnoreCase);
-    static bool MainPush(Run r, string repo) => Eq(r.Path, ".github/workflows/ci.yml") && Eq(r.Event, "push") &&
+    internal static bool MainPush(Run r, string repo) => Eq(r.Path, ".github/workflows/ci.yml") && Eq(r.Event, "push") &&
         Eq(r.Branch, "main") && Eq(r.Repository, repo) && r.Attempt >= 1;
     static bool After(long id, long attempt, Run? recovery) => recovery is null || id > recovery.Id || id == recovery.Id && attempt > recovery.Attempt;
     static readonly Regex Marker = new(@"^main-red: (green again, )?run=(\d+) attempt=(\d+),? sha=", RegexOptions.Multiline);
@@ -84,7 +84,8 @@ static class MainRed
         if (evidence.Jobs is null) return new(Step.Jobs, issue);
         var post = (evidence.Tiers ?? []).Where(s => Eq(s.Tier, "post-merge")).SelectMany(s => s.TierJobs).ToHashSet(StringComparer.Ordinal);
         var jobs = evidence.Jobs.Where(j => Eq(j.Conclusion, "failure") || Eq(j.Conclusion, "timed_out")).ToArray();
-        var own = jobs.Where(j => j.Name != "quality-gate").ToArray();
+        var echoes = CiGateJobs.Echoes(jobs.Select(j => j.Name), StringComparer.Ordinal);
+        var own = jobs.Where(j => !echoes.Contains(j.Name)).ToArray();
         var postOnly = own.Length > 0 && own.All(j => post.Contains(j.Name));
         var body = Body(run, repository, jobs, post, postOnly);
         var test = SingleTest(body);
@@ -135,14 +136,17 @@ static class MainRed
     {
         if (entry.Contains("[evidence truncated]", StringComparison.Ordinal)) return null;
         var perJob = new List<List<string>>();
+        var names = Regex.Matches(entry, @"^Job(?: \(post-merge-tier\))?: (.*)$", RegexOptions.Multiline)
+            .Select(m => m.Groups[1].Value.TrimEnd('\r'));
+        var echoes = CiGateJobs.Echoes(names, StringComparer.Ordinal);
         var post = false;
         foreach (var line in Regex.Split(entry, @"\r?\n"))
         {
             var m = Regex.Match(line, @"^Job( \(post-merge-tier\))?: (.*)$");
             if (m.Success)
             {
-                if (m.Groups[2].Value != "quality-gate" && !m.Groups[1].Success) return null;
-                post = m.Groups[2].Value != "quality-gate";
+                if (!echoes.Contains(m.Groups[2].Value) && !m.Groups[1].Success) return null;
+                post = !echoes.Contains(m.Groups[2].Value);
                 if (post) perJob.Add([]);
             }
             else if (post && Regex.IsMatch(line, @"^  \S")) perJob[^1].Add(line[2..]);

@@ -14,55 +14,65 @@ public static class FleetEndCommands
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Reason = "bad-argument",
-        bool Uncertain = false, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null)
+        bool Uncertain = false, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<FleetEndBatchResult>? Results = null)
     {
         public int Version => 1;
         public string Action => "end";
         public bool Registered => false;
         public string Time => DateTime.UtcNow.ToString("O");
     }
-    static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
+    internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "duplicate-id", "kill-switch", "person-required", "audit-unavailable", "policy", "bad-argument", "still-running", "unavailable",
         // A remote end (G10) is refused by the sending host before anything is sent for these two (fleet-grants-cli.md, Refusal codes).
         "target-offline", "peer-not-trusted"];
+    internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
+    { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, Func<LocalEndpoint, Task<IClientChannel>>? connect = null)
     {
         var view = new View();
         var exit = 2;
         var stage = "arguments";
         var sent = false;
+        var json = args.Contains("--json") || !args.Any(a => a is "--session-id" or "--session-ids-file");
         try
         {
-            var (input, profile) = Parse(args);
+            var (input, profile, sessions) = Parse(args);
             view = view with { Request = input.Request, Grant = input.Grant, Target = input.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
             {
                 stage = "connect";
-                await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+                await using var channel = exchange is not null ? null : connect is not null
+                    ? await connect(LocalEndpoint.For(Path.Combine(root, profile)))
+                    : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: op == FleetEndBatch.Op ? Timeout.InfiniteTimeSpan : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
-                stage = FleetStopCommands.Op;
+                stage = sessions is null ? FleetStopCommands.Op : FleetEndBatch.Op;
                 sent = true;
-                (view, exit) = Received(input, await exchange(FleetStopCommands.Op, input));
+                (view, exit) = sessions is null ? Received(input, await exchange(stage, input))
+                    : ReceivedBatch(new(input.Request, input.Grant, sessions, input.Target),
+                        await exchange(stage, new FleetEndBatchRequest(input.Request, input.Grant, sessions, input.Target)));
                 stage = "complete";
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
-            or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException)
+            or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException or ArgumentException or NotSupportedException)
         {
             error.WriteLine($"fleet end: stage={stage} error={e.GetType().Name}");
             if (stage != "complete")
             {
-                var invalid = stage == "arguments" && e is JsonException or FleetLaunchDenied;
+                var invalid = stage == "arguments" && e is JsonException or FleetLaunchDenied or IOException
+                    or UnauthorizedAccessException or ArgumentException or NotSupportedException;
                 var caller = !sent && (e is LocalRefusedException || stage == AgentProtocol.Hello && e is HostErrorException);
                 exit = sent ? 7 : invalid ? 2 : caller ? 4 : 6;
                 view = view with { Outcome = sent ? "unconfirmed" : invalid || caller ? "refused" : "failed",
@@ -70,38 +80,95 @@ public static class FleetEndCommands
             }
         }
         if (exit != 0) { error.WriteLine($"fleet end: stage={stage} reason={view.Reason}"); }
-        output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options));
+        if (json) { output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options)); }
+        else if (view.Results is { Count: > 0 } results)
+        {
+            foreach (var row in results) { output.WriteLine($"{row.Session}: {row.Outcome}{(row.Reason is null ? "" : ":" + row.Reason)}"); }
+        }
+        else { output.WriteLine($"fleet end: {view.Outcome}:{view.Reason}"); }
         return exit;
     }
 
-    static (FleetStopInput Input, string Profile) Parse(IReadOnlyList<string> args)
+    static (FleetStopInput Input, string Profile, IReadOnlyList<string>? Sessions) Parse(IReadOnlyList<string> args)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "end") { Invalid(); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var values = new Dictionary<string, string>();
+        var sessions = new List<string>();
         var profile = "default";
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
-            if (!seen.Add(flag) || i + 1 >= args.Count) { Invalid(); }
+            if (!seen.Add(flag) && flag != "--session-id") { Invalid(); }
+            if (flag == "--json") { continue; }
+            if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
-            else if (flag is "--request" or "--grant" or "--session" or "--target") { values[flag[2..]] = value; }
+            else if (flag == "--session-id") { sessions.Add(value); if (sessions.Count > AgentBridge.Protocol.FleetEndBatch.MaxSessions) { Invalid(); } }
+            else if (flag is "--request" or "--grant" or "--session" or "--target" or "--session-ids-file") { values[flag[2..]] = value; }
             else { Invalid(); }
         }
         values.TryGetValue("request", out var request);
         values.TryGetValue("grant", out var grant);
         values.TryGetValue("session", out var session);
         values.TryGetValue("target", out var target);
+        var batch = seen.Contains("--session-id") || seen.Contains("--session-ids-file");
+        if (batch && session is not null || seen.Contains("--session-id") && seen.Contains("--session-ids-file")) { Invalid(); }
+        if (values.TryGetValue("session-ids-file", out var file))
+        {
+            if (string.IsNullOrWhiteSpace(file) || new FileInfo(file).Length > 16384) { Invalid(); }
+            using var reader = File.OpenText(file);
+            // Bound the actual read too: the file may grow after the metadata check.
+            var text = new char[16385];
+            var count = reader.ReadBlock(text, 0, text.Length);
+            if (count > 16384) { Invalid(); }
+            using var lines = new StringReader(new string(text, 0, count));
+            while (lines.ReadLine() is { } line) { sessions.Add(line); }
+        }
+        IReadOnlyList<string>? targets = batch ? AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions : null;
         if (!Identity.IsValidProfile(profile) || !Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty
             || !Guid.TryParseExact(grant, "D", out var grantId) || grantId == Guid.Empty
-            || !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            || !batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
             || target is not null && !(target.Length == 32 && target.All(char.IsAsciiHexDigit)
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                     && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
         { throw new FleetLaunchDenied("bad-argument"); }
-        return (new FleetStopInput(1, requestId, grantId, session!, target), profile);
+        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target), profile, targets);
+    }
+
+    internal static void BatchObject(JsonElement data, params string[] fields)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => !fields.Contains(p.Name, StringComparer.Ordinal))
+            || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1))
+        { throw new JsonException("invalid batch object"); }
+    }
+
+    static (View View, int Exit) ReceivedBatch(FleetEndBatchRequest input, JsonElement data)
+    {
+        BatchObject(data, "request", "results", "reason");
+        var receipt = data.Deserialize<FleetEndBatchReceipt>(BatchJson);
+        if (receipt is null || receipt.Request != input.Request || receipt.Results is null) { throw new JsonException("invalid batch receipt"); }
+        bool Reason(string? reason) => reason is null || Reasons.Contains(reason, StringComparer.Ordinal)
+            || reason is "journal-full" or "caller" or "unrecorded-result" or "single-end-failure" or "invalid-receipt";
+        if (receipt.Reason is { } refused)
+        {
+            if (!Reason(refused) || receipt.Results.Count != 0) { throw new JsonException("invalid batch refusal"); }
+            return (new(Request: input.Request, Grant: input.Grant, Target: input.Target ?? "local", Reason: refused),
+                refused is "audit-unavailable" or "unavailable" ? 6 : refused == "bad-argument" ? 2 : 5);
+        }
+        if (receipt.Results.Count != input.Sessions.Count) { throw new JsonException("incomplete batch receipt"); }
+        foreach (var row in data.GetProperty("results").EnumerateArray()) { BatchObject(row, "session", "outcome", "reason"); }
+        for (var i = 0; i < receipt.Results.Count; i++)
+        {
+            var row = receipt.Results[i];
+            if (row is null || row.Session != input.Sessions[i] || row.Outcome is not ("ended" or "already-ended" or "refused" or "unproved")
+                || !Reason(row.Reason) || row.Outcome == "refused" && row.Reason is null
+                || row.Outcome is "ended" or "already-ended" && row.Reason is not null)
+            { throw new JsonException("invalid batch result"); }
+        }
+        return (new(Request: input.Request, Grant: input.Grant, Target: input.Target ?? "local", Outcome: "completed", Reason: null,
+            Uncertain: receipt.Results.Any(r => r.Outcome == "unproved"), Results: receipt.Results), 0);
     }
 
     static (View View, int Exit) Received(FleetStopInput input, JsonElement data)

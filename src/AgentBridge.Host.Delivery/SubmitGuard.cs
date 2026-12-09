@@ -16,6 +16,20 @@ public sealed record SubmitScreen(CopilotInputBox? Box, string? Problem, bool Se
 
 public static class SubmitGuard
 {
+    public static bool Supports(AgentKind agent) => agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
+
+    public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows)
+    {
+        if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }
+        var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
+        if (box is null) { return (null, null); }
+        var empty = ComposerReady(session.Agent, box, strictClaude: true);
+        // #5922: a stale Idle status is not readiness while the screen still shows a turn's interrupt/stop footer
+        // (a dialog already makes Find return null); the handoff repeats these checks before it reserves anything.
+        return (session.Question is null && session.Status == SessionStatus.Idle &&
+            (!empty || box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows))), empty);
+    }
+
     public static SubmitScreen ReadCopilot(IReadOnlyList<string> rows)
     {
         var (box, problem, seen, state) = CopilotInputBoxReader.Read(rows);
@@ -31,10 +45,10 @@ public static class SubmitGuard
         (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly) ||
             allowWorkingWait && BackgroundWaitCandidate(session) && screen.BackgroundWait);
 
-    // The same evidence admitted before typing must survive up to both the paste and submit key.
-    public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer) =>
-        screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer) :
-        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer) :
+    // The same evidence admitted before typing must survive up to both the paste and submit key; held: the box holds text.
+    public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer, bool? held = null) =>
+        screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer, held ?? screen.Content.Length > 0) :
+        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer, held ?? screen.Content.Length > 0) :
         [new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)];
 
     public static ReplyRefusal? ComposerRefusal(AgentKind agent, Composer box, bool strictClaude = false) =>

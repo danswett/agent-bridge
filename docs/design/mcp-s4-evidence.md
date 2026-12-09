@@ -11,6 +11,13 @@ November 17, 2026 (Pacific), [#2751](https://github.com/danswett/agent-bridge/is
 adds the bounded C8 usage view below. Other original inventory limitations remain;
 this is not full row 27 parity or a new live-evidence receipt.
 
+**Later .NET discovery update ([#6100](https://github.com/danswett/agent-bridge/issues/6100)).**
+The inventory below describes the Node server at the inspected baseline, not the current .NET
+tool list. The .NET server now derives inbox/options discovery from accepted session read scopes,
+and launch/end/result discovery from `read+reply+launch`, as specified in
+[beta-messaging section 5](beta-messaging.md#5-the-net-mcp-server). Host authorization is unchanged;
+this is not new disposable-VM or live-parity evidence.
+
 ## Reconcile the records first
 
 Engineering supplied the complete #2401 and
@@ -33,7 +40,7 @@ Engineering before planning such authority.
 The later owner order also replaces the matrix's 250-line PR cap with 400 changed
 lines including tests; it does not waive reviews or Quality's admission of each push.
 
-## Complete current MCP tool inventory
+## Node MCP tool inventory at the inspected baseline
 
 Evidence keys used below:
 

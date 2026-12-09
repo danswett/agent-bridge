@@ -112,7 +112,7 @@ public sealed class IdleAllowAllRelayTests
         }
     }
 
-    sealed class Harness : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, IAsyncDisposable
+    internal sealed class Harness : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, IAsyncDisposable
     {
         readonly Fixture fixture = new();
         readonly string transcript;

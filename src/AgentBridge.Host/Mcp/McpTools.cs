@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Mcp;
 
@@ -12,7 +14,7 @@ public interface IMcpCalls
 }
 
 // The tools, with agent-ha-bridge's names and the results mcp/src/tools.mjs gives, over one host's pipe. Arguments arrive already
-// validated (the server does that, PR7b); nothing here widens what the host allows, and no tool reaches another machine.
+// validated (the server does that, PR7b); nothing here widens what the host allows, and only send reaches another machine, by the host's own agent.send.
 public static class McpTools
 {
     static readonly string[] LaunchSettings = ["agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role"];
@@ -20,6 +22,23 @@ public static class McpTools
     const int Remembered = 200;
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
+
+    public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
+        Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
+
+    public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
+    {
+        try
+        {
+            var reply = await host.CallAsync(FleetResumeCommands.Op, data, ct: ct);
+            AgentDoorCommands.Exit(FleetResumeCommands.Op, data, reply);
+            return Node(reply)!.AsObject();
+        }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
+        {
+            return new JsonObject { ["request"] = data["request"]?.DeepClone(), ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        }
+    }
 
     // What a reply is answered against: changes whenever the session's visible turn changes (not statusSince, which moves with every
     // status change without a new turn).
@@ -47,17 +66,36 @@ public static class McpTools
     public static async Task<JsonObject> ListSessionsAsync(IMcpCalls host, bool content, CancellationToken ct = default)
     {
         var sessions = new JsonArray();
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
-        var held = false;
+        JsonNode? held = null, revision = null;
         do
         {
-            var page = Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct))?.AsObject() ?? [];
-            foreach (var session in page["sessions"]?.AsArray() ?? []) { if (session is not null) { sessions.Add(Typed(session, content)); } }
-            held |= page["discoveryHeld"] is JsonValue h && h.TryGetValue<bool>(out var b) && b;
-            cursor = page["next"] is JsonValue n && n.TryGetValue<string>(out var next) && next.Length > 0 ? next : null;
-        } while (cursor is not null && sessions.Count < 500);
+            if (Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct)) is not JsonObject page
+                || page["sessions"] is not JsonArray rows) { throw new McpToolException("Session list incomplete: invalid page."); }
+            if (cursor is null) { revision = page["revision"]?.DeepClone(); }
+            else if (!JsonNode.DeepEquals(revision, page["revision"])) { throw new McpToolException("Session list incomplete: revision changed while paging; request a fresh list."); }
+            foreach (var session in rows)
+            {
+                if (session is not JsonObject) { throw new McpToolException("Session list incomplete: invalid session."); }
+                sessions.Add(Typed(session, content));
+            }
+            if (page["discoveryHeld"] is { } h)
+            {
+                if (h is not JsonObject || held is not null && !JsonNode.DeepEquals(held, h))
+                { throw new McpToolException("Session list incomplete: discovery hold changed or is invalid."); }
+                held = h.DeepClone();
+            }
+            cursor = page["next"] switch
+            {
+                null => null,
+                JsonValue n when n.TryGetValue<string>(out var next) && next.Length > 0 => next,
+                _ => throw new McpToolException("Session list incomplete: invalid cursor."),
+            };
+            if (cursor is not null && !cursors.Add(cursor)) { throw new McpToolException("Session list incomplete: repeated cursor."); }
+        } while (cursor is not null);
         var result = new JsonObject { ["sessions"] = sessions };
-        if (held) { result["discoveryHeld"] = true; }
+        if (held is not null) { result["discoveryHeld"] = held; }
         return result;
     }
 
@@ -168,6 +206,33 @@ public static class McpTools
         return answer;
     }
 
+    // #5882: a message to a session on one of this person's machines, this one or another, through the local host's agent.send. The host
+    // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
+    // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
+    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string session, string text, CancellationToken ct = default,
+        string priority = "normal", string? reason = null, bool expectsReply = false)
+    {
+        var byId = machine is null || expectsReply || session.Length != 29;
+        using var error = new StringWriter();
+        var result = await SendCommands.ExecuteAsync(new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+            "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
+        var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
+        answer["machine"] = machine;
+        answer["session_id"] = session;
+        answer["exit_code"] = result.Exit;
+        if (error.GetStringBuilder().Length > 0) { answer["reason"] = error.ToString().TrimEnd(); }
+        return answer;
+
+        async Task<JsonElement> CallAsync(string op, object? data)
+        {
+            try { return await host.CallAsync(op, data, SendTimeout, ct); }
+            // McpHost wraps wire refusals; restore their type for the shared fleet.find retry and fresh-target fences.
+            catch (McpToolException e) when (e.Kind == McpFailure.Refused) { throw new AgentBridge.Local.HostErrorException(e.Message); }
+        }
+    }
+
+    // The host may wait up to 30 s for its signing key's file lock and then 10 s for the far host's acknowledgement (AgentLiteSender).
+    static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(45);
     public static async Task<JsonObject> LaunchOptionsAsync(IMcpCalls host, CancellationToken ct = default) =>
         Node(await host.CallAsync("launch.options", new { }, ct: ct))?.AsObject() ?? [];
 

@@ -5,6 +5,7 @@ using AgentBridge.App;
 using AgentBridge.App.Core;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -532,6 +533,22 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => connection.Sessions.Get(id)?.Status == SessionStatus.Idle, "the session going idle");
     }
 
+    async Task UpsertAndWaitAsync(Session session)
+    {
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Seen(Session current)
+        {
+            if (current.Id == session.Id && current.Status == session.Status) { received.TrySetResult(); }
+        }
+        connection.Sessions.Upserted += Seen;
+        try
+        {
+            await host.SendAsync(Events.SessionUpsert, session);
+            await received.Task.WaitAsync(FakeHost.Patience);
+        }
+        finally { connection.Sessions.Upserted -= Seen; }
+    }
+
     // #238's probe hold, carried into #719's tick: an install going ahead by itself, a device's
     // Install or Install between turns, waits while a usage probe on the host finishes, however
     // long (the backstop's six hours too), says so to the devices, and goes ahead once it is done.
@@ -937,6 +954,36 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_native_mcp_client_needs_no_serving_host_hold_at_any_update_gate()
+    {
+        await StartAsync();
+        NativeHostProcesses.Observed mcp = new(8181, Path.Combine(app, "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" mcp", Make.T0);
+        var updating = Manager(packageNow: () => HostManager.HostsFromApp(app, [mcp]));
+        var applied = false;
+
+        await updating.StopAndApplyAsync(() => { }, () => applied = true);
+
+        Assert.True(applied);
+        Assert.DoesNotContain(8181, processes.Killed);
+    }
+
+    [Theory]
+    [InlineData("mcp", false, true)]
+    [InlineData("mcp", true, false)]
+    [InlineData("mcp --profile work", true, true)]
+    [InlineData("\"mcp\"", true, true)]
+    [InlineData("serve --profile work", true, true)]
+    public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
+    {
+        NativeHostProcesses.Observed observed = new(8181, image ? Path.Combine(app, "agent-bridge-host.exe") : null,
+            $"\"agent-bridge-host.exe\" {args}", started ? Make.T0 : null);
+        Assert.Contains(8181, HostManager.HostsFromApp(app, [observed]));
+        Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task An_update_stops_nothing_when_a_host_of_the_package_cannot_be_reached()
     {
         await StartAsync();
@@ -1150,12 +1197,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         Assert.Null(auto.WaitingOnYou);
-        othersProbe = () =>
+        host.OnAsync(HostOps.Status, async _ =>
         {
-            host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working)).GetAwaiter().GetResult();
-            SpinWait.SpinUntil(() => auto.WaitingOnYou is not null, TimeSpan.FromSeconds(5));
-            return null;
-        };
+            await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
+            return host.Status;
+        });
         string? warned = null;
 
         Assert.Equal(AutoUpdater.NotNow, await auto.RestartToUpdateAsync(warning => { warned = warning; return Task.FromResult(false); }));
@@ -1405,26 +1451,39 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Restart_to_update_pressed_during_a_check_waits_for_it_and_stops_nothing_for_a_release_it_dropped()
     {
+        shared = new ObservedUpdater(updater, time);
         await StartAsync();
         await auto.TickAsync();
         updater.Found = "0.3.0";
         updater.DownloadFails = new IOException("the connection was reset");
-        updater.CheckGate = new TaskCompletionSource();
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         time.Advance(AutoUpdater.CheckEvery);
-        var tick = Task.Run(auto.TickAsync);
+        var tick = auto.TickAsync();
         await Wait.UntilAsync(() => updater.Checks == 2, "the check under way");
 
-        var restart = Task.Run(() => auto.RestartToUpdateAsync());
-        await Task.Delay(500);
-        Assert.False(restart.IsCompleted);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        // The check finds a newer release, dropping the one downloaded (as Velopack's does), whose
-        // download then fails.
-        updater.Ready = null;
-        updater.CheckGate.SetResult();
-        await tick;
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() => changed.TrySetResult();
+        shared.Changed += Changed;
+        var restart = auto.RestartToUpdateAsync();
+        try
+        {
+            // ApplyingAsync raises Changed synchronously before its first await, so even an install
+            // held later by the shared updater would reveal that it bypassed the tick's gate.
+            Assert.False(changed.Task.IsCompleted);
+            Assert.False(restart.IsCompleted);
+            Assert.Empty(host.Sent(HostOps.Stop));
+            // The check finds a newer release, dropping the one downloaded (as Velopack's does), whose
+            // download then fails.
+            updater.Ready = null;
+        }
+        finally
+        {
+            shared.Changed -= Changed;
+            updater.CheckGate.TrySetResult();
+        }
+        await tick.WaitAsync(FakeHost.Patience);
 
-        Assert.NotNull(await restart);
+        Assert.NotNull(await restart.WaitAsync(FakeHost.Patience));
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -1484,6 +1543,316 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     static readonly DateTimeOffset WindowOpens = new(2026, 10, 28, 9, 0, 0, TimeSpan.Zero);
 
     void AdvanceTo(DateTimeOffset at) => time.Advance(at - time.GetUtcNow());
+
+    async Task StartWindowAsync(params Session[] sessions)
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, sessions);
+        await auto.TickAsync();
+    }
+
+    async Task TickAfterAsync(TimeSpan delay) { time.Advance(delay); await auto.TickAsync(); }
+
+    [Theory]
+    [InlineData("manual", "Restart to update")]
+    [InlineData("between-turns", "question")]
+    [InlineData("hold", "updates are held")]
+    [InlineData("policy", "bad-release protection")]
+    [InlineData("failed-handoff", "0.2.0")]
+    [InlineData("device", "question waiting")]
+    [InlineData("device-manual", "question waiting")]
+    [Trait("Category", "Network")]
+    public async Task A_staged_update_logs_one_decision_at_each_window_edge(string mode, string reason)
+    {
+        updaterUi = new Recording([]);
+        if (mode is not ("manual" or "device-manual")) { InstallBetweenTurns(); }
+        if (mode == "hold") { prefs = prefs with { InstallHold = true }; }
+        if (mode == "policy") { updater.HaltPolicy = new(null, Make.T0, false); }
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Waiting));
+        await auto.TickAsync();
+        if (mode.StartsWith("device", StringComparison.Ordinal)) { prefs = prefs with { AutoUpdate = false }; await AskedAsync(UpdateAskKind.Install); }
+
+        AdvanceTo(WindowOpens);
+        await auto.TickAsync();
+        await auto.TickAsync();
+        var opened = Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal));
+        Assert.Contains("0.2.0", opened);
+        Assert.Contains(reason, opened);
+
+        if (mode == "failed-handoff")
+        {
+            processes.OnStart = () => host.Start();
+            updater.ApplyFails = new IOException("the fixture installer failed");
+            host.StopsWhenAsked(_ => AdvanceTo(WindowOpens.AddHours(3)));
+            await GoIdleAsync("s1");
+            await auto.TickAsync();
+            AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+            await auto.TickAsync();
+            Assert.False(updater.Applied);
+            Assert.Equal("0.2.0", auto.Pending);
+            Assert.Single(host.Sent(HostOps.Stop));
+            Assert.Contains(log, l => l.Contains("installing 0.2.0 failed: the fixture installer failed", StringComparison.Ordinal));
+        }
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+        await auto.TickAsync();
+        var closed = Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal));
+        Assert.Contains(mode == "failed-handoff" ? "): installing 0.2.0" : reason, closed);
+        if (mode != "failed-handoff") { Assert.Empty(host.Sent(HostOps.Stop)); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_staged_update_with_readable_status_logs_installing_when_the_window_opens(bool checkSpansOpening)
+    {
+        updaterUi = new Recording([]);
+        await StartWindowAsync();
+        var loggedBeforeApply = false;
+        updater.OnApply = () => loggedBeforeApply = log.Any(l => l.Contains("update window opened", StringComparison.Ordinal)
+            && l.EndsWith("): installing 0.2.0", StringComparison.Ordinal));
+        AdvanceTo(WindowOpens.AddSeconds(checkSpansOpening ? -30 : 0));
+        if (checkSpansOpening) { updater.Asks = () => { AdvanceTo(WindowOpens); return Task.CompletedTask; }; }
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.True(loggedBeforeApply);
+        Assert.Single(host.Sent(HostOps.Stop));
+        await auto.TickAsync();
+        Assert.Contains("installing 0.2.0", Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("the pipe is closed", 1)]
+    [InlineData("the status read timed out", 2)]
+    [InlineData("the pipe is closed", 3)]
+    [Trait("Category", "Network")]
+    public async Task An_unreadable_status_retries_with_backoff_inside_the_window_then_installs(string failure, int failOnRead)
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        var reads = 0;
+        host.On(HostOps.Status, _ => ++reads == failOnRead ? throw new IOException(failure) : host.Status);
+        AdvanceTo(WindowOpens.AddHours(1));
+        await auto.TickAsync();
+        Assert.Equal(failOnRead, reads);
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+        Assert.Contains(failure, auto.State.Waiting);
+        await auto.TickAsync();
+        Assert.Equal(failOnRead, reads);
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("host status attempt 1/3", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("host status attempt 2/3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unreadable_status_reports_only_after_three_attempts_with_increasing_backoff()
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        AdvanceTo(WindowOpens.AddHours(1));
+        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(2, reads);
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(2, reads);
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+
+        Assert.Equal(3, reads);
+        Assert.StartsWith("Needs you", auto.State.Waiting);
+        Assert.Contains(log, l => l.Contains("host status attempt 3/3", StringComparison.Ordinal));
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_status_retry_pauses_when_the_window_closes_and_gets_a_fresh_bound_next_window()
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        var reads = 0;
+        host.On(HostOps.Status, _ => ++reads == 1 ? throw new IOException("the pipe is closed") : host.Status);
+        AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+        await auto.TickAsync();
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.CheckEvery);
+        Assert.Equal(1, reads);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window", auto.State.Waiting);
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.Contains("the pipe is closed", Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal)));
+
+        AdvanceTo(WindowOpens.AddDays(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Automatic_status_vetting_pauses_if_the_window_closes_or_is_held_during_the_file_wait(bool hold)
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        var (reads, scans) = (0, 0);
+        host.On(HostOps.Status, _ => ++reads > 2 ? throw new IOException("the pipe is closed") : host.Status);
+        AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+        preflight = () =>
+        {
+            if (Interlocked.Increment(ref scans) == 1) { return "a fixture holding runtime.dll"; }
+            if (hold) { prefs = prefs with { InstallHold = true }; }
+            else { AdvanceTo(WindowOpens.AddHours(3)); }
+            return null;
+        };
+        await time.FinishAsync(auto.TickAsync(), () => Volatile.Read(ref scans) < 2);
+        Assert.Equal(2, reads);
+        Assert.Contains(hold ? "updates are held" : "waits for the update window", auto.State.Waiting);
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        preflight = null;
+        prefs = prefs with { InstallHold = false };
+        AdvanceTo(WindowOpens.AddDays(1));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+        Assert.Contains("retrying", auto.State.Waiting);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Exhausted_status_reads_resume_in_the_next_window_even_when_sleep_skips_the_closed_period(bool overnight)
+    {
+        updaterUi = new Recording([]);
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        if (overnight) { prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" }; }
+        var reads = 0;
+        var failed = true;
+        host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
+        var opens = overnight ? WindowOpens.AddHours(21) : WindowOpens;
+        AdvanceTo(opens.AddHours(2));
+        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
+        Assert.Equal(3, reads);
+
+        failed = false;
+        AdvanceTo(opens.AddDays(1));
+        await auto.TickAsync();
+        Assert.True(reads > 3);
+        Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
+        await GoIdleAsync("s1");
+        await TickAfterAsync(AutoUpdater.SettleFor);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_overnight_windows_status_read_bound_does_not_reset_at_midnight()
+    {
+        updaterUi = new Recording([]);
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" };
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        var opens = WindowOpens.AddHours(21);
+        AdvanceTo(opens.AddMinutes(56));
+        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
+        Assert.Equal(3, reads);
+
+        AdvanceTo(opens.AddHours(1).AddMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(3, reads);
+        Assert.Single(log, l => l.Contains("update window opened", StringComparison.Ordinal));
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task An_all_day_windows_exhausted_status_reads_resume_after_a_cooldown(bool failsAgain)
+    {
+        InstallBetweenTurns();
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var reads = 0;
+        var failed = true;
+        host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
+        await TickAfterAsync(AutoUpdater.WaitAtMost);
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
+        Assert.Equal(3, reads);
+        Assert.StartsWith("Needs you", auto.State.Waiting);
+
+        failed = failsAgain;
+        await GoIdleAsync("s1");
+        await TickAfterAsync(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(1));
+        Assert.Equal(3, reads);
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        Assert.True(reads > 3);
+        if (failsAgain)
+        {
+            Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+            failed = false;
+            await TickAfterAsync(TimeSpan.FromMinutes(1));
+        }
+        await TickAfterAsync(AutoUpdater.SettleFor);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_hold_during_status_backoff_says_held_instead_of_retrying()
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        var reads = 0;
+        host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
+        AdvanceTo(WindowOpens.AddHours(1));
+        await auto.TickAsync();
+        prefs = prefs with { InstallHold = true };
+        await TickAfterAsync(TimeSpan.FromMinutes(5));
+
+        Assert.Equal(1, reads);
+        Assert.Contains("updates are held", auto.State.Waiting);
+        Assert.DoesNotContain("retrying", auto.State.Waiting);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_lost_fake_host_during_a_paused_status_retry_does_not_report_before_exhaustion()
+    {
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Status, _ => throw new IOException("the pipe is closed"));
+        AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+        await auto.TickAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake pipe closing");
+        AdvanceTo(WindowOpens.AddHours(3));
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
+        Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
 
     [Fact]
     [Trait("Category", "Network")]
@@ -4626,16 +4995,15 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         // The next look finds it quiet, then a turn starts while the machine is asked about.
         var turned = false;
-        othersProbe = () =>
+        host.OnAsync(HostOps.Status, async _ =>
         {
             if (!turned)
             {
                 turned = true;
-                host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working)).GetAwaiter().GetResult();
-                SpinWait.SpinUntil(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, TimeSpan.FromSeconds(5));
+                await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
             }
-            return null;
-        };
+            return host.Status;
+        });
         await auto.TickAsync();
 
         Assert.True(turned);
@@ -5474,6 +5842,108 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task Try_again_now_downloads_once_before_the_hold_ends_without_replaying_the_press()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Downloads);
+        Assert.NotNull(shared.RetryAt);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        updater.DownloadFails = null;
+        updater.CheckFails = new IOException("the feed is offline");
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.TickAsync();
+
+        Assert.Equal(2, updater.Downloads);
+        Assert.Equal(1, updater.Checks);
+        Assert.Equal("0.2.0", shared.Ready);
+        Assert.Equal((UpdatePhase.Waiting, Press), (auto.State.Phase, auto.State.Request));
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Try_again_now_that_fails_keeps_background_retries_held_and_the_failure_backoff(bool signed)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(2));
+        if (signed) { await NowAsync(); }
+        else { await auto.Ask(UpdateAskKind.Install, Press); }
+        var counts = new List<int> { updater.Downloads };
+        var retryAt = shared.RetryAt;
+        await auto.Ask(UpdateAskKind.Install, Press);
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(8));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(11));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        counts.Add(updater.Downloads);
+
+        Assert.Equal([2, 2, 2, 2, 3], counts);
+        Assert.Equal(Make.T0 + TimeSpan.FromMinutes(22), retryAt);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_retry_stays_bound_to_the_release_selected_before_its_download_starts(bool anotherFailure)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherCheck = shared.CheckAsync();
+        Assert.False(otherCheck.IsCompleted);
+        Task? otherDownload = null;
+        var changed = false;
+        shared.Changed += () =>
+        {
+            if (changed || shared.Phase != UpdatePhase.Downloading) { return; }
+            changed = true;
+            // Settings' already-running check finishes after Install selected the failed release.
+            updater.Found = "0.3.0";
+            if (anotherFailure) { otherDownload = shared.DownloadAsync(_ => { }); }
+            else { updater.DownloadFails = null; }
+            updater.CheckGate.SetResult();
+        };
+        time.Advance(TimeSpan.FromMinutes(2));
+
+        await auto.Ask(UpdateAskKind.Install, Press);
+
+        Assert.Equal("0.3.0", await otherCheck);
+        if (anotherFailure)
+        {
+            Assert.NotNull(otherDownload);
+            await Assert.ThrowsAsync<IOException>(() => otherDownload);
+        }
+        Assert.Equal(anotherFailure ? 2 : 1, updater.Downloads);
+        Assert.Equal(anotherFailure ? Make.T0 + TimeSpan.FromMinutes(12) : (DateTimeOffset?)null, shared.RetryAt);
+        Assert.Null(shared.Ready);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task A_download_that_failed_in_Settings_is_not_tried_again_for_a_while_by_a_devices_press()
     {
         prefs = prefs with { AutoUpdate = false };
@@ -5533,16 +6003,16 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_download_that_failed_is_not_tried_again_for_a_while_however_often_a_device_presses()
+    public async Task A_download_that_failed_is_not_tried_again_for_a_while_however_often_a_device_checks()
     {
         prefs = prefs with { AutoUpdate = false };
         updater.DownloadFails = new IOException("the connection was reset");
         await StartAsync();
-        await AskedAsync(UpdateAskKind.Install);
+        await AskedAsync(UpdateAskKind.Check);
         Assert.Equal(1, updater.Downloads);
 
         time.Advance(TimeSpan.FromMinutes(2));
-        await AskedAsync(UpdateAskKind.Install, "9b8c7d6e-5f40-4321-8abc-def012345678");
+        await AskedAsync(UpdateAskKind.Check, "9b8c7d6e-5f40-4321-8abc-def012345678");
         Assert.Equal(1, updater.Downloads);
         Assert.Equal(UpdateOutcome.Failed, auto.State.Last!.Outcome);
         Assert.Contains("trying again soon", auto.State.Last.Reason);

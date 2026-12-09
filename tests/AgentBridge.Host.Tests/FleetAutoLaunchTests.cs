@@ -139,6 +139,114 @@ public sealed class FleetAutoLaunchTests
     }
 
     [Theory]
+    [InlineData("known", "peer")]
+    [InlineData("incomplete", null)]
+    [InlineData("missing-load", "self")]
+    [InlineData("unknown-queue", "self")]
+    public async Task An_incomplete_machine_aggregate_or_unknown_load_never_wins_placement(
+        string evidence, string? selected)
+    {
+        using var f = new Fixture();
+        var now = f.Time.GetUtcNow();
+        var credentials = new AgentCredentials(f.Root, Self, f.Time);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now,
+            AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link { Placement = (_, candidate) => PlacementEvidence(candidate, evidence, now) };
+        var requests = LaunchRequestStore.Open(f.Root, f.Time).Store!;
+        var targets = new List<string>();
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
+            (_, _) => Task.FromResult(PlacementEvidence(Candidate(Self, 2), "known", now)),
+            (_, sent) =>
+            {
+                targets.Add(Assert.IsType<string>(sent.Target));
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1,
+                    new(LaunchOutcome.Unconfirmed), null, false, null, null, "unconfirmed"));
+            }, clock: f.Time);
+
+        var receipt = await adapter.RunAsync(caller, input);
+        var expected = selected switch { "peer" => Peer, "self" => Self, _ => null };
+        Assert.Equal(expected, receipt.Target);
+        if (expected is null)
+        {
+            Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+            Assert.Equal("target-offline", receipt.Reason);
+            Assert.Contains("eligibility binding", receipt.PlacementReason);
+            Assert.Empty(targets);
+        }
+        else
+        {
+            Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
+            Assert.Equal(expected, Assert.Single(targets));
+            Assert.Contains("Recommendation", receipt.PlacementReason);
+        }
+        Assert.True(Assert.Single(requests.All()).Finished);
+    }
+
+    [Theory]
+    [InlineData("incomplete")]
+    [InlineData("missing-load")]
+    [InlineData("unknown-queue")]
+    public async Task A_selected_machine_losing_complete_or_known_load_evidence_never_dispatches_or_replaces_it(
+        string evidence)
+    {
+        using var f = new Fixture();
+        var now = f.Time.GetUtcNow();
+        var credentials = new AgentCredentials(f.Root, Self, f.Time);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now,
+            AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var peerReads = 0;
+        var link = new Link
+        {
+            Placement = (read, candidate) =>
+            {
+                peerReads = read;
+                return PlacementEvidence(candidate, read == 1 ? "known" : evidence, now);
+            }
+        };
+        var requests = LaunchRequestStore.Open(f.Root, f.Time).Store!;
+        var targets = new List<string>();
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
+            (_, _) => Task.FromResult(PlacementEvidence(Candidate(Self, 2), "known", now)),
+            (_, sent) =>
+            {
+                targets.Add(Assert.IsType<string>(sent.Target));
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1,
+                    new(LaunchOutcome.Unconfirmed), null, false, null, null, "unconfirmed"));
+            },
+            clock: f.Time);
+
+        var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Equal("policy", receipt.Reason);
+        Assert.Equal(Peer, receipt.Target);
+        Assert.Equal(2, peerReads);
+        Assert.Contains("Recommendation", receipt.PlacementReason);
+        Assert.Empty(targets);
+        Assert.True(Assert.Single(requests.All()).Finished);
+    }
+
+    static FleetPlacementCandidate PlacementEvidence(FleetPlacementCandidate candidate, string evidence, DateTimeOffset now)
+    {
+        candidate = candidate with
+        {
+            Load = candidate.Load! with { ObservedAt = now },
+            Eligibility = candidate.Eligibility! with { ObservedAt = now }
+        };
+        return evidence switch
+        {
+            "known" => candidate,
+            "incomplete" => candidate with { Eligibility = candidate.Eligibility with { Complete = false } },
+            "missing-load" => candidate with { Load = null },
+            "unknown-queue" => candidate with { Load = candidate.Load with { RunQueueAvg = null } },
+            _ => throw new ArgumentException("unknown placement evidence", nameof(evidence))
+        };
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Only_a_present_authenticated_host_can_probe_placement(bool host)
@@ -406,6 +514,7 @@ public sealed class FleetAutoLaunchTests
         public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
+        public Func<int, FleetPlacementCandidate, FleetPlacementCandidate>? Placement { get; init; }
         public FleetPlacementQuery? Query { get; private set; }
         int reads;
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement query, CancellationToken ct)
@@ -423,6 +532,7 @@ public sealed class FleetAutoLaunchTests
             if (Failure == "binding") { candidate = candidate with { DeviceId = Self }; }
             candidate = candidate with { Load = candidate.Load! with { ObservedAt = candidate.Load.ObservedAt.AddSeconds(3) },
                 Eligibility = candidate.Eligibility! with { ObservedAt = candidate.Eligibility.ObservedAt.AddSeconds(3) } };
+            if (Placement is not null) { candidate = Placement(reads, candidate); }
             return Task.FromResult(JsonSerializer.SerializeToElement(candidate, ProtocolJson.Options));
         }
     }

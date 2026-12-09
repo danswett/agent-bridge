@@ -145,12 +145,19 @@ After a source restart or clock rollback, the reducer can retain a null state ag
 until the state changes; planning stays blocked. The wiring slice must reconcile
 that evidence discontinuity rather than supply a fabricated age.
 
-**Runtime integration remains outside this slice:** there is no shared supervisor
-scheduler composing this evaluator with verified fact producers and an audited,
-episode-deduplicated probe/notify executor. Nothing starts it or changes the wire
-schema or `fleet.list`'s status `since`/`secondsInState`. Runtime wiring, configuration
-and roster projection await that shared boundary; no second timer, borrowed
-credential or HA fallback. This evaluator can land without activating supervision.
+**Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
+session reaper passes each cycle's verified health facts through the shared dry-run
+planner at a 15-minute threshold on its own cadence, and records the proposed intents
+in its receipt. It performs no probe, mark, notice or end. Until a verified native
+health producer supplies the exact launch and host-run identity, cycles record a
+`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+a cycle without a written receipt discards the prior states, reconciling the
+discontinuity rather than carrying an age across it.
+
+**Runtime execution remains outside this slice:** there is no verified native fact
+producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
+the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
+borrowed credential or HA fallback.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
@@ -175,6 +182,22 @@ Host restart, network loss and uncertain delivery never replay terminal effects
 or spend a second recovery/launch grant. The existing same-process fencing,
 stop confirmation/provenance, legacy-bridge guards and audit remain mandatory.
 This design authorizes neither a fabricated confirmation nor force termination.
+
+**Audited adapter seam:** `SupervisorActionAdapter` is the sole supervisor action
+entry point, with `reaper.supervisorActions` default off and strict boolean parsing.
+Off refuses and logs every request to the host log without consuming shared audit
+quota. On still refuses without a separately
+implemented native boundary: the switch is not provenance, a grant or Stop authority.
+The adapter writes an `AgentAuditLog` intent before dispatch and a correlated
+refused/requested/verified/unknown outcome afterward. A failed intent write blocks
+dispatch; a failed outcome write reports unknown, retaining the intent. Boundary
+exceptions/cancellation remain visible and are audited as unknown, never retried.
+Throwing audit callbacks follow the same failed-write contract; diagnostic log
+failures cannot change an action result or replace the original exception.
+These diagnostic rows are not lifecycle gate receipts or proof of process exit.
+No native boundary implementation or runtime caller ships in this cut. Current
+planners remain dry-run; wiring, durable episode deduplication/reconciliation,
+authority checks and immediate-completion migration remain separately reviewed work.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
@@ -234,6 +257,14 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
    independent timers or executors. Test unknown evidence as KEEP before effects.
+   The first cut, `SessionEvidenceGatherer`, is evidence only and not wired or
+   activated: one shared interval and one shared per-tick deadline read every
+   listed session, publish an immutable snapshot through `SessionHealthState`, and
+   leave failed, empty or overrunning reads Unknown. A read still running from an
+   earlier tick is counted as pending, never stacked; it takes no action. Each read
+   has its own cancellation source, and an overrun or caller cancellation reaches
+   each through an independent `CancelAsync`, so a blocking callback cannot hold
+   another read, the tick or the caller.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

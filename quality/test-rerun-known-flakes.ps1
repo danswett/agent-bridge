@@ -42,6 +42,11 @@ Assert ((Decide ([ordered]@{ w = @('A.B.C.Method'); p = @('file.spec.mjs:430') }
 Assert (-not (Decide ([ordered]@{ w = @('A.B.C.Method', 'New.Real.Failure') })).Rerun) 'one unknown test among known ones: stay red'
 Assert (-not (Decide ([ordered]@{ w = @('A.B.C.Method'); b = @() })).Rerun) 'a failed job with no test failure: stay red'
 Assert (-not (Decide ([ordered]@{})).Rerun) 'no failed job: nothing to re-run'
+$contract = 'AgentBridge.Host.Tests.TypedDeliveryContractGuardTests.Guard'
+$contractIssues = @([pscustomobject]@{ number = 5; title = "flaky: $contract"; body = ''; author = [pscustomobject]@{ login = 'danswett' } })
+Assert ((Find-FlakyIssue $contract $contractIssues).number -eq 5) 'a contract test can carry a flake issue'
+$decision = Get-RerunDecision ([ordered]@{ w = @($contract) }) $contractIssues
+Assert ((-not $decision.Rerun) -and $decision.Reason -like '*never-retried contract test') 'a contract failure stays red even with a flake issue'
 
 # --- Invoke-RerunKnownFlakes against a fake gh ---
 $script:GhCommand = 'Fake-Gh'
@@ -111,6 +116,11 @@ $x = Run-Scenario @{ gate = $true; log = '  Failed New.Real.Failure [1 s]' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'with the gate skipped, an unfiled failure still stays red'
 $x = Run-Scenario @{ gate = $true; jobConclusion = 'success' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a red gate with no other failed job is left alone'
+$appGate = @{ id = 9; name = 'app-gate'; labels = @('ubuntu-latest'); conclusion = 'failure' }
+$x = Run-Scenario @{ jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
+Assert ($x.Result.Rerun -and $x.Reran -eq 1) 'a known installer flake explains app-gate'
+$x = Run-Scenario @{ gate = $true; jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Comments -eq 0) 'packaging cannot explain an independent quality-gate failure'
 $complete = @{ id = 8; name = 'product-complete'; labels = @('ubuntu-latest'); conclusion = 'failure' }
 foreach ($conclusion in 'failure', 'timed_out') {
     $x = Run-Scenario @{ gate = $true; jobName = 'product (windows-latest, 2/4)'; jobConclusion = $conclusion; extraJobs = @($complete) }
@@ -162,6 +172,17 @@ foreach ($badLog in '  Failed New.Real.Failure [1 s]', 'error CS1002: ; expected
 }
 $x = Run-Scenario @{ jobConclusion = 'timed_out'; extraJobs = @(@{ id = 9; name = 'cancelled'; conclusion = 'cancelled' }) }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a cancellation beside a Windows timeout refuses'
+$x = Run-Scenario @{ jobConclusion = 'timed_out'; log = "  Failed $contract(lane: 1) [1 s]" }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*never-retried contract test') 'a Windows timeout after a contract failure stays red'
+foreach ($log in "  Failed $contract(lane: 1) [1 s]`n`e[?25l", "`e[38:5:196mFailed $contract`e[0m", "`e[?25lstill running") {
+    $x = Run-Scenario @{ jobConclusion = 'timed_out'; log = $log }
+    Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*unreadable log*') 'an unreadable Windows timeout log cannot rule out a contract failure'
+}
+$xunitLog = '[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]'
+$x = Run-Scenario @{ jobConclusion = 'timed_out'; log = $xunitLog }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*unparsed typed-delivery contract failure*') 'an unparsed contract failure line in a Windows timeout stays red'
+$x = Run-Scenario @{ log = "  Failed A.B.C.Method [1 s]`n$xunitLog" }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Result.Reason -like '*unparsed typed-delivery contract failure*') 'an unparsed contract failure line beside a known flake in a failed job stays red'
 $workflow = Get-Content (Join-Path $PSScriptRoot '..\.github\workflows\rerun-known-flakes.yml') -Raw
 Assert ($workflow -match "workflow_run.conclusion == 'timed_out'") 'the workflow also admits a timed-out CI conclusion'
 

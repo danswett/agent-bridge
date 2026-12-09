@@ -310,6 +310,15 @@ export class HistoryView {
         const holders = new Map(placements.map((p) => [p, h('span')]));
         const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) });
         const originals = new Map([...holders].map(([p, placeholder]) => [placeholder, p]));
+        const previousPrompt = node?.querySelector(':scope > .prompt-origin');
+        const nextPrompt = fresh.querySelector(':scope > .prompt-origin');
+        if (previousPrompt && nextPrompt && old.turn.kind === t.kind && JSON.stringify(old.turn.prompt) === JSON.stringify(t.prompt)) {
+          // Reply updates keep the person's disclosure choice and focused toggle; a new date still draws.
+          if (old.turn.at !== t.at) {
+            previousPrompt.querySelector('.prompt-label').replaceWith(nextPrompt.querySelector('.prompt-label'));
+          }
+          originals.set(nextPrompt, previousPrompt);
+        }
         node ??= fresh;
         syncChildren(node, [...fresh.children].map((p) => originals.get(p) ?? p));
       }

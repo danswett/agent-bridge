@@ -22,7 +22,7 @@ $workflow = Join-Path $PSScriptRoot '..' '..' '.github' 'workflows' 'lab-release
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "lab-release-verify-$([guid]::NewGuid().ToString('n'))"
 $empty = (New-Item -ItemType Directory (Join-Path $scratch 'empty')).FullName
 # A checkout where the nightly, the provisioner and the runner have landed: stand-ins, never run.
-$dependencies = '.github/workflows/lab-nightly.yml', 'tools/AgentBridge.Quality/LabNightlyGateCommand.cs', 'quality/lab/nightly-verdict.ps1', 'quality/lab/provision.ps1', 'quality/lab/run.ps1'
+$dependencies = '.github/workflows/lab-nightly.yml', 'tools/AgentBridge.Quality/LabNightlyGateCommand.cs', 'tools/AgentBridge.Quality/LabNightlyVerdict.cs', 'quality/lab/provision.ps1', 'quality/lab/run.ps1'
 $withAll = (New-Item -ItemType Directory (Join-Path $scratch 'with-all')).FullName
 foreach ($path in $dependencies) {
     $file = Join-Path $withAll $path

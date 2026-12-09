@@ -23,7 +23,7 @@ internal static partial class WorkerMcp
     public const string AgencyProfile = "fleet-base";
     public static readonly IReadOnlyList<string> AgencyArguments = ["--no-default-mcps", "--disable-builtin-mcps", "--no-aec"];
 
-    public static async Task<string?> AgencyRefusalAsync(AgencyCatalog catalog, string executable, string directory, IReadOnlyList<string> extras, CancellationToken ct)
+    public static async Task<string?> AgencyRefusalAsync(AgencyCatalog catalog, string executable, string directory, IReadOnlyList<string> extras, IReadOnlyList<string> taskProfiles, CancellationToken ct)
     {
         const string refused = "Agency fleet-base isolation could not be verified; nothing was started";
         // Unknown passthrough options could override profile/configuration or change the launch cwd.
@@ -47,8 +47,12 @@ internal static partial class WorkerMcp
             if (rows.Any(r => r.ValueKind != JsonValueKind.Object || !r.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
                 || r.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != r.EnumerateObject().Count()))
             { throw new JsonException(); }
+            if (rows.Select(r => r.GetProperty("name").GetString()).Distinct(StringComparer.Ordinal).Count() != rows.Length)
+            { return refused + " (duplicate profile names)"; }
             var matching = rows.Where(r => r.GetProperty("name").GetString() == AgencyProfile).ToArray();
             if (matching.Length != 1) { return refused + " (expected exactly one empty fleet-base profile)"; }
+            if (taskProfiles.Any(p => rows.Count(r => r.GetProperty("name").GetString() == p) != 1))
+            { return "mcpProfiles names an absent or duplicated profile in the fresh Agency inventory; nothing was started"; }
             foreach (var key in new[] { "mcps", "plugins" })
             {
                 if (!matching[0].TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 0)

@@ -1,0 +1,244 @@
+using System.Collections.Concurrent;
+using AgentBridge.Host.Supervision;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class SessionEvidenceGathererTests
+{
+    static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-06T02:00:00Z");
+    static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
+    static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
+    static readonly Guid HostRun = Guid.NewGuid(), Launch = Guid.NewGuid(), Source = Guid.NewGuid();
+    readonly FakeTimeProvider clock = new(Now);
+    readonly List<SessionHealthIdentity> listed = [Target(1), Target(2), Target(3)];
+    readonly ConcurrentDictionary<SessionHealthIdentity, int> reads = new();
+    Func<SessionHealthIdentity, CancellationToken, Task<SessionHealthObservation?>?> special = (_, _) => null;
+
+    static SessionHealthIdentity Target(int n) => new("fixture", HostRun,
+        $"12345678-1234-1234-1234-{n:D12}", Launch, new(40 + n, Now.AddHours(-1)));
+
+    SessionHealthObservation Idle(SessionHealthIdentity id, long revision) =>
+        new(id, Source, revision, revision, clock.GetUtcNow(), clock.GetUtcNow().AddMinutes(1))
+        { Complete = true, VerifiedIdle = true };
+
+    SessionEvidenceGatherer Gatherer() => new(() => listed.ToArray(), (id, cancel) =>
+    {
+        var count = reads.AddOrUpdate(id, 1, (_, n) => n + 1);
+        return special(id, cancel) ?? Task.FromResult<SessionHealthObservation?>(Idle(id, count));
+    }, Budget, clock);
+
+    static async Task WaitUntil(Func<bool> condition)
+    {
+        var until = DateTime.UtcNow + Wait;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > until) throw new TimeoutException();
+            await Task.Delay(5);
+        }
+    }
+
+    [Fact]
+    public async Task One_tick_reads_every_listed_session_once_and_publishes_current_health()
+    {
+        var gatherer = Gatherer();
+        var snapshot = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(1, snapshot.Tick);
+        Assert.Equal(0, snapshot.PendingReads);
+        Assert.Same(snapshot, gatherer.Current);
+        Assert.Equal(listed.Count, snapshot.Sessions.Count);
+        Assert.All(listed, id =>
+        {
+            Assert.Equal(1, reads[id]);
+            Assert.Equal(SessionHealthEvidence.Current, snapshot.Sessions[id].Evidence);
+            Assert.Equal(SessionHealthKind.Idle, snapshot.Sessions[id].Kind);
+        });
+    }
+
+    [Fact]
+    public async Task A_hung_read_cannot_stall_the_other_sessions_past_the_shared_deadline()
+    {
+        var hung = listed[1];
+        var told = new TaskCompletionSource();
+        special = (id, cancel) =>
+        {
+            if (id != hung) return null;
+            cancel.Register(() => told.TrySetResult());
+            return new TaskCompletionSource<SessionHealthObservation?>().Task;
+        };
+        var gatherer = Gatherer();
+        var tick = gatherer.TickAsync(CancellationToken.None);
+        await WaitUntil(() => gatherer.PendingReads == 1);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => gatherer.TickAsync(CancellationToken.None));
+        clock.Advance(Budget);
+        var snapshot = await tick.WaitAsync(Wait);
+        Assert.Equal(SessionHealthEvidence.Unknown, snapshot.Sessions[hung].Evidence);
+        Assert.Null(snapshot.Sessions[hung].Kind);
+        Assert.All(listed.Where(id => id != hung),
+            id => Assert.Equal(SessionHealthEvidence.Current, snapshot.Sessions[id].Evidence));
+        Assert.Equal(1, snapshot.PendingReads);
+        await told.Task.WaitAsync(Wait);
+    }
+
+    [Fact]
+    public async Task A_read_still_running_from_an_earlier_tick_is_never_stacked_with_another()
+    {
+        var hung = listed[0];
+        var release = new TaskCompletionSource<SessionHealthObservation?>();
+        special = (id, _) => id == hung && reads[id] == 1 ? release.Task : null;
+        var gatherer = Gatherer();
+        var first = gatherer.TickAsync(CancellationToken.None);
+        await WaitUntil(() => gatherer.PendingReads == 1);
+        clock.Advance(Budget);
+        await first.WaitAsync(Wait);
+
+        var second = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(1, reads[hung]);
+        Assert.Equal(2, reads[listed[1]]);
+        Assert.Equal(SessionHealthEvidence.Unknown, second.Sessions[hung].Evidence);
+        Assert.Equal(1, second.PendingReads);
+
+        release.SetResult(null);
+        await WaitUntil(() => gatherer.PendingReads == 0);
+        var third = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(2, reads[hung]);
+        Assert.Equal(SessionHealthEvidence.Current, third.Sessions[hung].Evidence);
+    }
+
+    [Fact]
+    public async Task A_read_whose_cancel_callback_throws_or_blocks_cannot_hold_the_tick()
+    {
+        var gate = new ManualResetEventSlim();
+        special = (id, cancel) =>
+        {
+            if (id == listed[0]) cancel.Register(() => throw new IOException("callback failed"));
+            if (id == listed[1]) cancel.Register(() => gate.Wait());
+            return id == listed[2] ? null : new TaskCompletionSource<SessionHealthObservation?>().Task;
+        };
+        var gatherer = Gatherer();
+        try
+        {
+            var tick = gatherer.TickAsync(CancellationToken.None);
+            await WaitUntil(() => gatherer.PendingReads == 2);
+            clock.Advance(Budget);
+            await tick.WaitAsync(Wait);
+            special = (_, _) => null;
+            var next = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+            Assert.Equal(2, next.Tick);
+            Assert.Equal(2, reads[listed[2]]);
+        }
+        finally { gate.Set(); }
+    }
+
+    // Registers cooperative, blocking (and throwing), then cooperative cancel callbacks in that order,
+    // so one cooperative read sits behind the blocking callback whichever order a shared source runs them.
+    Task BlockOneReadBetweenTwoCooperativeReads(ManualResetEventSlim gate)
+    {
+        var steps = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource()).ToArray();
+        async Task<SessionHealthObservation?> First(int i, CancellationToken cancel)
+        {
+            if (i > 0) await steps[i - 1].Task;
+            var done = new TaskCompletionSource<SessionHealthObservation?>();
+            if (i == 1)
+            {
+                cancel.Register(() => gate.Wait());
+                cancel.Register(() => throw new IOException("callback failed"));
+            }
+            else cancel.Register(() => done.TrySetCanceled(cancel));
+            steps[i].SetResult();
+            return await done.Task;
+        }
+        special = (id, cancel) => reads[id] == 1 ? First(listed.IndexOf(id), cancel) : null;
+        return steps[2].Task;
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_reaches_every_read_without_running_a_blocking_callback_inline()
+    {
+        var gate = new ManualResetEventSlim();
+        var registered = BlockOneReadBetweenTwoCooperativeReads(gate);
+        var gatherer = Gatherer();
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            var tick = gatherer.TickAsync(caller.Token);
+            await registered.WaitAsync(Wait);
+            await Task.Run(caller.Cancel).WaitAsync(Wait);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tick.WaitAsync(Wait));
+            await WaitUntil(() => gatherer.PendingReads == 1);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public async Task An_overrun_cancels_every_read_even_when_another_reads_callback_blocks()
+    {
+        var gate = new ManualResetEventSlim();
+        var registered = BlockOneReadBetweenTwoCooperativeReads(gate);
+        var gatherer = Gatherer();
+        try
+        {
+            var tick = gatherer.TickAsync(CancellationToken.None);
+            await registered.WaitAsync(Wait);
+            clock.Advance(Budget);
+            await tick.WaitAsync(Wait);
+            await WaitUntil(() => gatherer.PendingReads == 1);
+            var next = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+            Assert.Equal([2, 1, 2], listed.Select(id => reads[id]));
+            Assert.Equal(SessionHealthEvidence.Current, next.Sessions[listed[0]].Evidence);
+            Assert.Equal(SessionHealthEvidence.Unknown, next.Sessions[listed[1]].Evidence);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public async Task A_failed_or_empty_read_leaves_only_that_session_unknown()
+    {
+        var gatherer = Gatherer();
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        special = (id, _) => id == listed[0] ? throw new IOException("read failed")
+            : id == listed[1] ? Task.FromResult<SessionHealthObservation?>(null) : null;
+        var snapshot = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(SessionHealthEvidence.Unknown, snapshot.Sessions[listed[0]].Evidence);
+        Assert.Equal(SessionHealthEvidence.Unknown, snapshot.Sessions[listed[1]].Evidence);
+        Assert.Null(snapshot.Sessions[listed[0]].Age);
+        Assert.Equal(SessionHealthEvidence.Current, snapshot.Sessions[listed[2]].Evidence);
+        Assert.Equal(0, snapshot.PendingReads);
+    }
+
+    [Fact]
+    public async Task Each_tick_publishes_a_new_snapshot_of_only_the_listed_sessions_and_keeps_state_age()
+    {
+        var gatherer = Gatherer();
+        var first = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        var removed = listed[0];
+        listed.RemoveAt(0);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        var second = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(2, second.Tick);
+        Assert.Equal(3, first.Sessions.Count);
+        Assert.Equal(2, second.Sessions.Count);
+        Assert.DoesNotContain(removed, second.Sessions.Keys);
+        Assert.All(listed, id => Assert.Equal(TimeSpan.FromSeconds(5), second.Sessions[id].Age));
+        Assert.All(listed, id => Assert.Equal(TimeSpan.Zero, first.Sessions[id].Age));
+    }
+
+    [Fact]
+    public async Task The_run_loop_reads_every_session_once_per_shared_interval()
+    {
+        var gatherer = Gatherer();
+        using var stop = new CancellationTokenSource();
+        var run = gatherer.RunAsync(Budget, stop.Token);
+        Assert.Equal(0, gatherer.Current.Tick);
+        Assert.Empty(reads);
+        for (var tick = 1; tick <= 2; tick++)
+        {
+            clock.Advance(Budget);
+            await WaitUntil(() => gatherer.Current.Tick == tick);
+            Assert.All(listed, id => Assert.Equal(tick, reads[id]));
+        }
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            gatherer.RunAsync(Budget - TimeSpan.FromSeconds(1), CancellationToken.None).GetAwaiter().GetResult());
+    }
+}

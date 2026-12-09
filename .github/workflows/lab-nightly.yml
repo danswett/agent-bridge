@@ -35,7 +35,7 @@ name: Lab nightly (held)
 #            with the lab's OIDC principal and hands the cut to run.ps1 -Apply, which currently
 #            refuses rather than returning a successful plan; uploads only result.json
 #            (#849 §9: recordings and raw logs are never workflow artifacts).
-#   verdict  quality/lab/nightly-verdict.ps1 over both results: pass only when both roles pass
+#   verdict  LabNightlyGateCommand --verdict over both results: pass only when both roles pass
 #            one cut against one unchanged relay; invalid when either can't count. Audio
 #            (#849 §12) is separate, non-gating evidence and never reaches it.
 #
@@ -256,6 +256,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+      - name: Build the native verdict
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lab-result-*
@@ -273,8 +284,11 @@ jobs:
           X64_DIGEST: ${{ needs.cut.outputs.win-x64 }}
           ARM64_DIGEST: ${{ needs.cut.outputs.win-arm64 }}
         run: |
-          $verdict = ./quality/lab/nightly-verdict.ps1 -ResultsDir "$env:RUNNER_TEMP/results" -RunId $env:RUN_ID -CutId $env:CUT_ID -Sha $env:SHA -Relay $env:RELAY `
-            -CiRun $env:CI_RUN -X64Digest $env:X64_DIGEST -Arm64Digest $env:ARM64_DIGEST
+          $json = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll lab-nightly-gate --verdict `
+            --results-dir "$env:RUNNER_TEMP/results" --run-id "$env:RUN_ID" --cut-id "$env:CUT_ID" --sha "$env:SHA" --relay "$env:RELAY" `
+            --ci-run "$env:CI_RUN" --x64-digest "$env:X64_DIGEST" --arm64-digest "$env:ARM64_DIGEST"
+          if ($LASTEXITCODE -notin 0, 1) { throw "native verdict refused: $json" }
+          $verdict = $json | ConvertFrom-Json
           "outcome=$($verdict.outcome)" >> $env:GITHUB_OUTPUT
           @("## Lab nightly: $($verdict.cutId) $($verdict.outcome)", '') + @($verdict.reasons | ForEach-Object { "- $_" }) >> $env:GITHUB_STEP_SUMMARY
           if ($verdict.outcome -ne 'pass') { exit 1 }

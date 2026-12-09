@@ -55,6 +55,17 @@ public sealed partial class MainViewModel : Observable
         restoreSelection = recovery is not null;
         Usage = usage;
         Settings = settings;
+        if (settings is not null)
+        {
+            settings.SendHistory.Roster = () => machines.SelectMany(m =>
+            {
+                var id = Reader(m)?.Id ?? m.Key;
+                return new[] { new SendHistoryIdentity(id, "", "", m.Name) }
+                    .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(id,
+                        s.Id, !string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle
+                            : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, m.Name)));
+            }).Concat(OfflineMachines.Select(m => new SendHistoryIdentity(m.Id, "", "", m.Name)));
+        }
         Order = order ?? new SessionOrder(null);
         toldSort = Order.Sort;
         Machines.Add(new MachineChoice(null, "All machines"));
@@ -314,6 +325,7 @@ public sealed partial class MainViewModel : Observable
         foreach (var (c, _) in owner.Where(p => p.Value == m)) { c.CurrentChanged(); }
         SyncNeedsYou();
         RefreshLabels();
+        if (needsYouFilter && now.Current && !was.Current) { Rearrange(); }
         MachinesUpdated?.Invoke();
     }
 

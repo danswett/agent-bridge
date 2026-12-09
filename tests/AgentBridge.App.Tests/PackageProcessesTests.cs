@@ -9,6 +9,26 @@ public sealed class PackageProcessesTests
         { StartedAt = DateTimeOffset.UnixEpoch };
 
     [Theory]
+    [InlineData("conhost")]
+    [InlineData("cmd")]
+    [InlineData("pwsh")]
+    [InlineData("node")]
+    [InlineData("copilot")]
+    [InlineData("claude")]
+    [InlineData("git")]
+    public void Agent_processes_are_not_other_package_profiles_even_with_an_image_or_argument_inside_current(string name)
+    {
+        var agent = Process(700, name, "--profile work");
+        var outside = Path.Combine(Path.GetTempPath(), "system", name + ".exe");
+
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [agent]));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null,
+            [agent with { Image = outside, CommandLine = $"\"{outside}\" --cwd \"{Path.Combine(Root, "work")}\" --profile work" }]));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null,
+            [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
+    }
+
+    [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]
     [InlineData(true, null)]
@@ -66,6 +86,30 @@ public sealed class PackageProcessesTests
     public void A_same_profile_host_with_implicit_or_case_insensitive_profile_does_not_block(string args)
     {
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
+    }
+
+    [Theory]
+    [InlineData("default")]
+    [InlineData("work")]
+    public void The_native_stdio_mcp_client_is_not_a_serving_profile(string updating)
+    {
+        var mcp = Process(20, "agent-bridge-host", "mcp");
+        Assert.Null(PackageProcesses.Others(Root, updating, 10, null, [mcp]));
+        Assert.Equal("bridge profile 'other' host (pid 30) runs from this installation",
+            PackageProcesses.Others(Root, updating, 10, null, [mcp, Process(30, "agent-bridge-host", "serve --profile other")]));
+    }
+
+    [Theory]
+    [InlineData("agent-bridge-host", "mcp", false, true)]
+    [InlineData("agent-bridge-host", "mcp", true, false)]
+    [InlineData("agent-bridge-host", "mcp --profile work", true, true)]
+    [InlineData("agent-bridge-host", "\"mcp\"", true, true)]
+    [InlineData("agent-bridge-hostw", "mcp", true, true)]
+    public void An_unreadable_or_noncanonical_mcp_process_still_blocks(string name, string args, bool image, bool started)
+    {
+        var observed = Process(20, name, args);
+        observed = observed with { Image = image ? observed.Image : null, StartedAt = started ? observed.StartedAt : null };
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [observed]));
     }
 
     [Fact]

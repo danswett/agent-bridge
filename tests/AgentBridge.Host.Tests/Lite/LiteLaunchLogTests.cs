@@ -17,10 +17,11 @@ public sealed class LiteLaunchLogTests : IDisposable
     readonly P256KeyPair key = P256KeyPair.Generate();
     readonly List<string> log = [];
     SessionProcess? process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567));
+    string active = Id;
     bool ended;
     public LiteLaunchLogTests() => Directory.CreateDirectory(root);
     public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
-    LiteLaunchLog Open() => new(id => id == Id ? process : null, root, key, log.Add, _ => ended);
+    LiteLaunchLog Open() => new(id => id == active ? process : null, root, key, log.Add, _ => ended);
     static void Launch(LiteLaunchLog launches, string mode = LaunchProtocol.Ask) =>
         launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = mode });
     static Task<GateDecision> All(LiteLaunchLog launches, AgentMessagingSettings settings) =>
@@ -42,6 +43,19 @@ public sealed class LiteLaunchLogTests : IDisposable
         var refused = await new ForcedAskGate(launches).CheckAsync(null!, Id);
         Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), refused);
         Assert.Single(Directory.GetFiles(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_in_process_resume_preserves_ask_mode_without_inventing_isolation_proof(bool restart)
+    {
+        var launches = Open(); Launch(launches);
+        active = "22222222-2222-2222-2222-222222222222";
+        if (restart) { launches = Open(); }
+        Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(active));
+        Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), await new ForcedAskGate(launches).CheckAsync(null!, active));
+        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(active)());
     }
 
     [Theory]
@@ -84,15 +98,108 @@ public sealed class LiteLaunchLogTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void A_changed_pid_or_reused_pid_is_refused_and_pruned_across_restarts(bool reuse)
+    public void A_verified_exited_or_reused_process_is_refused_and_pruned_across_restarts(bool reuse)
     {
         var launches = Open(); Launch(launches);
         var original = process;
         process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) } : process! with { Id = 43 };
+        ended = true;
         Assert.Null(launches.PermissionsOf(Id));
         Assert.Null(Open().PermissionsOf(Id));
-        process = original;
+        process = original; ended = false;
         Assert.Null(Open().PermissionsOf(Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reopening_the_original_id_cannot_erase_or_inherit_the_resumed_process_launch(bool restart)
+    {
+        const string resumed = "22222222-2222-2222-2222-222222222222";
+        var bound = process!;
+        var live = new Dictionary<string, SessionProcess> { [Id] = bound };
+        LiteLaunchLog Reopen() => new(id => live.GetValueOrDefault(id), root, key, log.Add, p => p == bound && ended);
+        var launches = Reopen(); Launch(launches, LaunchProtocol.AllowAll);
+        var settings = Enabled with { AllowAllLaunchedTargets = false, AllowAllTargets = true, AllowAllTargetSessions = [Id] };
+        var oldFence = LiteComposition.TargetFence(launches, () => settings, () => true)(Id);
+        live.Remove(Id); live[resumed] = bound;
+        var resumedFence = LiteComposition.TargetFence(launches, () => settings, () => true)(resumed);
+        var evidence = File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName));
+        live[Id] = new(43, bound.StartedAt!.Value.AddMinutes(1));
+        launches.Prune();
+        if (restart) { launches = Reopen(); }
+        Assert.Equal(evidence, File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName)));
+        Assert.True((await new AllowlistedAllTargetsGate(launches, () => settings).CheckAsync(null!, resumed)).Allowed);
+        Assert.Equal(Id, launches.LaunchSessionOf(resumed));
+        Assert.True(resumedFence());
+        Assert.False(oldFence());
+        Assert.Null(launches.Capture(Id));
+        Assert.False((await All(launches, settings)).Allowed);
+        Assert.False((await All(launches, Enabled)).Allowed);
+        ended = true; launches.Prune();
+        Assert.False(resumedFence());
+        ended = false;
+        Assert.Null(Reopen().Capture(resumed));
+    }
+
+    [Theory]
+    [InlineData(false, LaunchProtocol.Ask)]
+    [InlineData(true, LaunchProtocol.Ask)]
+    [InlineData(false, LaunchProtocol.AllowAll)]
+    [InlineData(true, LaunchProtocol.AllowAll)]
+    public async Task Recording_a_replacement_launch_preserves_each_live_process_and_its_original_grant(bool restart, string mode)
+    {
+        const string resumed = "22222222-2222-2222-2222-222222222222";
+        var bound = process!;
+        var live = new Dictionary<string, SessionProcess> { [Id] = bound };
+        LiteLaunchLog Reopen() => new(id => live.GetValueOrDefault(id), root, key, log.Add, p => p == bound && ended);
+        var launches = Reopen(); Launch(launches, LaunchProtocol.AllowAll);
+        var settings = Enabled with { AllowAllLaunchedTargets = false, AllowAllTargets = true, AllowAllTargetSessions = [Id] };
+        var oldFence = LiteComposition.TargetFence(launches, () => settings, () => true)(Id);
+        live.Remove(Id); live[resumed] = bound;
+        launches = Reopen();
+        var resumedFence = LiteComposition.TargetFence(launches, () => settings, () => true)(resumed);
+        live[Id] = new(43, bound.StartedAt!.Value.AddMinutes(1));
+        Assert.Null(launches.Capture(Id));
+        Launch(launches, mode);
+        if (restart) { launches = Reopen(); }
+        Assert.Equal(LaunchProtocol.AllowAll, launches.PermissionsOf(resumed));
+        Assert.Equal(Id, launches.LaunchSessionOf(resumed));
+        Assert.True((await new AllowlistedAllTargetsGate(launches, () => settings).CheckAsync(null!, resumed)).Allowed);
+        Assert.True(resumedFence());
+        Assert.False(oldFence());
+        Assert.Equal(mode, launches.PermissionsOf(Id));
+        Assert.Equal(mode == LaunchProtocol.AllowAll, (await All(launches, settings)).Allowed);
+        ended = true; launches.Prune();
+        Assert.Null(Reopen().Capture(resumed));
+        Assert.Equal(mode, Reopen().PermissionsOf(Id));
+        Assert.Empty(log);
+    }
+
+    [Theory]
+    [InlineData("unknown")]
+    [InlineData("unknown-start")]
+    [InlineData("pid")]
+    [InlineData("start")]
+    [InlineData("ended")]
+    [InlineData("ambiguous")]
+    public void A_resumed_id_never_substitutes_for_exact_unambiguous_live_process_evidence(string change)
+    {
+        var current = Id;
+        var launches = new LiteLaunchLog(id => id == current ? process : null, root, key, log.Add, _ => ended);
+        Launch(launches, LaunchProtocol.AllowAll);
+        current = "22222222-2222-2222-2222-222222222222";
+        Assert.Equal(LaunchProtocol.AllowAll, launches.PermissionsOf(current));
+        switch (change)
+        {
+            case "unknown": process = null; break;
+            case "unknown-start": process = process! with { StartedAt = null }; break;
+            case "pid": process = process! with { Id = 43 }; break;
+            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) }; break;
+            case "ended": ended = true; break;
+            case "ambiguous": launches.Launched(current, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll }); break;
+        }
+        Assert.Null(launches.PermissionsOf(current));
     }
 
     [Theory]
@@ -119,15 +226,47 @@ public sealed class LiteLaunchLogTests : IDisposable
     }
 
     [Theory]
+    [InlineData("""{"remote":"own-account"}""")]
+    [InlineData("""{"scope":"same-person"}""")]
+    public void The_switch_defaults_on_once_messaging_is_explicitly_on(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        Assert.True(AgentMessagingSettings.Read(doc.RootElement).Settings.AllowAllLaunchedTargets);
+    }
+
+    [Theory]
     [InlineData("{}")]
     [InlineData("""{"allowAllLaunchedTargets":true}""")]
     [InlineData("""{"remote":"off","allowAllLaunchedTargets":true}""")]
+    [InlineData("""{"scope":"off"}""")]
+    [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":false}""")]
+    [InlineData("""{"scope":"same-person","allowAllLaunchedTargets":false}""")]
     [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":"yes"}""")]
     [InlineData("""{"remote":"own-account","allowAllLaunchedTargets":null}""")]
-    public void The_new_setting_defaults_off_and_invalid_or_disabled_settings_never_open_it(string json)
+    public void The_switch_stays_off_without_an_explicit_on_and_an_explicit_false_or_invalid_value_never_opens_it(string json)
     {
         using var doc = JsonDocument.Parse(json);
         Assert.False(AgentMessagingSettings.Read(doc.RootElement).Settings.AllowAllLaunchedTargets);
+    }
+
+    // #5884: a fresh install seeds scope same-person and nothing else, so a session this host launched receives with no hand-set grant.
+    [Fact]
+    public async Task A_launched_session_receives_by_default_while_hand_started_ask_or_killed_targets_do_not()
+    {
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agentMessaging.scope", "same-person"], root, TextWriter.Null, TextWriter.Null));
+        var launches = Open(); Launch(launches, LaunchProtocol.AllowAll);
+        var gate = new AllowlistedAllTargetsGate(launches, () => HostSettings.CurrentAgentMessaging(root));
+        Assert.True((await gate.CheckAsync(null!, Id)).Allowed);
+        Assert.True(LiteComposition.TargetFence(launches, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
+        Assert.False((await gate.CheckAsync(null!, "22222222-2222-2222-2222-222222222222")).Allowed);
+
+        var ask = Open(); Launch(ask);
+        Assert.False(LiteComposition.TargetFence(ask, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
+
+        Launch(launches, LaunchProtocol.AllowAll);
+        Assert.True((await gate.CheckAsync(null!, Id)).Allowed);
+        new LiteKill(root).Kill();
+        Assert.False((await gate.CheckAsync(null!, Id)).Allowed);
     }
 
     [Fact]

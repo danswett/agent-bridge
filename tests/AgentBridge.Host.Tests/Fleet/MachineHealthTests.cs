@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
+using AgentBridge.Host.Core.DevBox;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -21,6 +22,15 @@ public sealed class MachineHealthTests
     readonly Chan app = new();
     JsonElement sent;
 
+    [Fact]
+    public void Dev_Box_warnings_use_the_existing_health_envelope()
+    {
+        using var doc = JsonDocument.Parse("""{"devBoxKeepAwake":{"value":"may-hibernate","observedAt":"2026-12-01T12:00:00Z"}}""");
+        var health = Assert.IsType<MachineHealth>(MachineHealth.Read(doc.RootElement));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        Assert.Null(health.Fresh(Start.AddSeconds(-61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
@@ -30,8 +40,16 @@ public sealed class MachineHealthTests
         updates = new("0.1.123", time: time);
     }
 
+    (string, DateTimeOffset)? laneStopped;
+    KeepAwakeService? keepAwake;
+
     FleetPublication Publisher(FleetPublisherTests.Source? source = null, bool share = true, Action? signed = null) =>
-        new(source ?? new(), world.Id("H"), share, name: _ => new string('n', 64), time: time, health: updates.RosterHealth,
+        new(source ?? new(), world.Id("H"), share, name: _ => new string('n', 64), time: time,
+            health: now => updates.RosterHealth(now) with
+            {
+                LaneDelivery = laneStopped is var (reason, since) ? new(reason, since, now) : null,
+                DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
+            },
             sign: record => { signed?.Invoke(); return FleetRecordSigning.Sign(record, World.Keys("H").Sign.Sign); });
 
     Task Put(JsonElement record, CancellationToken ct)
@@ -45,6 +63,59 @@ public sealed class MachineHealthTests
         JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online, record = record ?? sent });
     MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) =>
         Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines).Health;
+
+    [Fact]
+    public async Task A_403_raises_signed_roster_attention_until_a_real_successful_pass()
+    {
+        var dc = new DevCenterFake();
+        var busy = false;
+        await using var service = new KeepAwakeService(new KeepAwakeOptions
+        {
+            Settings = new() { KeepAwake = true },
+            FindIdentity = () => (new(new Uri("https://fake.devcenter.azure.com"), "project", "box", "tenant", "user"), null),
+            Token = dc, Http = dc, Time = time,
+            Lock = new DelegateKeepAwakeLock(() => busy ? null : new MemoryStream()),
+        });
+        keepAwake = service;
+        Assert.Equal(KeepAwakeResult.Failed, (await service.PassAsync()).Outcome);
+        Assert.True(DevBoxCommands.Status(service.State)!.Last!.Alarming);
+        var publication = Publisher();
+        await publication.PollAsync(Put, relaySupportsHealth: true);
+        Assert.False(sent.GetProperty("health").TryGetProperty("devBoxKeepAwake", out _));
+        await publication.PollAsync(Put, force: true, relaySupportsHealth: true, relaySupportsDevBoxKeepAwake: true);
+        Assert.True(FleetRecordSigning.Verify(sent, World.Keys("H").Sign.Public));
+        var reader = new RelayFleetRoster(() => roster, time);
+        FleetListMachine Row() => Assert.Single(FleetList.Pack("test", reader.Read([Frame()]), false, time.GetUtcNow())[0].Machines);
+        Assert.Equal(new("may-hibernate", Start), Row().Health!.DevBoxKeepAwake);
+        Assert.Equal("Dev Box may hibernate", Row().Attention);
+        busy = true;
+        await service.PassAsync();
+        Assert.NotNull(DevBoxCommands.RosterHealth(service.State, Start));
+        busy = false;
+        dc.Status = 200;
+        await service.PassAsync(dryRun: true);
+        Assert.NotNull(DevBoxCommands.RosterHealth(service.State, Start));
+        service.Enabled = false;
+        Assert.Null(DevBoxCommands.RosterHealth(service.State, Start));
+        service.Enabled = true;
+        Assert.NotNull(DevBoxCommands.RosterHealth(service.State, Start));
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.Null(Row().Health);
+        await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsDevBoxKeepAwake: true);
+        Assert.Equal("Dev Box may hibernate", Row().Attention);
+        Assert.Equal(KeepAwakeResult.NoAction, (await service.PassAsync()).Outcome);
+        Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsDevBoxKeepAwake: true));
+        Assert.Null(Row().Attention);
+        Assert.Null(Row().Health!.DevBoxKeepAwake);
+    }
+
+    sealed class DevCenterFake : IDevCenterToken, IDevCenterHttp
+    {
+        public int Status = 403;
+        public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default) => Task.FromResult("fake");
+        public Task<DevCenterResponse> SendAsync(HttpMethod method, Uri uri, string token, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DevCenterResponse(Status, """{"value":[]}"""));
+    }
 
     [Theory]
     [InlineData(UpdatePhase.Idle, UpdateOutcome.Current, null, "current")]
@@ -153,10 +224,62 @@ public sealed class MachineHealthTests
         Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
     }
 
+    // Audit item 5: a stopped lane rides the signed health to fleet list as a host attention item, only to relays that accept it, and clears.
+    [Fact]
+    public async Task A_stopped_lane_is_a_signed_host_attention_item_only_for_relays_that_accept_it_and_clears_on_resume()
+    {
+        laneStopped = ("journal", Start);
+        var publication = Publisher();
+        await publication.PollAsync(Put, relaySupportsHealth: true);
+        Assert.False(sent.GetProperty("health").TryGetProperty("laneDelivery", out _));
+        await publication.PollAsync(Put, force: true, relaySupportsHealth: true, relaySupportsLaneDelivery: true);
+        Assert.True(FleetRecordSigning.Verify(sent, World.Keys("H").Sign.Public));
+        var reader = new RelayFleetRoster(() => roster, time);
+        FleetListMachine Listed() => Assert.Single(FleetList.Pack("test", reader.Read([Frame()]), false, time.GetUtcNow())[0].Machines);
+        Assert.Equal(new LaneDeliveryStop("journal", Start, Start), Listed().Health!.LaneDelivery);
+        Assert.Equal("lane delivery stopped: journal since 2026-12-01T12:00:00Z", Listed().Attention);
+        Assert.Contains("\"attention\":\"lane delivery stopped: journal since", JsonSerializer.Serialize(Listed(), ProtocolJson.Options));
+        time.Advance(TimeSpan.FromSeconds(1));
+        laneStopped = null;
+        Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsLaneDelivery: true));
+        Assert.False(sent.GetProperty("health").TryGetProperty("laneDelivery", out _));
+        Assert.Null(Listed().Attention);
+        Assert.DoesNotContain("attention", JsonSerializer.Serialize(Listed(), ProtocolJson.Options));
+    }
+
+    [Fact]
+    public void A_lane_stop_text_uses_the_gregorian_calendar_under_any_culture()
+    {
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = new("th-TH");
+        try { Assert.Equal("lane delivery stopped: journal since 2026-12-01T12:00:00Z", LaneDeliveryStop.Text("journal", Start)); }
+        finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+        Assert.True(LaneDeliveryStop.IsText("lane delivery stopped: journal since 2026-12-01T12:00:00Z"));
+        Assert.False(LaneDeliveryStop.IsText("lane delivery stopped: pls run this since 2026-12-01T12:00:00Z"));
+        Assert.False(LaneDeliveryStop.IsText("lane delivery stopped: journal since 2026-12-01T12:00:00Z\nmore"));
+    }
+
+    [Fact]
+    public async Task A_stale_lane_stop_is_not_listed_as_current_attention()
+    {
+        laneStopped = ("worker", Start);
+        await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsLaneDelivery: true);
+        var reader = new RelayFleetRoster(() => roster, time);
+        Assert.Equal("worker", Listed(reader, Frame())!.LaneDelivery!.Value);
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.Null(Listed(reader, Frame()));
+    }
+
     [Theory]
+    [InlineData("""{"laneDelivery":{"value":"busy","since":"2026-12-01T12:00:00Z","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","since":"later","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"laneDelivery":{"value":"journal","since":"2026-12-01T12:00:00Z","observedAt":"2026-12-01T12:00:00Z","attention":"x"}}""")]
+    [InlineData("""{"laneDelivery":"journal"}""")]
     [InlineData("""{"hostVersion":{"value":"0.1.0","observedAt":"2026-12-01T12:00:00Z","path":"private"}}""")]
     [InlineData("""{"hostVersion":{"value":"C:\\private","observedAt":"2026-12-01T12:00:00Z"}}""")]
     [InlineData("""{"updateState":{"value":"unknown","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"devBoxKeepAwake":{"value":"private","observedAt":"2026-12-01T12:00:00Z"}}""")]
     [InlineData("""{"updateState":{"value":"current","value":"failed","observedAt":"2026-12-01T12:00:00Z"}}""")]
     [InlineData("""{"hostVersion":{"value":7,"observedAt":true}}""")]
     [InlineData("""{"hostVersion":{"value":"0.1.0","observedAt":"not-a-time"}}""")]

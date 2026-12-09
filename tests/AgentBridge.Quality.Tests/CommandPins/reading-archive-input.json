@@ -1,0 +1,15 @@
+{
+  "Order": 100,
+  "Args": [],
+  "Code": 2,
+  "Text": "bad-arguments",
+  "Usage": [
+    "  reading-archive-input roster --expected FILE",
+    "  reading-archive-input copy --file PATH --name NAME [--file PATH --name NAME ...]",
+    "      Offline legacy expected-ID and byte-copy input hygiene only. No authenticated",
+    "      membership, full gate PASS, no-RDP acceptance or observer retirement.",
+    "      JSON: INPUT-ONLY on valid inputs; empty-roster/INCOMPLETE, bad-id/FAIL.",
+    "      Copy reports the first prior identical nonempty file; zero-byte files are ignored.",
+    "      Exit 0 = input primitives completed, 1 = invalid/unreadable input, 2 = incomplete/arguments."
+  ]
+}

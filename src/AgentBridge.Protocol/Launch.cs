@@ -39,8 +39,9 @@ public static partial class LaunchProtocol
 
     // Null when the request can be acted on; otherwise why not, for a refused outcome. Whether
     // the values name something this machine offers is the host's (launch.options).
-    public static string? Check(LaunchRequest launch)
+    public static string? Check(LaunchRequest launch, bool requireClaimDisplayRole = true)
     {
+        if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -49,6 +50,7 @@ public static partial class LaunchProtocol
             if (Encoding.UTF8.GetByteCount(value) > MaxName) { return $"the {name} is longer than {MaxName} bytes"; }
             if (value.Any(char.IsControl)) { return $"the {name} holds control characters"; }
         }
+
         // Model, effort and context reach a command line, so they are refused outright unless
         // they look like what an agent names its own: never a space, a quote or a leading dash.
         foreach (var (name, value) in new[] { ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
@@ -75,6 +77,7 @@ public static partial class LaunchProtocol
         }
         if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
         { return "claim must be 1 to 200 characters without control characters"; }
+        if (requireClaimDisplayRole && launch.Claim is not null && launch.DisplayRole is null) { return "claim requires displayRole"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -111,6 +114,27 @@ public static partial class LaunchProtocol
             _ => null,
         };
     }
+
+    // endWhenIdle is only recorded for now (#5650); S13 acts on it (docs/design/native-launcher.md 4.6), which never ends a
+    // lead or a resumed session. Kept out of Check so request records stored before this rule still load.
+    public static string? CheckEndWhenIdle(LaunchRequest launch)
+    {
+        if (launch.EndWhenIdle != true) { return null; }
+        if (launch.Resume is not null || launch.Transfer is not null) { return "endWhenIdle is only for a new session"; }
+        return launch.CoordinatorRole is not null || launch.DisplayRole == "lead" ? "endWhenIdle is refused for a lead" : null;
+    }
+
+    public static string? CheckMcpProfiles(IReadOnlyList<string>? profiles)
+    {
+        if (profiles is null) { return null; }
+        if (profiles.Count > MaxChoices) { return $"mcpProfiles carries at most {MaxChoices} task profiles"; }
+        if (profiles.Any(p => p is null || Encoding.UTF8.GetByteCount(p) > MaxName || p == "fleet-base" || !FleetProfileName().IsMatch(p)))
+        { return "mcpProfiles must contain fleet task-profile names, not fleet-base"; }
+        return profiles.Distinct(StringComparer.Ordinal).Count() == profiles.Count ? null : "mcpProfiles contains duplicate task profiles";
+    }
+
+    [GeneratedRegex(@"\Afleet-[a-z][a-z0-9-]*\z")]
+    private static partial Regex FleetProfileName();
 
     // The prompt as it reaches the agent: every control character, line breaks included, and
     // the Unicode line and paragraph separators become spaces, and the ends are trimmed. A
@@ -150,6 +174,8 @@ public sealed record LaunchRequest
     public string? Resume { get; init; }
     public string? FleetName { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }
@@ -207,6 +233,8 @@ public sealed record LaunchedWith
     public string? Cwd { get; init; }
     public bool? Worktree { get; init; }
     public string? Profile { get; init; }
+    [Strict(Strictness.Security)]
+    public IReadOnlyList<string>? McpProfiles { get; init; }
     public string? Model { get; init; }
     public string? Effort { get; init; }
     public string? Context { get; init; }

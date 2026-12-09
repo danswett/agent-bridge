@@ -31,7 +31,7 @@ public sealed class ReplyExpectationsTests
             Assert.Null(store.HasOutstanding(Account, Sender, Process with { StartedAt = null }));
             Assert.False(store.Observe(marker.Correlation, Reply, SessionStatus.Working));
         }
-        f.Time.Advance(TimeSpan.FromDays(2));
+        f.Time.Advance(TimeSpan.FromHours(12));
         using (var store = new ReplyExpectations(f.Root, f.Time))
         {
             Assert.Equal(marker, Assert.Single(store.All()));
@@ -117,11 +117,33 @@ public sealed class ReplyExpectationsTests
         Assert.Equal(retained, Assert.Single(reopened.All()));
     }
 
+    // S12b (#5658): a send proven not to have left withdraws its own marker; delivery evidence never does.
+    [Fact]
+    public void Not_sent_withdraws_only_its_own_marker_and_never_one_with_delivery_evidence()
+    {
+        using var f = new Fixture();
+        ReplyMarker kept, delivered;
+        using (var store = new ReplyExpectations(f.Root, f.Time))
+        {
+            var withdrawn = Expect(store);
+            kept = Expect(store);
+            delivered = Expect(store);
+            Assert.True(store.Delivered(delivered.Correlation, Reply));
+            Assert.False(store.NotSent(Guid.NewGuid()));
+            Assert.False(store.NotSent(delivered.Correlation));
+            Assert.True(store.NotSent(withdrawn.Correlation));
+            Assert.False(store.NotSent(withdrawn.Correlation));
+        }
+        using var reopened = new ReplyExpectations(f.Root, f.Time);
+        Assert.Equal(new[] { kept, delivered }, reopened.All().OrderBy(m => m.Correlation == delivered.Correlation));
+    }
+
     [Theory]
     [InlineData("expect")]
     [InlineData("delivery")]
     [InlineData("consumption")]
     [InlineData("person")]
+    [InlineData("not-sent")]
     public void Failed_persistence_never_changes_the_live_or_restarted_marker(string operation)
     {
         using var f = new Fixture();
@@ -140,6 +162,7 @@ public sealed class ReplyExpectationsTests
                     if (operation == "expect") { Expect(store); }
                     else if (operation == "delivery") { store.Delivered(marker.Correlation, Reply); }
                     else if (operation == "consumption") { store.Observe(marker.Correlation, Reply, SessionStatus.Working); }
+                    else if (operation == "not-sent") { store.NotSent(marker.Correlation); }
                     else { store.PersonStopped(Account, Sender, Process); }
                 });
                 Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
@@ -194,6 +217,67 @@ public sealed class ReplyExpectationsTests
         using (var file = File.OpenWrite(path)) { file.SetLength(4 * 1024 * 1024 + 1); }
         Assert.Throws<InvalidDataException>(() => { using var store = new ReplyExpectations(f.Root, f.Time); });
         Assert.Equal(4 * 1024 * 1024 + 1, new FileInfo(path).Length);
+    }
+
+    // #6430: an unsettled marker past its one-day expiry is reclaimed from disk on open; a pending one inside it is kept.
+    [Fact]
+    public void An_unsettled_marker_past_expiry_is_reclaimed_on_reopen_while_a_pending_one_is_kept()
+    {
+        using var f = new Fixture();
+        ReplyMarker expired, pending;
+        using (var store = new ReplyExpectations(f.Root, f.Time))
+        {
+            expired = Expect(store);
+            f.Time.Advance(TimeSpan.FromHours(13));
+            pending = Expect(store);
+        }
+        f.Time.Advance(TimeSpan.FromHours(11));
+        using (var store = new ReplyExpectations(f.Root, f.Time))
+        {
+            Assert.Equal(pending, Assert.Single(store.All()));
+            Assert.True(store.HasOutstanding(Account, Sender, Process));
+        }
+        var onDisk = File.ReadAllText(Path.Combine(f.Root, "reply-expectations", "markers.json"));
+        Assert.DoesNotContain(expired.Correlation.ToString(), onDisk);
+        Assert.Contains(pending.Correlation.ToString(), onDisk);
+    }
+
+    [Fact]
+    public void A_full_marker_file_reclaims_expired_markers_instead_of_refusing_but_never_evicts_pending_ones()
+    {
+        using var f = new Fixture();
+        int two;
+        using (var sizing = new Fixture())
+        {
+            using (var store = new ReplyExpectations(sizing.Root, sizing.Time)) { Expect(store); Expect(store); }
+            two = (int)new FileInfo(Path.Combine(sizing.Root, "reply-expectations", "markers.json")).Length;
+        }
+        using var bounded = new ReplyExpectations(f.Root, f.Time, maxBytes: two + 16);
+        var old = Expect(bounded);
+        f.Time.Advance(TimeSpan.FromHours(13));
+        var pending = Expect(bounded);
+        Assert.Throws<IOException>(() => Expect(bounded));
+        Assert.Equal(new[] { old, pending }, bounded.All().OrderBy(m => m.At));
+        f.Time.Advance(TimeSpan.FromHours(11));
+        var next = Expect(bounded);
+        Assert.Equal(new[] { pending, next }, bounded.All().OrderBy(m => m.At));
+    }
+
+    [Fact]
+    public void Temporary_marker_writes_left_by_a_crash_are_removed_on_open_and_nothing_else_is()
+    {
+        using var f = new Fixture();
+        ReplyMarker marker;
+        using (var store = new ReplyExpectations(f.Root, f.Time)) { marker = Expect(store); }
+        var folder = Path.Combine(f.Root, "reply-expectations");
+        var leaked = Path.Combine(folder, "markers.json." + Guid.NewGuid().ToString("N") + ".tmp");
+        var unrelated = Path.Combine(folder, "other.tmp");
+        File.WriteAllText(leaked, "{");
+        File.WriteAllText(unrelated, "keep");
+        using var reopened = new ReplyExpectations(f.Root, f.Time);
+        Assert.False(File.Exists(leaked));
+        Assert.True(File.Exists(unrelated));
+        Assert.Equal(marker, Assert.Single(reopened.All()));
     }
 
     [Fact]
