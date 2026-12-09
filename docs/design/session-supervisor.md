@@ -183,6 +183,22 @@ or spend a second recovery/launch grant. The existing same-process fencing,
 stop confirmation/provenance, legacy-bridge guards and audit remain mandatory.
 This design authorizes neither a fabricated confirmation nor force termination.
 
+**Audited adapter seam:** `SupervisorActionAdapter` is the sole supervisor action
+entry point, with `reaper.supervisorActions` default off and strict boolean parsing.
+Off refuses and logs every request to the host log without consuming shared audit
+quota. On still refuses without a separately
+implemented native boundary: the switch is not provenance, a grant or Stop authority.
+The adapter writes an `AgentAuditLog` intent before dispatch and a correlated
+refused/requested/verified/unknown outcome afterward. A failed intent write blocks
+dispatch; a failed outcome write reports unknown, retaining the intent. Boundary
+exceptions/cancellation remain visible and are audited as unknown, never retried.
+Throwing audit callbacks follow the same failed-write contract; diagnostic log
+failures cannot change an action result or replace the original exception.
+These diagnostic rows are not lifecycle gate receipts or proof of process exit.
+No native boundary implementation or runtime caller ships in this cut. Current
+planners remain dry-run; wiring, durable episode deduplication/reconciliation,
+authority checks and immediate-completion migration remain separately reviewed work.
+
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
 unverified liveness; tune with evidence before activation. A long-idle session

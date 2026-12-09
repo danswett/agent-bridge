@@ -51,6 +51,8 @@ public sealed class LiteDeliver(
     internal LaneNoticeSink? Notices { get; init; }
     // Relay A: a fleet target's own recheck (same process, sender still a serving host), the final fence only when the fleet gate alone admitted.
     internal Func<string, string, (Func<bool> Current, Func<bool> Removed)>? FleetFence { get; init; }
+    // #5865: the lane's mailbox reads (LocalApi inbox.read); null without a lane.
+    internal InboxReadOps? Inbox { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 

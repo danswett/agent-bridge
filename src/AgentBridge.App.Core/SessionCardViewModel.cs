@@ -59,6 +59,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     readonly CardContext ctx;
     Session session;
+    long displayTitleRevision;
     bool folded;
     QuestionViewModel? question;
     ReplyViewModel? reply;
@@ -125,8 +126,34 @@ public sealed partial class SessionCardViewModel : Observable
     public string Id => session.Id;
     public AgentKind Agent => session.Agent;
     public string AgentName => AgentNames.GetValueOrDefault(session.Agent, "Agent");
-    public string Title => string.IsNullOrEmpty(session.Title) ? "Untitled session" : session.Title;
+    public bool HasDisplayTitle => !string.IsNullOrWhiteSpace(session.DisplayTitle);
+    public string Title => HasDisplayTitle ? session.DisplayTitle! : string.IsNullOrWhiteSpace(session.Title) ? "Untitled session" : session.Title;
     public string Meta => string.Join(" · ", new[] { ctx.ShowMachine() ? ctx.MachineName() : null, AgentName, session.Repository ?? Words.LastSegment(session.Cwd), session.Branch, session.Model }.Where(s => !string.IsNullOrEmpty(s)));
+
+    public async Task<string> RenameAsync(string? title, string? initialTitle = null)
+    {
+        var text = title?.Trim() ?? "";
+        if (initialTitle is not null && text == initialTitle.Trim()) { return ""; }
+        if (text == (session.DisplayTitle ?? "") || text == Title) { return ""; }
+        if (text.Length > 120) { return "Use 120 characters or fewer for the session title."; }
+        if (!ctx.Current() || ctx.Host is not { State: LinkState.Connected } host)
+        { return "The machine is not connected. Nothing was sent."; }
+        try
+        {
+            var revision = displayTitleRevision;
+            var saved = await host.SetSessionTitleAsync(session.Id, text);
+            if (displayTitleRevision == revision)
+            {
+                session = session with { DisplayTitle = saved };
+                displayTitleRevision++;
+                RaiseAll();
+            }
+            return "";
+        }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException
+            or ObjectDisposedException or System.Text.Json.JsonException)
+        { return $"Title not changed: {e.Message}"; }
+    }
 
     // What the card says about the session: ui.md §2.2's glyph and words (StatusRules); while its
     // machine is away, that it is offline (or reconnecting) instead, since what it last said may
@@ -393,6 +420,7 @@ public sealed partial class SessionCardViewModel : Observable
     {
         var first = !synced;
         synced = true;
+        if (next.DisplayTitle != session.DisplayTitle) { displayTitleRevision++; }
         session = next;
         Queue.RefreshAvailability();
         Stored?.Observe(next);
