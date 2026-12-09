@@ -22,7 +22,8 @@ session evidence report `lookupUnavailable`; truncation retains `incomplete`.
 The host retries transient registry/publication and I/O failures after
 1, 2 and 4 seconds (seven seconds of injected/cancellable delay, at most four attempts).
 Publication lag exhausts as `registryIncomplete`, other outages as `lookupUnavailable`.
-Authority/account refusals are not retried. This bounded recovery does not promise to
+Authority/account refusals and unsupported registry-stream capability are not retried.
+The `unsupported` refusal is preserved. This bounded recovery does not promise to
 cover a 30-second outage. Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|unavailable|registryIncomplete|ambiguous>`, after
 completion or final failure; unverified matches log `unavailable`.

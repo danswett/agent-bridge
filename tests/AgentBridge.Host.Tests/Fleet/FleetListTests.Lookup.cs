@@ -95,6 +95,7 @@ public sealed partial class FleetListTests
     [InlineData("refused: local fleet registry update is still being published", false, "registryIncomplete")]
     [InlineData("refused: off: own-account messaging is off or killed", false, "off")]
     [InlineData("refused: notSameAccount: changed", false, "notSameAccount")]
+    [InlineData("refused: local fleet registry unavailable: unsupported", false, "local fleet registry unavailable: unsupported")]
     public async Task Host_lookup_backoff_recovers_a_blip_or_exhausts_once_without_retrying_authority_refusals(string refusal, bool recover, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -145,13 +146,16 @@ public sealed partial class FleetListTests
     [InlineData("unknown")]
     [InlineData("ending")]
     [InlineData("stale-session")]
+    [InlineData("stale-ended")]
+    [InlineData("stale-dead")]
     public async Task Missing_registry_or_uncertain_session_evidence_is_unavailable_not_authoritative_absence(string missing)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var session = new FleetSession(Node, "private-session-text", missing == "stale-session" ? "idle" : missing, Started);
-        if (missing == "stale-session") { session = session with { Evidence = SessionEvidence.Read(Body("""{"stale":true}""")) }; }
+        var stale = missing.StartsWith("stale-", StringComparison.Ordinal);
+        var session = new FleetSession(Node, "private-session-text", missing == "stale-session" ? "idle" : stale ? missing[6..] : missing, Started);
+        if (stale) { session = session with { Evidence = SessionEvidence.Read(Body("""{"stale":true}""")) }; }
         roster.Machines = missing == "empty" ? [] : [new(Device, true,
-            missing is "unknown" or "ending" or "stale-session" ? [session] : [],
+            missing is "unknown" or "ending" || stale ? [session] : [],
             Verified: missing != "unverified", HasRegistryRecord: missing != "no-record")];
         var lines = new List<string>();
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => Lookup(roster, [], lines)

@@ -481,7 +481,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     const string PublicationPending = "refused: local fleet registry update is still being published";
     static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException
         || e is InvalidOperationException && (e.Message is "refused: lookupUnavailable" or PublicationPending
-            || e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
+            || e.Message != "refused: local fleet registry unavailable: unsupported"
+                && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
     internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine) => Find(snapshot, sessionId, machine, out _);
 
@@ -502,7 +503,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             if (incomplete.Count > 0) { outcome = "registryIncomplete"; return new { result = "incomplete", fleetScope, machines = incomplete }; }
             // Finish the scoped read and credential-rotation fence before surfacing a refusal.
             if (scope.Count == 0 || scope.Any(x => !x.Online || !x.HasRegistryRecord || !x.Verified && x.MessagingTrust != LiteFleetRoster.Trust
-                || x.Sessions.Any(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId) && s.State is not ("dead" or "ended"))))
+                || x.Sessions.Any(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)
+                    && (FleetSessionMatch.IsStale(s) || s.State is not ("dead" or "ended")))))
             { return new FindRefusal("refused: lookupUnavailable"); }
             outcome = "notFound";
             return new { result = "notFound", fleetScope };
