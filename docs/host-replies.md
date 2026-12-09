@@ -9,11 +9,21 @@ one session at once.
 
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
-`serve`'s single, non-evicting `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
+`serve`'s single `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
 including skim/schedule/notification replies, in its profile. Each tail read flushes before publication: session,
 one-based sequence, zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp, never text.
 Replay deduplicates offsets, checks hash/turn/time and detects missing messages on full replay. Unread windows/boundaries/time/text log `transcript-gap`.
 Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not receipts, without blocking display; torn appends are truncated/logged and rebuilt.
+
+Retention ([#6429](https://github.com/danswett/agent-bridge/issues/6429)): whenever the file doubles (at least 4,096 lines), it is rewritten
+beside itself as `.compact` and renamed over the journal; a leftover `.compact` is deleted at startup. Each session keeps its newest
+16 receipts; older ones fold into one checkpoint holding the last folded sequence, turn, offset and time plus a SHA-256 chain over every
+folded receipt. A full replay re-chains the folded prefix and must match it, so dedup and missing/changed detection still cover it;
+a session whose pass is still in progress is not folded until that pass ends.
+A session with no receipt or replay for 7 days is dropped; a pass that began before that skips receipts until its next full replay,
+which numbers the session again from 1. The file therefore tracks recent sessions, not every message ever observed.
+The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
+from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
 Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
