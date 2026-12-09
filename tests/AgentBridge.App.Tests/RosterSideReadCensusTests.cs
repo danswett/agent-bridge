@@ -38,6 +38,9 @@ public sealed class RosterSideReadCensusTests
         Assert.True(actual.SequenceEqual(listed.Order(StringComparer.Ordinal)),
             "Unlisted reads:\n" + string.Join("\n", actual.Except(listed)) +
             "\nRemoved reads (delete their entries):\n" + string.Join("\n", listed.Except(actual)));
+        var watch = files.Single(file => file.Path == "src/AgentBridge.Host.Core/Watch/SessionWatchLoop.cs");
+        Assert.Contains(watch.Path + "::SessionWatchLoop.Pass::delegate:session x2",
+            Census([(watch.Path, watch.Text.Replace("watch.Evaluate(snapshot(),", "watch.Evaluate((snapshot(), snapshot()).Item2,", StringComparison.Ordinal))]));
     }
 
     [Fact]
@@ -108,15 +111,6 @@ public sealed class RosterSideReadCensusTests
             " } AgentBridge.App.Core.SessionStore sessions = null!; AgentBridge.Host.Core.Usage.UsageMonitor monitor = null!; AgentBridge.Host.Core.Processes.IProcessInspector inspector = null!; AgentBridge.Host.Core.Processes.SystemProcessInspector processInspector = null!; Sdk.SessionReader sdk = null!; string indirectOp = null!; } abstract class ReaderBase : StreamReader { } abstract class SuppliedReader : ReaderBase { public override int Read() => 0; } abstract class SuppliedFile : FileStream { public override int Read(byte[] b, int o, int n) => 0; } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; } namespace AgentBridge.Host.Mcp { static class McpTools { public class LaunchLedger { public object Read(string request) => null!; } } } namespace AgentBridge.Host.Delivery.Launch { class LaunchStatusLedger { public object Read() => null!; } } namespace AgentBridge.Host.Shadow { interface IDaemonHomeAssistant { Task<object> ReadAsync(); } class CachedDaemonHomeAssistant : IDaemonHomeAssistant { public Task<object> ReadAsync() => null!; } class DaemonHaReader { public Task<object> ReadAsync() => null!; } } namespace AgentBridge.Host { class LaunchOwnerLog { public string OwnerOf(string session) => null!; } } namespace AgentBridge.App.Core { class SessionStore { public object All => null!; public object Get(string id) => null!; public object Held => null!; public bool Complete => true; public bool Unsure => false; public event Action<object> Upserted; public object ResumeFrom(string instance) => null!; } } namespace AgentBridge.Transport { public sealed record EarlyRequest(string Op, object Data = null); }")]);
         Assert.Equal(api.Split("; ").Select(value => "src/Probe.cs::Probe.Decide::" + value + " x1"), Read(body));
         Assert.Equal(api.Split("; ").Select(value => "src/Probe.cs::Probe.Decide::" + value + " x2"), Read("{ " + body + " } { " + body + " }"));
-    }
-
-    [Fact]
-    public void An_awaited_opaque_property_cannot_hide_a_second_read()
-    {
-        string[] Read(string body) => Census([("src/Probe.cs",
-            "class Probe : Sdk.Client { async System.Threading.Tasks.Task Decide() { " + body + " } }")]);
-        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:CurrentSession x1"], Read("await CurrentSession;"));
-        Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:CurrentSession x2"], Read("await CurrentSession; await CurrentSession;"));
     }
 
     [Theory]
@@ -207,6 +201,33 @@ public sealed class RosterSideReadCensusTests
             "src/Probe.cs::Probe.Decide::wire:usage.get x1", "src/Probe.cs::Probe.Observe::IHomeAssistant.WatchAsync x1", "src/Probe.cs::Reader..ctor::file-open x1"], rows);
     }
 
+    [Theory]
+    [InlineData("console.ReadScreenAsync(1);", "IConsoleInjector.ReadScreenAsync"), InlineData("worker.ReadScreenAsync(1);", "Worker.ReadScreenAsync"), InlineData("Func<int, Task<string>> read = worker.ReadScreenAsync;", "Worker.ReadScreenAsync")]
+    [InlineData("daemon.Read();", "DaemonReader.Read"), InlineData("AgentBridge.Host.Shadow.DaemonReader.ReadShared(\"state\", 1);", "DaemonReader.ReadShared"), InlineData("Func<string> read = daemon.Read;", "DaemonReader.Read")]
+    [InlineData("paths.ClaudeRegistration(\"id\");", "AgentHaBridgePaths.ClaudeRegistration"), InlineData("paths.CodexRollout(\"id\");", "AgentHaBridgePaths.CodexRollout"), InlineData("paths.Marker(\"id\");", "AgentHaBridgePaths.Marker")]
+    [InlineData("busy.Get(\"id\");", "BusyQueueStore.Get"), InlineData("busy.Tracking(\"id\");", "BusyQueueStore.Tracking"), InlineData("busy.Holder(\"id\");", "BusyQueueStore.Holder"), InlineData("busy.SlotHeld(\"id\");", "BusyQueueStore.SlotHeld"), InlineData("busy.Records();", "BusyQueueStore.Records")]
+    [InlineData("snapshot();", "delegate:session"), InlineData("snapshot.Invoke();", "delegate:session"), InlineData("snapshot?.Invoke();", "delegate:session")]
+    [InlineData("asyncSnapshot();", "delegate:session"), InlineData("valueSnapshot();", "delegate:session"), InlineData("oneSession();", "delegate:session"), InlineData("nullableSession();", "delegate:session")]
+    [InlineData("await CurrentSession;", "unresolved:CurrentSession")]
+    public void Console_daemon_busy_cache_and_session_delegates_cannot_hide_an_added_read(string body, string api)
+    {
+        string[] Read(string calls) => Census([("src/Probe.cs", """
+            using System; using System.Threading.Tasks; using AgentBridge.Protocol; using AgentBridge.Host.Delivery;
+            class Probe : Sdk.Client { async Task Decide(IConsoleInjector console, Worker worker, AgentBridge.Host.Shadow.DaemonReader daemon, AgentBridge.Host.Shadow.AgentHaBridgePaths paths, AgentBridge.Host.Lite.BusyQueueStore busy,
+                Func<System.Collections.Generic.IReadOnlyList<Session>> snapshot, Func<Task<Session[]>> asyncSnapshot, Func<ValueTask<Session>> valueSnapshot, Func<Session> oneSession, Func<Session?> nullableSession) {
+            """ + calls + """
+            } }
+            namespace AgentBridge.Host.Delivery {
+                interface IConsoleInjector { Task<string> ReadScreenAsync(int id); }
+                class Worker : IConsoleInjector { public Task<string> ReadScreenAsync(int id) => null!; }
+            }
+            namespace AgentBridge.Host.Shadow { class DaemonReader { public string Read() => ""; public static string ReadShared(string path, long max) => ""; } class AgentHaBridgePaths { public object ClaudeRegistration(string id) => null!; public string CodexRollout(string id) => ""; public string Marker(string id) => ""; } }
+            namespace AgentBridge.Host.Lite { class BusyQueueStore { public object Get(string id) => null!; public object Tracking(string id) => null!; public object Holder(string id) => null!; public bool SlotHeld(string id) => false; public object Records() => null!; } }
+            """)]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
+        Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
+    }
+
     static string[] Census((string Path, string Text)[] files)
     {
         // Retain both product/platform arms without executing production source.
@@ -269,61 +290,7 @@ public sealed class RosterSideReadCensusTests
                         }
                         foreach (var member in binding.Symbol is { } bound ? [bound] : binding.CandidateSymbols)
                         {
-                            var type = member.ContainingType;
-                            if (type is not null && (type.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource" ||
-                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource")) &&
-                                SourceReads.Contains(member.Name))
-                                Add(node, "ISessionSource." + member.Name);
-                            else if (type?.ToDisplayString() == "AgentBridge.App.Core.SessionStore" &&
-                                (member is IPropertySymbol or IEventSymbol || member.Name is "Get" or "ResumeFrom"))
-                                Add(node, "SessionStore." + member.Name);
-                            else if (type?.ToDisplayString() == "AgentBridge.Host.Core.Usage.UsageMonitor" && member is IPropertySymbol or IEventSymbol)
-                                Add(node, "UsageMonitor." + member.Name);
-                            else if (type is not null && ProcessReads.Contains(member.Name) && (type.ToDisplayString() == "AgentBridge.Host.Core.Processes.IProcessInspector" ||
-                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Core.Processes.IProcessInspector")))
-                                Add(node, type.Name + "." + member.Name);
-                            else if (Hierarchy(type).Any(baseType => baseType.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or
-                                "System.IO.Stream" or "System.IO.TextReader" or "System.IO.BinaryReader" or "System.Xml.XmlReader" or "System.Net.WebSockets.WebSocket" or
-                                "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs" or "System.IO.Compression.ZipFile" or "System.IO.Compression.ZipArchive" or "System.IO.Compression.ZipArchiveEntry" or "System.IO.Compression.ZipFileExtensions"))
-                            {
-                                if (member.Name.Contains("Read", StringComparison.Ordinal) || member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
-                                    member.Name.StartsWith("Get", StringComparison.Ordinal) || member is IPropertySymbol or IEventSymbol || member.Name == "Create" && type?.ToDisplayString() == "System.Xml.XmlReader" ||
-                                    member.Name == "CreateAsync" && type?.ToDisplayString() == "System.IO.Compression.ZipArchive" ||
-                                    Hierarchy(type).Any(baseType => baseType.ToDisplayString() == "System.Xml.XmlReader") && (member.Name.StartsWith("MoveTo", StringComparison.Ordinal) || member.Name is "IsStartElement" or "ResolveEntity") ||
-                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name.StartsWith("Extract", StringComparison.Ordinal) || member.Name is "Skip" or "SkipAsync" or "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenAsync" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
-                                    Add(node, type!.Name + "." + member.Name);
-                            }
-                            else if (type is not null && (type.ToDisplayString() is "AgentBridge.Host.Lite.LiteLaunchLog" or "AgentBridge.Host.Lite.ILiteLaunches" ||
-                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Lite.ILiteLaunches")) &&
-                                member.Name is "Capture" or "PermissionsOf" or "HasForcedAskProof")
-                                Add(node, type.Name + "." + member.Name);
-                            else if (member is IMethodSymbol parse && !parse.Name.StartsWith("Serialize", StringComparison.Ordinal) && parse.ContainingNamespace.ToDisplayString() is var space &&
-                                (space.StartsWith("System.Text.Json", StringComparison.Ordinal) && parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() == "System.IO.Stream") || space.StartsWith("System.Xml", StringComparison.Ordinal) && parse.Name is "Load" or "LoadAsync" or "Create" or "Deserialize" &&
-                                parse.Parameters.Any(parameter => parameter.Type.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader" or "System.Xml.XmlReader" || parameter.Name is "uri" or "inputUri" or "filename")))
-                                Add(node, type!.Name + "." + member.Name);
-                            else if (type is not null && (type.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant" ||
-                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant")) &&
-                                member is IMethodSymbol or IPropertySymbol &&
-                                member.Name is not ("PublishAsync" or "RenameEntityAsync" or "CallServiceAsync" or "DeleteImageAsync" or "CreateInputBooleanAsync" or "DeleteInputBooleanAsync" or "SetEntityNameAsync" or "Dispose" or "DisposeAsync"))
-                                Add(node, "IHomeAssistant." + member.Name);
-                            else if (type is not null && member.Name == "ReadAsync" && (type.ToDisplayString() is "AgentBridge.Host.Shadow.IDaemonHomeAssistant" or "AgentBridge.Host.Shadow.DaemonHaReader" ||
-                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Shadow.IDaemonHomeAssistant")))
-                                Add(node, type.Name + "." + member.Name);
-                            else if ((type?.ToDisplayString() is "System.Diagnostics.Process" or "System.Diagnostics.ProcessStartInfo" or "System.Net.Http.HttpClient" or "System.Net.Http.HttpMessageInvoker" or "System.Net.Http.HttpContent" ||
-                                type?.ToDisplayString() is "AgentBridge.Host.Mcp.McpTools.LaunchLedger" or "AgentBridge.Host.Delivery.Launch.LaunchStatusLedger" && member.Name == "Read" ||
-                                type?.ToDisplayString() == "AgentBridge.Host.Core.Launch.LaunchRequestStore" && member.Name is "Get" or "All" or "WatchAsync" or "Expired" or "Intent" || type?.ToDisplayString() == "AgentBridge.Host.LaunchOwnerLog" && member.Name == "OwnerOf") &&
-                                member is IMethodSymbol or IPropertySymbol)
-                                Add(node, type.Name + "." + member.Name);
-                            else if (member is IMethodSymbol { IsExtensionMethod: true } extension &&
-                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type is INamedTypeSymbol receiverType &&
-                                (receiverType.ToDisplayString() is "System.Net.Http.HttpClient" or "System.Net.Http.HttpContent" ||
-                                extension.Name.StartsWith("Get", StringComparison.Ordinal) && Hierarchy(receiverType).Any(t => t.ToDisplayString() is "System.IO.FileSystemInfo" or "System.IO.Stream")))
-                                Add(node, type!.Name + "." + member.Name);
-                            else if (member is IMethodSymbol native && native.GetAttributes().Any(attribute =>
-                                attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DllImportAttribute" or "System.Runtime.InteropServices.LibraryImportAttribute"))
-                                Add(node, "native:" + type!.Name + "." + member.Name);
-                            else if (type?.ToDisplayString() == "System.IO.Path" && member.Name == "Exists")
-                                Add(node, "Path.Exists");
+                            if (ReadApi(member) is { } api) { Add(node, api); }
                         }
                     }
                     // Derived readers open through base(...) chaining, not `new`.
@@ -340,6 +307,7 @@ public sealed class RosterSideReadCensusTests
                         var name = (call?.Expression ?? node) switch { MemberAccessExpressionSyntax access => access.Name, MemberBindingExpressionSyntax access => access.Name, SimpleNameSyntax simple => simple, _ => null };
                         var binding = model.GetSymbolInfo(node);
                         var method = binding.Symbol as IMethodSymbol ?? binding.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
+                        if (method is { MethodKind: MethodKind.DelegateInvoke } && ReturnsSession(method.ReturnType)) { Add(node, "delegate:session"); }
                         var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op" ||
                             method.ContainingType.ToDisplayString() == "AgentBridge.Transport.EarlyRequest" && parameter.Name == "Op") ??
                             (method is { MethodKind: MethodKind.DelegateInvoke } && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Object)
@@ -384,5 +352,45 @@ public sealed class RosterSideReadCensusTests
     static IEnumerable<INamedTypeSymbol> Hierarchy(INamedTypeSymbol? type)
     {
         for (; type is not null; type = type.BaseType) { yield return type; }
+    }
+    static bool Implements(INamedTypeSymbol? type, string name) => type?.ToDisplayString() == name || type?.AllInterfaces.Any(i => i.ToDisplayString() == name) == true;
+    static bool ReturnsSession(ITypeSymbol type) => type.Name == "Session" && type.ContainingNamespace?.ToDisplayString() == "AgentBridge.Protocol" ||
+        type is IArrayTypeSymbol array && ReturnsSession(array.ElementType) || type is INamedTypeSymbol named && named.TypeArguments.Any(ReturnsSession);
+    static string? ReadApi(ISymbol member)
+    {
+        var type = member.ContainingType;
+        var name = member.Name;
+        if (Implements(type, "AgentBridge.Host.Core.ISessionSource") && SourceReads.Contains(name)) { return "ISessionSource." + name; }
+        if (Implements(type, "AgentBridge.HomeAssistant.IHomeAssistant") && member is IMethodSymbol or IPropertySymbol &&
+            name is not ("PublishAsync" or "RenameEntityAsync" or "CallServiceAsync" or "DeleteImageAsync" or "CreateInputBooleanAsync" or "DeleteInputBooleanAsync" or "SetEntityNameAsync" or "Dispose" or "DisposeAsync")) { return "IHomeAssistant." + name; }
+        var read = type?.ToDisplayString() switch
+        {
+            "AgentBridge.App.Core.SessionStore" => member is IPropertySymbol or IEventSymbol || name is "Get" or "ResumeFrom",
+            "AgentBridge.Host.Core.Usage.UsageMonitor" => member is IPropertySymbol or IEventSymbol,
+            "AgentBridge.Host.Shadow.DaemonReader" => name is "Read" or "ReadShared",
+            "AgentBridge.Host.Shadow.AgentHaBridgePaths" => name is "ClaudeRegistration" or "CodexRollout" or "Marker",
+            "AgentBridge.Host.Shadow.DaemonHaReader" => name == "ReadAsync",
+            "AgentBridge.Host.Lite.BusyQueueStore" => name is "Get" or "Tracking" or "Holder" or "SlotHeld" or "Records",
+            "AgentBridge.Host.Mcp.McpTools.LaunchLedger" or "AgentBridge.Host.Delivery.Launch.LaunchStatusLedger" => name == "Read",
+            "AgentBridge.Host.Core.Launch.LaunchRequestStore" => name is "Get" or "All" or "WatchAsync" or "Expired" or "Intent",
+            "AgentBridge.Host.LaunchOwnerLog" => name == "OwnerOf",
+            "System.IO.Path" => name == "Exists",
+            "System.Diagnostics.Process" or "System.Diagnostics.ProcessStartInfo" or "System.Net.Http.HttpClient" or "System.Net.Http.HttpMessageInvoker" or "System.Net.Http.HttpContent" => member is IMethodSymbol or IPropertySymbol,
+            _ => Implements(type, "AgentBridge.Host.Core.Processes.IProcessInspector") && ProcessReads.Contains(name) ||
+                Implements(type, "AgentBridge.Host.Delivery.IConsoleInjector") && name == "ReadScreenAsync" ||
+                Implements(type, "AgentBridge.Host.Shadow.IDaemonHomeAssistant") && name == "ReadAsync" ||
+                (type?.ToDisplayString() == "AgentBridge.Host.Lite.LiteLaunchLog" || Implements(type, "AgentBridge.Host.Lite.ILiteLaunches")) && name is "Capture" or "PermissionsOf" or "HasForcedAskProof" ||
+                Hierarchy(type).Any(t => t.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or "System.IO.Stream" or "System.IO.TextReader" or "System.IO.BinaryReader" or "System.Xml.XmlReader" or "System.Net.WebSockets.WebSocket" or "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs" or "System.IO.Compression.ZipFile" or "System.IO.Compression.ZipArchive" or "System.IO.Compression.ZipArchiveEntry" or "System.IO.Compression.ZipFileExtensions") &&
+                    (name.Contains("Read", StringComparison.Ordinal) || name.StartsWith("Enumerate", StringComparison.Ordinal) || name.StartsWith("Get", StringComparison.Ordinal) || member is IPropertySymbol or IEventSymbol ||
+                    name == "Create" && type?.ToDisplayString() == "System.Xml.XmlReader" || name == "CreateAsync" && type?.ToDisplayString() == "System.IO.Compression.ZipArchive" ||
+                    Hierarchy(type).Any(t => t.ToDisplayString() == "System.Xml.XmlReader") && (name.StartsWith("MoveTo", StringComparison.Ordinal) || name is "IsStartElement" or "ResolveEntity") ||
+                    name.StartsWith("Peek", StringComparison.Ordinal) || name.StartsWith("Extract", StringComparison.Ordinal) || name is "Skip" or "SkipAsync" or "ReceiveAsync" or "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenAsync" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget") ||
+                member is IMethodSymbol parse && !name.StartsWith("Serialize", StringComparison.Ordinal) && parse.ContainingNamespace.ToDisplayString() is var space &&
+                    (space.StartsWith("System.Text.Json", StringComparison.Ordinal) && parse.Parameters.Any(p => p.Type.ToDisplayString() == "System.IO.Stream") || space.StartsWith("System.Xml", StringComparison.Ordinal) && name is "Load" or "LoadAsync" or "Create" or "Deserialize" && parse.Parameters.Any(p => p.Type.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader" or "System.Xml.XmlReader" || p.Name is "uri" or "inputUri" or "filename")) ||
+                member is IMethodSymbol { IsExtensionMethod: true } extension && (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type is INamedTypeSymbol receiver &&
+                    (receiver.ToDisplayString() is "System.Net.Http.HttpClient" or "System.Net.Http.HttpContent" || name.StartsWith("Get", StringComparison.Ordinal) && Hierarchy(receiver).Any(t => t.ToDisplayString() is "System.IO.FileSystemInfo" or "System.IO.Stream"))
+        };
+        if (read) { return type!.Name + "." + name; }
+        return member is IMethodSymbol native && native.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DllImportAttribute" or "System.Runtime.InteropServices.LibraryImportAttribute") ? "native:" + type!.Name + "." + name : null;
     }
 }
