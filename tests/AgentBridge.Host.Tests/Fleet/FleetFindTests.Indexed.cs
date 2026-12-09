@@ -127,7 +127,8 @@ public sealed partial class FleetFindTests
         reader.AttachRegistry(new IndexedConnection(stream));
         var mode = new AgentBridge.Host.Lite.LiteKill(root);
         IScopedFleetRoster lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account-a", new());
-        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite));
+        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         const string node = "agent_bridge_0000001d00000031";
         var channel = Hello(AgentProtocol.ScopeRead);
         var request = Body(new { sessionId = node });

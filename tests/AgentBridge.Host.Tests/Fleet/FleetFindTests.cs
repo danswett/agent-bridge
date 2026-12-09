@@ -474,7 +474,8 @@ public sealed partial class FleetFindTests : IDisposable
         if (state == "absent-host") { link.Presence = []; }
         if (state == "non-host") { link.Presence = [new("a", "host-a", "phone", Started)]; }
         var own = LiteRoster(frames, new LiteKill(root), link);
-        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         if (state is "absent-host" or "non-host")
         {
             var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
@@ -765,7 +766,8 @@ public sealed partial class FleetFindTests : IDisposable
                 sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Quality", state = "idle", since = Started } },
             })));
         }
-        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root));
+        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var query = new { sessionId = "agent_bridge_aaaaaaaaaaaaaaaa", account = "account-b", fleetScope = "account-b" };
         if (!ownMatch)
         { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
@@ -927,7 +929,8 @@ public sealed partial class FleetFindTests : IDisposable
         }));
         var roster = new RelayFleetRoster();
         await AttachAsync(roster, own.Relay);
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root)),
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask },
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
         Assert.Equal("refused: lookupUnavailable", refusal.Message);
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
