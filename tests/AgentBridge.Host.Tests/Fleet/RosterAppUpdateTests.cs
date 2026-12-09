@@ -35,12 +35,7 @@ public sealed class RosterAppUpdateTests
         sent = record.Clone(); return Task.CompletedTask;
     }
     JsonElement Frame(bool online = true) => JsonSerializer.SerializeToElement(new
-    {
-        machine = world.Id("H"),
-        online,
-        lastSeen = time.GetUtcNow(),
-        record = online ? sent : (JsonElement?)null,
-    }, ProtocolJson.Options);
+    { machine = world.Id("H"), online, lastSeen = time.GetUtcNow(), record = online ? sent : (JsonElement?)null }, ProtocolJson.Options);
     JsonElement List(RelayFleetRoster reader, JsonElement frame) =>
         JsonSerializer.SerializeToElement(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0], ProtocolJson.Options);
     void Report(UpdatePhase phase = UpdatePhase.Idle, bool downloaded = false, UpdateOutcome? outcome = null, string current = "0.1.122") =>
@@ -131,12 +126,13 @@ public sealed class RosterAppUpdateTests
     }
 
     [Theory, InlineData(false, true, true), InlineData(true, false, true), InlineData(true, true, false)]
-    public async Task App_update_requires_sharing_and_both_relay_capabilities(bool share, bool health, bool facts)
+    public async Task App_update_requires_sharing_and_both_relay_capabilities_without_losing_legacy_health(bool share, bool health, bool facts)
     {
         Report(downloaded: true);
         var publication = new FleetPublication(new FleetPublisherTests.Source(), world.Id("H"), share, time: time, health: updates.RosterHealth);
         await publication.PollAsync(Put, relaySupportsHealth: health, relaySupportsAppUpdate: facts);
         Assert.False(sent.TryGetProperty("health", out var h) && h.TryGetProperty("appUpdate", out _));
+        if (share && health) { Assert.Equal(updates.RosterHealth(Start) with { AppUpdate = null }, MachineHealth.Read(h)); }
     }
 
     [Theory, InlineData("\"reason\":\"private path\""), InlineData("\"state\":\"updated\"")]
@@ -191,11 +187,8 @@ public sealed class RosterAppUpdateTests
         Report(downloaded: true);
         await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true);
         var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
-        var connection = new LocalFleetRegistryTests.Connection
-        {
-            RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
-            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
-        };
+        var connection = new LocalFleetRegistryTests.Connection { RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
+            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []) };
         if (staleAtAdmission) { time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1)); }
         reader.AttachRegistry(connection);
         return (reader, connection);
@@ -210,10 +203,9 @@ public sealed class RosterAppUpdateTests
         var token = store.Mint("fixture", "launch", 100, Start, AgentProtocol.ScopeRead);
         store.Accept(app, store.Check(token, new ProcessAncestry([new PeerProcess(100, Start, "agent.exe")], true)).Accepted!);
         var op = new FleetList(store, reader, time, new AgentAuditLog(fixture.Root));
-        async Task<JsonElement> ReadPage() => JsonSerializer.SerializeToElement(await op.HandleAsync(app,
-            JsonSerializer.SerializeToElement(new { page = new { size = 1 } })), ProtocolJson.Options);
         time.Advance(RelayFleetRoster.CacheAge - TimeSpan.FromSeconds(5));
-        var first = await ReadPage();
+        var first = JsonSerializer.SerializeToElement(await op.HandleAsync(app,
+            JsonSerializer.SerializeToElement(new { page = new { size = 1 } })), ProtocolJson.Options);
         Assert.Equal("staged", first.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
         time.Advance(TimeSpan.FromSeconds(5));
         var second = JsonSerializer.SerializeToElement(await op.HandleAsync(app, JsonSerializer.SerializeToElement(new

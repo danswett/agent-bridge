@@ -161,8 +161,7 @@ to, request, at}`, `bytes`, `total`, `downloaded`, `mode`, `checksHeldUntil`, `p
 (host `back`; old host: `current` on reconnect, by inference). Waiting is Creative's waiting line before
 Installing, never a step. Health bars read "Not measured while updating" from state 7 to 10.
 
-Signed roster/CLI `appUpdate` ([wire contract](../protocol/roster.md)) carries app versions, state/time and failure code/step.
-Offline rows retain last-known facts/last-seen; old hosts are unknown. No remote update action or rolling policy is added.
+Signed roster/CLI `appUpdate` carries app versions, state/time and failure code/step; reader-first relay activation is deferred ([wire contract](../protocol/roster.md)).
 
 **Thresholds.** `slow` at 3 minutes: three times a normal restart (`PAUSE_LINE`, update.js:310), and
 Creative's card c (Keep waiting; Try again reconnects and sends no press). `didNotComeBack` at 10: the
