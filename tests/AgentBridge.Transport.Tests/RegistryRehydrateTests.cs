@@ -135,6 +135,22 @@ public sealed class RegistryRehydrateTests
         Assert.Empty(stored.RootElement.GetProperty("rows").EnumerateArray());
     }
 
+    [Fact]
+    public async Task Rehydrated_rows_expire_in_storage_without_subscribers_or_new_puts()
+    {
+        var store = new MemoryRosterStore();
+        await store.WriteAsync(RegistrySnapshot.Name, JsonSerializer.SerializeToUtf8Bytes(new
+        { v = 1, rows = new[] { new { a = "1", m = "desk", j = Record("desk", 1).GetRawText() } } }), null, default);
+        var time = new FakeTimeProvider();
+        await using var relay = await TestRelay.StartAsync(o =>
+        { o.Roster.RegistryStore = store; o.Roster.Time = time; o.Roster.FlushEvery = TimeSpan.FromHours(1); });
+        Assert.Contains("Registry rehydrated with 1 machines", relay.Logs);
+        time.Advance(TimeSpan.FromSeconds(61));
+        await relay.App.Services.GetRequiredService<RegistrySnapshot>().FlushAsync(default);
+        using var stored = JsonDocument.Parse((await store.ReadAsync(RegistrySnapshot.Name, default))!.Body);
+        Assert.Empty(stored.RootElement.GetProperty("rows").EnumerateArray());
+    }
+
     // Reads hang until the caller gives up; writes fail.
     sealed class BrokenStore : IRosterStore
     {

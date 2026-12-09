@@ -40,6 +40,7 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
                 etag = stored?.ETag;
                 var doc = stored is { Body.Length: > 0 } ? JsonSerializer.Deserialize<Doc>(stored.Body) : null;
                 var added = doc is { V: 1, Rows: not null } ? hub.Registry.Rehydrate(doc.Rows.Where(r => r is { Account: not null, Machine: not null, Json: not null }).Select(r => (r.Account, r.Machine, r.Json))) : 0;
+                if (doc is { V: 1, Rows: not null }) { writtenRows = doc.Rows.Count; }
                 log.LogInformation("Registry rehydrated with {Count} machines", added);
                 metrics.Roster("registry-load", "ok");
             }

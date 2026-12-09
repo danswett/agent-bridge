@@ -30,6 +30,7 @@ public sealed class LocalFleetRegistryTests
     }
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task Relay_restart_preserves_recovered_sessions_as_non_actionable_until_the_host_confirms()
     {
         var store = new MemoryRosterStore();
