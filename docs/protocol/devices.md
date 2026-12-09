@@ -664,23 +664,19 @@ oversize or public pin reports the fixed `pin-unreadable` code. A failed sync re
 `no-roster` without discarding the retained reader.
 
 This reader enables no mode by itself and refuses no operation. The OFF verifier never feeds it
-and explicitly reports `unpinned`; observe and enforce feed it. The [frontier contract](../design/roster-v2-transition.md#accepted-observe-frontier) commits accepted heads/order separately before any retained admission.
-Pin-writer read-back records this owner-only `roster-frontier.json` even in off mode, without feeding that host's retained reader or changing the original pin.
+and explicitly reports `unpinned`; observe and enforce feed it. The [frontier contract](../design/roster-v2-transition.md#accepted-observe-frontier) commits accepted heads/order separately before any retained admission. Pin-writer read-back records this owner-only `roster-frontier.json` even in off mode, without feeding that host's retained reader or changing the original pin.
 
 ### Observe mode
 
 `security.roster` = `observe` (#3450, default `off`) feeds the relay's roster to `HostRosterReader`
 on each connection and again about every five minutes while connected (plus or minus 20 percent;
 doubling after each failed pass, up to 40 minutes), because the relay sends hosts no notice when
-the device roster changes. It never creates, writes, expands or re-pins
-`roster-pin.json`; it persists accepted heads separately, and the only decision it moves is the pinned, verified roster that fleet
+the device roster changes. It never creates, writes, expands or re-pins `roster-pin.json`; it persists accepted heads separately, and the only decision it moves is the pinned, verified roster that fleet
 membership and the fleet-target gate read. A failed fetch, signature, account, generation or
 genesis leaves an unverified reader unverified, so those refuse; with no pin they behave as today.
 The host logs one line per change of state with a closed code (`verified`, `unpinned`, `no-roster`,
-`pin-mismatch`, `head-regress`, `pin-unreadable`, `frontier-store`, `not-verified` or `unavailable`), never the
-roster's contents. A restart also requires the stored frontier, so an older valid roster
-cannot restore removed devices. Failed persistence leaves prior membership unchanged.
-Local whole-store restoration or deletion across restarts is not prevented.
+`pin-mismatch`, `head-regress`, `pin-unreadable`, `frontier-store`, `not-verified` or `unavailable`), never the roster's contents.
+A restart also requires the stored frontier, so an older valid roster cannot restore removed devices. Failed persistence leaves prior membership unchanged; local whole-store restoration or deletion across restarts is not prevented.
 Pin creation and enforce mode are separate slices.
 
 ### Fail-closed transition persistence foundation (#2288, slice 2b-1)

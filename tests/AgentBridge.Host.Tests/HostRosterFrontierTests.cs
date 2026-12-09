@@ -174,7 +174,17 @@ public sealed class HostRosterFrontierTests : IDisposable
         Assert.Equal("verified", Update(reader, "G", "B"));
         Assert.True(reader.Verified!.State.Active.ContainsKey(w.Id("B")));
         for (var i = 0; i <= RosterVerifier.RenamesPerAdd; i++) { w.Rename($"N{i}", "B", "B", w.Labels[^1], $"B {i}"); }
-        for (var i = 0; i < count; i++) { w.Remove($"R{i}", i % 2 == 0 ? "G" : "B", "B", i == 0 ? $"N{RosterVerifier.RenamesPerAdd}" : "B"); }
+        Assert.Equal("verified", Update(reader, [.. w.Labels]));
+        var withoutRefused = w.Labels.Where(l => l != $"N{RosterVerifier.RenamesPerAdd}").ToArray();
+        Assert.Equal("verified", Update(reader, withoutRefused));
+        var restarted = Reader();
+        Assert.Equal("verified", Update(restarted, withoutRefused));
+        Assert.All(reader.Verified.Graph.Nodes, n => Assert.True(reader.Verified.Holds(n.Hash)));
+        w.Remove("R0", "G", "B", $"N{RosterVerifier.RenamesPerAdd - 1}");
+        Assert.Equal("verified", Update(reader, [.. withoutRefused, "R0"]));
+        Assert.Equal("verified", Update(restarted, [.. withoutRefused, "R0"]));
+        Assert.False(restarted.Verified!.State.Active.ContainsKey(w.Id("B")));
+        for (var i = 1; i < count; i++) { w.Remove($"R{i}", i % 2 == 0 ? "G" : "B", "B", i == 2 ? $"N{RosterVerifier.RenamesPerAdd}" : "B"); }
         Assert.Equal("verified", Update(reader, [.. w.Labels]));
         Assert.False(reader.Verified.State.Active.ContainsKey(w.Id("B")));
         var check = reader.Update(Relay([.. w.Labels]), RosterFixture.Account);

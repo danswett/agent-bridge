@@ -92,12 +92,9 @@ or activating roster-based fleet membership. Existing pins are never replaced, r
 
 ## Accepted observe frontier
 
-[Issue 3460](https://github.com/danswett/agent-bridge/issues/3460): owner-only `roster-frontier.json` has exactly `v` (1), `account`, `generation`, `genesis`, sorted `heads` and acceptance `order`.
-Full base64url hashes are bounded to 103,424 heads, 105,472 ordered entries and 9,613,312 bytes.
-Signature replay preserves the stored order prefix, quarantine and applied removals; candidates cover every pinned, retained and stored head.
-An exclusive writer lease covers verification and flushed atomic private-file replacement before publication; only committed entries reach the retained, probation-bearing verifier, with full-snapshot refusals still reported once per input entry.
-Missing history, regression, damaged/public/unknown-schema or mismatched stores refuse without repair. `frontier-store` preserves prior membership/snapshot; cleanup cannot mask it. Unchanged heads/order need no write.
-No pin, v2 authorization or transition state changes. In-process deletion refuses; local whole-store rollback/deletion across restart remains a risk.
+[Issue 3460](https://github.com/danswett/agent-bridge/issues/3460): owner-only `roster-frontier.json` has exactly `v` (1), `account`, `generation`, `genesis`, sorted `heads` and acceptance `order`. Full base64url hashes are bounded to 103,424 heads, 105,472 ordered entries and 9,613,312 bytes.
+Signature replay preserves the stored order prefix, quarantine and applied removals; candidates cover every pinned, retained and stored head. An exclusive writer lease covers verification and flushed atomic private-file replacement before publication; only committed accepted entries and admitted evidence reach the retained, probation-bearing verifier, never refusal-only candidates, with full-snapshot refusals still reported once per input entry.
+Missing history, regression, damaged/public/unknown-schema or mismatched stores refuse without repair. `frontier-store` preserves prior membership/snapshot; cleanup cannot mask it. Unchanged heads/order need no write. No pin, v2 authorization or transition state changes. In-process deletion refuses; local whole-store rollback/deletion across restart remains a risk.
 
 ## Proposed command and capability precondition
 

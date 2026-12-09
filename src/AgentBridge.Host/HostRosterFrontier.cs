@@ -49,7 +49,7 @@ public sealed partial class HostRosterReader
             result = HostRoster.Read(relay, identity.Account, clock, new RosterVerifier(identity.Account, identity.Generation, clock), stored?.Order);
             if (result.Verifier is not { } candidate || candidate.Graph.Count == 0 ||
                 !candidate.Graph[0].Hash.AsSpan().SequenceEqual(identity.Genesis)) { return "pin-mismatch"; }
-            var order = candidate.Graph.Nodes.Select(n => Codec.Base64Url(n.Hash)).ToArray();
+            var order = candidate.Graph.Nodes.Where(n => candidate.Holds(n.Hash)).Select(n => Codec.Base64Url(n.Hash)).ToArray();
             if (stored is not null && !order.Take(stored.Order.Length).SequenceEqual(stored.Order)) { return "head-regress"; }
             var heads = stored?.Heads.Select(h => Codec.FromBase64Url(h, 32, "head")).ToArray() ?? [];
             var next = candidate.Heads.ToArray();
