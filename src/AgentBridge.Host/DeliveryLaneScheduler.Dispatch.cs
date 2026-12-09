@@ -347,6 +347,27 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
+        var typedMarked = 0;
+        // #6414: a durable Typed record precedes any key, so a crash before it proves no key went (the keys-marked handoff
+        // returns to pending on replay) and a crash after it stays unconfirmed. A marker that is not durable stops all keys.
+        void KeysGoing()
+        {
+            lock (sync)
+            {
+                for (; typedMarked < handedOff.Count; typedMarked++)
+                {
+                    var member = handedOff[typedMarked];
+                    DeliveryState state;
+                    try { state = journal.Write(session, member.Header, member.Item.Body, DeliveryState.Typed); }
+                    catch (InvalidOperationException) { state = DeliveryState.Unconfirmed; }
+                    if (state != DeliveryState.Typed || journal.Uncertain)
+                    {
+                        uncertain = true; gate.MarkJournalUncertain();
+                        throw new InvalidOperationException($"Target {session}: the typed marker is not durable; no key may go.");
+                    }
+                }
+            }
+        }
         var tooLarge = false;
         string? summary = null;
         KeyValuePair<(string Session, string From), (int Ttl, int Replaced)>[]? counted = null;
@@ -381,7 +402,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     foreach (var member in batch)
                     {
-                        var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q');
+                        var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q', marked: true);
                         handedOff.Add((member, header));
                     }
                 }
@@ -403,7 +424,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
+                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));

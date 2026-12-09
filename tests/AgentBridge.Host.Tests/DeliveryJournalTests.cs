@@ -93,6 +93,100 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Empty(logs);
     }
 
+    // #6414: a crash between the lane's handoff reservation and its Typed marker typed no key, so the item is pending
+    // again under its original UUID; a Typed marker or an unmarked (legacy) handoff stays unconfirmed and is never resent.
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public void Only_a_keys_marked_handoff_with_no_later_record_returns_to_pending_after_restart(bool marked, bool typed, bool pending)
+    {
+        var lines = new List<byte[]>();
+        var request = Guid.NewGuid();
+        var header = Header with { Id = request.ToString("D"), Seq = null };
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            var reserved = writer.ReserveHandoff("s", header, "secret words", 'q', marked);
+            if (typed) { Assert.Equal(DeliveryState.Typed, writer.Write("s", reserved, "secret words", DeliveryState.Typed)); }
+        }
+        var logs = new List<string>();
+        using var replay = new DeliveryJournal(new byte[32], _ => { }, logs.Add,
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        Assert.Equal(pending, replay.PendingRecords().Any(r => r.Header.Id == header.Id));
+        Assert.Equal(pending, replay.RecoverPending("s", request, "secret words", out var recovered));
+        Assert.Contains($"keys-marked restored={(pending ? 1 : 0)}", Assert.Single(logs));
+        if (!pending)
+        {
+            Assert.Equal(DeliveryState.Unconfirmed, replay.State("s", header.Id));
+            Assert.Throws<InvalidOperationException>(() => replay.ReserveHandoff("s", header, "secret words", 'q'));
+            return;
+        }
+        Assert.Equal(header, recovered);
+        // The crashed reservation's sequence number stays spent.
+        Assert.Equal("q2", replay.ReserveHandoff("s", recovered!, "secret words", 'q', marked: true).Seq);
+    }
+
+    [Fact]
+    public void A_second_pre_key_crash_after_recovery_returns_the_item_to_pending_again_but_a_forged_mark_never_recovers()
+    {
+        var lines = new List<byte[]>();
+        var request = Guid.NewGuid();
+        var header = Header with { Id = request.ToString("D"), Seq = null };
+        DeliveryJournal Replay(IEnumerable<DeliveryJournalRecord> records) => new(new byte[32], lines.Add, _ => { }, records.ToArray());
+        IEnumerable<DeliveryJournalRecord> Read() => lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!);
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            writer.ReserveHandoff("s", header, "secret words", 'q', marked: true);
+        }
+        using (var first = Replay(Read()))
+        {
+            Assert.True(first.RecoverPending("s", request, "secret words", out var recovered));
+            Assert.Equal("q2", first.ReserveHandoff("s", recovered!, "secret words", 'q', marked: true).Seq);
+        }
+        using (var second = Replay(Read()))
+        {
+            Assert.True(second.RecoverPending("s", request, "secret words", out _));
+            Assert.Equal("q3", second.ReserveHandoff("s", header, "secret words", 'q', marked: true).Seq);
+        }
+        // A handoff the lane never marked cannot be relabelled into a resend: its MAC covers the reason.
+        lines.Clear();
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            writer.ReserveHandoff("s", header, "secret words", 'q');
+        }
+        var forged = Read().Select(r => r.State == "handoff" ? r with { Reason = DeliveryJournal.KeysMarked } : r).ToList();
+        using var tampered = Replay(forged);
+        Assert.Contains(tampered.PendingRecords(), r => r.Header.Id == header.Id);
+        Assert.False(tampered.RecoverPending("s", request, "secret words", out _));
+    }
+
+    [Fact]
+    public void A_restored_pre_key_crash_keeps_its_lane_position_and_its_original_enqueue_for_migration()
+    {
+        var lines = new List<byte[]>();
+        var a = Header with { Id = Guid.NewGuid().ToString("D"), Seq = null };
+        var b = Header with { Id = Guid.NewGuid().ToString("D"), Seq = null };
+        var c = Header with { Id = Guid.NewGuid().ToString("D"), Seq = null };
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", a, "secret words", DeliveryState.Enqueued);
+            writer.Write("s", b, "other words", DeliveryState.Enqueued);
+            writer.Write("s", c, "late words", DeliveryState.Enqueued);
+            writer.Write("s", c, "late words", DeliveryState.Demoted, reason: "expired");
+            writer.ReserveHandoff("s", a, "secret words", 'q', marked: true);
+            writer.ReserveHandoff("s", c, "late words", 'q', marked: true);
+        }
+        using var replay = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        Assert.Equal([a.Id, b.Id, c.Id], replay.PendingRecords("s").Select(r => r.Header.Id));
+        var item = new DeliveryQueueItem(Guid.Parse(c.Id), "s", "s", new("user"), "late words", "account",
+            new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+        Assert.True(replay.Migratable("s", item, "agent"));
+    }
+
     [Fact]
     public void Inline_batch_headers_require_an_authenticated_exact_length_predecessor_and_their_own_MAC()
     {

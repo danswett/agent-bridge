@@ -184,9 +184,15 @@ The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp sp
 an existing oversized single head still goes alone. This is not an admission cap:
 the remainder stays queued for subsequent safe points. Each member retains its
 original sender, UUID, body, timestamp and sequence, all final authority fences must
-pass, and every handoff reservation flushes before any batch keys go. A partial
-reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
-and never replay, while never-reserved items remain recoverable.
+pass, and every handoff reservation flushes before any batch keys go. Lane
+reservations are recorded `keys-marked` (#6414): just before the first key the
+replier's `KeysGoing` call flushes a `typed` marker for each member, and a marker
+that is not durable sets journal uncertainty and stops every key. A keys-marked
+handoff with no later record therefore proves no key went: replay returns it to
+pending under its original UUID (its `seq` stays spent). A `typed` or any later
+record keeps it unconfirmed and never resent. Every dispatcher must call
+`KeysGoing` before its first key. A partial reservation failure types nothing and
+returns its keys-marked UUIDs to pending, while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
@@ -724,7 +730,8 @@ Authenticated terminal outcomes keep their existing idempotent first-outcome beh
    never retries; words left after a refused ctrl+q get ctrl+q once idle, never Enter, q1 stays first.
 5. **Fault injection.** A `handoff` record (session, lane, seq, id, at) is flushed before the first key. On
    start, replay classifies before it queues: an item with a `handoff` is `delivered` on a verified
-   transcript sighting, else `unconfirmed` with no keys. Only accepted, recoverable items proven never handed
+   transcript sighting, else `unconfirmed` with no keys, except that a lane `keys-marked` handoff with no
+   later record returns to pending (#6414, above). Only accepted, recoverable items proven never handed
    off re-enter the queue, by id; never-handed-off `pending` ones drop (`dropped: restart`, rule 3); a re-offer never turns uncertainty into a new handoff. `seq` resumes above the highest reserved. Tests: kill
    before the record, between record and keys, and after the first key before `typed` (absent or delayed
    transcript: `unconfirmed`, no second keys); store outage holds. CLI busy: stays queued. Key not accepted:

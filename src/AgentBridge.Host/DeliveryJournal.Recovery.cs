@@ -9,6 +9,8 @@ public sealed partial class DeliveryJournal
     readonly Dictionary<(string, string), DeliveryJournalRecord> firstEnqueue = [];
     readonly Dictionary<string, SortedDictionary<long, DeliveryJournalRecord>> pendingBySession = new(StringComparer.Ordinal);
     readonly HashSet<Guid> unavailablePayloads = [];
+    // #6414: the keys-marked handoff chain a restart returned to pending; recovery authenticates it with the body.
+    readonly Dictionary<(string, string), List<DeliveryJournalRecord>> keysMarked = [];
     long position;
 
     internal DeliveryJournalRecord[] PendingRecords()
@@ -75,12 +77,14 @@ public sealed partial class DeliveryJournal
     // Caller holds the gate. A UUID moved to (or held by) the mailbox is never typed again.
     DeliveryJournalRecord? Recoverable((string, string) key, Guid request, string body)
     {
+        var words = DeliveryEnvelope.NormalizeBody(body);
         if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
             Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
             unverified.Contains(key) && record.Header.N == 0 ||
             record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null ||
-            record.Header.Seq is not null || !Matches(record, DeliveryEnvelope.NormalizeBody(body)))
+            record.Header.Seq is not null || !Matches(record, words) ||
+            keysMarked.TryGetValue(key, out var chain) && !chain.All(handoff => Matches(handoff, words)))
         { return null; }
         return record;
     }

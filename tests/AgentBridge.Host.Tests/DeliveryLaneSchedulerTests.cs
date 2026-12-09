@@ -76,6 +76,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
+                        // As the replier: KeysGoing runs once before the first key, and a throw stops every key.
+                        try { request.KeysGoing?.Invoke(); } catch (InvalidOperationException) { return new(AnswerOutcome.Unconfirmed); }
                         Frames.Add(frame);
                         Dispatches++; LastFrame = frame; LastSummary = request.HandoffSummary?.Invoke(); StillCurrent = request.StillCurrent;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
@@ -712,7 +714,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_never_replays_reserved_UUIDs()
+    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_returns_keys_marked_UUIDs_to_pending()
     {
         using var f = new Fake(dispatch: true, batch: true);
         var first = Guid.NewGuid(); var second = Guid.NewGuid();
@@ -721,8 +723,26 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.FailAtWrite = f.Disk.Count + 1;
         await Assert.ThrowsAsync<IOException>(() => f.Next());
         Assert.Equal(0, f.Dispatches); Assert.Empty(f.Sent);
+        // #6414: the first reservation is keys-marked with no Typed after it, so no key went and it returns to pending.
         using var restarted = new Fake(f.Records, dispatch: true, batch: true);
-        Assert.False(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
+    }
+
+    [Fact]
+    public async Task A_typed_marker_that_is_not_durable_sends_no_keys_and_the_batch_returns_to_pending_after_restart()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("a"), "first", () => true);
+        f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
+        f.FailAtWrite = f.Disk.Count + 2;
+        await f.Next();
+        Assert.Equal(0, f.Dispatches); Assert.Empty(f.Frames);
+        Assert.True(f.Journal.Uncertain);
+        Assert.DoesNotContain(f.Records, r => r.State == "typed");
+        using var restarted = new Fake(f.Records, dispatch: true, batch: true);
+        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
         Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
     }
 
