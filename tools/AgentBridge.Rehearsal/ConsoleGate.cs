@@ -1,19 +1,18 @@
 using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Rehearsal;
 
-// The real-console messaging gate's harness (#6095, under #6094): real Copilot, Claude and Codex
-// sessions in their own consoles, sent to with the host's injector worker and judged only by what
-// their screens show. Real keys spend real quota, so it runs only on a marked disposable test VM.
-
-// What the refusal gate reads of this machine: SRE's marker, the machine's name and id, whether its
-// firmware is a VM's, the Hyper-V host it reports (Data Exchange's HostName), and the fleet's tools.
+// Real consoles spend quota; admission is restricted to SRE-marked disposable test VMs.
 internal sealed record MachineFacts(string? MarkerJson, string MachineName, string? MachineId, bool Virtual, string? VirtualHost, bool FleetMachine, string? AzureResourceId = null)
 {
     public static string MarkerPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "AgentBridge", "console-gate", "disposable-vm.json");
@@ -58,10 +57,6 @@ internal static class DisposableVmGate
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    // Why real consoles must not run here, or null when this is a marked disposable test VM: SRE's
-    // marker naming this very machine, firmware that is a virtual machine's, none of the fleet's
-    // tools, and either an Azure VM with a cost control or a Hyper-V guest of the fleet VM it names
-    // (never that fleet VM itself, which runs the live bridge).
     public static GateRefusal? Check(MachineFacts machine)
     {
         if (machine.MarkerJson is null) { return new("no-marker", $"{MachineFacts.MarkerPath} is missing; real consoles run only on a disposable test VM that SRE marked"); }
@@ -203,26 +198,62 @@ internal interface IConsoleStarter
     void Stop(int processId);
 }
 
-internal sealed class WindowsConsoleStarter : IConsoleStarter
+internal sealed class WindowsConsoleStarter(string host) : IConsoleStarter
 {
-    // Kept by object, so Stop never ends a later process that was given the same id.
     readonly Dictionary<int, Process> started = [];
 
     public int Start(string command, string workDir)
     {
+        if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
+        if (!File.Exists(host)) { throw new IOException("the injector folder must also contain agent-bridge-host.exe"); }
         Directory.CreateDirectory(workDir);
+        var name = "AgentBridge.ConsoleGate." + Guid.NewGuid().ToString("N");
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe"))
+        { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir };
+        foreach (var arg in new[] { "-ForceNoHandoff", "--", host, "--session-console", name }) { info.ArgumentList.Add(arg); }
+        using var launcher = Process.Start(info) ?? throw new IOException("could not start the console bootstrap");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Process? owner = null;
+        try
+        {
+            var id = ConnectAsync(pipe, command, () =>
+            {
+                if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid)) { throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+                owner = Process.GetProcessById(checked((int)pid));
+                _ = owner.Handle;
+                return owner.Id;
+            }, deadline.Token).GetAwaiter().GetResult();
+            started[id] = owner ?? throw new IOException("console bootstrap has no retained process");
+            return id;
+        }
+        catch { if (owner is not null) { End(owner); } throw; }
+    }
+
+    internal static async Task<int> ConnectAsync(NamedPipeServerStream pipe, string command, Func<int> owner, CancellationToken ct)
+    {
+        await pipe.WaitForConnectionAsync(ct);
+        var id = owner();
+        using var reader = new StreamReader(pipe, leaveOpen: true);
+        using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
         var shell = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
-        var process = Process.Start(new ProcessStartInfo(shell, $"/d /c \"mode con: cols=120 lines=40 >nul && {command}\"") { UseShellExecute = true, WorkingDirectory = workDir })
-            ?? throw new IOException($"could not start {command}");
-        started[process.Id] = process;
-        return process.Id;
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        { Application = shell, CommandLine = $"\"{shell}\" /d /c \"mode con: cols=120 lines=40 >nul && {command}\"", Hidden = false, Caps = new SessionJobCaps() }).AsMemory(), ct);
+        var child = JsonSerializer.Deserialize<Started>(await reader.ReadLineAsync(ct) ?? throw new IOException("console bootstrap ended"));
+        if (child is not { ProcessId: > 0 } || child.StartedAt == default) { throw new IOException("console bootstrap returned no client identity"); }
+        await writer.WriteLineAsync("registered".AsMemory(), ct);
+        // The job bootstrap stays attached after the client hands off and exits.
+        return id;
     }
 
     public void Stop(int processId)
     {
-        // Kill is a no-op once the process has exited.
-        if (started.Remove(processId, out var process)) { using (process) { process.Kill(entireProcessTree: true); } }
+        if (started.Remove(processId, out var process)) { End(process); }
     }
+
+    static void End(Process process) { using (process) { if (!process.HasExited) { process.Kill(); process.WaitForExit(); } } }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
 }
 
 internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter starter, IConsoleInjector console, string workDir, TimeSpan? poll = null)

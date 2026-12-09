@@ -271,7 +271,8 @@ internal static class Program
                         [AgentKind.Codex] = p.Option("--codex") ?? "codex",
                     };
                     var work = Path.GetFullPath(p.Option("--work") ?? Path.Combine(Path.GetTempPath(), "agent-bridge-console-gate"));
-                    var harness = new ConsoleGateHarness(MachineFacts.Read(), new WindowsConsoleStarter(), new WorkerInjector(Path.GetFullPath(p.Option("--injector")!)), work);
+                    var injector = Path.GetFullPath(p.Option("--injector")!);
+                    var harness = new ConsoleGateHarness(MachineFacts.Read(), new WindowsConsoleStarter(Path.Combine(Path.GetDirectoryName(injector)!, "agent-bridge-host.exe")), new WorkerInjector(injector), work);
                     // Ctrl+C cancels instead of ending the process, so the harness still stops the consoles it started.
                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };

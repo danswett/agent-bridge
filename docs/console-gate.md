@@ -52,8 +52,11 @@ diagnostic and row count, never screen rows, box text, or provider error message
 text before a separate submit, allowing complete visible Claude/Codex pastes up to the viewport, including Codex's status-only footer.
 Each worker write pins the composer; Copilot footer/mode checks allow spinner animation, while changed drafts,
 dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
-A complete paste may wrap and contain dialog-like words; dialogs outside it and incomplete pastes still refuse without submitting or clearing it.
-`Stop` ends only the console the harness started.
+A complete paste may wrap and contain dialog-like words; Codex's status-only/dialog-word combination remains unqualified and may refuse.
+Dialogs outside the paste and incomplete pastes still refuse without submitting or clearing it.
+The injector folder must contain the matching `agent-bridge-host.exe` with its session-long,
+kill-on-close job bootstrap. Reads target that bootstrap, not its short-lived launcher.
+`Stop` ends only that retained bootstrap; its job also ends detached descendants after a handoff.
 
 ## Self-test
 

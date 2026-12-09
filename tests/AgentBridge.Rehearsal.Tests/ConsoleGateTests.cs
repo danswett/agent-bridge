@@ -1,5 +1,7 @@
+using System.IO.Pipes;
 using System.Text.Json;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -48,63 +50,56 @@ public class ConsoleGateTests
     }
 
     [Theory]
-    [InlineData(AgentKind.Copilot, false)]
-    [InlineData(AgentKind.Copilot, true)]
-    [InlineData(AgentKind.Claude, false)]
-    [InlineData(AgentKind.Claude, true)]
-    [InlineData(AgentKind.Codex, false)]
-    [InlineData(AgentKind.Codex, true)]
-    public async Task A_draft_or_question_after_readiness_is_never_typed_into(AgentKind agent, bool dialog)
-    {
-        var console = new FakeConsole { Render = (_, _) => Screen(agent) };
-        var harness = Harness(Azure(Marker()), new FakeStarter(), console);
-        var (session, ready) = await harness.StartAsync(agent, "agent", TimeSpan.Zero, CancellationToken.None);
-        Assert.True(ready.Pass);
-        console.Render = (_, _) => Screen(agent, "private draft", dialog);
-        Assert.Equal(InjectionStatus.NothingTyped, (await session!.SendAsync("hello gate")).Status);
-        Assert.Empty(console.Sent);
-    }
-
-    [Theory]
+    [InlineData(AgentKind.Copilot, 0)]
     [InlineData(AgentKind.Copilot, 1)]
     [InlineData(AgentKind.Copilot, 2)]
+    [InlineData(AgentKind.Claude, 0)]
     [InlineData(AgentKind.Claude, 1)]
     [InlineData(AgentKind.Claude, 2)]
+    [InlineData(AgentKind.Codex, 0)]
     [InlineData(AgentKind.Codex, 1)]
     [InlineData(AgentKind.Codex, 2)]
-    public async Task Each_worker_write_holds_the_fresh_composer_and_never_submits_a_changed_draft_or_dialog(AgentKind agent, int changedWrite)
+    public async Task Unexpected_drafts_or_dialogs_block_readiness_to_paste_and_each_worker_write(AgentKind agent, int changedWrite)
     {
-        foreach (var dialog in new[] { false, true })
+        foreach (var change in new[] { "draft", "dialog", "below" })
         {
             var console = new FakeConsole { Render = (_, text) => Screen(agent, text ?? "") };
+            var (session, ready) = await Harness(Azure(Marker()), new FakeStarter(), console)
+                .StartAsync(agent, "agent", TimeSpan.Zero, CancellationToken.None);
+            Assert.True(ready.Pass);
+            void Change() => console.Render = (_, text) => change == "below"
+                ? [.. Screen(agent, text ?? ""), "Esc to cancel"] : Screen(agent, "private draft", change == "dialog");
             var writes = 0;
-            console.BeforeInject = () => { if (++writes == changedWrite) { console.Render = (_, _) => Screen(agent, "private draft", dialog); } };
-            var result = await new GateSession(agent, 42, console).SendAsync("hello gate");
-            Assert.Equal(changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
-            Assert.Equal(changedWrite - 1, console.Sent.Count);
+            if (changedWrite == 0) { Change(); }
+            console.BeforeInject = () => { if (++writes == changedWrite) { Change(); } };
+            var result = await session!.SendAsync("hello gate");
+            Assert.Equal(changedWrite < 2 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
+            Assert.Equal(Math.Max(0, changedWrite - 1), console.Sent.Count);
             Assert.All(console.Sent, s => Assert.Equal(SubmitKey.None, Assert.Single(s.Plan.Sends).Submit));
             Assert.Empty(console.Submitted);
         }
     }
 
     [Theory]
-    [InlineData(AgentKind.Copilot, 1)]
-    [InlineData(AgentKind.Copilot, 2)]
-    [InlineData(AgentKind.Claude, 1)]
-    [InlineData(AgentKind.Claude, 2)]
-    [InlineData(AgentKind.Codex, 1)]
-    [InlineData(AgentKind.Codex, 2)]
-    public async Task A_dialog_below_the_unchanged_composer_also_blocks_the_worker(AgentKind agent, int changedWrite)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_launcher_handoff_keeps_the_job_bootstrap_as_the_console_target(bool launcherExited)
     {
-        var console = new FakeConsole { Render = (_, text) => Screen(agent, text ?? "") };
-        var writes = 0;
-        console.BeforeInject = () =>
-        {
-            if (++writes == changedWrite) { console.Render = (_, text) => [.. Screen(agent, text ?? ""), "Esc to cancel"]; }
-        };
-        var result = await new GateSession(agent, 42, console).SendAsync("hello gate");
-        Assert.Equal(changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
-        Assert.Empty(console.Submitted);
+        var name = "gate-test-" + Guid.NewGuid().ToString("N");
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var connecting = WindowsConsoleStarter.ConnectAsync(pipe, "copilot", () => 42, deadline.Token);
+        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await client.ConnectAsync(deadline.Token);
+        using var reader = new StreamReader(client, leaveOpen: true);
+        using var writer = new StreamWriter(client, leaveOpen: true) { AutoFlush = true };
+        using var request = JsonDocument.Parse((await reader.ReadLineAsync(deadline.Token))!);
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new Started(7, DateTimeOffset.UtcNow)));
+        Assert.Equal("registered", await reader.ReadLineAsync(deadline.Token));
+        var target = await connecting;
+        var console = new FakeConsole { Render = (pid, text) => !launcherExited || pid == 42 ? Screen(AgentKind.Copilot, text ?? "") : [] };
+        Assert.Equal(InjectionStatus.Typed, (await new GateSession(AgentKind.Copilot, target, console).SendAsync("after handoff")).Status);
+        Assert.Equal(JsonValueKind.Object, request.RootElement.GetProperty("Caps").ValueKind);
     }
 
     [Theory]
@@ -244,29 +239,23 @@ public class ConsoleGateTests
         Assert.Equal(status == System.Net.HttpStatusCode.OK ? Resource : null, id);
     }
 
-    [Fact]
-    public async Task Words_still_in_the_box_are_not_submitted_and_words_drawn_above_an_empty_box_are()
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Words_still_in_the_box_are_not_submitted_and_words_drawn_above_an_empty_box_are(AgentKind agent)
     {
-        var console = new FakeConsole { Render = (_, _) => Copilot("❯ hello gate", "") };
-        Assert.False((await new GateSession(AgentKind.Copilot, 42, console).SubmittedAsync("hello gate")).Pass);
-        var copilot = await SentSession(AgentKind.Copilot, console, "hello gate");
-        console.Render = (_, _) => Copilot("● Done.", "hello gate");
-        Assert.False((await copilot.SubmittedAsync("hello gate")).Pass);
-        Assert.False((await copilot.InputBoxEmptyAsync()).Pass);
-        console.Render = (_, _) => Copilot("❯ hello gate", "");
-        Assert.True((await copilot.SubmittedAsync("hello gate")).Pass);
-        Assert.True((await copilot.InputBoxEmptyAsync()).Pass);
-        // An empty box with the words drawn nowhere is words lost, not submitted.
-        console.Render = (_, _) => Copilot("● Done.", "");
-        Assert.False((await copilot.SubmittedAsync("hello gate")).Pass);
-
-        foreach (var agent in new[] { AgentKind.Claude, AgentKind.Codex })
-        {
-            console = new();
-            var session = await SentSession(agent, console, "hello gate");
-            console.Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)];
-            Assert.True((await session.SubmittedAsync("hello gate")).Pass);
-        }
+        var console = new FakeConsole { Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)] };
+        Assert.False((await new GateSession(agent, 42, console).SubmittedAsync("hello gate")).Pass);
+        var session = await SentSession(agent, console, "hello gate");
+        console.Render = (_, _) => Screen(agent, "hello gate");
+        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
+        Assert.False((await session.InputBoxEmptyAsync()).Pass);
+        console.Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)];
+        Assert.True((await session.SubmittedAsync("hello gate")).Pass);
+        Assert.True((await session.InputBoxEmptyAsync()).Pass);
+        console.Render = (_, _) => Screen(agent);
+        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
     }
 
     [Fact]
@@ -404,8 +393,10 @@ public class ConsoleGateTests
         Assert.False((await session.SubmittedAsync("hello gate")).Pass);
     }
 
-    [Fact]
-    public async Task The_self_test_sends_once_to_each_agent_and_passes_when_each_is_submitted_with_an_empty_box()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_self_test_checks_each_agent_and_stops_every_owned_console_even_after_failure(bool stuck)
     {
         var starter = new FakeStarter();
         var console = new FakeConsole();
@@ -413,38 +404,19 @@ public class ConsoleGateTests
             ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
             {
                 1 => Copilot(sent is null ? "" : "❯ " + sent, ""),
-                2 => Claude(sent is null ? "" : "> " + sent),
+                2 => Claude(sent is null || stuck ? "" : "> " + sent, stuck ? sent ?? "" : ""),
                 _ => Codex(sent is null ? "" : "› " + sent),
             })];
 
-        var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromSeconds(5), CancellationToken.None);
+        var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromMilliseconds(stuck ? 50 : 5000), CancellationToken.None);
 
-        Assert.Equal(Verdict.Pass, outcome.Verdict);
+        Assert.Equal(stuck ? Verdict.Fail : Verdict.Pass, outcome.Verdict);
+        if (stuck) { Assert.Equal("1 of 3 agents failed: Claude", outcome.Detail); }
+        Assert.DoesNotContain("console gate self-test", JsonSerializer.Serialize(outcome));
         Assert.Equal(["copilot", "claude", "codex"], starter.Started);
         Assert.Equal([1, 2, 3], console.Sent.Where(s => s.Plan.Sends[0].Text.Length > 0).Select(s => s.Pid));
         Assert.Equal([1, 2, 3], console.Submitted.Order());
         Assert.All(console.Sent, s => Assert.False(s.Plan.Sends[0].Text.Length > 0 && s.Plan.Sends[0].Submit != SubmitKey.None));
-        Assert.Equal([1, 2, 3], starter.Stopped);
-    }
-
-    [Fact]
-    public async Task The_self_test_fails_naming_the_agent_whose_words_stayed_in_its_box_and_still_stops_every_console()
-    {
-        var starter = new FakeStarter();
-        var console = new FakeConsole();
-        console.Render = (pid, sent) => ["● Ready.", .. (sent is not null && !console.Submitted.Contains(pid)
-            ? Screen(ConsoleGateHarness.Agents[pid - 1], sent) : pid switch
-            {
-                1 => Copilot(sent is null ? "" : "❯ " + sent, ""),
-                2 => Claude("", sent ?? ""),
-                _ => Codex(sent is null ? "" : "› " + sent),
-            })];
-
-        var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromMilliseconds(50), CancellationToken.None);
-
-        Assert.Equal(Verdict.Fail, outcome.Verdict);
-        Assert.Equal("1 of 3 agents failed: Claude", outcome.Detail);
-        Assert.DoesNotContain("console gate self-test", JsonSerializer.Serialize(outcome));
         Assert.Equal([1, 2, 3], starter.Stopped);
     }
 
@@ -457,12 +429,7 @@ public class ConsoleGateTests
         const string privateText = "private-provider-content";
         var console = new FakeConsole
         {
-            Render = (pid, _) => failure == "exception" ? throw new IOException(privateText) : pid switch
-            {
-                1 => Copilot("", ""),
-                2 => Claude(""),
-                _ => Codex(""),
-            },
+            Render = (pid, _) => failure == "exception" ? throw new IOException(privateText) : Screen(ConsoleGateHarness.Agents[pid - 1]),
             ScreenProblem = failure == "screen" ? privateText : null,
             Result = new InjectionResult(InjectionStatus.NothingTyped, privateText),
         };
