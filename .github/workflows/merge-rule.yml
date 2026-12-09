@@ -22,14 +22,12 @@ name: Merge rule
 #    never a wrong verdict.
 #    The sweep marker the evaluator posts on main's head (merge-rule-sweep) is skipped the same way:
 #    it starts no run and takes no slot.
-#  - workflow_run: any other workflow started (in_progress) or finished on a pull request.
-#    New runs and re-runs trigger re-judgement at start; completion picks up a late red.
-#    GitHub documents: "The requested activity type does not occur when a workflow is re-run."
-#    https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run
-#    Only requested is dropped (#1821): a queued run not yet started on a runner can retain an
-#    earlier verdict until start or another judgement (the accepted P3 residual). A test keeps the list
-#    complete, less the workflows it names as unable to put a check on a pull request's head (the event table
-#    in MergeRuleTests: workflows that run only on the default branch or by hand). That includes the review relay in merge-rule-review.yml: pull_request_review runs
+#  - workflow_run: completed runs that feed the head's required verdict, including re-runs.
+#    Starts no longer enqueue another evaluation (#6326). A new run can retain an earlier
+#    verdict until completion or another admitted event/backstop; checks are still read in full.
+#    All 11 sources remain required by the evaluator or review relay; quality/README.md §4.9
+#    records the evidence per workflow, and MergeRuleTests pins the list and completed-only event.
+#    That includes the review relay in merge-rule-review.yml: pull_request_review runs
 #    the pull request's copy of a workflow, which mustn't post statuses. And CI's push run on main
 #    finishing, so every verdict follows main going red or green again (main_green); not its start,
 #    since main's verdict is its newest completed evidence (#4104: each start swept every pull request).
@@ -56,7 +54,7 @@ on:
   status:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Apple clients, CI, CodeQL, Dependencies, HA contract drift, IaC scan, Merge rule review relay, Perf, Relay deploy, Weekly quality report, Workflow lint]
-    types: [in_progress, completed]
+    types: [completed]
   check_suite:
     types: [completed] # the only type Actions accepts here
   schedule:
@@ -132,10 +130,9 @@ jobs:
     # Main's own runs and check suites (pushes, the weekly CodeQL, a dispatch on main) start no
     # evaluation: no pull request's head is on main. But a push run of CI finishing (not starting) on main does:
     # main going red fails every pull request (but a fixes-main one), and going green again frees
-    # them (quality/merge-rule.yml, main_green). Off main, a workflow's start also re-judges its head: a new
-    # run or re-run there revokes an earlier success.
-    # Every other start or completion does too, whatever its
-    # event: Perf dispatched on a pull request's branch counts toward the verdict too.
+    # them (quality/merge-rule.yml, main_green). Off main, listed workflow completions re-judge
+    # the head, including Perf dispatched on a pull request's branch. Starts no longer enqueue
+    # evaluation, so a new run or re-run may retain an earlier verdict until another event.
     if: >-
       !cancelled() && (github.event_name != 'schedule' || needs.backstop.outputs.proceed != 'false')
       && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
