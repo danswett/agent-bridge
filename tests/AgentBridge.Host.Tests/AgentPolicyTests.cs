@@ -33,6 +33,7 @@ public sealed class AgentPolicyTests
         {
             File.WriteAllText(Path.Combine(folder, HostSettings.FileName), json);
             Assert.Equal(off, HostSettings.RestrictionsOff(folder));
+            Assert.Equal(off, HostSettings.CurrentAgentMessaging(folder).RestrictionsOff);
         }
         finally { Directory.Delete(folder, true); }
     }

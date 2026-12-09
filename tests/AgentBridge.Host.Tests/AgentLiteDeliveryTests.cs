@@ -829,8 +829,11 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
     }
 
-    [Fact]
-    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority()
+    // #6392: restrictions come from the same per-fence snapshot, as LiteComposition.Create composes open, adding no config.json read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority(bool restrictionsOff)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var reads = 0; var checks = 0; var revocations = 0; var enabled = true;
@@ -838,12 +841,12 @@ public sealed class AgentLiteDeliveryTests
         {
             reads++;
             return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
-                RemoteSet = true, AllowAllLaunchedTargets = true };
+                RemoteSet = true, AllowAllLaunchedTargets = true, RestrictionsOff = restrictionsOff };
         }, () => true, new DeliveryGate(), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
             () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
-        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, () => lane.ReadSettings().RestrictionsOff)(Target);
         for (var i = 0; i < 20; i++)
             lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
                 () => { revocations++; return false; });

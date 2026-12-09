@@ -31,10 +31,13 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
 internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
-    AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null)
+    AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
 {
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
     readonly GrantCounters counters = new(new(folder, key, new(folder), new([], [], [], [], [], [], [], [])));
+    readonly Func<int, GrantProcessObservation> observe = inspect ?? Observe;
+    // #6392: ungranted workers have no grant counters, so their live slots free here, on the same exit or pid-reuse proof Reconcile uses.
+    readonly Dictionary<string, ProcessInstance> workers = [];
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
@@ -75,6 +78,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
         var context = new FleetLaunchContext(input, subject, binding);
+        ReleaseEndedWorkers();
         if (context.Ungranted)
         {
             context = context with { Offered = await launcher.OptionsAsync() };
@@ -109,6 +113,19 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline } };
+    }
+    // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
+    void ReleaseEndedWorkers()
+    {
+        KeyValuePair<string, ProcessInstance>[] tracked;
+        lock (workers) { tracked = [.. workers]; }
+        foreach (var (session, process) in tracked)
+        {
+            var seen = observe(process.Pid);
+            if (seen.Status != GrantProcessStatus.Exited && (seen.Status != GrantProcessStatus.Live || seen.Instance == process)) { continue; }
+            credentials.LaunchGate.SessionEnded(session);
+            lock (workers) { workers.Remove(session); }
+        }
     }
     EffectiveLaunch Evaluate(FleetLaunchContext context, string session)
     {
@@ -195,8 +212,10 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             // process discovery has not resolved yet is not proven.
             var principal = Principal(context.Subject);
             var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
-            var started = result is { Outcome: LaunchOutcome.Started, Session: { } id }
-                && GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id) is not null;
+            var target = result is { Outcome: LaunchOutcome.Started, Session: { } id }
+                ? GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id) : null;
+            var started = target is not null;
+            if (target is not null) { lock (workers) { workers[target.Session] = target.ProcessInstance; } }
             if (!started && result.Outcome == LaunchOutcome.Started) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
             return new(context.Input.Request, Guid.Empty, 0, result, started ? result.Launched?.Permissions ?? context.Request?.Permissions : null,
                 started, null, null, started ? null : Reason(result));

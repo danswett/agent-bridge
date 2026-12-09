@@ -18,6 +18,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     readonly string folder = Directory.CreateTempSubdirectory("ab-pipe-launch-").FullName;
     readonly FakeLauncher launcher = new();
     readonly string request = Guid.NewGuid().ToString("D");
+    Func<int, GrantProcessObservation>? inspect;
 
     public AgentPipeLaunchTests() => File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """
         {"agents":{"enabled":true,"launch":{"enabled":true},
@@ -51,7 +52,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var audit = new AgentAuditLog(folder) { DeviceKey = grantKey };
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
-            : new FleetGrantLaunch(folder, grantKey, () => "123", new('a', 32), credentials, launcher));
+            : new FleetGrantLaunch(folder, grantKey, () => "123", new('a', 32), credentials, launcher, inspect: inspect));
         launcher.RequestRegistered += agentLaunch.Registered;
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
@@ -432,6 +433,31 @@ public sealed class AgentPipeLaunchTests : IDisposable
             "SG Builder 6382", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
         Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
         Assert.Equal(1, launcher.Launches);
+    }
+
+    // #6392: an ungranted worker has no grant counters; its live slot frees only on proof its own process ended
+    // (exited, or its pid now names another start). An unknown observation or the same live process keeps the slot.
+    [Theory]
+    [InlineData(GrantProcessStatus.Exited, false, true)]
+    [InlineData(GrantProcessStatus.Live, true, true)]
+    [InlineData(GrantProcessStatus.Live, false, false)]
+    [InlineData(GrantProcessStatus.Unknown, false, false)]
+    public async Task An_ungranted_workers_live_slot_frees_only_once_its_own_process_has_ended(GrantProcessStatus status, bool reused, bool freed)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"liveAgentLaunched\":6", "\"liveAgentLaunched\":1"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        DateTimeOffset started = default;
+        inspect = pid => new(status, status == GrantProcessStatus.Live ? new(pid, reused ? started.AddSeconds(-5) : started) : null);
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        JsonElement Ungranted(Guid id) => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, id, Guid.Empty,
+            "SG Builder 6392", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        Assert.True((await GrantedLaunch(pipe, Ungranted(Guid.Parse(request)))).Registered);
+        started = source.Binding(Assert.Single(launcher.Statuses, s => s.Request == request).Session!)!.StartedAt!.Value;
+        var second = await GrantedLaunch(pipe, Ungranted(Guid.NewGuid()));
+        Assert.Equal((freed, freed ? 2 : 1), (second.Registered, launcher.Launches));
     }
 
     [Fact]
