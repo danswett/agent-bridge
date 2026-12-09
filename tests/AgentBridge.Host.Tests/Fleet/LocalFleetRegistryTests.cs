@@ -19,7 +19,7 @@ public sealed class LocalFleetRegistryTests
         public string AccountId { get; init; } = "account";
         public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
         public PresenceSnapshot Snapshot { get; set; } = new([new("M", "machine", "host", Now)], []);
-        public string? RegistryStreamError => "not-ready";
+        public string? RegistryStreamError { get; set; } = "not-ready";
         public event Action? RegistryChanged;
         public event Action<IReadOnlyList<PresenceEntry>>? PresenceChanged;
         public void Registry() => RegistryChanged?.Invoke();
@@ -34,6 +34,38 @@ public sealed class LocalFleetRegistryTests
     [Fact]
     public async Task Malformed_metadata_in_delta_notifications_clears_publication_without_escaping_the_callback() =>
         await MalformedMetadata(delta: true);
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Duplicate_presence_ids_refuse_publication_without_escaping_the_callback(bool known)
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var duplicate = known
+            ? new PresenceSnapshot([], [new("M", "first", "host", Now), new("M", "second", "host", Now)])
+            : new PresenceSnapshot([new("M", "first", "host", Now), new("M", "second", "host", Now)], []);
+
+        Assert.Null(Record.Exception(() => connection.Presence(duplicate)));
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Equal("refused: local fleet registry unavailable: invalid registry publication", refusal.Message);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.Presence(new([new("M", "recovered", "host", Now)], []));
+        Assert.Equal("recovered", Assert.Single(await reader.ReadAsync(default)).Name);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+    }
+
+    [Fact]
+    public async Task An_unsupported_relay_explains_the_required_relay_first_deployment()
+    {
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(new Connection { RegistrySnapshot = null, RegistryStreamError = "unsupported" });
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.StartsWith("refused: local fleet registry unavailable: unsupported", refusal.Message);
+        Assert.Contains("registryStreamV1", refusal.Message);
+        Assert.Contains("deploy a compatible relay", refusal.Message);
+    }
 
     static async Task MalformedMetadata(bool delta)
     {
@@ -145,7 +177,7 @@ public sealed class LocalFleetRegistryTests
         connection.RegistrySnapshot = null;
         connection.Registry();
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
-        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, []);
         connection.Registry();
 
         var completed = false;
@@ -154,7 +186,7 @@ public sealed class LocalFleetRegistryTests
         Assert.False(completed);
         var recovered = await reader.ReadScopedAsync(default);
         Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
-        Assert.Equal(2, Assert.Single(recovered.Machines).Order!.Value.Seq);
+        Assert.Empty(recovered.Machines);
         Assert.Equal(1, Assert.Single(captured.Machines).Order!.Value.Seq);
     }
 
