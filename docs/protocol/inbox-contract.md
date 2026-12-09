@@ -50,6 +50,7 @@ slice a1.
 | `class` | `urgent | normal | expiring`. Urgent means priority and a boundary schedule, not permission to abort. |
 | `schedule` | `next-eligible-boundary | next-turn`. |
 | `expectedTurnId`, `expectedOwnerRevision` | Required for `steer`, `cancel-turn` and `answer`. |
+| `questionId` | Required for `answer`, refused on every other verb. The runtime's question ID (§6). It is in the fingerprint, so a retry or replay stays bound to that one question even when two questions share a turn. |
 | `contentType`, `originalUtf8Length`, `payloadDigest` | SHA-256 over the exact UTF-8 bytes. Text is never normalized, trimmed or re-wrapped. |
 | `payload` | The complete body, at most 256 KiB, stored encrypted. Never split into model-visible fragments. |
 | `createdAt`, `acceptedAt`, `expiresAt?` | `acceptedAt` is set by the store. `expiring` requires `expiresAt`. |
@@ -67,8 +68,12 @@ Identity rules:
 3. **Retry horizon.** Senders stop retrying an `operationId` 20 h after `createdAt`. The
    store refuses, before admission, any envelope whose `createdAt` is more than 20 h
    older than the store clock (1 h skew allowance). The refusal is `expired`, and the
-   sender shows `expired-unsent`. Tombstones live 24 h, so a late retry can never pass
-   dedup after its tombstone is gone.
+   sender shows `expired-unsent`. It also refuses, before admission, any `createdAt`
+   more than 1 h ahead of the store clock (`clock-skew`; the sender keeps custody and
+   shows the reason). Tombstones live 24 h after the terminal state. Because
+   `createdAt` ≤ first `acceptedAt` + 1 h, the last admissible retry is at most 22 h
+   after first acceptance, so a late retry can never pass dedup after its tombstone is
+   gone.
 4. Agent input can never approve trust, permissions or questions. An `answer` envelope
    is valid only with `authenticatedOrigin.kind = person` (see §6).
 5. A person's submit in the runtime's own UI bumps `ownerRevision`. Controls carrying an
@@ -90,8 +95,9 @@ terminal at intake only: identity-conflict
 ```
 
 `queued` has a durable `dispatchIntent` sub-state, committed before the adapter call.
-Once `dispatchIntent` is set, `expired` and `superseded` are no longer allowed. An
-operation that might have reached the runtime never shows a terminal that hides that.
+Once `dispatchIntent` is set, `expired` and `superseded` are no longer allowed, unless
+the keeper journal proves no effect and clears it (§7 item 3). An operation that might
+have reached the runtime never shows a terminal that hides that.
 
 | State | Meaning | Evidence required |
 |---|---|---|
@@ -145,11 +151,36 @@ are stored per row.
 | Metadata and index (`operations`, `receipts`, `tombstones`, `outbox`) | 48 | Inside the DB cap. |
 | Recovery and control (`controls`, `launches`, `keeper_submissions`) | 16 | Inside the DB cap. |
 | **DB file total** | **128** | `max_page_count` enforces it. |
-| WAL | 16 | `journal_size_limit` only truncates after a checkpoint, so it is not the cap. Enforcement: after each commit, when the WAL exceeds 8 MiB, run `wal_checkpoint(TRUNCATE)`. If a reader blocks it and the WAL reaches 12 MiB, admission returns `backpressure: wal` until the checkpoint succeeds. Every transaction is short and no reader holds a snapshot across awaits. |
+| WAL | 16 | `journal_size_limit` only truncates after a checkpoint, so it is not the cap. Enforced by the WAL write gate below. |
 | SHM | 1 | The wal-index uses 32 KiB per 4096 WAL frames, so about 32 KiB at a 16 MiB WAL. 1 MiB is reserved. |
 | Audit export | 8 | A rotated pair of 4 MiB, outside the DB. |
-| GC and migration scratch | 32 | Import and schema migration copy in batches of 8 MiB or less through scratch, then delete it. There is no full-file `VACUUM` or `VACUUM INTO`. |
+| GC and migration scratch | 32 | Import and schema migration copy in batches of 8 MiB or less through scratch, then delete it. Each WAL transaction from a batch is 2 MiB or less. There is no full-file `VACUUM` or `VACUUM INTO`. |
 | **Total** | **185** | Leaves 7 MiB margin under 192 MiB. |
+
+**WAL write gate.** Every writer goes through one per-domain gate: admission, receipt
+transitions, outbox, controls, launches, keeper journal, GC, incremental vacuum and
+migration. Before `BEGIN IMMEDIATE` a writer reserves its transaction kind's declared
+worst-case WAL bytes, and releases them after commit. Each kind has a fixed maximum,
+checked by a test: admission 320 KiB (256 KiB body plus metadata), a state transition
+with its outbox row 64 KiB, a keeper journal or launch row 16 KiB, a GC, vacuum or
+migration step 2 MiB. The gate compares WAL size plus live reservations with three
+thresholds:
+
+- from 8 MiB, new custody gets `backpressure: wal` (the sender keeps custody);
+- from 10 MiB, maintenance (GC, vacuum, migration) is deferred;
+- progress writes (transitions, outbox, controls, keeper journal) may use the 6 MiB
+  above that as reserved completion headroom, up to 16 MiB. Beyond it they wait. A
+  waiting writer loses nothing: the keeper does not call the runtime before its
+  journal row commits, and the adapter cursor is not advanced, so a missed event is
+  re-read by `Subscribe(afterCursor)`.
+
+After each commit above 4 MiB the gate runs `wal_checkpoint(TRUNCATE)`. While any
+writer waits on the gate, it also retries the checkpoint on a timer, independent of
+commits, and wakes waiting writers once headroom returns. Every
+transaction is short, and no reader holds a snapshot across awaits. Blocked-reader
+test (slice a2): hold a reader snapshot, drive every writer kind, and assert the WAL
+never exceeds 16 MiB, custody gets `backpressure: wal`, progress writes wait without
+loss, and all complete once the reader releases, with no further commit needed.
 
 **Admission and GC.**
 
@@ -157,8 +188,8 @@ are stored per row.
   same transaction as `queued`. If a reservation fails, the sender keeps custody and
   gets a `backpressure` receipt with the component name.
 - Accepted unread work is never evicted. Eviction order: optional detail (audit, outbox
-  rows already acknowledged), then tombstones older than the dedup horizon (24 h,
-  longer than the 20 h sender retry horizon of §2 rule 3).
+  rows already acknowledged), then tombstones older than the dedup horizon (24 h after
+  the terminal state, longer than the 22 h admissible retry window of §2 rule 3).
 - A body is deleted in the transaction that makes its operation terminal or
   `processed`. The receipt shrinks to a tombstone of 128 bytes or less.
 - `PRAGMA incremental_vacuum(N)` runs at idle in steps of 2 MiB or less. Free pages are
@@ -235,7 +266,7 @@ it. The app offers an optional read-only live view and transcript, rendered from
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | turn and assistant events [R2] (Q exact names) | streaming messages after a send [R7] | `turn/started` [R9] |
-| idle / turn end | `session.idle`, which is ephemeral, so reconcile by query [R2, R3] | `ResultMessage` [R7] | `turn/completed` [R9] |
+| idle / turn end | live `session.idle`, which is ephemeral; after a reconnect `unknown` until fresh evidence (§8) [R2, R3] | `ResultMessage` [R7] | `turn/completed` [R9] |
 | waiting on question or approval | SDK permission and user-input request callbacks (Q) | `can_use_tool` callback [R7] (Q for AskUserQuestion) | server approval requests [R9] (Q names) |
 | compacting | compaction events (Q) | `PreCompact` hook [R5] | compact turns are rejected by `turn/steer` [R10] |
 | ended | keeper-observed process exit. A client disconnect is only `unknown` [R2] | `SessionEnd` hook or keeper-observed exit [R5] | keeper-observed exit; a thread close alone is `unknown` [R9] |
@@ -267,20 +298,33 @@ question is open stays in custody and is never delivered as an answer.
    in-flight transactions commit, and stops.
 3. **Keepers stay, and they dedup.** Keepers keep their runtimes. A keeper commits
    `submitting(operationId)` to its `keeper_submissions` table (same domain DB, in the
-   recovery budget) before the runtime call, and the native ID after. It refuses a
-   second submit of a journaled `operationId`. This closes the gap where the host
-   committed `dispatchIntent` but crashed before recording `provider-admitted`.
+   recovery budget) before the runtime call, then the result: `admitted(nativeId)`, or
+   `not-submitted(reason)` only for a proven no-effect outcome. Proven means the call
+   never left the keeper (pipe write failed before any byte), or the runtime returned a
+   refusal the adapter declares as no-effect in `Capabilities` (`no-effect refusals`,
+   Q until the conformance fixture proves each one). A `not-submitted` row clears
+   `dispatchIntent` back to plain `queued`, so a same-ID retry may submit again under
+   the same row (attempt counter bumped), and `expired` or `superseded` become legal
+   again. A row left `submitting` (crash, timeout, transport error after a write) or
+   `admitted` refuses a second submit and goes to `reconciling`. This closes the gap
+   where the host committed `dispatchIntent` but crashed before recording
+   `provider-admitted`.
 4. **Reattach.** The new host opens the store and re-arms every non-terminal row, so no
    drainer is left idle. It asks each keeper `Negotiate()` with the stored
    `runtimeEpoch`. Before any new send it reconciles every row with `dispatchIntent`,
    `provider-admitted` or `reconciling`: keeper journal first, then `QueryOutcome`.
    Same-ID retries arriving now dedupe against the store (§2 rule 1).
 5. **Launches.** A launch `requestId` is a `launches` row. The host commits `starting`
-   with a keeper nonce before creating the keeper process. The keeper registers
-   (requestId, nonce) and starts the runtime only after the host acknowledges that
-   registration. On reattach, a `starting` row adopts its registered keeper. A row with
-   no registration 30 s after reattach provably has no runtime, so it is started once
-   under the same `requestId`. A retry with the same ID returns the row's state.
+   with a fresh keeper nonce before creating the keeper process. Registration is a
+   compare-and-swap in one store transaction: it succeeds only if the row is
+   `starting`, unregistered and still holds that keeper's nonce. The host commits it
+   before acknowledging, and a keeper starts the runtime only after that
+   acknowledgment. On reattach, a registered `starting` row adopts its keeper. A row
+   still unregistered 30 s after reattach is re-armed: one transaction replaces the
+   nonce (invalidating the old one), and only then is a new keeper spawned under the
+   same `requestId`. A late registration from the old keeper fails the compare-and-swap
+   and that keeper exits without starting a runtime, so at most one runtime starts. A
+   retry with the same ID returns the row's state.
 
 **Maximum window (target, not a measurement).** At most 120 target seconds from the
 start of Quiescing until queued work is *eligible and dispatched* to its runtime:
@@ -297,7 +341,9 @@ never re-sends under a new ID.
 **Exactly once, stated precisely.**
 
 - Custody is exactly once by `operationId`.
-- Runtime submission is at most once, by the keeper journal.
+- Runtime submission is at most once per `operationId` for any attempt that might
+  have had an effect, by the keeper journal. Only attempts proven no-effect (item 3)
+  are retried under the same ID.
 - If a keeper or runtime crashes between `submitting` and an ingest event, the row is
   `reconciling` until `QueryOutcome` finds the ID (Copilot `user.message` [R2], Codex
   `clientUserMessageId` [R10]) or the runtime proves absence. If absence can't be
@@ -308,13 +354,21 @@ never re-sends under a new ID.
 
 - Kill the host at each commit gap: after `queued`, after `dispatchIntent` before the
   keeper call, after the keeper's `submitting`, and after `provider-admitted`.
-- Kill the host during a launch, before and after keeper registration.
+- Kill the host during a launch, before and after keeper registration, and delay the
+  original keeper's registration past the 30 s re-arm.
 - Retry the same IDs while it is Quiescing.
 - Restart the host.
-- Assert: one runtime submission per ID, one launch per request ID,
+- Assert, per ID: one possibly effectful runtime submission (proven no-effect attempts
+  excluded), exactly one correlated runtime ingestion
+  (`runtime-ingested` matched by ID, not a submit count) after reattach, and the
+  sender's receipt converging to `runtime-ingested` or later for that same ID. Assert
+  one launch per request ID (the late original keeper is refused),
   `pending: host-updating` seen by the sender, and dispatch within the window on a
   fake clock.
-- Also kill the keeper mid-submit and assert `reconciling`, not success.
+- A fake runtime that admits and then drops the message must leave the row
+  `reconciling`, never delivered. Also kill the keeper mid-submit and assert
+  `reconciling`, not success. A proven no-effect refusal followed by a same-ID retry
+  must submit once more and ingest once.
 
 ## 8. Guarantees with today's hooks
 
@@ -345,8 +399,11 @@ today's hooks cannot prove an outcome, the receipt says `reconciling` or
     which turn it stopped. Detection: `cancelled` or `already-completed` only with
     correlated turn evidence; otherwise `cancel-unknown` plus an audit flag.
     `preToolUse` timeouts are not a fence [R3].
-- *State:* `session.idle` is ephemeral [R2]. Reconnect reconciles from the timeline
-  rather than trusting a missed event.
+- *State:* `session.idle` is ephemeral: it is not written to the session log and
+  cannot be recovered through `getMessages` [R2]. Replaying the timeline therefore
+  never establishes idle. After a reconnect the adapter publishes `unknown` until fresh
+  evidence arrives: a new live idle or turn event, or a qualified current-state query
+  (Q; none is established today).
 
 **Claude Code**
 
@@ -405,13 +462,13 @@ solution and csproj files. Later slices add files inside their own folder.
 | Slice | Owns | Depends on | Red test first |
 |---|---|---|---|
 | a1 contract | `Inbox/Contract/*`, csproj, sln, `Inbox.Tests/Contract/*` | none | Reference model: state machine, identity-conflict, fence staleness |
-| a2 store | `Inbox/Store/*`, `Inbox.Tests/Store/*` | a1 | Budget caps, crash-atomic transitions, 1024-session 7-day flat-disk test |
+| a2 store | `Inbox/Store/*`, `Inbox.Tests/Store/*` | a1 | Budget caps, WAL gate blocked-reader test, crash-atomic transitions, 1024-session 7-day flat-disk test |
 | b Copilot | `Inbox/Adapters/Copilot/*`, its tests | a1 | Fake CLI server: immediate fallback stays boundary-unknown, uncorrelated abort is cancel-unknown, `user.message` reconcile |
 | c Claude | `Inbox/Adapters/Claude/*`, its tests | a1 | Fake stream-JSON SDK: interrupt drain, 10,000-character limit to unsupported, SendMessage admitted-only |
 | d Codex | `Inbox/Adapters/Codex/*`, its tests | a1 | Fake app-server: steer expectedTurnId, compact rejected, interrupt race |
 | e custody and restart | `Inbox/Host/*`, its tests | a2 | Fake-host restart test (§7) |
-| f headless launch and keeper | `Inbox/Keeper/*`, `Launch/HeadlessLaunch.cs` | e, plus one of b/c/d | Launch once per requestId across a crash at either side of keeper registration; keeper journal refuses a second submit |
-| g app questions and live view | `Inbox/Questions/*`, app view files | e | Answer bound to questionId, owner-only, stale refused |
+| f headless launch and keeper | `Inbox/Keeper/*`, `Launch/HeadlessLaunch.cs` | e, plus one of b/c/d | Launch once per requestId across a crash at either side of keeper registration and a late registration after re-arm; keeper journal refuses a second uncertain submit and allows a same-ID retry after proven no-effect |
+| g app questions and live view | `Inbox/Questions/*`, app view files | e | Answer bound to the envelope's questionId, owner-only, stale refused |
 | h state from events | `Inbox/State/*`, one line in `SessionSource` | b, c, d | `unknown` never published as idle; client disconnect is not `ended` |
 | r-* console retirement | see [console-input-retirement.md](console-input-retirement.md) | listed there (shared files run in order) | Each route returns `unsupported`, never keys |
 
