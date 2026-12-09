@@ -117,8 +117,14 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
 
     static LiteCustodyItem Read(string path)
     {
-        var bytes = File.ReadAllBytes(path);
-        if (bytes.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid custody item size."); }
+        // Sized before anything is allocated: a damaged oversized file is skipped, never read whole.
+        byte[] bytes;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (stream.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid custody item size."); }
+            bytes = new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+        }
         var plain = Protect(bytes, unprotect: true);
         try
         {
@@ -146,8 +152,11 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     static readonly HashSet<string> BeforeDelivery = [LiteReceiver.Off, LiteReceiver.Malformed, LiteReceiver.Sender, LiteReceiver.AddMismatch, LiteReceiver.Target, LiteReceiver.Rate];
 
     readonly TimeProvider time = time ?? TimeProvider.System;
-    // Requests this link put into custody whose only attempt so far is the one in flight; any other attempt removes the mark.
-    readonly HashSet<Guid> sole = [];
+    // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message
+    // while any attempt may still answer, and a late answer cannot release a later operation that reused the id.
+    // Sole: this link held it and no other attempt has joined. Settled: an answer released it.
+    sealed class Flight { public int Out; public bool Sole, Settled; }
+    readonly Dictionary<Guid, Flight> flights = [];
 
     public string Self => inner.Self;
     public string Account => inner.Account;
@@ -156,7 +165,13 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
     {
         if (peerId == inner.Self || Item(peerId, account, request) is not { } item) { return await inner.SendAsync(peerId, account, request, ct); }
-        lock (sole) { if (custody.Hold(item)) { sole.Add(item.Request); } else { sole.Remove(item.Request); } }
+        Flight flight;
+        lock (flights)
+        {
+            var fresh = custody.Hold(item);
+            if (flights.TryGetValue(item.Request, out flight!)) { flight.Sole = false; } else { flights[item.Request] = flight = new() { Sole = fresh }; }
+            flight.Out++;
+        }
         var id = item.Request.ToString("D");
         LiteAck? ack = null;
         var left = true;
@@ -169,12 +184,12 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             // (an off receiver refuses with no request id), releases only when no earlier or concurrent attempt with this id may have left.
             // Pending, queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
             // Under the lock, so no new attempt can join between the check and the release.
-            lock (sole)
+            lock (flights)
             {
-                var alone = sole.Remove(item.Request);
-                if ((ack is { Status: "delivered" } && ack.Request == id) || (alone && (!left || ack is { Status: "refused" } &&
+                if ((ack is { Status: "delivered" } && ack.Request == id) || (flight.Sole && (!left || ack is { Status: "refused" } &&
                     ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off }))))
-                { custody.Release(item.Request); }
+                { flight.Settled = true; }
+                if (--flight.Out == 0) { flights.Remove(item.Request); if (flight.Settled) { custody.Release(item.Request); } }
             }
         }
     }
