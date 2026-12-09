@@ -568,7 +568,8 @@ export class SessionListView {
         if (!closed) { close(); }
       } catch (e) {
         if (!closed) {
-          error.textContent = e.message; error.hidden = false;
+          // The host's own words (#6361), not the protocol op HostError puts in front of them.
+          error.textContent = e.reason ?? e.message; error.hidden = false;
           input.setAttribute('aria-invalid', 'true');
         }
       } finally {
