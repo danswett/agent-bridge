@@ -1,0 +1,170 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Lite;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// #6399 (F02 slice 1): a cross-machine send is in the sender host's own durable custody before it leaves, and stays there
+// until the receiver gives a terminal answer, so a lost acknowledgement or a sender restart no longer loses the request.
+public partial class AgentLiteSenderTests
+{
+    sealed class Custody : ILiteSenderCustody
+    {
+        public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
+        public string? Refuse;
+        public bool Hold(LiteCustodyItem item) { if (Refuse is { } code) { throw new LiteCustodyException(code); } return Held.TryAdd(item.Request, item); }
+        public void Release(Guid request) => Held.Remove(request);
+    }
+
+    static AgentLiteSender Custodial(Rig rig, ILiteSenderCustody custody) =>
+        new(rig.Mode, new CustodialLiteLink(rig.Link, custody), _ => rig.Live, () => rig.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+    [Fact]
+    public async Task A_lost_acknowledgement_leaves_the_request_and_its_text_in_sender_custody()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var heldBeforeSending = false;
+        // The fake receiver takes the offer and never answers.
+        rig.Link.Reply = async (_, ct) => { heldBeforeSending = custody.Held.Count == 1; await Task.Delay(Timeout.Infinite, ct); return null!; };
+        var request = Guid.NewGuid();
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello there", Priority: "urgent", Reason: "why", Request: request.ToString("D")), default);
+
+        Assert.Equal(LiteKind.Unconfirmed, outcome.Kind);
+        Assert.Equal(request.ToString("D"), outcome.Request);
+        Assert.True(heldBeforeSending);
+        var item = Assert.Single(custody.Held.Values);
+        Assert.Equal((request, Other, Account, "agent-b2", Caller.Session, "hello there", "urgent", "why"),
+            (item.Request, item.Peer, item.Account, item.Session, item.Sender, item.Text, item.Priority, item.Reason));
+    }
+
+    [Theory]
+    [InlineData("delivered", false)]
+    [InlineData("refused", false)]
+    [InlineData("queued", true)]
+    [InlineData("pending", true)]
+    [InlineData("unconfirmed", true)]
+    [InlineData("other-request", true)]
+    [InlineData("offline", false)]
+    public async Task Only_a_terminal_answer_or_a_send_that_never_left_releases_custody(string answer, bool held)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        rig.Link.Reply = (_, _) =>
+        {
+            var id = custody.Held.Keys.Single().ToString("D");
+            return answer switch
+            {
+                "offline" => throw new LitePeerOfflineException("gone"),
+                "other-request" => Task.FromResult(new LiteAck("delivered", null, Guid.NewGuid().ToString("D"), 0)),
+                _ => Task.FromResult(new LiteAck(answer, answer == "refused" ? "busy" : null, id, 0)),
+            };
+        };
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+
+        Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
+        Assert.Equal(answer == "offline" ? LiteKind.Undeliverable : answer == "other-request" ? LiteKind.Unconfirmed : Enum.Parse<LiteKind>(answer, true), outcome.Kind);
+    }
+
+    [Fact]
+    public async Task A_retry_that_never_leaves_keeps_custody_an_earlier_attempt_may_still_need()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var sender = Custodial(rig, custody);
+        var request = Guid.NewGuid().ToString("D");
+        rig.Link.Reply = async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return null!; };
+        await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        rig.Link.Reply = (_, _) => throw new LitePeerOfflineException("gone");
+
+        var retry = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+
+        Assert.Equal(LiteKind.Undeliverable, retry.Kind);
+        Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
+    }
+
+    [Fact]
+    public async Task Custody_that_cannot_be_written_refuses_before_anything_leaves()
+    {
+        using var rig = new Rig();
+        var custody = new Custody { Refuse = LiteSenderOutbox.Full };
+        var request = Guid.NewGuid().ToString("D");
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+
+        Assert.Equal((LiteKind.Refused, LiteSenderOutbox.Full, request, true), (outcome.Kind, outcome.Code, outcome.Request, outcome.NothingSent));
+        Assert.Equal(0, rig.Link.Opened);
+
+        // The same-host fast path does not cross the relay and takes no custody, so it still goes.
+        var local = Guid.NewGuid().ToString("D");
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, local, 0));
+        Assert.Equal(LiteKind.Delivered, (await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hello", Request: local), default)).Kind);
+        Assert.Equal(1, rig.Link.Opened);
+    }
+
+    [Fact]
+    public void The_outbox_survives_a_restart_protected_and_never_rebinds_a_request_to_other_text()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "private custody words", "normal", null, null, DateTimeOffset.UnixEpoch);
+            var outbox = new LiteSenderOutbox(profile);
+            outbox.Hold(item);
+            outbox.Hold(item with { At = item.At.AddMinutes(1) });
+            var file = Assert.Single(Directory.GetFiles(Path.Combine(profile, "lite-outbox")));
+            Assert.DoesNotContain(item.Text, Encoding.UTF8.GetString(File.ReadAllBytes(file)));
+
+            var restarted = new LiteSenderOutbox(profile);
+            Assert.Equal(item, Assert.Single(restarted.ReadAll()));
+            Assert.Equal(LiteSenderOutbox.Reused, Assert.Throws<LiteCustodyException>(() => restarted.Hold(item with { Text = "different words" })).Code);
+            restarted.Release(item.Request);
+            Assert.Empty(new LiteSenderOutbox(profile).ReadAll());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [Fact]
+    public void The_outbox_is_bounded_and_expired_custody_makes_room()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
+            LiteCustodyItem Item() => new(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, clock.GetUtcNow());
+            var outbox = new LiteSenderOutbox(profile, clock, maxItems: 2);
+            outbox.Hold(Item());
+            clock.Advance(TimeSpan.FromHours(1));
+            var newer = Item();
+            outbox.Hold(newer);
+            Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(Item())).Code);
+
+            clock.Advance(LiteSenderOutbox.Expiry - TimeSpan.FromMinutes(30));
+            var third = Item();
+            outbox.Hold(third);
+            Assert.Equal(new[] { newer.Request, third.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [Fact]
+    public async Task A_send_that_fails_after_leaving_still_names_the_callers_request_id()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        string[] args = ["send", "--machine", new string('3', 32), "--session", "agent_bridge_0123456789abcdef", "--text", "hello", "--request-id", request];
+
+        var exit = await SendCommands.RunAsync(args, "unused", output, error, "fixture-credential",
+            (op, _) => op == LiteAgentSend.Op ? throw new TimeoutException("lost") : Task.FromResult(JsonSerializer.SerializeToElement(new { })));
+
+        Assert.Equal(2, exit);
+        using var reply = JsonDocument.Parse(output.ToString());
+        Assert.Equal(("unconfirmed", request), (reply.RootElement.GetProperty("outcome").GetString(), reply.RootElement.GetProperty("request").GetString()));
+    }
+}

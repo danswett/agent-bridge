@@ -1,0 +1,192 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Transport;
+using Codec = AgentBridge.Roster.Codec;
+
+namespace AgentBridge.Host.Lite;
+
+// The sender's own custody could not take the message, so nothing was sent (#6399). Code names why.
+public sealed class LiteCustodyException(string code) : Exception("refused: " + code)
+{
+    public string Code { get; } = code;
+}
+
+// One cross-machine send in the sender host's custody: the request id and the immutable message, never the signed envelope,
+// which expires in 120 s and so cannot be the durable operation.
+public sealed record LiteCustodyItem(Guid Request, string Peer, string Account, string Session, string Sender, string Text,
+    string Priority, string? Reason, string? Topic, DateTimeOffset At);
+
+public interface ILiteSenderCustody
+{
+    // Throws LiteCustodyException when the item cannot be held; holding the same operation again is a no-op that returns false.
+    bool Hold(LiteCustodyItem item);
+    void Release(Guid request);
+}
+
+// F02 slice 1 (#6399): the sender host's durable outbox, one DPAPI-protected file per request id in a private folder,
+// like the receiver's delivery queue. Bounded by count and age; full is a visible refusal, never a silent drop.
+// Nothing resends from it yet: a later slice retries the same request id from here and answers receipt lookups.
+public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = LiteSenderOutbox.MaxItems) : ILiteSenderCustody
+{
+    public const int MaxItems = 1024;
+    public static readonly TimeSpan Expiry = TimeSpan.FromHours(24);
+    public const string Reused = "requestReused", Full = "custodyFull", Unwritable = "custodyUnavailable";
+    const int MaxItemBytes = 64 * 1024;
+    static readonly byte[] Entropy = "agent-bridge lite sender custody v1"u8.ToArray();
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    readonly TimeProvider time = time ?? TimeProvider.System;
+    readonly object gate = new();
+    string? folder;
+    // Loaded once from disk, so a restart sees every item still held and the bounds hold across restarts.
+    Dictionary<Guid, DateTimeOffset>? held;
+
+    string Folder => folder ??= PrivateFolder.Ensure(Path.Combine(profileFolder, "lite-outbox"),
+        "the sender custody folder", "no cross-machine message is sent");
+    string FileOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".bin");
+
+    public bool Hold(LiteCustodyItem item)
+    {
+        lock (gate)
+        {
+            try
+            {
+                var index = Index();
+                if (index.ContainsKey(item.Request))
+                {
+                    // The same request id is the same operation: it may never carry another message.
+                    if (Read(FileOf(item.Request)) with { At = item.At } != item) { throw new LiteCustodyException(Reused); }
+                    return false;
+                }
+                var now = time.GetUtcNow();
+                foreach (var old in index.Where(p => now - p.Value > Expiry).Select(p => p.Key).ToList()) { File.Delete(FileOf(old)); index.Remove(old); }
+                if (index.Count >= maxItems) { throw new LiteCustodyException(Full); }
+                var plain = JsonSerializer.SerializeToUtf8Bytes(item, Json);
+                try
+                {
+                    if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Custody item exceeds its byte limit."); }
+                    var path = FileOf(item.Request);
+                    var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(Protect(plain, unprotect: false)); stream.Flush(true); }
+                        File.Move(temp, path);
+                    }
+                    finally { if (File.Exists(temp)) { File.Delete(temp); } }
+                }
+                finally { CryptographicOperations.ZeroMemory(plain); }
+                index[item.Request] = item.At;
+                return true;
+            }
+            catch (Exception e) when (Unavailable(e)) { throw new LiteCustodyException(Unwritable); }
+        }
+    }
+
+    // Best effort: the outcome is already known, and an item left behind still expires.
+    public void Release(Guid request)
+    {
+        lock (gate)
+        {
+            try { File.Delete(FileOf(request)); held?.Remove(request); }
+            catch (Exception e) when (Unavailable(e)) { }
+        }
+    }
+
+    // Every readable item still held; an unreadable file is skipped, never guessed at.
+    public LiteCustodyItem[] ReadAll()
+    {
+        lock (gate)
+        {
+            List<LiteCustodyItem> items = [];
+            foreach (var file in Directory.EnumerateFiles(Folder, "*.bin"))
+            {
+                try { items.Add(Read(file)); }
+                catch (Exception e) when (Unavailable(e)) { }
+            }
+            return [.. items];
+        }
+    }
+
+    Dictionary<Guid, DateTimeOffset> Index() => held ??= ReadAll().ToDictionary(i => i.Request, i => i.At);
+
+    static bool Unavailable(Exception e) =>
+        e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException or ArgumentException or PlatformNotSupportedException;
+
+    static LiteCustodyItem Read(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        if (bytes.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid custody item size."); }
+        var plain = Protect(bytes, unprotect: true);
+        try
+        {
+            var item = JsonSerializer.Deserialize<LiteCustodyItem>(plain, Json) ?? throw new InvalidDataException("Invalid custody item.");
+            if (Path.GetFileName(path) != item.Request.ToString("N") + ".bin") { throw new InvalidDataException("Custody filename does not match its request id."); }
+            return item;
+        }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    static byte[] Protect(byte[] bytes, bool unprotect)
+    {
+        if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("Sender custody requires DPAPI."); }
+        return unprotect ? ProtectedData.Unprotect(bytes, Entropy, DataProtectionScope.CurrentUser) :
+            ProtectedData.Protect(bytes, Entropy, DataProtectionScope.CurrentUser);
+    }
+}
+
+// Puts every cross-machine send into custody before it leaves and keeps it there until the receiver answers terminally.
+// The same-host fast path and receipt probes (no text) pass straight through: neither crosses the relay.
+public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custody, TimeProvider? time = null) : ILiteLink
+{
+    readonly TimeProvider time = time ?? TimeProvider.System;
+    // Requests this link put into custody whose only attempt so far is the one in flight; any other attempt removes the mark.
+    readonly HashSet<Guid> sole = [];
+
+    public string Self => inner.Self;
+    public string Account => inner.Account;
+    public IReadOnlyList<PresenceEntry> Presence => inner.Presence;
+
+    public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+    {
+        if (peerId == inner.Self || Item(peerId, account, request) is not { } item) { return await inner.SendAsync(peerId, account, request, ct); }
+        lock (sole) { if (custody.Hold(item)) { sole.Add(item.Request); } else { sole.Remove(item.Request); } }
+        LiteAck ack;
+        // Both are raised before the channel carried anything, so the item is released, unless an earlier or concurrent
+        // attempt with this request id may have left.
+        try { ack = await inner.SendAsync(peerId, account, request, ct); }
+        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException)
+        {
+            // Under the lock, so no new attempt can join between the check and the release.
+            lock (sole) { if (sole.Remove(item.Request)) { custody.Release(item.Request); } }
+            throw;
+        }
+        finally { lock (sole) { sole.Remove(item.Request); } }
+        // Delivered and refused are the receiver's terminal answers (an off receiver refuses with no request id); pending,
+        // queued, unconfirmed, an answer for another request and a lost answer keep the item.
+        var id = item.Request.ToString("D");
+        if ((ack.Request == id && ack.Status is "delivered" or "refused") || ack is { Request: "", Status: "refused", Code: LiteReceiver.Off })
+        { custody.Release(item.Request); }
+        return ack;
+    }
+
+    LiteCustodyItem? Item(string peerId, string account, object request)
+    {
+        try
+        {
+            var data = JsonSerializer.SerializeToElement(request);
+            var text = data.GetProperty("text").GetString();
+            if (string.IsNullOrEmpty(text)) { return null; }
+            if (!Codec.TryBase64Url(data.GetProperty("envelope").GetString() ?? "", out var bytes)) { throw new InvalidDataException(); }
+            var body = Envelope.Parse(bytes).Body;
+            return new(Guid.ParseExact(body.Request, "D"), peerId, account, body.Target.Session ?? throw new InvalidDataException(), body.Principal.SenderId, text,
+                Optional("priority") ?? "normal", Optional("reason"), Optional("topic"), time.GetUtcNow());
+
+            string? Optional(string name) => data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        }
+        // An own request that cannot be read back cannot be held, so it is not sent.
+        catch (Exception e) when (e is EnvelopeException or JsonException or KeyNotFoundException or InvalidOperationException or FormatException or InvalidDataException)
+        { throw new LiteCustodyException(LiteSenderOutbox.Unwritable); }
+    }
+}
