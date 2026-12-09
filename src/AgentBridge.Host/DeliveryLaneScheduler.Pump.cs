@@ -83,6 +83,12 @@ internal sealed partial class DeliveryLaneScheduler
         return ringParked[session].Deferral;
     }
 
+    // #6191: with no mailbox open, dispatch still stops at a journaled pending ring before any readiness verdict, and nothing can
+    // settle it; diagnostics name it from its record time. Status only: pending work and wakes stay as they were. Under sync.
+    QueueDeferral? RingDeferral(string session) => RingParked(session) ??
+        (Mailbox is null && journal.Rings(session).FirstOrDefault(r => r.Pending) is { } pending
+            ? new("doorbell-parked", pending.At, pending.At, 0, false) { LaneError = "composer-unverified" } : null);
+
     // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
     // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
     DoorbellTarget? RingReady(string session, MailboxDelivery mail, bool admitted)

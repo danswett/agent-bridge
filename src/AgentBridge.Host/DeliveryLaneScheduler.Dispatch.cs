@@ -217,7 +217,7 @@ internal sealed partial class DeliveryLaneScheduler
     // Dispatch stops at a ringing doorbell before any readiness verdict, so without the ring park typed work behind it read as plain "accepted".
     DeliveryDeferral? LaneDeferral(string session) =>
         parked.TryGetValue(session, out var entry) ? new("lane-parked", entry.Deferral.Since) :
-        RingParked(session) is { } ring ? new("lane-parked", ring.Since) :
+        RingDeferral(session) is { } ring ? new("lane-parked", ring.Since) :
         deferrals.GetValueOrDefault(session) is { Reason: { } why } seen && time.GetElapsedTime(seen.Observed) <= ObservationLifetime
             ? new(why == "other" ? "screenUnreadable" : why, seen.Since) : null;
 
