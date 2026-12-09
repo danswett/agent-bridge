@@ -42,13 +42,13 @@ public sealed class CiAppJobTests
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
 
     [Fact]
-    public void CI_installs_the_pinned_stable_feature_band_and_keeps_the_signing_runtime()
+    public void CI_installs_the_pinned_stable_SDK_while_local_builds_allow_newer_majors_and_keeps_the_signing_runtime()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         using var pin = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")));
         var sdk = pin.RootElement.GetProperty("sdk");
         Assert.Equal("10.0.404", sdk.GetProperty("version").GetString());
-        Assert.Equal("latestPatch", sdk.GetProperty("rollForward").GetString());
+        Assert.Equal("latestMajor", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));

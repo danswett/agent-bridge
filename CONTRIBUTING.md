@@ -27,6 +27,18 @@ do not copy a coordinator's timer, delegate count or machine access.
 
 ## Make and verify a focused change
 
+### .NET SDK setup
+
+Install the stable .NET SDK 10.0.404 or newer. [global.json](global.json) keeps
+10.0.404 as the minimum and uses `rollForward: latestMajor`, so local builds
+select the newest installed stable SDK, including 11.0.x. Prerelease SDKs are
+not selected. Run `dotnet --version` from the worktree to check the selected SDK.
+CI's `setup-dotnet` steps in `ci.yml` still install the exact 10.0.404 version
+through `global-json-file: global.json`; the installation version does not float.
+The projects continue to target .NET 10.
+
+### Validation
+
 Use the existing patterns and add focused tests for changed behavior. Update related
 documentation in the same PR. [quality/README.md](quality/README.md) explains the
 test harness and [quality/catalog.yml](quality/catalog.yml) lists suites.
