@@ -195,8 +195,8 @@ test('away is more than a screen above the end, said once for each change, from 
 test('turns arriving while away are counted; the live turn, and turns at the end, are not; reading to the end clears it', (t) => {
   const seen = [];
   const { pane, follow } = jumping(t, { onPosition: (state) => seen.push(state) });
-  assert.deepEqual([{}, { count: 0 }, { count: 1 }, { count: 12 }, { question: true }, { count: 3, question: true }].map(jumpText),
-    ['Jump to latest', 'Jump to latest', '1 new · Jump to latest', '12 new · Jump to latest', 'Question · Jump to latest', 'Question · Jump to latest']);
+  assert.deepEqual([{}, { count: 0 }, { count: 1 }, { count: 9 }, { count: 10 }, { count: 12 }, { question: true }, { count: 12, question: true }].map(jumpText),
+    ['Jump to latest', 'Jump to latest', '1 new · Jump to latest', '9 new · Jump to latest', '9+ new · Jump to latest', '9+ new · Jump to latest', 'Question · Jump to latest', 'Question · Jump to latest']);
   follow.display(turn('t1'));
   at(pane, 300);
   for (const id of ['t2', 't3', 't3']) { follow.display(turn(id)); }
