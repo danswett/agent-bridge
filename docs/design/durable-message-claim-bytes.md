@@ -4,7 +4,7 @@ Part of [canonical claim bytes](https://github.com/danswett/agent-bridge/issues/
 under [relay custody](https://github.com/danswett/agent-bridge/issues/5062) and
 [agent messaging](https://github.com/danswett/agent-bridge/issues/728).
 
-**Status, Dec 8, 2026 PT: unwired .NET and PWA v2 codecs, signing, proof and strict logical readers implemented.**
+**Status, Dec 8, 2026 PT: unwired .NET and PWA v2 codecs, signing, proof and strict logical readers, and the unwired Swift codec, implemented.**
 This note specifies the language-independent replacement for serializer-dependent
 signing. It enables no capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
@@ -20,8 +20,10 @@ it depends only on slice 2, not Swift parity. Slice 8's unwired JavaScript logic
 reader, `pwa/js/durable-message-claim-reader.js`, now replays the same wrapper
 corpus and golden frames in `pwa/test/unit/durable-message-claim-reader.test.mjs`.
 `pwa/test/durable-message-claim-reader.spec.mjs` replays the golden frames and the
-shared `invalidValues` corpus in the browser.
-Swift parity and its strict wrapper remain incomplete.
+shared `invalidValues` corpus in the browser. Slice 5's unwired Swift codec,
+`apple/Sources/AgentBridgeAppleCore/DurableMessageClaimBytes.swift`, replays the
+same fixture in `apple/Tests/AgentBridgeAppleCoreTests/DurableMessageClaimBytesTests.swift`.
+Swift crypto parity (slice 6) and its strict wrapper remain incomplete.
 
 ## Existing implementation and boundaries
 
