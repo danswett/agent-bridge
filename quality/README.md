@@ -1075,6 +1075,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
      order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
      same points and calls (2026-11-23); that is not a measurement of incremental posting.
+     All in-flight assessments finish before the command exits, including after a reader or writer
+     failure. Drain diagnostics name each remaining failure once, without repeating the failure
+     already propagating. If diagnostic output also fails, the original exception remains primary;
+     its `Data` retains the drain failures and diagnostic-output exception instead of masking it.
+     Output failure without an earlier exception still fails the command.
      `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
      assessment readiness, writer consumption, action completion and readiness-to-action delay.
      Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
