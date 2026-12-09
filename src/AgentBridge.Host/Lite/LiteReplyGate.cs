@@ -72,6 +72,7 @@ public static class LiteComposition
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
+            adverts.ObserveRegistrations(inbox.Readers);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
                 recovery: recovery) { ReceivingAccount = account, OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly) };
@@ -82,7 +83,7 @@ public static class LiteComposition
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
 
-    // #5865: the lane's mailbox; a proven reader's inbox.read succeeded (InboxReaderAdverts), and reads before the journal opens are unavailable.
+    // The lane's mailbox uses CLI-read and live MCP evidence; reads before the journal opens are unavailable.
     // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,

@@ -5,8 +5,8 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // Leaf 7 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 5): which route a
-// message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read is the
-// door that proves a reader today, MCP registration (#5935) and the migration batch are later slices.
+// message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read or
+// a live MCP registration proves the reader. The migration batch is a later slice.
 internal enum MessageRoute { Typed, Mailbox, Refused }
 
 // Healthy; MailboxUnavailable when only mailbox-specific parts fail (typed is still safe); SharedRefuses when the
@@ -46,29 +46,60 @@ internal sealed class ProvenReaderGate
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
 }
 
-// #5865: a successful inbox read (bound to the caller's ancestry) advertises the session's incarnation until it is gone.
+// CLI reads and live MCP registrations prove the same incarnation, but closing a registration never revokes a CLI read.
 internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 {
     readonly ISessionSource source;
-    readonly ConcurrentDictionary<string, DoorbellTarget> read = new(StringComparer.Ordinal);
+    readonly object gate = new();
+    readonly Dictionary<string, (DoorbellTarget Target, bool Read)> proof = new(StringComparer.Ordinal);
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
 
     internal InboxReaderAdverts(ISessionSource source)
     {
         this.source = source;
-        source.Changed += (_, _) => { foreach (var (session, target) in read) { if (Incarnation(session) != target && read.TryRemove(new(session, target))) { Closed?.Invoke(target); } } };
+        source.Changed += (_, _) =>
+        {
+            lock (gate)
+            {
+                foreach (var (session, evidence) in proof.ToArray())
+                {
+                    if (Incarnation(session) != evidence.Target) { proof.Remove(session); Closed?.Invoke(evidence.Target); }
+                }
+            }
+        };
     }
 
     internal DoorbellTarget? Incarnation(string session) => source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
 
-    // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
-    internal void Read(DoorbellTarget bound)
+    internal void ObserveRegistrations(IInboxReaderAdverts registrations)
     {
-        if (Incarnation(bound.Session) is not { } target || target != bound) { return; }
-        var session = bound.Session; if (read.TryGetValue(session, out var old) && old != target) { Closed?.Invoke(old); }
-        read[session] = target;
-        Advertised?.Invoke(new(target, ProvenReaderGate.Capability, ["read"]));
+        registrations.Advertised += a =>
+        {
+            if (a.Capability == ProvenReaderGate.Capability && a.Verbs.Contains("read")) { Prove(a.Incarnation, read: false); }
+        };
+        registrations.Closed += target =>
+        {
+            lock (gate)
+            {
+                if (proof.TryGetValue(target.Session, out var evidence) && evidence.Target == target && !evidence.Read)
+                { proof.Remove(target.Session); Closed?.Invoke(target); }
+            }
+        };
+    }
+
+    // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
+    internal void Read(DoorbellTarget bound) => Prove(bound, read: true);
+
+    void Prove(DoorbellTarget bound, bool read)
+    {
+        lock (gate)
+        {
+            if (Incarnation(bound.Session) != bound) { return; }
+            if (proof.TryGetValue(bound.Session, out var old) && old.Target != bound) { Closed?.Invoke(old.Target); }
+            proof[bound.Session] = (bound, read || old.Target == bound && old.Read);
+            Advertised?.Invoke(new(bound, ProvenReaderGate.Capability, ["read"]));
+        }
     }
 }
 

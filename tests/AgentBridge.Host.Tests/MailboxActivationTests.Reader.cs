@@ -1,0 +1,122 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Lite;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed partial class MailboxActivationTests
+{
+    async Task ReaderComposition(Func<MailboxDelivery, InboxReadOps, Task> check)
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "config.json"), """{"messageDelivery":{"mailbox":"all"}}""");
+        var deliveryGate = new DeliveryGate(time);
+        var launcher = new LaunchService(deliveryGate, source, null!, console, null!, null!, null!,
+            new LaunchServiceOptions { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
+        using var key = P256KeyPair.Generate();
+        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = true }, () => true,
+            () => "account", launcher, folder, key, logs.Add, gate: deliveryGate);
+        using var lane = lite.Composition!;
+        await using var pump = lite.Pump!;
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time);
+        var mailbox = lane.OpenMailbox!(journal, () => true);
+        Assert.NotNull(mailbox);
+        using var sweep = mailbox.Sweep;
+        await check(mailbox, lite.Inbox!);
+    }
+
+    static LocalChannel ReaderPipe()
+    {
+        var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
+        var channel = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
+        typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(channel,
+            new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = new([new PeerProcess(42, Started, "node.exe")], true) });
+        return channel;
+    }
+
+    static void RegisterReader(InboxReadOps inbox, LocalChannel channel) =>
+        Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(InboxReadOps.HandleRegister(inbox, channel,
+            JsonSerializer.SerializeToElement(new { session = S, reader = "inbox-reader v1", verbs = new[] { "read" } }), S, null)));
+
+    MessageRoute ReaderRoute(MailboxDelivery mailbox, SessionProcess? process = null) =>
+        mailbox.Choose(new(Guid.NewGuid(), S, S, new DeliverySender("peer"), "words", "account",
+            process ?? source.Process!, time.GetUtcNow())).Route;
+
+    static Task ReaderClosed(InboxReadOps inbox)
+    {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        inbox.Readers.Closed += _ => closed.TrySetResult();
+        return closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task The_live_mailbox_uses_MCP_registration_and_returns_new_messages_to_typed_when_the_last_pipe_closes()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+            await using var first = ReaderPipe();
+            await using var second = ReaderPipe();
+            RegisterReader(inbox, first);
+            RegisterReader(inbox, second);
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            await first.DisposeAsync();
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            var closed = ReaderClosed(inbox);
+            await second.DisposeAsync();
+            await closed;
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_successful_CLI_read_keeps_its_proof_after_the_MCP_pipe_closes(bool readFirst)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            await using var pipe = ReaderPipe();
+            await using var cli = ReaderPipe();
+            void Read()
+            {
+                var reply = InboxReadOps.Handle(inbox, cli, InboxReadOps.Read,
+                    JsonSerializer.SerializeToElement(new { session = S }), logs.Add);
+                Assert.Null(reply.Refused);
+            }
+            if (readFirst) { Read(); }
+            RegisterReader(inbox, pipe);
+            if (!readFirst) { Read(); }
+            var closed = ReaderClosed(inbox);
+            await pipe.DisposeAsync();
+            await closed;
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            source.Process = new(42, Started.AddSeconds(1));
+            source.Change();
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+        });
+    }
+
+    [Fact]
+    public async Task A_registered_pipe_does_not_prove_a_replacement_incarnation_or_reprove_the_ended_one()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            await using var pipe = ReaderPipe();
+            RegisterReader(inbox, pipe);
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            source.Process = new(42, Started.AddSeconds(1));
+            source.Change();
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox, new(42, Started)));
+        });
+    }
+}
