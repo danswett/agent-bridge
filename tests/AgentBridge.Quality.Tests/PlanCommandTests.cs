@@ -92,11 +92,16 @@ public sealed class PlanCommandTests : GitRepoTestBase
         Check("push", "quality/merge-rule.yml", true, "", "", false, "failed-native", workflow: true);
 
     [Theory]
-    [InlineData("src/AgentBridge.App/View.cs", "true")]
-    [InlineData(".github/workflows/ci.yml", "true")]
-    [InlineData("quality/merge-rule.yml", "false")]
-    [InlineData("docs/guide.md", "false")]
-    public void Package_production_is_selected_with_its_consumers_but_not_for_unrelated_whole_ring_changes(string changed, string selected)
+    [InlineData("src/AgentBridge.App/View.cs", true, true, "true")]
+    [InlineData(".github/workflows/ci.yml", true, true, "true")]
+    [InlineData("quality/merge-rule.yml", true, true, "false")]
+    [InlineData("docs/guide.md", true, true, "false")]
+    [InlineData("src/AgentBridge.App/View.cs", false, true, "true")]
+    [InlineData(".github/workflows/ci.yml", false, true, "true")]
+    [InlineData("quality/merge-rule.yml", false, true, "false")]
+    [InlineData("docs/protocol/contract.md", false, true, "true")]
+    [InlineData("docs/guide.md", false, false, "false")]
+    public void Package_production_is_selected_with_its_consumers_but_not_for_unrelated_whole_ring_changes(string changed, bool mainPush, bool narrow, string selected)
     {
         var catalog = CatalogYaml.Replace("where: ci.yml app, tier:", "where: 'ci.yml app-pack, app', tier:", StringComparison.Ordinal);
         Commit("base", ("quality/catalog.yml", catalog), ("src/AgentBridge.App/App.csproj", "<Project />"),
@@ -104,8 +109,8 @@ public sealed class PlanCommandTests : GitRepoTestBase
         Commit("change", (changed, "changed"));
         var output = Path.Combine(Repo, "output");
         Assert.Equal(0, Program.Run(["plan", "--repo", Repo, "--base", "HEAD^1", "--head", "HEAD",
-            "--ring", "2", "--main-push", "--jobs", "app-pack,app,app-installer",
-            "--narrow", "app-pack,app,app-installer", "--github-output", output, "--summary", output + "-summary"], TextWriter.Null));
+            "--ring", "2", .. (mainPush ? new[] { "--main-push" } : ["--pull-request", "--exclude-platform", "win-arm64"]), "--jobs", "app-pack,app,app-installer",
+            .. (narrow ? new[] { "--narrow", "app-pack,app,app-installer" } : []), "--github-output", output, "--summary", output + "-summary"], TextWriter.Null));
         var lines = File.ReadAllLines(output);
         foreach (var job in new[] { "app-pack", "app", "app-installer" })
             Assert.Contains($"{job}={selected}", lines);

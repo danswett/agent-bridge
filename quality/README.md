@@ -713,7 +713,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that
       changes the action or a package lock, daily, and by hand (`gh workflow run prime-playwright-cache.yml --ref main`); it reads the repository only and saves exactly the key FULL restores, once every `.deb`
       passed its signed-index check. Until it merges nothing writes that cache, so every FULL job that needs Playwright's system packages (`pwa-ui`, `pwa-e2e`, `spikes-linux`) downloads them all: slower, still correct. A pull request's cache entry cannot seed what the FULL lane restores.
-     `app` and `publish` restore nothing:
+     `app-pack`, `app` and `publish` restore nothing:
      the package main publishes is built from what the feeds serve.
      Browser binaries are seeded separately by `playwright-browser-cache.yml`, only on a push to `main`
      changing that workflow or a consumer lockfile. Its exact-key bundle installs Chromium and WebKit
@@ -1534,7 +1534,7 @@ adapter evidence only.
 **Warm caches (proposed).** Nothing persists on an `ab-ci` runner between jobs: each job uses its own NuGet packages folder
 (`NUGET_PACKAGES` under `RUNNER_TEMP`), wiped when the job ends. Speed comes from restoring `actions/cache` entries keyed on
 the lock files and the SDK version, and **only a push to `main` saves a cache**: a pull request restores, never saves, so
-it cannot plant an entry a later job trusts. The `app` and `publish`-side jobs (what ships) restore from the package feeds
+it cannot plant an entry a later job trusts. The `app-pack`, `app` and `publish`-side jobs (what ships) restore from the package feeds
 only, never from a cache. `obj/` and `bin/` are never cached (a stale build output is cross-job state). Behind a firewall
 that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore --source
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps

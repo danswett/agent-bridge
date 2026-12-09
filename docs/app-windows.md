@@ -1273,9 +1273,9 @@ connector's Install button on a machine the dashboard drives.
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
   Renaming or recreating `ci.yml` starts the count at 1 again, below every release, and no
   installed copy would ever take one: move the minor version up (`0.2.<n>`) in the same change.
-* **When:** after every check job CI selected on that commit has passed, the `app` jobs among
-  them: the `product` tests (Linux, Windows x64 and Windows on Arm), both `app` jobs (x64 and
-  Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
+* **When:** after every check job CI selected on that commit has passed, the app jobs among
+  them: the `product` tests (Linux, Windows x64 and Windows on Arm), `app-pack`, `app` and
+  `app-installer` (x64 and Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
   jobs ran, none of which may have failed or been cancelled. Main's CI plans from its last passed
   commit, so an app change whose own run was replaced while waiting is built by the next run.
   It runs for pushes to `danswett/agent-bridge`'s `main` only: never a pull
@@ -1398,13 +1398,13 @@ connector's Install button on a machine the dashboard drives.
   through counts as done. Pruning that still fails, after the release is out, is a warning, not a
   red `main`; the next publish prunes again. A leftover draft that can't be deleted still stops the
   publish before anything is uploaded (#907).
-* **Pull requests** prove it without publishing: each app job runs the same script with
+* **Pull requests** prove it without publishing: each `app-pack` job runs the same script with
   `-DryRun` on its own folder, which checks the folder and its delta against the latest release
   as above, has vpk read it into a scratch feed (`vpk upload local`) that must list that
     channel's packages once each, with this pack id, version, type, size and hash, and nothing else,
   and prints what it would upload, publish and prune against the real releases (in the job
   summary too), writing nothing.
-* **Release builds only.** The app job packs with `pack-app.ps1 -Release` exactly when the run
+* **Release builds only.** The `app-pack` job packs with `pack-app.ps1 -Release` exactly when the run
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
@@ -1440,7 +1440,7 @@ connector's Install button on a machine the dashboard drives.
   each architecture) and records, in GitHub's attestation store, SLSA build provenance for each
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
-  in the `app` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
@@ -1561,9 +1561,9 @@ downloaded `Setup.exe` then meets SmartScreen and, where it is on, Smart App Con
 
 **How it signs.** In a job of its own, `sign`, which runs only for the commit `main` is at, after
 every check has passed (`publish-gate`), and with signing on. Signing is kept out of the jobs
-that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
-OIDC token and no Azure session, and with signing on each uploads its publish folder as it
-published it, before anything runs the app from it. The `sign` job downloads both folders,
+that build and run the app: `app-pack` publishes and packs unsigned, and `app` self-tests
+those bytes, with no OIDC token and no Azure session. Each producer uploads its publish folder
+before anything runs the app from it, whether signing is on or off. The `sign` job downloads both folders,
 builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
 metadata checks, and runs its native
 `release-notes gather` and `release-notes render` commands before Azure sign-in. This is

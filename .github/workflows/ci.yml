@@ -925,7 +925,7 @@ jobs:
           path: ${{ matrix.out }}/publish
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
@@ -1842,13 +1842,13 @@ jobs:
             exit 1
           fi
           # Selected: every job when the whole ring runs, otherwise those the plan gave true.
-          # App and installer always use their own outputs, on main too (#1910).
+          # App packaging and both test paths always use their own outputs, on main too (#1910).
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
           missing=$(echo "$NEEDS" | jq -r --arg off "$PR_OFF" '
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app-pack" and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')
