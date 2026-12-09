@@ -3334,6 +3334,100 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(denied || deniedAfterTpm ? 0 : 1, host.Sent(HostOps.Stop).Count());
     }
 
+    async Task<TaskCompletionSource<string?>> HoldTpmReconnectAsync(bool updateNow = false)
+    {
+        var refused = false;
+        var hold = false;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        linkConnect = async ct =>
+        {
+            if (hold)
+            {
+                started.TrySetResult();
+                if (await release.Task.WaitAsync(ct) is { } why) { throw new LocalRefusedException(why); }
+            }
+            else if (refused) { throw new LocalRefusedException(DeviceKeyNotReadyException.StatusDetail); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        await auto.TickAsync();
+        refused = true;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the TPM is unavailable");
+        if (updateNow) { await NowAsync(life: TimeSpan.FromMinutes(1)); }
+        else { await PressAsync(); }
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+
+        hold = true;
+        connection.Reconnect();
+        await started.Task.WaitAsync(FakeHost.Patience);
+        // Cancel an in-flight retry, not the delay after the TPM refusal.
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the trusted retry is reconnecting");
+        return release;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_deferred_install_survives_Check_during_reconnect_but_not_a_permanent_denial(bool denied)
+    {
+        var release = await HoldTpmReconnectAsync();
+
+        await auto.Ask(UpdateAskKind.Check, Again);
+
+        Assert.Equal(LinkState.Connecting, connection.State);
+        Assert.Null(prefs.UpdateCheckAsked);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Equal(Press, auto.State.Request);
+        Assert.Null(auto.State.Last);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+
+        release.SetResult(denied ? "the host refused this account" : null);
+        await Wait.UntilAsync(() => denied ? connection.State == LinkState.Refused
+            : connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted retry completed");
+        await TwoIdleTicksAsync();
+
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Equal(!denied, updater.Applied);
+        Assert.Equal(denied ? 0 : 1, host.Sent(HostOps.Stop).Count());
+        Assert.Equal(Press, auto.State.Last!.Request);
+        if (denied) { Assert.Equal(UpdateOutcome.Refused, auto.State.Last.Outcome); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_reconnect_deferral_does_not_outlive_its_request_or_original_expiry(bool expires)
+    {
+        var release = await HoldTpmReconnectAsync(updateNow: true);
+        await auto.TickAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Null(auto.State.Last);
+
+        if (expires)
+        {
+            time.Advance(TimeSpan.FromMinutes(1));
+            await auto.TickAsync();
+        }
+        else { await auto.Ask(UpdateAskKind.Install, Again); }
+
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Equal((UpdateOutcome.Refused, expires ? Press : Again),
+            (auto.State.Last!.Outcome, auto.State.Last.Request));
+        if (expires) { Assert.Equal(ManageReason.Expired, auto.State.Last.Code); }
+        else { Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason); }
+        release.SetResult(null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted link recovered");
+        await TwoIdleTicksAsync();
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_TPM_deferred_install_does_not_strand_a_Check_or_background_download()
