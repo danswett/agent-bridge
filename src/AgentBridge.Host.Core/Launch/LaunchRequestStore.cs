@@ -375,6 +375,7 @@ public sealed class LaunchRequestStore
             var session = Json.Str(item, "session");
             var code = Json.Str(item, "code");
             var stateText = Json.Str(item, "state");
+            // Older records allowed a claim without a display role; keep their dedupe evidence, not new launch admission.
             var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
                 EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
                 QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline") };
@@ -384,7 +385,7 @@ public sealed class LaunchRequestStore
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
-                || LaunchProtocol.Check(metadata) is not null
+                || LaunchProtocol.Check(metadata, requireClaimDisplayRole: false) is not null
                 || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
                     Claim = metadata.Claim, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
                     QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
@@ -439,7 +440,7 @@ public sealed class LaunchRequestStore
                 catch (Exception bad) when (bad is FormatException or InvalidOperationException or JsonException) { return null; }
                 // While its receipt is kept, the intent's copies must be the receipt's own launcher fields.
                 var owner = id is null ? null : records.GetValueOrDefault(id);
-                if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued)
+                if (hash is null || !IntentValid(id!, intent, hash, owner?.State == LaunchRequestState.Queued, requireClaimDisplayRole: false)
                     || owner is not null && (owner.Claim, owner.EndWhenIdle, owner.DisplayRole, owner.QueueDeadline, owner.FollowingDeadline)
                         != (intent.Claim, intent.EndWhenIdle, intent.DisplayRole, intent.QueueDeadline, intent.FollowingDeadline)
                     || !intents.TryAdd(id!, intent))
@@ -476,14 +477,14 @@ public sealed class LaunchRequestStore
         catch (ArgumentException) { return false; }
     }
 
-    static bool IntentValid(string id, LaunchIntent i, string hash, bool queued) =>
+    static bool IntentValid(string id, LaunchIntent i, string hash, bool queued, bool requireClaimDisplayRole = true) =>
         i.Principal is { Length: > 0 and <= MaxPrincipal } && !i.Principal.Any(char.IsControl) && WellFormed(i.Principal, MaxPrincipal * 4)
         && (i.Prompt is null) == (i.Binding is null) && (i.Binding is not null) == queued
         && (i.Binding is null || i.Binding.Length <= MaxBinding && WellFormed(i.Binding, MaxBinding * 4) && Hash(i.Binding) == hash)
         && WellFormed(i.Prompt, LaunchProtocol.MaxPrompt) && WellFormed(i.Claim, int.MaxValue)
         && (i.Grant is null) == (i.Generation is null) && i.Grant != Guid.Empty && i.Generation is null or > 0
         && LaunchProtocol.Check(new LaunchRequest { Request = id, Claim = i.Claim, EndWhenIdle = i.EndWhenIdle, DisplayRole = i.DisplayRole,
-            QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }) is null;
+            QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }, requireClaimDisplayRole) is null;
 
     // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
     static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
