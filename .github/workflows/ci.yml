@@ -621,7 +621,7 @@ jobs:
         if: (success() || failure()) && env.DOTNET_TARGET != '' && (runner.environment == 'github-hosted' || runner.environment == 'self-hosted')
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind coverage -Results TestResults -Out "$env:RUNNER_TEMP/public-product-results"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind coverage --results TestResults --out "$env:RUNNER_TEMP/public-product-results"
       - name: Keep the public coverage counts and test results
         id: keep-results
         # Both known runner pools publish rebuilt evidence only; never raw coverage, logs or paths (§5).
@@ -1029,7 +1029,7 @@ jobs:
         id: selftest-text
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest" -RetryResults "$env:RUNNER_TEMP/selftest-retry" -Out "$env:RUNNER_TEMP/public-selftest"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest" --retry-results "$env:RUNNER_TEMP/selftest-retry" --out "$env:RUNNER_TEMP/public-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
@@ -1141,7 +1141,7 @@ jobs:
         id: installed-selftest-text
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest/installed" --out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
