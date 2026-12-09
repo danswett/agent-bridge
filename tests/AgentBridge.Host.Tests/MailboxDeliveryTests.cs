@@ -24,6 +24,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
+    readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -91,7 +92,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -382,6 +383,21 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal("revoked", rig.Journal.Mailbox(S)[1].Reason);
         Assert.Single(composer.Typed);
+    }
+
+    // #6417: one message whose authority is unknown after a restart (its payload cannot be loaded) is held alone and the doorbell
+    // still rings for the rest; a known message whose authority is not current (session-wide fences live there) still holds it all.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task One_unverifiable_message_is_held_alone_and_the_rest_rings_unless_known_authority_is_not_current(bool blocked)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _) = (Offer(before, id: bad), Offer(before, id: good));
+        var rig = Open(from: before);
+        (current, _) = (!blocked, unknown.Add(bad));
+        Assert.Equal(blocked ? LaneResult.Waiting : LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(blocked ? 0 : 1, composer.Typed.Count);
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
     }
 
     // #5966: a message whose sender is revoked between its parts is dropped with the rest of the batch, and the doorbell
