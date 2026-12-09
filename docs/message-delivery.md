@@ -341,40 +341,19 @@ wiring remain deferred; no capability is advertised.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
-`Control/TurnControl` is a typed control for one session: cancel the turn the
-sender saw, or send a next turn only while the session is idle. It never types
-Escape or Ctrl+C, and it adds no vendor hooks. Every control names a fence:
-runtime epoch (one runtime incarnation; a restart or resume is a new epoch),
-turn id, and the owner revision (bumped by every input the person submits).
-`TurnLedger` holds our view of those, fed by runtime turn events and owner submits.
-
-Each control id has one durable record (`ControlJournal`, one write-through file
-per id). The request is claimed before the runtime call, and a claim never
-overwrites, so only one caller, in any process, owns an id; the outcome replaces
-it after. A replay returns the stored outcome; a record with no outcome, or one that
-cannot be read, replays as `Uncertain` and is never issued again. The same id with
-a different request is `IdentityConflict`.
-
-The fence is checked after the claim, immediately before the call. What
-happens after depends on whether the runtime compares the fence at the effect
-(`FencesAtEffect`, reported on every outcome as `ExactFence`):
-
-- Exact: `Cancelled` (scope `turn`, with any `RemainingWork` already running and
-  left to finish), `AlreadyCompleted`, `Stale`, or for a send `Started`.
-- Best effort: the runtime can still move between our last check and its effect.
-  We verify from its own events and label the result: `CancelledUnfenced` only when
-  exactly the expected turn was interrupted and no owner input arrived; otherwise
-  `PossiblyAffectedSuccessor` with the turn hit. A send reports `StartedUnfenced`,
-  or `SteeredSuccessor` when it landed in a turn already running.
-
-No runtime fences at the effect today. Copilot's `session.abort(sessionId)` and
-Claude's `interrupt()` take no turn. Codex `turn/interrupt` takes a turn id, but
-its check and the abort are not atomic (`turn_processor.rs` 1693-1781), and
-`turn/start` starts or steers. So every adapter today is best effort, and the
-residual risk is a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`, never
-a silent hit. The runtime-neutral store and the adapters adopt this seam later; a
-wrapper mutex is not a fence.
-
+`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the
+session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a
+fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim,
+right before the call. `ControlJournal` keeps one write-through file per control id and fsyncs
+its folder on Unix: a claim never overwrites, so one caller in any process owns an id. A replay
+returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never
+issued again; the same id with a different request is `IdentityConflict`. A runtime that compares
+the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or
+`Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex
+`turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are
+best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for
+exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`,
+never a silent hit. A wrapper mutex is not a fence.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

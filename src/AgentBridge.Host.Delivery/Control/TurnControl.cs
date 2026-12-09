@@ -18,10 +18,8 @@ public enum ControlOutcomeKind
     IdentityConflict,          // the control id was reused for a different request
 }
 
-// ExactFence false means the runtime offers no effect-time fence: the outcome is our best-effort
-// check (re-check right before the call, verify from runtime events after), not a guarantee.
-// Scope is what a cancel covers: the turn's model work. RemainingWork names what was already
-// running and is reported, not undone.
+// ExactFence false: no effect-time fence, so this is a best-effort check (re-check before, verify from events after), not a guarantee.
+// Scope is what a cancel covers (the turn's model work); RemainingWork was already running and is reported, not undone.
 public sealed record ControlOutcome(ControlOutcomeKind Kind, bool ExactFence, string? Scope = null, string? RemainingWork = null, string? AffectedTurnId = null);
 
 public sealed record TurnSnapshot(string RuntimeEpoch, string? ActiveTurnId, long OwnerRevision, IReadOnlySet<string> EndedTurns);
@@ -38,7 +36,6 @@ public sealed class TurnLedger(string runtimeEpoch)
     long revision;
 
     public long OwnerSubmitted() { lock (gate) { return ++revision; } }
-
     public void TurnStarted(string turnId) { lock (gate) { active = turnId; } }
 
     public void TurnEnded(string turnId)
@@ -46,8 +43,7 @@ public sealed class TurnLedger(string runtimeEpoch)
         lock (gate)
         {
             if (active == turnId) { active = null; }
-            if (!ended.Add(turnId)) { return; }
-            order.Enqueue(turnId);
+            if (ended.Add(turnId)) { order.Enqueue(turnId); }
             if (order.Count > Remembered) { ended.Remove(order.Dequeue()); }
         }
     }
@@ -57,20 +53,17 @@ public sealed class TurnLedger(string runtimeEpoch)
 
 public enum EffectResult { Applied, FenceMismatch, NothingToDo, Unknown }
 
-// What a runtime reports for one effect, from its reply and its own events: the turn interrupted,
-// or the turn an input landed in (JoinedExistingTurn: it steered a turn already running).
+// A runtime's report of one effect: the turn interrupted, or the turn an input landed in (JoinedExistingTurn: it steered one).
 public sealed record RuntimeEffect(EffectResult Result, string? TurnId = null, string? RemainingWork = null, bool JoinedExistingTurn = false);
 
-// The only hooks that exist today: Copilot's session abort, Claude's interrupt, Codex's
-// turn/interrupt and turn/start. FencesAtEffect is true only for a runtime that itself refuses the
-// effect when the fence no longer holds; none of the three does today (#6431).
+// Today's hooks: Copilot's session abort, Claude's interrupt, Codex's turn/interrupt and turn/start. FencesAtEffect
+// is true only for a runtime that itself refuses the effect when the fence no longer holds; none does today (#6431).
 public interface ITurnRuntime
 {
     bool FencesAtEffect { get; }
     Task<RuntimeEffect> CancelAsync(TurnFence expected, CancellationToken cancellationToken);
     Task<RuntimeEffect> SendNextTurnAsync(string runtimeEpoch, long ownerRevision, string text, CancellationToken cancellationToken);
 }
-
 
 // Typed cancel-turn and next-turn send for one session. Never types Escape or Ctrl+C. Unwired:
 // adapters adopt it later. Each control id has at most one effect: it is claimed atomically before
@@ -99,12 +92,9 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
             ControlRecord? prior;
             try { prior = journal.Find(request.ControlId); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return Labelled(ControlOutcomeKind.Uncertain); }
-            return prior is null ? Labelled(ControlOutcomeKind.Uncertain)
-                : prior.Request != request ? Labelled(ControlOutcomeKind.IdentityConflict)
-                : prior.Outcome ?? Labelled(ControlOutcomeKind.Uncertain);
+            return prior?.Request is { } recorded && recorded != request ? Labelled(ControlOutcomeKind.IdentityConflict) : prior?.Outcome ?? Labelled(ControlOutcomeKind.Uncertain);
         }
-        // Last check, as close to the effect as we can get. Without an effect-time fence the
-        // runtime can still move between here and the effect; the settle step labels that.
+        // Last check before the effect; without an effect-time fence the runtime can still move, and settle labels that.
         if (blocked(ledger.Snapshot()) is { } refused) { return Settle(request, Labelled(refused)); }
         RuntimeEffect result;
         try { result = await effect(); }
@@ -120,21 +110,17 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
         : snapshot.OwnerRevision != expected.OwnerRevision || snapshot.ActiveTurnId != expected.TurnId ? ControlOutcomeKind.Stale
         : null;
 
-    ControlOutcome CancelSettled(TurnFence expected, RuntimeEffect effect, TurnSnapshot after)
+    ControlOutcome CancelSettled(TurnFence expected, RuntimeEffect effect, TurnSnapshot after) => effect.Result switch
     {
-        var ended = after.EndedTurns.Contains(expected.TurnId);
-        return effect.Result switch
-        {
-            EffectResult.Applied when runtime.FencesAtEffect => new(ControlOutcomeKind.Cancelled, true, "turn", effect.RemainingWork, effect.TurnId ?? expected.TurnId),
-            // Only our own events can tell which turn an unfenced interrupt hit; anything other
-            // than exactly the expected turn with no owner input since is reported as a possible hit.
-            EffectResult.Applied => new(effect.TurnId == expected.TurnId && after.OwnerRevision == expected.OwnerRevision
-                ? ControlOutcomeKind.CancelledUnfenced : ControlOutcomeKind.PossiblyAffectedSuccessor, false, "turn", effect.RemainingWork, effect.TurnId),
-            EffectResult.FenceMismatch or EffectResult.NothingToDo when ended => Labelled(ControlOutcomeKind.AlreadyCompleted),
-            EffectResult.FenceMismatch => Labelled(ControlOutcomeKind.Stale),
-            _ => Labelled(ControlOutcomeKind.Uncertain),
-        };
-    }
+        EffectResult.Applied when runtime.FencesAtEffect => new(ControlOutcomeKind.Cancelled, true, "turn", effect.RemainingWork, effect.TurnId ?? expected.TurnId),
+        // Only our own events can tell which turn an unfenced interrupt hit; anything other
+        // than exactly the expected turn with no owner input since is reported as a possible hit.
+        EffectResult.Applied => new(effect.TurnId == expected.TurnId && after.OwnerRevision == expected.OwnerRevision
+            ? ControlOutcomeKind.CancelledUnfenced : ControlOutcomeKind.PossiblyAffectedSuccessor, false, "turn", effect.RemainingWork, effect.TurnId),
+        EffectResult.FenceMismatch or EffectResult.NothingToDo when after.EndedTurns.Contains(expected.TurnId) => Labelled(ControlOutcomeKind.AlreadyCompleted),
+        EffectResult.FenceMismatch => Labelled(ControlOutcomeKind.Stale),
+        _ => Labelled(ControlOutcomeKind.Uncertain),
+    };
 
     ControlOutcome SendSettled(RuntimeEffect effect) => effect.Result switch
     {
@@ -144,8 +130,7 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
         _ => Labelled(ControlOutcomeKind.Uncertain),
     };
 
-    // The outcome is returned even if it cannot be stored; the requested record then replays as
-    // Uncertain, which is still true.
+    // The outcome is returned even if it cannot be stored; the record then replays as Uncertain, which is still true.
     ControlOutcome Settle(ControlRequest request, ControlOutcome outcome)
     {
         try { journal.Save(new(request, outcome)); }

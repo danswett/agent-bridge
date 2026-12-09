@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host.Delivery.Control;
 
@@ -25,15 +27,11 @@ public interface IControlJournal
 // Interim durable journal: one write-through file per control. A claim never overwrites, so two
 // callers cannot both own an id; the outcome then replaces it atomically. Retention of settled
 // records belongs to the runtime-neutral store that will replace this.
-public sealed class ControlJournal(string folder) : IControlJournal
+public sealed class ControlJournal(string folder, Action<string>? sync = null) : IControlJournal
 {
-    static readonly JsonSerializerOptions Json = new()
-    {
-        RespectRequiredConstructorParameters = true,
-        RespectNullableAnnotations = true,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
-        Converters = { new JsonStringEnumConverter() },
-    };
+    readonly Action<string> sync = sync ?? SyncDirectory;
+    bool linked; // another process may have created the folder without syncing its link yet
+    static readonly JsonSerializerOptions Json = new() { RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, Converters = { new JsonStringEnumConverter() } };
 
     string PathOf(Guid controlId) => Path.Combine(folder, controlId.ToString("N") + ".json");
 
@@ -41,21 +39,23 @@ public sealed class ControlJournal(string folder) : IControlJournal
     {
         var path = PathOf(controlId);
         if (!File.Exists(path)) { return null; }
-        var record = JsonSerializer.Deserialize<ControlRecord>(File.ReadAllBytes(path), Json) is { Request: not null } read ? read : throw new JsonException("empty control record");
+        // Shares delete: a replay read must never block the owner's atomic replace.
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var record = JsonSerializer.Deserialize<ControlRecord>(stream, Json) is { Request: not null } read ? read : throw new JsonException("empty control record");
         return record.Request.ControlId == controlId ? record : throw new JsonException("control record under another id");
     }
 
     public bool TryClaim(ControlRequest request)
     {
         try { Write(new(request, null), overwrite: false); return true; }
-        catch (IOException) when (File.Exists(PathOf(request.ControlId))) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException && File.Exists(PathOf(request.ControlId))) { return false; }
     }
 
     public void Save(ControlRecord record) => Write(record, overwrite: true);
 
     void Write(ControlRecord record, bool overwrite)
     {
-        Directory.CreateDirectory(folder);
+        if (!linked) { Directory.CreateDirectory(folder); sync(Path.GetDirectoryName(Path.GetFullPath(folder))!); linked = true; }
         var path = PathOf(record.Request.ControlId);
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
@@ -65,5 +65,19 @@ public sealed class ControlJournal(string folder) : IControlJournal
         }
         try { File.Move(temp, path, overwrite); }
         finally { File.Delete(temp); }
+        sync(folder);
     }
+
+    // Unix makes a create or rename durable only once its directory is fsynced; Windows has no
+    // managed directory flush and NTFS journals the rename.
+    static void SyncDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+        var closeOnExec = OperatingSystem.IsLinux() ? 0x80000 : OperatingSystem.IsMacOS() ? 0x1000000 : 0;
+        using var handle = new SafeFileHandle(OpenUnix(directory, closeOnExec), ownsHandle: true);
+        if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"control journal directory sync failed ({Marshal.GetLastPInvokeError()})"); }
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
 }

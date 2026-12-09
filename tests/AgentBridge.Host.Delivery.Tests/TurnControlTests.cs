@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using AgentBridge.Host.Delivery.Control;
 using Xunit;
 
@@ -10,17 +12,9 @@ public sealed class TurnControlTests : IDisposable
     readonly Guid control = Guid.NewGuid();
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
 
-    (TurnControl Control, FakeRuntime Runtime) Open(bool fences)
-    {
-        var runtime = new FakeRuntime(ledger, fences);
-        return (new TurnControl(runtime, ledger, new ControlJournal(folder)), runtime);
-    }
+    (TurnControl Control, FakeRuntime Runtime) Open(bool fences) { var runtime = new FakeRuntime(ledger, fences); return (new TurnControl(runtime, ledger, new ControlJournal(folder)), runtime); }
 
-    TurnFence RunningA(FakeRuntime runtime)
-    {
-        runtime.Start("A");
-        return new("epoch-1", "A", ledger.Snapshot().OwnerRevision);
-    }
+    TurnFence RunningA(FakeRuntime runtime) { runtime.Start("A"); return new("epoch-1", "A", ledger.Snapshot().OwnerRevision); }
 
     // A finishes and the person submits B while the cancel for A is in flight.
     async Task<ControlOutcome> RaceCancelAgainstOwnerTurn(TurnControl control, FakeRuntime runtime, TurnFence fence)
@@ -63,15 +57,13 @@ public sealed class TurnControlTests : IDisposable
         var (control, runtime) = Open(fences: false);
         var fence = RunningA(runtime);
         ledger.OwnerSubmitted();
-        Assert.Equal(ControlOutcomeKind.Stale, (await         control.CancelTurnAsync(Guid.NewGuid(), fence)).Kind);
+        Assert.Equal(ControlOutcomeKind.Stale, (await control.CancelTurnAsync(Guid.NewGuid(), fence)).Kind);
         Assert.Equal(ControlOutcomeKind.Stale, (await control.CancelTurnAsync(Guid.NewGuid(), fence with { RuntimeEpoch = "epoch-0", OwnerRevision = 1 })).Kind);
         Assert.Equal(0, runtime.Calls);
         Assert.Equal("A", runtime.Active);
     }
 
-    [Theory]
-    [InlineData(true, ControlOutcomeKind.Cancelled)]
-    [InlineData(false, ControlOutcomeKind.CancelledUnfenced)]
+    [Theory, InlineData(true, ControlOutcomeKind.Cancelled), InlineData(false, ControlOutcomeKind.CancelledUnfenced)]
     public async Task An_unraced_cancel_reports_its_scope_remaining_work_and_whether_it_was_fenced(bool fences, ControlOutcomeKind kind)
     {
         var (control, runtime) = Open(fences);
@@ -107,9 +99,7 @@ public sealed class TurnControlTests : IDisposable
         return await send;
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
+    [Theory, InlineData(true), InlineData(false)]
     public async Task A_queue_only_send_held_after_idle_does_not_follow_newer_owner_input_when_start_is_atomic(bool successorRuns)
     {
         var (control, runtime) = Open(fences: true);
@@ -151,6 +141,47 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(0, other.Calls);
     }
 
+    ControlRequest Claimed(ControlJournal journal) { var request = new ControlRequest(control, ControlVerb.CancelTurn, "epoch-1", "A", 0, null); Assert.True(journal.TryClaim(request)); return request; }
+
+    [Fact]
+    public void The_journal_fsyncs_the_folder_link_before_its_first_claim_and_every_claim_and_replace_so_a_crash_keeps_them()
+    {
+        var synced = new List<string>();
+        var journal = new ControlJournal(folder, synced.Add);
+        journal.Save(new(Claimed(journal), new ControlOutcome(ControlOutcomeKind.AlreadyCompleted, true)));
+        Assert.True(new ControlJournal(folder, synced.Add).TryClaim(new(Guid.NewGuid(), ControlVerb.CancelTurn, "epoch-1", "A", 0, null)));
+        var parent = Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar);
+        Assert.Equal([parent, folder, folder, parent, folder], synced);
+    }
+
+    [Fact]
+    public void A_replay_read_shares_delete_so_it_never_blocks_the_owners_atomic_replace()
+    {
+        var journal = new ControlJournal(folder);
+        var request = Claimed(journal);
+        // A replace in flight holds the record with delete access, as File.Move does.
+        using var replacing = new FileStream(Path.Combine(folder, control.ToString("N") + ".json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
+        Assert.Equal(request, journal.Find(control)?.Request);
+    }
+
+    [Fact]
+    public void A_claim_the_folder_denies_on_an_already_recorded_id_is_lost_not_thrown()
+    {
+        var journal = new ControlJournal(folder);
+        var request = Claimed(journal);
+        var deny = OperatingSystem.IsWindows() ? new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.CreateFiles, AccessControlType.Deny) : null;
+        void Acl(bool add)
+        {
+            if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(folder, add ? (UnixFileMode)0b101_101_101 : (UnixFileMode)0b111_000_000); return; }
+            var acl = new DirectoryInfo(folder).GetAccessControl();
+            if (add) { acl.AddAccessRule(deny!); } else { acl.RemoveAccessRule(deny!); }
+            new DirectoryInfo(folder).SetAccessControl(acl);
+        }
+        Acl(add: true);
+        try { Assert.False(journal.TryClaim(request)); }
+        finally { Acl(add: false); }
+    }
+
     sealed class FakeRuntime(TurnLedger ledger, bool fences) : ITurnRuntime
     {
         public const string Left = "1 tool call already running, left to finish";
@@ -164,13 +195,7 @@ public sealed class TurnControlTests : IDisposable
 
         public void Start(string turn) { Active = turn; ledger.TurnStarted(turn); }
         public void Complete() { ledger.TurnEnded(Active!); Active = null; }
-
-        async Task Hold()
-        {
-            Calls++;
-            Reached.TrySetResult();
-            if (Barrier is { } barrier) { await barrier.Task; }
-        }
+        async Task Hold() { Calls++; Reached.TrySetResult(); if (Barrier is { } barrier) { await barrier.Task; } }
 
         public async Task<RuntimeEffect> CancelAsync(TurnFence expected, CancellationToken cancellationToken)
         {
@@ -186,11 +211,7 @@ public sealed class TurnControlTests : IDisposable
         {
             await Hold();
             if (fences && (Active is not null || ledger.Snapshot().OwnerRevision != ownerRevision)) { return new(EffectResult.FenceMismatch); }
-            if (Active is { } busy)
-            {
-                Inputs.Add((busy, text));
-                return new(EffectResult.Applied, busy, JoinedExistingTurn: true);
-            }
+            if (Active is { } busy) { Inputs.Add((busy, text)); return new(EffectResult.Applied, busy, JoinedExistingTurn: true); }
             Start("T" + Calls);
             Inputs.Add((Active!, text));
             return new(EffectResult.Applied, Active);
