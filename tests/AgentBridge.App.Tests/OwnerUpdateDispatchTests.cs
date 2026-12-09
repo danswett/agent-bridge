@@ -15,14 +15,9 @@ public sealed class OwnerUpdateDispatchTests
         await using var fixture = await Fixture.OpenAsync();
         fixture.Dispatch.Install = (_, _) => Task.FromResult(new UpdateCommandResult(UpdateAck.Accepted)
         {
-            State = fixture.Dispatch.State with
-            {
-                Phase = UpdatePhase.Downloading, Progress = 40, RequestNow = true, CanUpdateNow = false, UpdateNowWhy = UpdateNowWhy.Busy,
-            },
+            State = fixture.Dispatch.State with { Phase = UpdatePhase.Downloading, Progress = 40, RequestNow = true, CanUpdateNow = false, UpdateNowWhy = UpdateNowWhy.Busy },
         });
-
         await fixture.PressAsync();
-
         Assert.Equal("Downloading 0.2.0 (40%)\u2026", fixture.Row.StatusText);
         Assert.False(fixture.Row.CanUpdateNow);
         Assert.Null(fixture.Row.Note);
@@ -33,7 +28,6 @@ public sealed class OwnerUpdateDispatchTests
         await fixture.PublishAsync(fixture.Dispatch.State with { Current = "0.2.0", Available = null });
         Assert.StartsWith("Running 0.2.0", fixture.Row.StatusText);
     }
-
     [Theory]
     [InlineData(UpdateAck.Refused, ManageReason.Disabled, "blocked by instruction", "Not updated: Update now is off on this machine.")]
     [InlineData(UpdateAck.Refused, ManageReason.NotPerson, "not authorized", "Not updated: this device can't update that machine.")]
@@ -44,33 +38,36 @@ public sealed class OwnerUpdateDispatchTests
     {
         await using var fixture = await Fixture.OpenAsync();
         fixture.Dispatch.Install = (_, _) => Task.FromResult(new UpdateCommandResult(outcome, reason) { Code = code });
-
         await fixture.PressAsync();
-
         Assert.Equal(expected, fixture.Row.Note);
         Assert.Equal("0.2.0 is available (running 0.1.0).", fixture.Row.StatusText);
         Assert.True(fixture.Row.CanInstall);
         Assert.Single(fixture.Dispatch.Presses);
     }
-
-    [Fact]
-    public async Task An_unanswered_dispatch_times_out_before_60_seconds_and_a_second_click_sends_nothing()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unanswered_confirmation_or_dispatch_is_reported_before_60_seconds_without_duplicate_dispatch(bool dispatch)
     {
         await using var fixture = await Fixture.OpenAsync();
         var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Dispatch.Install = (_, bound) => answer.Task.WaitAsync(bound!.Value, fixture.Clock);
+        MachineUpdateNowPrompt? shown = null;
         var clickedAt = fixture.Clock.GetUtcNow();
-        var press = fixture.PressAsync();
-        var duplicate = fixture.PressAsync();
-        fixture.Clock.Advance(TimeSpan.FromSeconds(15));
+        var press = dispatch ? fixture.PressAsync() : fixture.Row.InstallNowAsync(prompt =>
+        {
+            shown = prompt;
+            return new TaskCompletionSource<bool>().Task;
+        });
+        var duplicate = dispatch ? fixture.PressAsync() : Task.CompletedTask;
+        fixture.Clock.Advance(TimeSpan.FromSeconds(dispatch ? 15 : 40));
         await Task.WhenAll(press, duplicate).WaitAsync(TimeSpan.FromSeconds(10));
-
         Assert.True(fixture.Clock.GetUtcNow() - clickedAt < TimeSpan.FromSeconds(60));
         Assert.StartsWith("Desk PC did not take it:", fixture.Row.Note);
         Assert.True(fixture.Row.CanInstall);
-        Assert.Single(fixture.Dispatch.Presses);
+        if (!dispatch) { Assert.True(Assert.IsType<MachineUpdateNowPrompt>(shown).Cancelled); }
+        Assert.Equal(dispatch ? 1 : 0, fixture.Dispatch.Presses.Count);
     }
-
     [Fact]
     public async Task A_newer_host_event_wins_over_the_dispatch_reply()
     {
@@ -78,64 +75,40 @@ public sealed class OwnerUpdateDispatchTests
         var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Dispatch.Install = (_, _) => answer.Task;
         var press = fixture.PressAsync();
-        var installed = fixture.Dispatch.State with { Phase = UpdatePhase.Installing };
-        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Connection.Changed += () =>
-        {
-            if (fixture.Connection.Update?.Phase == UpdatePhase.Installing) { heard.TrySetResult(); }
-        };
-        fixture.Dispatch.Publish(installed);
-        await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await fixture.PublishAsync(fixture.Dispatch.State with { Phase = UpdatePhase.Installing });
         answer.SetResult(new UpdateCommandResult(UpdateAck.Accepted) { State = fixture.Dispatch.State });
         await press;
-
         Assert.StartsWith("Installing 0.2.0", fixture.Row.StatusText);
         Assert.Single(fixture.Dispatch.Presses);
     }
-
     [Fact]
     public async Task A_host_state_changed_during_confirmation_is_never_signed_or_dispatched()
     {
         await using var fixture = await Fixture.OpenAsync();
         await fixture.Row.InstallNowAsync(async _ =>
         {
-            var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            fixture.Connection.Changed += () => heard.TrySetResult();
-            fixture.Dispatch.Publish(fixture.Dispatch.State with { Available = "0.3.0" });
-            await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await fixture.PublishAsync(fixture.Dispatch.State with { Available = "0.3.0" });
             return true;
         });
         Assert.Equal(UpdateNowWords.NotSent, fixture.Row.Note);
         Assert.Empty(fixture.Choices);
         Assert.Empty(fixture.Dispatch.Presses);
     }
-
-    [Fact]
-    public async Task Cancelled_interruption_confirmation_never_dispatches()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancelled_or_withdrawn_interruption_confirmation_never_dispatches(bool withdrawn)
     {
         await using var fixture = await Fixture.OpenAsync();
-        await fixture.Row.InstallNowAsync(_ => Task.FromResult(false));
+        await fixture.Row.InstallNowAsync(prompt =>
+        {
+            if (withdrawn) { fixture.Row.CancelNow(); Assert.True(prompt.Cancelled); }
+            return Task.FromResult(false);
+        });
+        if (withdrawn) { Assert.Equal(UpdateNowWords.NotSent, fixture.Row.Note); }
         Assert.Empty(fixture.Dispatch.Presses);
         Assert.Empty(fixture.Choices);
     }
-
-    [Fact]
-    public async Task An_unanswered_confirmation_is_withdrawn_and_reported_before_60_seconds()
-    {
-        await using var fixture = await Fixture.OpenAsync();
-        MachineUpdateNowPrompt? shown = null;
-        var press = fixture.Row.InstallNowAsync(prompt =>
-        {
-            shown = prompt;
-            return new TaskCompletionSource<bool>().Task;
-        });
-        fixture.Clock.Advance(TimeSpan.FromSeconds(40));
-        await press.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.True(Assert.IsType<MachineUpdateNowPrompt>(shown).Cancelled);
-        Assert.StartsWith("Desk PC did not take it:", fixture.Row.Note);
-        Assert.Empty(fixture.Dispatch.Presses);
-    }
-
     [Fact]
     public async Task A_quiet_machine_dispatches_on_one_press_without_a_confirmation()
     {
@@ -148,7 +121,6 @@ public sealed class OwnerUpdateDispatchTests
         await fixture.PublishAsync(fixture.Dispatch.State with { CanUpdateNow = false, UpdateNowWhy = UpdateNowWhy.RestartCap });
         Assert.Equal("Update now is available again later", fixture.Row.Note);
     }
-
     [Fact]
     public async Task A_missing_person_signature_is_shown_without_falling_back_to_plain_install()
     {
@@ -158,31 +130,63 @@ public sealed class OwnerUpdateDispatchTests
         Assert.Equal(UpdateNowWords.NotSent, fixture.Row.Note);
         Assert.Empty(fixture.Dispatch.Presses);
     }
-
     [Theory]
-    [InlineData(UpdateNowWhy.OldApp, "Update now needs a newer app there.")]
-    [InlineData(UpdateNowWhy.SignIn, "An agent sign-in is under way there")]
-    public async Task A_disabled_control_explains_the_hosts_reason_without_promising_plain_install(string why, string expected)
+    [InlineData(UpdateNowWhy.OldApp, UpdatePhase.Idle, "Update now needs a newer app there.")]
+    [InlineData(UpdateNowWhy.SignIn, UpdatePhase.Idle, "An agent sign-in is under way there")]
+    [InlineData(UpdateNowWhy.Disabled, UpdatePhase.Waiting, "Update now is off on this machine")]
+    [InlineData(UpdateNowWhy.SignIn, UpdatePhase.Waiting, "An agent sign-in is under way there")]
+    [InlineData(null, UpdatePhase.Idle, "Update now isn't available on this machine.")]
+    [InlineData("unknown", UpdatePhase.Idle, "Update now isn't available on this machine.")]
+    public async Task A_disabled_control_explains_the_hosts_reason_without_promising_plain_install(string? why, UpdatePhase phase, string expected)
     {
-        await using var fixture = await Fixture.OpenAsync(why: why);
+        await using var fixture = await Fixture.OpenAsync();
+        await fixture.PublishAsync(fixture.Dispatch.State with { CanUpdateNow = false, UpdateNowWhy = why, Phase = phase });
         Assert.False(fixture.Row.CanUpdateNow);
         Assert.Equal(expected, fixture.Row.Note);
     }
-
     [Fact]
-    public async Task A_withdrawn_interruption_confirmation_reports_failure_without_dispatch()
+    public async Task Disconnecting_during_confirmation_leaves_failure_on_the_surviving_page()
     {
         await using var fixture = await Fixture.OpenAsync();
-        await fixture.Row.InstallNowAsync(prompt =>
+        var main = new MainViewModel(fixture.Machine, new UsageViewModel(fixture.Clock)) { Time = fixture.Clock };
+        var update = Assert.Single(main.MachineUpdates);
+        await main.InstallMachineUpdateNowAsync(update, async prompt =>
         {
-            fixture.Row.CancelNow();
+            var gone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            main.MachineUpdates.CollectionChanged += (_, _) => { if (main.MachineUpdates.Count == 0) { gone.TrySetResult(); } };
+            await fixture.Dispatch.DisposeAsync();
+            await gone.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(prompt.Cancelled);
-            return Task.FromResult(false);
+            return false;
         });
-        Assert.Equal(UpdateNowWords.NotSent, fixture.Row.Note);
+        Assert.Null(Assert.Single(main.MachineRows).Update);
+        Assert.Contains(UpdateNowWords.NotSent, main.FleetNote);
+        Assert.True(main.HasFleetNote);
         Assert.Empty(fixture.Dispatch.Presses);
+        main.Remove(fixture.Machine.Key);
+        Assert.False(main.HasFleetNote);
     }
-
+    [Fact]
+    public async Task Remote_update_announcements_only_report_phase_changes_and_current_press_results()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        var downloading = fixture.Dispatch.State with { Phase = UpdatePhase.Downloading, Progress = 10, RequestNow = true };
+        await fixture.PublishAsync(downloading);
+        Assert.Contains("Downloading", fixture.Row.StatusAnnouncement);
+        var started = fixture.Row.StatusAnnouncement;
+        await fixture.PublishAsync(downloading with { Progress = 40 });
+        Assert.Equal(started, fixture.Row.StatusAnnouncement);
+        await fixture.PublishAsync(downloading with { Progress = 100 });
+        Assert.Contains("Download finished", fixture.Row.StatusAnnouncement);
+        await fixture.PublishAsync(downloading with { Phase = UpdatePhase.Installing });
+        Assert.Contains(UpdateNowWords.Restarting, fixture.Row.StatusAnnouncement);
+        await fixture.PublishAsync(fixture.Dispatch.State with { Last = new UpdateResult { Request = "now", Outcome = UpdateOutcome.Updated, To = "0.2.0", At = Make.T0 } });
+        Assert.Null(fixture.Row.LastAnnouncement);
+        fixture.Machine.NowPresses.Add("now");
+        Assert.Equal("Updated to 0.2.0.", fixture.Row.LastAnnouncement);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.Equal("Updated to 0.2.0.", fixture.Row.LastAnnouncement);
+    }
     sealed class Fixture : IAsyncDisposable
     {
         public FakeTimeProvider Clock { get; } = new(Make.T0);
@@ -193,15 +197,13 @@ public sealed class OwnerUpdateDispatchTests
         public bool CanSign { get; set; } = true;
         public SignedCommand Signed { get; } = new() { Body = "fake", By = "fake", Mac = "fake" };
         public List<MachineUpdateNowChoice> Choices { get; } = [];
-
         Fixture()
         {
             var ui = new InlineDispatcher();
             Connection = new HostConnection(_ => Task.FromResult<IClientChannel>(Dispatch), ui);
             Machine = new Machine("desk", Connection, new CardContext
             {
-                Host = Connection, Time = Clock, Folds = new FoldStore(null),
-                Deliveries = new Deliveries(Connection, ui, Clock), Capabilities = () => Connection.Capabilities,
+                Host = Connection, Time = Clock, Folds = new FoldStore(null), Deliveries = new Deliveries(Connection, ui, Clock), Capabilities = () => Connection.Capabilities,
             });
             Row = new MachineUpdateViewModel(Machine, Clock)
             {
@@ -213,46 +215,35 @@ public sealed class OwnerUpdateDispatchTests
                 },
             };
         }
-
         public Task PressAsync() => Row.InstallNowAsync(prompt =>
         {
-            Assert.NotNull(prompt.Sheet);
-            Assert.True(prompt.Sheet.Busy.Unknown);
+            Assert.True(Assert.IsType<UpdateNowSheet>(prompt.Sheet).Busy.Unknown);
             return Task.FromResult(true);
         });
-
         public async Task PublishAsync(UpdateState state)
         {
             var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Connection.Changed += () => { if (Connection.Update is { } update && update.Current == state.Current && update.CanUpdateNow == state.CanUpdateNow) { heard.TrySetResult(); } };
+            Connection.Changed += () => { if (Connection.Update == state) { heard.TrySetResult(); } };
             Dispatch.Publish(state);
             await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
-
-        public static async Task<Fixture> OpenAsync(bool quiet = false, string? why = null)
+        public static async Task<Fixture> OpenAsync(bool quiet = false)
         {
             var fixture = new Fixture();
             if (quiet) { fixture.Dispatch.State = fixture.Dispatch.State with { Busy = new UpdateBusy { Working = 0, Waiting = 0 } }; }
-            if (why is not null) { fixture.Dispatch.State = fixture.Dispatch.State with { CanUpdateNow = false, UpdateNowWhy = why }; }
             var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            fixture.Connection.Changed += () =>
+            void Ready()
             {
                 if (fixture.Connection.State == LinkState.Connected && fixture.Machine.Current) { connected.TrySetResult(); }
-                else if (fixture.Connection.StateDetail is { } detail)
-                { connected.TrySetException(new InvalidOperationException(detail)); }
-            };
-            fixture.Connection.Sessions.Synced += () =>
-            {
-                if (fixture.Machine.Current) { connected.TrySetResult(); }
-            };
+                else if (fixture.Connection.StateDetail is { } detail) { connected.TrySetException(new InvalidOperationException(detail)); }
+            }
+            fixture.Connection.Changed += Ready; fixture.Connection.Sessions.Synced += Ready;
             fixture.Connection.Start();
             await connected.Task.WaitAsync(TimeSpan.FromSeconds(10));
             return fixture;
         }
-
         public ValueTask DisposeAsync() => Connection.DisposeAsync();
     }
-
     // In-memory dispatch only: no relay, pipe, process, installed app or host.
     sealed class FakeDispatch : IClientChannel
     {
@@ -270,31 +261,24 @@ public sealed class OwnerUpdateDispatchTests
         public Task Closed => closed.Task;
         public Exception? CloseReason => null;
         public ChannelReader<ChannelEvent> Events => events.Reader;
-
         public async Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null,
             CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
-            object result;
-            if (op == UpdateProtocol.Install)
+            object result = op switch
             {
-                var press = Assert.IsType<UpdateCommand>(data);
-                Presses.Add(press);
-                result = await Install(press, timeout);
-            }
-            else
-            {
-                result = op switch
-                {
-                    Ops.Hello => new HelloResult(1, new MachineInfo("desk", "Desk PC", "windows", "0.1.0"),
-                        [UpdateProtocol.Capability, Capabilities.HelloChanged]),
-                    UpdateProtocol.Subscribe => State,
-                    Ops.SessionsSubscribe => new { },
-                    _ => throw new InvalidOperationException($"Unexpected fake dispatch: {op}"),
-                };
-            }
+                UpdateProtocol.Install => await TakeAsync(Assert.IsType<UpdateCommand>(data), timeout),
+                Ops.Hello => new HelloResult(1, new MachineInfo("desk", "Desk PC", "windows", "0.1.0"), [UpdateProtocol.Capability, Capabilities.HelloChanged]),
+                UpdateProtocol.Subscribe => State,
+                Ops.SessionsSubscribe => new { },
+                _ => throw new InvalidOperationException($"Unexpected fake dispatch: {op}"),
+            };
             return JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options);
         }
-
+        async Task<UpdateCommandResult> TakeAsync(UpdateCommand press, TimeSpan? timeout)
+        {
+            Presses.Add(press);
+            return await Install(press, timeout);
+        }
         public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null,
             TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {

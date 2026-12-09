@@ -334,7 +334,7 @@ public sealed partial class MainWindow : Window
     void OnCheckMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Update?.Check();
     async void OnInstallMachine(object sender, RoutedEventArgs e)
     {
-        if (RowOf(sender)?.Update is { } update) { await update.InstallNowAsync(ConfirmMachineUpdateAsync); }
+        if (RowOf(sender)?.Update is { } update) { await ViewModel.InstallMachineUpdateNowAsync(update, ConfirmMachineUpdateAsync); }
     }
 
     async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)

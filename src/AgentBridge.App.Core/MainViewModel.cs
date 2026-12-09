@@ -215,6 +215,7 @@ public sealed partial class MainViewModel : Observable
     {
         var row = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
         var shown = !m.IsLocal && machines.Contains(m) && m.Host.State == LinkState.Connected && m.Host.Can(UpdateProtocol.Capability) && m.Host.Update is not null;
+        if (updateNote?.Key == m.Key && (shown || !machines.Contains(m))) { SetUpdateNote(null); }
         if (!shown)
         {
             if (row is null) { return; }
@@ -236,8 +237,20 @@ public sealed partial class MainViewModel : Observable
     }
 
     // What the Sessions page says about the account's other machines, when there is something.
-    public string? FleetNote => fleet?.Note;
+    (string Key, string Text)? updateNote;
+    public string? FleetNote => updateNote is { } note ? $"{fleet?.Note} {note.Text}".Trim() : fleet?.Note;
     public bool HasFleetNote => FleetNote is not null;
+    void SetUpdateNote((string Key, string Text)? value)
+    {
+        updateNote = value;
+        Raise(nameof(FleetNote)); Raise(nameof(HasFleetNote));
+    }
+    public async Task InstallMachineUpdateNowAsync(MachineUpdateViewModel update, Func<MachineUpdateNowPrompt, Task<bool>> confirm)
+    {
+        SetUpdateNote(null);
+        await update.InstallNowAsync(confirm);
+        if (!MachineUpdates.Any(u => u.Key == update.Key) && machines.Any(m => m.Key == update.Key) && update.Note is { } note) { SetUpdateNote((update.Key, $"{update.Name}: {note}")); }
+    }
 
     // Raised on the UI thread when a machine comes or goes, or what one offers may have changed.
     public event Action? MachinesUpdated;
@@ -252,6 +265,7 @@ public sealed partial class MainViewModel : Observable
     internal void AttachFleet(Fleet f)
     {
         fleet = f;
+        SetUpdateNote(null);
         void Note()
         {
             Raise(nameof(FleetNote));

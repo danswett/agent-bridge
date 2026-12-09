@@ -879,14 +879,10 @@ controls consume that same contract; this extraction does not disable or remove 
     last 32 Update now requests it signed per machine before sending, so their later outcomes
     use the fixed code wording even if the press's reply was lost and its update row was
     recreated on reconnect.
-    The Windows app's existing Machines-page Install control is now **Update now**, not a
-    second control. A quiet machine needs one press; otherwise it shows the existing interruption
-    sheet's session names, states and warning before signing. Its signed request carries only
-    `now`, never a plain-Install fallback. Confirmation is bounded to 40 seconds and dispatch to
-    15, so a result or a visible failure arrives in under 60 seconds. The row uses an accepted
-    reply's real update state until a newer host event or connection supersedes it. A refusal,
-    including one without readable reason text, is shown to the person and never retried or bypassed.
-    An accepted request without progress yet says "Update requested." until newer host state, never inventing progress.
+    The existing Machines-page Install is now **Update now**: one press if quiet, otherwise the existing session/state/warning sheet before signing.
+    It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, dispatch 15: a result or visible failure within 60.
+    Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass.
+    Disabled controls explain absent/unknown reasons; disconnected confirmations leave page feedback. Results and download start/finish/restart announce politely, not every percent.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it
     stays while the release waits), and the same line and button in Settings. No toast: toasts
@@ -1194,9 +1190,8 @@ controls consume that same contract; this extraction does not disable or remove 
   every minute's tick and every session change, and since its sessions were last read in full (a
   reconnect starts the wait again), however long that takes, with "Download updates
   automatically" off too: being asked stands in
-  for the switch, for that release. The Windows app's existing control sends signed Update now
-  instead, as described above: confirmed turns and questions never hold that update.
-  How it ended is kept in the profile's settings
+  for the switch, for that release. The Windows app sends signed Update now instead (above);
+  confirmed turns and questions never hold it. How it ended is kept in the profile's settings
   (`lastUpdate`, with the press it answers in `updateRequest` across the restart), so the new
   version reports `updated`, or `failed` if it did not take, and the devices see it; an
   install from the banner that fails is reported `failed` too, as is one from Settings (its

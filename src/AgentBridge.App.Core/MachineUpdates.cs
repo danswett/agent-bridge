@@ -76,13 +76,20 @@ public sealed class MachineUpdateViewModel : Observable
         _ => $"The update failed: {Words.Sentence(l.Reason ?? "no reason given")}",
     };
     public bool HasLast => LastText is not null;
+    public string? LastAnnouncement => State?.Last is { } last && machine.NowPresses.Contains(last.Request) ? LastText : null;
 
     // What the last press came to.
-    string? CannotUpdateNow => State is { Available: not null, CanUpdateNow: false, Phase: UpdatePhase.Idle, RequestNow: false } s
+    string? CannotUpdateNow => State is { Available: not null, CanUpdateNow: false, RequestNow: false } s
         ? s.UpdateNowWhy == UpdateNowWhy.OldApp ? "Update now needs a newer app there."
-            : UpdateNowWords.Reason(s.UpdateNowWhy, s.UpdateNowAt) : null;
+            : UpdateNowWords.Reason(s.UpdateNowWhy, s.UpdateNowAt) ?? "Update now isn't available on this machine." : null;
     public string? Note => requestNote && !ReplyCurrent ? CannotUpdateNow : note ?? CannotUpdateNow;
     public bool HasNote => Note is not null;
+    public string StatusAnnouncement => State switch
+    {
+        { Phase: UpdatePhase.Downloading } s => s.Progress >= 100 ? $"{Name}: Download finished." : $"{Name}: Downloading {s.Available ?? "the update"}.",
+        { Phase: UpdatePhase.Installing } => $"{Name}: {UpdateNowWords.Restarting}",
+        _ => "",
+    };
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
     public bool CanCheck => !busy && Settled;
@@ -172,11 +179,7 @@ public sealed class MachineUpdateViewModel : Observable
         note = null;
         try
         {
-            if (PrepareNow() is not { } prompt)
-            {
-                note = CannotUpdateNow ?? UpdateNowWords.NotSent;
-                return;
-            }
+            if (PrepareNow() is not { } prompt) { note = CannotUpdateNow ?? UpdateNowWords.NotSent; return; }
             if (prompt.Sheet is not null && !await confirm(prompt).WaitAsync(TimeSpan.FromSeconds(40), time))
             {
                 if (prompt.Cancelled) { note = UpdateNowWords.NotSent; }
@@ -184,10 +187,7 @@ public sealed class MachineUpdateViewModel : Observable
             }
             if (TakeNow(prompt, confirmed: true) is not { } choice
                 || SignNow?.Invoke(choice, Guid.NewGuid().ToString()) is not { } signed)
-            {
-                note = UpdateNowWords.NotSent;
-                return;
-            }
+            { note = UpdateNowWords.NotSent; return; }
             await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed });
         }
         catch (Exception e) when (e is TimeoutException or OperationCanceledException or InvalidOperationException
@@ -249,7 +249,9 @@ public sealed class MachineUpdateViewModel : Observable
         Raise(nameof(CanUpdateNow));
         Raise(nameof(Name));
         Raise(nameof(StatusText));
+        Raise(nameof(StatusAnnouncement));
         Raise(nameof(LastText));
+        Raise(nameof(LastAnnouncement));
         Raise(nameof(HasLast));
         Raise(nameof(Note));
         Raise(nameof(HasNote));
