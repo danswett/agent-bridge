@@ -6,7 +6,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
-import { assertAbsent, assertRegistryClean, downloadInstaller, startChild, waitForHost, windowsSteps } from './windows.mjs';
+import { assertAbsent, assertRegistryClean, assertShortcutsClean, downloadInstaller, observeSession,
+  runUninstallers, startChild, startSession, waitForHost, windowsSteps } from './windows.mjs';
 
 function fixture(fail, advance = () => {}) {
   const calls = [];
@@ -94,6 +95,39 @@ test('relay proof requires this real agent prompt or response, not a title or a 
   }
 });
 
+test('redirected Desktop and Start Menu root shortcuts both fail cleanup', async () => {
+  const menu = path.join(tmpdir(), 'menu'), desktop = path.join(tmpdir(), 'Desktop'), calls = [];
+  const query = async () => ({ output: `    Desktop    REG_EXPAND_SZ    %LAB%${path.sep}Desktop\r\n` });
+  const list = async (dir) => { calls.push(dir); return dir === desktop ? ['Slipgates.lnk'] : []; };
+  await assert.rejects(assertShortcutsClean(menu, query, list, { LAB: tmpdir() }), /shortcuts-remain/);
+  assert.deepEqual(calls, [menu, desktop]);
+  await assert.rejects(assertShortcutsClean(menu, query, async (dir) => dir === menu ? ['AgentBridge.lnk'] : [],
+    { lab: tmpdir() }), /shortcuts-remain/);
+  await assertShortcutsClean(menu, query, async () => [], { lab: tmpdir() });
+  await assert.rejects(assertShortcutsClean(menu, query, async () => [], {}), /shortcut-folder-unreadable/);
+});
+
+test('session observation keeps the interactive CLI alive until the relay sees its marker', async () => {
+  const calls = [], agent = { finished: false, done: Promise.resolve(0), stop: async () => calls.push('stop') };
+  await observeSession(agent, { listAll: async () => {
+    calls.push('observed'); return { sessions: [{ agent: 'copilot', activity: { response: 'nonce' } }] };
+  } }, 'nonce', new AbortController().signal);
+  assert.deepEqual(calls, ['observed', 'stop']);
+  await assert.rejects(observeSession({ finished: true }, {}, 'nonce', new AbortController().signal), /agent-failed/);
+  await assert.rejects(observeSession(agent, { listAll: async () => {
+    agent.finished = true; return { sessions: [{ agent: 'copilot', activity: { response: 'nonce' } }] };
+  } }, 'nonce', new AbortController().signal), /agent-failed/);
+});
+
+test('a stalled product uninstaller still gives the CLI its own bounded attempt', async () => {
+  const calls = [], f = fixture();
+  f.actions.uninstall = (signal, budget) => runUninstallers([
+    () => new Promise(() => {}), async (s) => { s.throwIfAborted(); calls.push('cli'); },
+  ], signal, budget / 2);
+  assert.equal((await runGate(f.actions, { cleanupMs: 60 })).result, 'FAIL');
+  assert.deepEqual(calls, ['cli']);
+});
+
 test('installer pipes cannot be inherited, and startup errors remain tracked until actual close', async () => {
   const children = new Set(), fake = new EventEmitter();
   const child = startChild('fake-installer', [], { children, capture: false,
@@ -105,6 +139,20 @@ test('installer pipes cannot be inherited, and startup errors remain tracked unt
   fake.emit('close', -1);
   await child.closed;
   assert.equal(children.size, 0);
+});
+
+test('excess command output stops the tracked child and releases its handles', async () => {
+  const calls = [], fake = new EventEmitter();
+  fake.stdout = new EventEmitter();
+  fake.stdout.destroy = () => calls.push('stdout');
+  fake.stderr = { resume() {}, destroy: () => calls.push('stderr') };
+  fake.unref = () => { calls.push('unref'); fake.emit('close', 1); };
+  fake.kill = () => { calls.push('direct-child'); fake.emit('close', 1); };
+  const actions = windowsSteps({}, { spawnProcess: () => {
+    queueMicrotask(() => fake.stdout.emit('data', Buffer.alloc(2 * 1024 * 1024 + 1))); return fake;
+  } });
+  await assert.rejects(actions.hook(new AbortController().signal), /command-output-limit/);
+  assert.deepEqual(calls, ['stdout', 'stderr', 'unref']);
 });
 
 test('exited children never reuse stale PIDs and inherited pipes fail cleanup without hanging', async () => {
@@ -129,7 +177,11 @@ test('cancellation stops owned trees and uninstall waits for the CLI before any 
   for (const abort of [true, false]) {
     const children = new Set(), fake = new EventEmitter(), calls = [], controller = new AbortController();
     fake.pid = 43; fake.exitCode = null; fake.unref = () => fake.emit('close', 1);
-    const child = startChild('fake-copilot', [], { children, signal: controller.signal, spawnProcess: () => fake,
+    const child = startSession('fake-copilot', 'nonce', { children, signal: controller.signal,
+      spawnProcess: (_file, args, options) => {
+        assert.deepEqual(args, ['-i', 'Reply with exactly nonce. Do not use any tools.', '--no-ask-user']);
+        assert.equal(options.stdio[0], 'inherit'); return fake;
+      },
       killTree: async () => { calls.push('stopping'); await new Promise(setImmediate); calls.push('stopped'); } });
     assert.equal(typeof child.stop, 'function');
     if (abort) { controller.abort(); await child.closed; }
@@ -225,9 +277,12 @@ test('the download-page manifest binds the version, architecture, URL, size and 
 });
 
 test('validated installer names cannot change through the original manifest object', () => {
-  const input = structuredClone(manifest), checked = validateManifest(input, 'x64');
+  const input = structuredClone(manifest);
+  input.downloads['win-x64'].shell = true;
+  const checked = validateManifest(input, 'x64');
   input.downloads['win-x64'].fileName = '..\\outside.exe';
   assert.equal(checked.fileName, 'Slipgates-win-Setup.exe');
+  assert.equal('shell' in checked, false);
 });
 
 test('children never inherit GitHub/CI secrets; only the real CLI receives its explicit lab token', () => {

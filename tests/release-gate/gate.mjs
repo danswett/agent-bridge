@@ -8,7 +8,7 @@ const reasons = new Set(('disposable-azure-vm-required invalid-download-manifest
   'windows-and-lab-account-required azure-metadata existing-product-process existing-agent manifest-unavailable ' +
   'manifest-too-large installed-version relay-not-ready relay-not-empty fake-account host-or-relay-exited ' +
   'agent-failed real-session-hook-not-observed uninstall-incomplete profile-files-remain ' +
-  'product-processes-remain shortcuts-remain host-presence-timeout child-tree-unavailable').split(' '));
+  'product-processes-remain shortcuts-remain shortcut-folder-unreadable host-presence-timeout child-tree-unavailable').split(' '));
 
 export function validateVm(compute, expected) {
   if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(expected ?? '') || compute?.vmId !== expected ||
@@ -28,7 +28,7 @@ export function validateManifest(m, arch) {
       d.url !== `https://github.com/danswett/agent-bridge/releases/download/${m.tag}/${file}`) {
     throw new Error('invalid-download-manifest');
   }
-  return { ...d, fileName: file };
+  return { url: d.url, sizeBytes: d.sizeBytes, sha256: d.sha256, fileName: file };
 }
 
 export function childEnvironment(source, agent = false) {
@@ -49,7 +49,7 @@ export function sessionReachedClient(sessions, marker) {
     [s.activity?.userMessage, s.activity?.response].some((text) => typeof text === 'string' && text.includes(marker)));
 }
 
-async function bounded(action, signal) {
+export async function bounded(action, signal) {
   signal.throwIfAborted();
   let cancel;
   const aborted = new Promise((_, reject) => {
@@ -67,13 +67,13 @@ export async function runGate(actions, { now = () => performance.now(), budgetMs
   const result = { result: 'FAIL', startedAt: new Date().toISOString(), elapsedMs: 0, reason: null,
     steps: names.map((name) => ({ name, result: 'NOT RUN', startedAt: null, elapsedMs: 0 })) };
   let attemptedInstall = false;
-  async function step(name, signal) {
+  async function step(name, signal, budget) {
     const record = result.steps.find((s) => s.name === name), at = now();
     record.startedAt = new Date().toISOString();
     try {
       await bounded(() => {
         if (name === 'install') { attemptedInstall = true; }
-        return actions[name](signal);
+        return actions[name](signal, budget);
       }, signal);
       record.result = 'PASS';
     } catch (error) {
@@ -96,7 +96,7 @@ export async function runGate(actions, { now = () => performance.now(), budgetMs
         if (name !== 'dispose' && !attemptedInstall) { continue; }
         const cleanup = new AbortController();
         const cleanupTimer = setTimeout(() => cleanup.abort(), Math.max(1, cleanupMs * share));
-        try { await step(name, cleanup.signal); }
+        try { await step(name, cleanup.signal, cleanupMs * share); }
         finally { clearTimeout(cleanupTimer); }
       }
     } finally {

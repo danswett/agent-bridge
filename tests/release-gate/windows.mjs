@@ -8,7 +8,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
-import { childEnvironment, sessionReachedClient, validateManifest, validateVm } from './gate.mjs';
+import { bounded, childEnvironment, sessionReachedClient, validateManifest, validateVm } from './gate.mjs';
 import { loopbackOrigin } from '../../quality/lab/accept-pwa.mjs';
 import { P256KeyPair } from '../../pwa/js/noise-p256.js';
 import { deviceIdOf } from '../../pwa/js/identity.js';
@@ -50,13 +50,13 @@ export async function downloadInstaller(download, target, signal, request = fetc
   if (size !== download.sizeBytes || hash.digest('hex') !== download.sha256) { throw new Error('installer-integrity'); }
 }
 
-export function startChild(file, args, { signal, env, cwd, children, capture = true, spawnProcess = spawn,
+export function startChild(file, args, { signal, env, cwd, children, capture = true, interactive = false, spawnProcess = spawn,
   killTree = (pid, deadline) => new Promise((resolve, reject) => execFile('taskkill.exe',
     ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 1000, signal: deadline,
       env: childEnvironment(env ?? process.env) }, (error) => error ? reject(error) : resolve())) }) {
   signal?.throwIfAborted();
   const p = spawnProcess(file, args, { env, cwd, windowsHide: true,
-    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore' });
+    stdio: capture ? [interactive ? 'inherit' : 'ignore', 'pipe', 'pipe'] : 'ignore' });
   children.add(p);
   p.finished = false;
   p.once('exit', () => { p.finished = true; });
@@ -88,6 +88,11 @@ export function startChild(file, args, { signal, env, cwd, children, capture = t
   p.done.catch(() => {});
   p.stderr?.resume();
   return p;
+}
+
+export function startSession(file, marker, options) {
+  return startChild(file, ['-i', `Reply with exactly ${marker}. Do not use any tools.`, '--no-ask-user'],
+    { ...options, interactive: true });
 }
 
 export async function waitForHost(peers, exited, signal, { now = () => performance.now(),
@@ -139,6 +144,41 @@ export async function assertRegistryClean(query, signal) {
   }
 }
 
+export async function assertShortcutsClean(menu, query, list = readdir, source = process.env) {
+  const { output } = await query('HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders');
+  const vars = Object.fromEntries(Object.entries(source).map(([k, v]) => [k.toLowerCase(), v]));
+  const desktop = /^\s*Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+)$/mi.exec(output)?.[1]?.trim()
+    .replace(/%([^%]+)%/g, (match, name) => vars[name.toLowerCase()] ?? match);
+  if (!desktop || desktop.includes('%') || !path.isAbsolute(desktop)) { throw new Error('shortcut-folder-unreadable'); }
+  for (const dir of [menu, desktop]) {
+    if ((await list(dir, { recursive: true })).some((p) => /Slipgates|AgentBridge/i.test(p))) {
+      throw new Error('shortcuts-remain');
+    }
+  }
+}
+
+export async function observeSession(agent, client, marker, signal) {
+  while (true) {
+    signal.throwIfAborted();
+    if (agent.finished) { throw new Error('agent-failed'); }
+    const { sessions } = await client.listAll();
+    if (agent.finished) { throw new Error('agent-failed'); }
+    if (sessionReachedClient(sessions, marker)) {
+      await bounded((s) => agent.stop(s), AbortSignal.any([signal, AbortSignal.timeout(1000)])); return;
+    }
+    await delay(200, null, { signal });
+  }
+}
+
+export async function runUninstallers(actions, signal, budgetMs = 30000) {
+  let failed = false;
+  for (const action of actions) {
+    const part = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.floor(budgetMs / actions.length)))]);
+    try { await bounded(action, part); } catch { failed = true; }
+  }
+  if (failed) { throw new Error('uninstall-incomplete'); }
+}
+
 export function windowsSteps(options, { children = new Set(), spawnProcess = spawn } = {}) {
   let scratch, env, host, setup, download, cliAttempted = false, client, relay, channels;
   const base = childEnvironment(process.env);
@@ -152,15 +192,17 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       throw new Error('files-remain');
     }
   }
-  function start(file, args, signal, childEnv = env ?? base, capture = true) {
-    return startChild(file, args, { signal, env: childEnv, cwd: scratch, children, capture, spawnProcess });
+  function start(file, args, signal, childEnv = env ?? base, extra = {}) {
+    return startChild(file, args, { signal, env: childEnv, cwd: scratch, children, ...extra, spawnProcess });
   }
   async function command(file, args, signal, { allowed = [0], childEnv, capture = true } = {}) {
-    const p = start(file, args, signal, childEnv, capture);
+    const p = start(file, args, signal, childEnv, { capture });
     let output = '', overflow = false;
     p.stdout?.on('data', (b) => {
       if (!overflow && output.length + b.length <= 2 * 1024 * 1024) { output += b.toString(); }
-      else { overflow = true; p.kill(); }
+      else if (!overflow) {
+        overflow = true; p.stop(AbortSignal.timeout(1000)).catch((error) => { p.cleanupError = error; });
+      }
     });
     const code = await p.done;
     if (overflow) { throw new Error('command-output-limit'); }
@@ -191,17 +233,15 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
     if (/AgentBridgeHost_|Slipgates|AgentBridgeApp/i.test(tasks.output)) { throw new Error('tasks-remain'); }
     await assertRegistryClean((key, s) => command('reg.exe', ['query', key], s, { allowed: [0, 1] }), signal);
   }
-  async function shortcuts() {
-    const menu = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
-    if ((await readdir(menu, { recursive: true })).some((p) => /Slipgates|AgentBridge/i.test(p))) {
-      throw new Error('shortcuts-remain');
-    }
+  async function shortcuts(signal) {
+    await assertShortcutsClean(path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu'),
+      (key) => command('reg.exe', ['query', key, '/v', 'Desktop'], signal));
   }
   const homeArgs = () => ['--copilot-home', homes[0], '--claude-home', homes[1], '--codex-home', homes[2]];
   return {
     async preflight(signal) {
       if (process.platform !== 'win32' || !['x64', 'arm64'].includes(process.arch) ||
-          !process.env.LOCALAPPDATA || !process.env.APPDATA || !process.env.RELEASE_GATE_COPILOT_TOKEN) {
+          !process.stdin.isTTY || !process.env.LOCALAPPDATA || !process.env.APPDATA || !process.env.RELEASE_GATE_COPILOT_TOKEN) {
         throw new Error('windows-and-lab-account-required');
       }
       const metadata = await fetch('http://169.254.169.254/metadata/instance/compute?api-version=2021-02-01', {
@@ -214,7 +254,7 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       if ((await productProcesses(signal)).length) { throw new Error('existing-product-process'); }
       if ((await command('where.exe', ['copilot'], signal, { allowed: [0, 1] })).code !== 1) { throw new Error('existing-agent'); }
       await registrations(signal);
-      await shortcuts();
+      await shortcuts(signal);
       await access(options['--relay-dll']);
       scratch = await mkdtemp(path.join(tmpdir(), 'release-gate-'));
       env = { ...base, AGENT_BRIDGE_PROFILE_ROOT: path.join(scratch, 'profiles'),
@@ -289,38 +329,31 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       client = new HostClient(channel);
       await client.hello();
       const marker = `release-gate-${randomUUID()}`;
-      const agent = start(cli, ['-p', `Reply with exactly ${marker}. Do not use any tools.`, '--no-ask-user'], signal,
-        childEnvironment({ ...env, RELEASE_GATE_COPILOT_TOKEN: process.env.RELEASE_GATE_COPILOT_TOKEN }, true));
+      const agent = startSession(cli, marker, { signal, cwd: scratch, children, spawnProcess,
+        env: childEnvironment({ ...env, RELEASE_GATE_COPILOT_TOKEN: process.env.RELEASE_GATE_COPILOT_TOKEN }, true) });
       agent.stdout.resume();
-      while (true) {
+      await observeSession(agent, { listAll: () => {
         if (exited()) { throw new Error('host-or-relay-exited'); }
-        const { sessions } = await client.listAll();
-        if (sessionReachedClient(sessions, marker)) { break; }
-        if (agent.exitCode !== null && agent.exitCode !== 0) { throw new Error('agent-failed'); }
-        await delay(200, null, { signal });
-      }
-      if (await agent.done !== 0) { throw new Error('agent-failed'); }
+        return client.listAll();
+      } }, marker, signal);
       const log = await readFile(path.join(env.AGENT_BRIDGE_PROFILE_ROOT, 'default', 'runtime', 'agent-bridge-hook.log'), 'utf8');
       if (!log.split(/\r?\n/).filter(Boolean).map(JSON.parse).some((r) => r.agent === 'copilot' && r.path === 'spool')) {
         throw new Error('real-session-hook-not-observed');
       }
     },
-    async uninstall(signal) {
+    async uninstall(signal, budgetMs = 30000) {
+      const started = performance.now();
       client?.close(); channels?.failAll(new Error('finished')); relay?.close();
       await Promise.all([...children].map((p) => p.stop(signal)));
       await stopProduct(signal);
       const update = path.join(install, 'Update.exe');
-      let failed = false;
-      if (await exists(update)) {
-        try { await command(update, ['--uninstall', '--silent'], signal, { capture: false }); } catch { failed = true; }
-      } else if (await exists(install)) { failed = true; }
-      if (cliAttempted) {
-        try {
-          await command('winget.exe', ['uninstall', '--id', 'GitHub.Copilot', '--exact', '--source', 'winget',
-            '--scope', 'user', '--silent', '--disable-interactivity', '--accept-source-agreements'], signal);
-        } catch { failed = true; }
-      }
-      if (failed) { throw new Error('uninstall-incomplete'); }
+      await runUninstallers([async (s) => {
+        if (await exists(update)) { await command(update, ['--uninstall', '--silent'], s, { capture: false }); }
+        else if (await exists(install)) { throw new Error('uninstall-incomplete'); }
+      }, async (s) => {
+        if (cliAttempted) { await command('winget.exe', ['uninstall', '--id', 'GitHub.Copilot', '--exact',
+          '--source', 'winget', '--scope', 'user', '--silent', '--disable-interactivity', '--accept-source-agreements'], s); }
+      }], signal, Math.max(1, budgetMs - (performance.now() - started)));
     },
     async 'verify-cleanup'(signal) {
       for (let n = 0; n < 60 && await exists(install); n++) { await delay(250, null, { signal }); }
@@ -334,7 +367,7 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       }
       if ((await productProcesses(signal)).length) { throw new Error('product-processes-remain'); }
       await registrations(signal);
-      await shortcuts();
+      await shortcuts(signal);
     },
     async dispose(signal) {
       client?.close(); channels?.failAll(new Error('finished')); relay?.close();
