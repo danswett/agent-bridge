@@ -160,11 +160,17 @@ The corrections that follow a conversation layout pass (restoring the reading po
 following the pinned end) are skipped once 60 of them have moved the view within a second. Passes that correct
 nothing do not count, so ordinary streaming (up to about 95 passes a second in the CI self-test) never trips it,
 and `app.log` records the first skipped correction of a storm with its count (#3842). The guard keeps at most 60 stamps however dense the burst, and a skipped
-pass while a saved reading position still waits schedules one retry after the window, so a finite burst cannot leave
-the restore undone (#3811). They also run once, at low priority,
+pass while a saved reading position, width anchor or pinned end still waits schedules one retry after the window, so a finite burst cannot leave
+the correction undone (#3811). They also run once, at low priority,
 after the layout event rather than in it, because setting the panel's scroll mode or the scroll offset there starts the next
-layout pass; layout that a correction itself causes runs it at most once more in that turn (#3782, the suspect named in
-#3716's anchoring, not yet a proven fix).
+layout pass; layout that a correction itself causes runs it at most once more in that turn.
+Width-change anchoring uses that same deferred pass, not `ChangeView` inside `SizeChanged`,
+and follows the end instead of preserving an earlier block while pinned.
+A width change blocked by an in-flight scroll correction stays pending until that correction settles.
+The native panel stays in `KeepItemsInView`: the app's deferred correction owns end following.
+`KeepLastItemInView` can itself cycle with variable-height content
+([WinUI issue 11128](https://github.com/microsoft/microsoft-ui-xaml/issues/11128));
+switching it during native layout also gives the native panel and the app competing scroll owners (#3782).
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
