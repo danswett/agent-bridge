@@ -585,7 +585,9 @@ Both messages are text frames from an admitted device of any kind, counted again
   raise the stored reserve to 108 KiB, including 4 KiB of encoding overhead.
   A valid removal requiring more than four unstored ancestors, or any larger ancestor, is refused
   `removal-ancestry`, never truncated. Only ancestors needed by an accepted removal
-  enter the reserve; their results become `accepted` with reason `evidence`.
+  enter the reserve only under the target/subtree, keep and signer limits of §3.3;
+  their results become `accepted` with reason `evidence`. Their evidence status is
+  persisted across replay and restart: they never apply as ordinary entries.
   Removals can use the full hard cap; once that reserve is spent, a removal that
   would exceed 224 KiB is still refused `cap`. Each entry is judged separately:
   a refused ordinary entry does not roll back an accepted removal in the same append.
