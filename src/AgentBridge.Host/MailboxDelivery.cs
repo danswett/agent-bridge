@@ -39,10 +39,14 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     // The pump's next look: the ringer's, or a retired ring's retry while its incarnation or transcript is still unknown.
     // One sample of the ringer's: a second could see a different (or no) wake and return the later of two looks (#6350 review).
+    // Ringer work that fell due since the pump's pending check (an owed re-ring, or a closed proof window's parked ring) keeps
+    // null, so the pump checks pending again rather than waiting for the retry (#6475 review).
     internal DateTimeOffset? Due(string session)
     {
         var at = ringer.WakeAt(session);
-        return retired.TryGetValue(session, out var r) && (at is null || r.At < at) ? r.At : at;
+        if (!retired.TryGetValue(session, out var r)) { return at; }
+        if (at is null) { return Owed(session) is not null || ringer.ParkedRing(session) is not null ? null : r.At; }
+        return r.At < at ? r.At : at;
     }
     internal string[] RingingSessions() => journal.RingingSessions();
     // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.

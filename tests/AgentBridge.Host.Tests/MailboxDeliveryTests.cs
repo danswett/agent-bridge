@@ -157,6 +157,31 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(due, mail.Due(S));
     }
 
+    // #6475 review: a re-ring or a proof window that falls due between the pump's pending check and its next look is pending
+    // work, so the look stays null and the pump checks pending again, rather than waiting for a retired ring's later retry.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_retired_rings_retry_never_delays_ringer_work_that_fell_due_between_the_pumps_looks(bool proof)
+    {
+        var rig = Open(); Offer(rig);
+        var old = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+        rig.Journal.CloseRing(S, old, "ring-retired", "lane-clear");
+        if (proof) { await rig.Lane.DeliverNextAsync(S); Assert.Single(composer.Typed); }
+        else
+        {
+            var last = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 1, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+            rig.Journal.CloseRing(S, last, "ring-settled");
+        }
+        var due = rig.Ringer.WakeAt(S)!.Value;
+        time.Advance(due - time.GetUtcNow() - TimeSpan.FromMilliseconds(500));
+        var mail = new MailboxDelivery(() => mode, _ => agent, _ => false, readers, rig.Store, rig.Ringer, rig.Journal, _ => ++position,
+            _ => (() => current, () => revoked), _ => new HashSet<Guid>()) { Time = time };
+        mail.ObserveRetired(S); // no bound incarnation yet: a retry a second from now, after the ringer's own look
+        Assert.False(rig.Lane.HasPending(S));
+        time.Advance(TimeSpan.FromMilliseconds(600));
+        Assert.Null(mail.Due(S));
+        Assert.True(rig.Lane.HasPending(S));
+    }
+
     [Fact]
     public async Task A_proven_reader_gets_mail_not_keys_and_one_doorbell_with_n_and_range_covers_every_message_queued_before_its_safe_point()
     {
