@@ -112,10 +112,22 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     async Task LoopAsync()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
+        var interval = TimeSpan.FromMinutes(1);
+        var started = clock.GetTimestamp();
+        long previousTick = -1;
+        using var timer = new PeriodicTimer(interval, clock);
         try
         {
-            do { await CycleAsync(stop.Token); } while (await timer.WaitForNextTickAsync(stop.Token));
+            do
+            {
+                // Timer callbacks can precede the high-resolution minute boundary slightly.
+                var tick = (clock.GetElapsedTime(started) + TimeSpan.FromSeconds(1)).Ticks / interval.Ticks;
+                if (tick <= previousTick) { continue; }
+                var missed = tick - previousTick - 1;
+                previousTick = tick;
+                if (missed > 0) { log($"roster snapshot: missed wakes ({missed}); no catch-up replay"); }
+                await CycleAsync(stop.Token);
+            } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
