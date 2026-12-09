@@ -34,6 +34,17 @@ public sealed class MailboxExpiryTests : IDisposable
     static string[] States(DeliveryJournal journal) => journal.Mailbox("s1").Select(e => e.State + "/" + e.Reason).ToArray();
 
     [Fact]
+    public void The_periodic_sweep_trims_terminal_payloads_after_retention_without_another_offer()
+    {
+        using var journal = Journal(); var store = Store(journal); var a = Item(); var b = Item();
+        store.Accept(a, "agent", "normal"); store.Accept(b, "agent", "normal");
+        store.Commit("s1", [new(a.Request, "read"), new(b.Request, "dropped", "ttl")]);
+        time.Advance(TimeSpan.FromDays(7) - TimeSpan.FromMinutes(1));
+        using var sweep = store.StartSweep(); Assert.Equal(2, blobs.Count);
+        time.Advance(TimeSpan.FromMinutes(1)); Assert.Empty(blobs);
+    }
+
+    [Fact]
     public void A_305_message_backlog_expires_in_one_committed_batch_with_one_summary_line_per_sender()
     {
         using var journal = Journal(); var store = Store(journal);
